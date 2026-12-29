@@ -318,7 +318,7 @@ impl super::NodeConn {
     /// written straight into the store.
     #[cfg(test)]
     pub(crate) fn fresh_timestamp_for_test(&self) -> Result<u64, String> {
-        self.domain().transactions.fresh_timestamp()
+        self.domain().transactions.store().get_oracle().get_timestamp()
     }
 
 }

@@ -141,9 +141,22 @@ pub trait Transaction: Send {
     fn rollback(self: Box<Self>) -> Result<(), crate::Error>;
 }
 
-/// Go `helper.Storage` (`pkg/store/helper`), narrowed to the one call its
-/// `Helper` serves here: `GetMvccByEncodedKeyWithTS`.
-pub trait HelperStorage: Send + Sync {
+/// Go `helper.Storage` (`pkg/store/helper`): a TiKV-compatible store, with
+/// the calls Go makes through its PD and TiKV clients.
+pub trait HelperStorage: crate::tiflash_client::TiFlashClient {
+    /// Go `GetLockResolver().Resolving()`: the locks the store's
+    /// transactions are resolving now.
+    fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock>;
+
+    /// Go `GetPDHTTPClient`; `None` for a store without a PD server.
+    fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client>;
+
+    /// The keyspace Go's `GetCodec` encodes keys and ranges in.
+    fn keyspace(&self) -> tikv_client::request::Keyspace;
+
+    /// Go `GetPDClient().GetGCStatesClient(keyspaceID).GetGCState`.
+    fn get_gc_state(&self) -> Result<crate::driver::tikv_store::GcState, String>;
+
     /// Go `Helper.GetMvccByEncodedKeyWithTS`: the key's MVCC info at
     /// `start_ts`, resolving a lock it meets.
     fn get_mvcc_by_encoded_key_with_ts(
@@ -153,8 +166,97 @@ pub trait HelperStorage: Send + Sync {
     ) -> Result<tikv_client::proto::kvrpcpb::MvccGetByKeyResponse, String>;
 }
 
-/// Go `kv.Storage`, narrowed to `Begin` and `GetSnapshot`.
+/// Go `pd.Client`, with the calls TiDB makes on `kv.StorageWithPD`'s
+/// `GetPDClient`.
+pub trait PdClient: Send + Sync {
+    /// Go `LoadKeyspace`.
+    fn load_keyspace(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        name: &str,
+    ) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, String>;
+
+    /// Go `GetGCStatesClient(keyspaceID).SetGCBarrier`.
+    fn set_gc_barrier(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: std::time::Duration,
+    ) -> Result<(), String>;
+}
+
+/// Go `oracle.Future`: a timestamp request already sent, answered by its wait.
+pub type TimestampFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
+
+/// Go `oracle.Oracle` for the global transaction scope. Its methods refuse
+/// for a store that has no oracle.
+pub trait Oracle: Send + Sync {
+    /// Go `GetTimestamp`.
+    fn get_timestamp(&self) -> Result<u64, String> {
+        self.get_timestamp_async()()
+    }
+
+    /// Go `GetTimestampAsync`: the request is sent now.
+    fn get_timestamp_async(&self) -> TimestampFuture {
+        Box::new(|| Err("the store has no timestamp oracle".to_owned()))
+    }
+
+    /// Go `GetStaleTimestamp(ctx, oracle.GlobalTxnScope, 0)`.
+    fn get_stale_timestamp(&self) -> Result<u64, String> {
+        Err("the store has no timestamp oracle".to_owned())
+    }
+
+    /// Go `GetExternalTimestamp`.
+    fn get_external_timestamp(&self) -> Result<u64, String> {
+        Err("the store has no timestamp oracle".to_owned())
+    }
+
+    /// Go `SetExternalTimestamp`.
+    fn set_external_timestamp(&self, _timestamp: u64) -> Result<(), String> {
+        Err("the store has no timestamp oracle".to_owned())
+    }
+}
+
+/// The oracle of a store without one.
+struct NoOracle;
+
+impl Oracle for NoOracle {}
+
+/// Go `kv.Storage`.
 pub trait Storage: Send + Sync {
+    /// Go `GetOracle`.
+    fn get_oracle(&self) -> &dyn Oracle {
+        &NoOracle
+    }
+
+    /// Go `GetMinSafeTS`.
+    fn get_min_safe_ts(&self, _txn_scope: &str) -> u64 {
+        0
+    }
+
+    /// Go `GetLockWaits`.
+    fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Go `GetCodec().GetKeyspaceID()`: `tikv.NullspaceID` for API V1.
+    fn keyspace_id(&self) -> u32 {
+        u32::MAX
+    }
+
+    /// Go `GetKeyspace`: the name of the store's keyspace.
+    fn get_keyspace(&self) -> &str {
+        ""
+    }
+
+    /// Go `store.(kv.StorageWithPD).GetPDClient()`: `None` for a store
+    /// without a PD server.
+    fn get_pd_client(&self) -> Option<&dyn PdClient> {
+        None
+    }
+
     /// Go `store.(helper.Storage)`: `None` for a store that is not one.
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
         None
@@ -187,6 +289,30 @@ impl std::fmt::Debug for dyn Storage {
 /// A shared storage handle is the storage, as Go's `kv.Storage` interface
 /// value is whatever pointer carries it.
 impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
+    fn get_oracle(&self) -> &dyn Oracle {
+        (**self).get_oracle()
+    }
+
+    fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        (**self).get_min_safe_ts(txn_scope)
+    }
+
+    fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
+        (**self).get_lock_waits()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        (**self).keyspace_id()
+    }
+
+    fn get_keyspace(&self) -> &str {
+        (**self).get_keyspace()
+    }
+
+    fn get_pd_client(&self) -> Option<&dyn PdClient> {
+        (**self).get_pd_client()
+    }
+
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
         (**self).as_helper_storage()
     }

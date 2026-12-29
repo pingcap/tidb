@@ -58,9 +58,6 @@
 
 pub use tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource;
 
-/// A timestamp request already sent, answered by its wait (the store's
-/// [`tidb_kv::driver::tikv_store::StoreTimestampFuture`]).
-pub type TimestampFuture = Box<dyn FnOnce() -> Result<u64, String> + Send>;
 use std::fmt;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -154,105 +151,10 @@ pub trait ClusterTransactions: Send + Sync {
         None
     }
 
-    /// Go `IngestConcurrencyHandler`'s metadata transaction. `None` reads;
-    /// `Some` persists a value, with retry on the write transaction.
-    fn ingest_parameter(&self, _param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, _value: Option<f64>) -> Result<Option<f64>, String> {
-        Err("ingest parameter metadata is unavailable from this storage owner".into())
-    }
-    /// Go `Domain.initDistTaskLoop`'s `InitializeRateLimiterParam` transaction.
-    fn initialize_ingest_parameters(&self) -> Result<(), String> {
-        Err("ingest parameter metadata is unavailable from this storage owner".into())
-    }
-
-    /// Go `kv.Storage.GetCodec().GetKeyspaceID`; API V1 uses NullspaceID.
-    fn keyspace_id(&self) -> u32 { u32::MAX }
     /// Go `session.store`: the same transaction authority used by this owner.
+    fn store(&self) -> &dyn tidb_kv::kv_storage::Storage;
+    /// [`Self::store`] for a holder of its own.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage>;
-    /// A fresh TSO from the store's oracle (Go `GetOracle().GetTimestamp`):
-    /// what `NewTxnInStmt` takes for the session transaction a DDL, account or
-    /// ANALYZE statement runs under.
-    fn fresh_timestamp(&self) -> Result<u64, String> {
-        Err("a fresh timestamp is unavailable from this storage owner".into())
-    }
-    /// Go `GetOracle().GetTimestampAsync`: the request is sent now and the
-    /// returned future waits for its answer (Go `oracle.Future.Wait`). An
-    /// owner without an asynchronous oracle answers at once.
-    fn timestamp_future(&self) -> TimestampFuture {
-        let timestamp = self.fresh_timestamp();
-        Box::new(move || timestamp)
-    }
-    /// Go `kv.Storage.GetOracle().GetExternalTimestamp`; unavailable without a
-    /// store.
-    fn external_timestamp(&self, _value: Option<u64>) -> Result<u64, String> {
-        Err("external timestamp is unavailable from this storage owner".into())
-    }
-    /// Go `kv.Storage.GetMinSafeTS(txnScope)`; zero without a store (Go's
-    /// `GetStmtMinSafeTime` over a nil store).
-    fn min_safe_ts(&self, _txn_scope: &str) -> u64 {
-        0
-    }
-    /// Go `GetOracle().GetStaleTimestamp(ctx, oracle.GlobalTxnScope, 0)`.
-    fn stale_timestamp(&self) -> Result<u64, String> {
-        Err("a stale timestamp is unavailable from this storage owner".into())
-    }
-    /// PD region count and approximate storage-key count for one physical
-    /// table's record range. Embedded stores have no PD HTTP authority.
-    fn record_region_stats(
-        &self,
-        _ctx: &tidb_gocontext::Context,
-        _table_id: i64,
-    ) -> Result<Option<tidb_pdhelper::RegionCountStats>, String> {
-        Ok(None)
-    }
-
-    /// Reads current pessimistic lock waits from every store. A store-local
-    /// RPC failure is skipped, matching Go `tikvStore.GetLockWaits`.
-    fn lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
-        Ok(Vec::new())
-    }
-
-    /// Go `TxnGCStatesHandler`'s PD GC state; a store without PD refuses it
-    /// with Go's error.
-    fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
-        Err("GC API only support storage with PD".to_owned())
-    }
-
-    /// Go `StorageWithPD.GetPDClient().LoadKeyspace`: stores without PD skip this lookup.
-    fn load_keyspace(&self, _keyspace: &str) -> Result<(), String> { Ok(()) }
-
-    /// Go `NewManager(ctx, store, ...)`'s `store` as the DXF owner's daemons
-    /// read it, for the domain's keyspace `keyspace`; `None` for a store
-    /// without PD.
-    fn dxf_daemon_store(&self, _keyspace: &str) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
-        None
-    }
-
-    /// Go `TiFlashSystemTableRetriever`'s `CmdGetTiFlashSystemTable`
-    /// request to the TiFlash store at `address`; a store that is not
-    /// TiKV-compatible refuses it with Go's error.
-    fn get_tiflash_system_table(
-        &self,
-        _address: &str,
-        _sql: &str,
-        _timeout: std::time::Duration,
-    ) -> Result<Vec<u8>, String> {
-        Err("Get tiflash system tables can only run with tikv compatible storage".to_owned())
-    }
-
-    /// Go `CompactTableTiFlashExec`'s `CmdCompact` request to the TiFlash
-    /// store at `address`; a store that is not TiKV-compatible refuses it
-    /// with Go's error.
-    fn compact(
-        &self,
-        _ctx: &tidb_gocontext::Context,
-        _address: &str,
-        _request: tikv_client::proto::kvrpcpb::CompactRequest,
-        _timeout: std::time::Duration,
-    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
-        Err(tikv_client::Error::StringError(
-            tidb_kv::tiflash_client::COMPACT_NEEDS_TIKV.to_owned(),
-        ))
-    }
 
     /// Starts preparing one ordinary autocommit snapshot without waiting for
     /// its timestamp. The first read consumes the returned future.
@@ -974,127 +876,14 @@ where
         }))
     }
 
-    /// Go `kv.Storage.GetCodec().GetKeyspaceID` from the opened store.
-    fn keyspace_id(&self) -> u32 {
-        self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
-    }
-    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {self.opener.clone()}
-    fn fresh_timestamp(&self) -> Result<u64, String> {
-        self.opener.store().get_timestamp_async().wait()
+    fn store(&self) -> &dyn tidb_kv::kv_storage::Storage {
+        &*self.opener
     }
 
-    fn timestamp_future(&self) -> TimestampFuture {
-        let future = self.opener.store().get_timestamp_async();
-        Box::new(move || future.wait())
+    fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.opener.clone()
     }
 
-    fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {
-        self.opener.store().external_timestamp(value)
-    }
-
-    fn ingest_parameter(&self, param: tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam, value: Option<f64>) -> Result<Option<f64>, String> {
-        let mut result = None;
-        tidb_kv::run_in_new_txn(&tidb_gocontext::Context::background(), &*self.opener, value.is_some(), |_, txn| {
-            let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
-            if let Some(value) = value { param.set(&m, value)?; }
-            else { result = param.get(&m)?; }
-            Ok(())
-        }).map_err(|error| error.to_string())?;
-        Ok(result)
-    }
-
-    fn initialize_ingest_parameters(&self) -> Result<(), String> {
-        // Go `initDistTaskLoop`'s context.
-        let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_DIST_TASK);
-        tidb_kv::run_in_new_txn(&ctx, &*self.opener, true, |_, txn| {
-            let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
-            Ok(tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&m)?)
-        }).map_err(|error| error.to_string())
-    }
-
-    fn min_safe_ts(&self, txn_scope: &str) -> u64 {
-        self.opener.store().get_min_safe_ts(txn_scope)
-    }
-
-    fn stale_timestamp(&self) -> Result<u64, String> {
-        self.opener.store().get_stale_timestamp()
-    }
-
-    fn record_region_stats(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        table_id: i64,
-    ) -> Result<Option<tidb_pdhelper::RegionCountStats>, String> {
-        let store = self.opener.store();
-        let Some(pd_http_client) = store.pd_http_client() else {
-            return Ok(None);
-        };
-        store
-            .block_on(tidb_pdhelper::load_record_region_stats(
-                ctx,
-                &pd_http_client,
-                store.store().keyspace(),
-                table_id,
-                self.timeout,
-            ))
-            .map(Some)
-    }
-
-    fn get_tiflash_system_table(
-        &self,
-        address: &str,
-        sql: &str,
-        timeout: std::time::Duration,
-    ) -> Result<Vec<u8>, String> {
-        self.opener.store().get_tiflash_system_table(address, sql, timeout)
-    }
-
-    fn compact(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        address: &str,
-        request: tikv_client::proto::kvrpcpb::CompactRequest,
-        timeout: std::time::Duration,
-    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
-        self.opener.store().compact(ctx, address, request, timeout)
-    }
-
-    fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
-        self.opener.store().get_gc_state()
-    }
-
-    fn dxf_daemon_store(&self, keyspace: &str) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonStore>> {
-        Some(Arc::new(RealDaemonStore { opener: Arc::clone(&self.opener), keyspace: keyspace.to_owned() }))
-    }
-
-    fn load_keyspace(&self, keyspace: &str) -> Result<(), String> {
-        let store = self.opener.store();
-        let pd = store.store().pd_client();
-        store.block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), keyspace).await })
-            .map(|_| ()).map_err(|error| error.to_string())
-    }
-
-
-    /// Go `infoschema_reader.go`'s `DATA_LOCK_WAITS` source: the store's
-    /// `GetLockWaits` plus its lock resolver's `Resolving()`.
-    fn lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
-        let store = self.opener.store();
-        let mut result = store.get_lock_waits()?;
-        let skip_resolving_locks =
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_some();
-        if skip_resolving_locks {
-            return Ok(result);
-        }
-        result.extend(store.resolving_locks().into_iter().map(|lock| {
-            tidb_proto::KvrpcWaitForEntry {
-                txn: lock.txn_id,
-                wait_for_txn: lock.lock_txn_id,
-                key: lock.key,
-                ..tidb_proto::KvrpcWaitForEntry::default()
-            }
-        }));
-        Ok(result)
-    }
 
     fn prepare_snapshot(
         &self,
@@ -1537,62 +1326,5 @@ mod write_conflict_rewrite_tests {
             try_replace_write_conflict_error(error.clone(), Redaction::Disabled, tables),
             error
         );
-    }
-}
-
-/// Go `kv.Storage` (a `tikv.KVStore` with PD) as the DXF owner's daemons
-/// read it.
-struct RealDaemonStore<S: StoreClient> {
-    opener: Arc<TikvStorage<S>>,
-    keyspace: String,
-}
-
-impl<S: StoreClient> tidb_dxf_scheduler::DaemonStore for RealDaemonStore<S> {
-    fn get_keyspace(&self) -> String {
-        self.keyspace.clone()
-    }
-
-    fn keyspace_id(&self) -> u32 {
-        self.opener.store().store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
-    }
-
-    fn pd_client(&self) -> Option<Arc<dyn tidb_dxf_scheduler::DaemonPdClient>> {
-        Some(Arc::new(RealDaemonPdClient { opener: Arc::clone(&self.opener) }))
-    }
-}
-
-/// Go `StorageWithPD.GetPDClient()` as the DXF owner's daemons call it.
-struct RealDaemonPdClient<S: StoreClient> {
-    opener: Arc<TikvStorage<S>>,
-}
-
-impl<S: StoreClient> tidb_dxf_scheduler::DaemonPdClient for RealDaemonPdClient<S> {
-    fn load_keyspace_id(&self, _ctx: &tidb_gocontext::Context, name: &str) -> Result<u32, String> {
-        let store = self.opener.store();
-        let pd = store.store().pd_client();
-        let name = name.to_owned();
-        store
-            .block_on(async move { tikv_client::PdClient::load_keyspace(pd.as_ref(), &name).await })
-            .map(|meta| meta.get_id())
-            .map_err(|error| error.to_string())
-    }
-
-    fn set_gc_barrier(
-        &self,
-        _ctx: &tidb_gocontext::Context,
-        keyspace_id: u32,
-        barrier_id: &str,
-        barrier_ts: u64,
-        ttl: Duration,
-    ) -> Result<(), String> {
-        let store = self.opener.store();
-        let pd = store.store().pd_client();
-        let barrier_id = barrier_id.to_owned();
-        store
-            .block_on(async move {
-                tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, &barrier_id, barrier_ts, ttl).await
-            })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
     }
 }

@@ -2208,7 +2208,47 @@ struct RecordedMvcc {
     error: Option<String>,
 }
 
+impl tidb_kv::tiflash_client::TiFlashClient for RecordedMvcc {
+    fn get_tiflash_system_table(&self, _: &str, _: &str, _: std::time::Duration) -> std::result::Result<Vec<u8>, String> {
+        unreachable!()
+    }
+
+    fn compact(
+        &self,
+        _: &tidb_gocontext::Context,
+        _: &str,
+        _: tikv_client::proto::kvrpcpb::CompactRequest,
+        _: std::time::Duration,
+    ) -> std::result::Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        unreachable!()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        unreachable!()
+    }
+}
+
 impl tidb_kv::kv_storage::HelperStorage for RecordedMvcc {
+    fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock> {
+        unreachable!()
+    }
+
+    fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client> {
+        unreachable!()
+    }
+
+    fn keyspace(&self) -> tikv_client::request::Keyspace {
+        unreachable!()
+    }
+
+    fn load_keyspace(&self, _: &str) -> std::result::Result<(), String> {
+        unreachable!()
+    }
+
+    fn get_gc_state(&self) -> std::result::Result<tidb_kv::driver::tikv_store::GcState, String> {
+        unreachable!()
+    }
+
     fn get_mvcc_by_encoded_key_with_ts(
         &self,
         key: &[u8],

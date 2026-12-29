@@ -33,37 +33,12 @@ pub trait Daemon: Send {
     fn run(&mut self, ctx: &Context);
 }
 
-/// Go `kv.Storage` as the daemons read it (Go `DaemonParam.Store`).
-pub trait DaemonStore: Send + Sync {
-    /// Go `GetKeyspace`.
-    fn get_keyspace(&self) -> String;
-    /// Go `GetCodec().GetKeyspaceID()`.
-    fn keyspace_id(&self) -> u32;
-    /// Go `store.(kv.StorageWithPD)` with a non-nil `GetPDClient()`;
-    /// `None` for a store without one.
-    fn pd_client(&self) -> Option<Arc<dyn DaemonPdClient>>;
-}
-
-/// The PD client calls the daemons make.
-pub trait DaemonPdClient: Send + Sync {
-    /// Go `LoadKeyspace(ctx, name).GetId()`.
-    ///
-    /// # Errors
-    /// PD's error.
-    fn load_keyspace_id(&self, ctx: &Context, name: &str) -> Result<u32, String>;
-    /// Go `GetGCStatesClient(keyspaceID).SetGCBarrier(ctx, id, ts, ttl)`.
-    ///
-    /// # Errors
-    /// PD's error.
-    fn set_gc_barrier(&self, ctx: &Context, keyspace_id: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String>;
-}
-
 /// Go `DaemonParam`: supplies dependencies without exposing the scheduler
 /// manager.
 #[derive(Clone)]
 pub struct DaemonParam {
     /// Go `Store`.
-    pub store: Option<Arc<dyn DaemonStore>>,
+    pub store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// Go `TaskManager`.
     pub task_manager: Option<Arc<dyn TaskManager>>,
     /// Go `Logger`.

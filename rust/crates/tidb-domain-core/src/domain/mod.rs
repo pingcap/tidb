@@ -69,18 +69,19 @@ use crate::util::is_analyze_table_sql;
 
 /// The node's lock-wait reader for `DATA_LOCK_WAITS`.
 pub struct ClusterDataLockWaits {
-    transactions: Arc<dyn ClusterTransactions>,
+    store: Arc<dyn tidb_kv::kv_storage::Storage>,
 }
 
-/// The node's client of the cluster's TiFlash stores.
-pub struct ClusterTiFlashClient {
-    /// The node's transactions, which reach TiFlash.
-    pub transactions: Arc<dyn ClusterTransactions>,
-}
+/// The store as Go's executors assert it (`store.(helper.Storage)`) before
+/// they send a request to a TiFlash store.
+pub struct ClusterTiFlashClient(pub Arc<dyn tidb_kv::kv_storage::Storage>);
 
 impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
     fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
-        self.transactions.get_tiflash_system_table(address, sql, timeout)
+        self.0
+            .as_helper_storage()
+            .ok_or_else(|| "Get tiflash system tables can only run with tikv compatible storage".to_owned())?
+            .get_tiflash_system_table(address, sql, timeout)
     }
 
     fn compact(
@@ -90,11 +91,14 @@ impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
         request: tikv_client::proto::kvrpcpb::CompactRequest,
         timeout: Duration,
     ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
-        self.transactions.compact(ctx, address, request, timeout)
+        self.0
+            .as_helper_storage()
+            .ok_or_else(|| tikv_client::Error::StringError(tidb_kv::tiflash_client::COMPACT_NEEDS_TIKV.to_owned()))?
+            .compact(ctx, address, request, timeout)
     }
 
     fn keyspace_id(&self) -> u32 {
-        self.transactions.keyspace_id()
+        self.0.keyspace_id()
     }
 }
 
@@ -335,17 +339,26 @@ impl ClusterApproximateTableCountProvider {
         table_name: &str,
         partition_name: &str,
     ) -> (f64, bool) {
-        match self.transactions.record_region_stats(ctx, tid) {
+        let Some((store, pd_cli)) = self
+            .transactions
+            .store()
+            .as_helper_storage()
+            .and_then(|store| Some((store, store.get_pd_http_client()?)))
+        else {
+            return (0.0, false);
+        };
+        let stats = tidb_pdhelper::load_record_region_stats(ctx, &pd_cli, store.keyspace(), tid);
+        match tidb_kv::driver::tikv_store::block_on_store_runtime(stats).and_then(|stats| stats) {
             // If this table is not small, we directly use the count from PD,
             // since for a small table, it's possible that it's data is in the
             // same region with part of another large table. Thus, we use the
             // number of the regions of the table's table KV to decide whether
             // the table is small.
-            Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
+            Ok(stats) if stats.count > 2 => (stats.storage_keys as f64, true),
             // Otherwise, we use count(*) to calc it's size, since it's very
             // small, the table data can be filled in no more than 2 regions.
-            Ok(Some(_)) => self.count_table_rows(ctx, db_name, table_name, partition_name),
-            Ok(None) | Err(_) => (0.0, false),
+            Ok(_) => self.count_table_rows(ctx, db_name, table_name, partition_name),
+            Err(_) => (0.0, false),
         }
     }
 
@@ -664,7 +677,18 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
 
 impl tidb_kv::lock_waits::DataLockWaitsProvider for ClusterDataLockWaits {
     fn lock_waits(&self) -> Result<Vec<tidb_kv::lock_waits::DataLockWait>, String> {
-        self.transactions.lock_waits().map(|entries| {
+        // Go `dataLockWaitsTableRetriever.initialize`.
+        let mut entries = self.store.get_lock_waits()?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/dataLockWaitsSkipResolvingLocks").is_none() {
+            let resolving = self.store.as_helper_storage().map(|store| store.resolving()).unwrap_or_default();
+            entries.extend(resolving.into_iter().map(|lock| tidb_proto::KvrpcWaitForEntry {
+                txn: lock.txn_id,
+                wait_for_txn: lock.lock_txn_id,
+                key: lock.key,
+                ..tidb_proto::KvrpcWaitForEntry::default()
+            }));
+        }
+        Ok({
             entries
                 .into_iter()
                 .map(|entry| tidb_kv::lock_waits::DataLockWait {
@@ -1115,9 +1139,7 @@ impl Domain {
     ) -> Self {
         // Go `initDomainSysVars`: `variable.SetExternalTimestamp` /
         // `GetExternalTimestamp`.
-        tidb_variable::domain_slots::set_external_timestamp_funcs(Arc::new(ClusterExternalTimestamp(
-            Arc::clone(&transactions),
-        )));
+        tidb_variable::domain_slots::set_external_timestamp_funcs(Arc::new(ClusterExternalTimestamp(transactions.kv_storage())));
         install_stats_cache_capacity(&stats);
         let boot_skipped =
             cluster_session_catalog(&catalog.get_latest(), &stats.load(), auto_ids.as_ref())
@@ -1167,7 +1189,7 @@ impl Domain {
                 let bytes = tidb_variable::varsutil::parse_byte_size(value).map(|(bytes, _)| bytes)
                     .or_else(|| value.parse::<u64>().ok()).ok_or_else(|| "invalid schema cache size".to_owned())?;
                 let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_DDL);
-                tidb_kv::run_in_new_txn(&ctx, &*transactions.kv_storage(), true, |_, txn| {
+                tidb_kv::run_in_new_txn(&ctx, transactions.store(), true, |_, txn| {
                     tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn))
                         .set_schema_cache_size(bytes)?;
                     Ok(())
@@ -1180,7 +1202,7 @@ impl Domain {
         let stats_usage = Arc::new(tidb_stats_handle_usage::StatsUsageHandle::new());
         stats_usage.start_worker();
         let data_lock_waits = Arc::new(ClusterDataLockWaits {
-            transactions: Arc::clone(&transactions),
+            store: transactions.kv_storage(),
         });
         let (expensive_query_exit, expensive_query_exited) = tidb_goruntime::chan::unbounded();
         let approximate_table_counts = Arc::new(ClusterApproximateTableCountProvider::new(
@@ -3427,7 +3449,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
     }
 }
 
-struct ClusterExternalTimestamp(Arc<dyn ClusterTransactions>);
+struct ClusterExternalTimestamp(Arc<dyn tidb_kv::kv_storage::Storage>);
 impl std::fmt::Debug for ClusterExternalTimestamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClusterExternalTimestamp")
@@ -3444,10 +3466,10 @@ pub trait GlobalIdGenerator: Send + Sync {
 
 impl tidb_variable::vars::ExternalTimestampProvider for ClusterExternalTimestamp {
     fn get(&self) -> Result<u64, String> {
-        self.0.external_timestamp(None)
+        self.0.get_oracle().get_external_timestamp()
     }
     fn set(&self, ts: u64) -> Result<(), String> {
-        self.0.external_timestamp(Some(ts)).map(|_| ())
+        self.0.get_oracle().set_external_timestamp(ts)
     }
 }
 

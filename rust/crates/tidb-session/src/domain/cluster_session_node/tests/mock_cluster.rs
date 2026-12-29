@@ -455,10 +455,20 @@ impl MockTransactions {
     }
 }
 
-/// The store of sessions whose transactions are [`MockTransactions`]'s.
-struct UnusedStore;
+/// The oracle of sessions whose transactions are [`MockTransactions`]'s; they
+/// open none through the store.
+impl tidb_kv::kv_storage::Oracle for MockTransactions {
+    fn get_timestamp_async(&self) -> tidb_kv::kv_storage::TimestampFuture {
+        let timestamp = self.0.timestamp();
+        Box::new(move || Ok(timestamp))
+    }
+}
 
-impl tidb_kv::kv_storage::Storage for UnusedStore {
+impl tidb_kv::kv_storage::Storage for MockTransactions {
+    fn get_oracle(&self) -> &dyn tidb_kv::kv_storage::Oracle {
+        self
+    }
+
     fn begin(&self) -> Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
         panic!("unexpected mock Store call")
     }
@@ -473,13 +483,14 @@ impl tidb_kv::kv_storage::Storage for UnusedStore {
 }
 
 impl ClusterTransactions for MockTransactions {
+    fn store(&self) -> &dyn tidb_kv::kv_storage::Storage {
+        self
+    }
+
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> {
-        Arc::new(UnusedStore)
+        Arc::new(Self(Arc::clone(&self.0)))
     }
-    /// A current read is at a fresh timestamp.
-    fn fresh_timestamp(&self) -> Result<u64, String> {
-        Ok(self.0.timestamp())
-    }
+
     fn prepare_snapshot(
         &self,
         resource_group: &str,

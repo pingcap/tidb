@@ -336,6 +336,59 @@ where
     }
 }
 
+/// Go `tikvStore.GetOracle()`.
+impl<S> tidb_kv::kv_storage::Oracle for TikvStorage<S>
+where
+    S: StoreClient + 'static,
+{
+    fn get_timestamp_async(&self) -> tidb_kv::kv_storage::TimestampFuture {
+        let future = self.store.get_timestamp_async();
+        Box::new(move || future.wait())
+    }
+
+    fn get_stale_timestamp(&self) -> Result<u64, String> {
+        let oracle = self.store.store().get_oracle();
+        self.store
+            .block_on(async move { oracle.get_stale_timestamp(tikv_client::oracle::GLOBAL_TXN_SCOPE, 0).await })
+            .map_err(|error| error.to_string())
+    }
+
+    fn get_external_timestamp(&self) -> Result<u64, String> {
+        let oracle = self.store.store().get_oracle();
+        self.store.block_on(async move { oracle.get_external_timestamp().await }).map_err(|error| error.to_string())
+    }
+
+    fn set_external_timestamp(&self, timestamp: u64) -> Result<(), String> {
+        let oracle = self.store.store().get_oracle();
+        self.store
+            .block_on(async move { oracle.set_external_timestamp(timestamp).await })
+            .map_err(|error| error.to_string())
+    }
+}
+
+impl<S> tidb_kv::tiflash_client::TiFlashClient for TikvStorage<S>
+where
+    S: StoreClient + 'static,
+{
+    fn get_tiflash_system_table(&self, address: &str, sql: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.store.get_tiflash_system_table(address, sql, timeout)
+    }
+
+    fn compact(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        address: &str,
+        request: tikv_client::proto::kvrpcpb::CompactRequest,
+        timeout: Duration,
+    ) -> Result<tikv_client::proto::kvrpcpb::CompactResponse, tikv_client::Error> {
+        self.store.compact(ctx, address, request, timeout)
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        tidb_kv::kv_storage::Storage::keyspace_id(self)
+    }
+}
+
 /// Go `tikvStore` as `helper.Storage`.
 impl<S> tidb_kv::kv_storage::HelperStorage for TikvStorage<S>
 where
@@ -349,6 +402,57 @@ where
         tidb_kv::tikv_region_store::TikvRegionStore::new(TikvStore::clone(&self.store), Vec::new())
             .mvcc_get_by_key_with_ts(encoded_key, start_ts)
     }
+
+    fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock> {
+        self.store.resolving_locks()
+    }
+
+    fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client> {
+        self.store.pd_http_client()
+    }
+
+    fn keyspace(&self) -> tikv_client::request::Keyspace {
+        self.store.store().keyspace()
+    }
+
+    fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
+        self.store.get_gc_state()
+    }
+}
+
+/// Go `tikvStore.GetPDClient()`.
+impl<S> tidb_kv::kv_storage::PdClient for TikvStorage<S>
+where
+    S: StoreClient + 'static,
+{
+    fn load_keyspace(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        name: &str,
+    ) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, String> {
+        let pd = self.store.store().pd_client();
+        self.store
+            .block_on(ctx.under(tikv_client::PdClient::load_keyspace(pd.as_ref(), name)))
+            .map_err(|ended| ended.to_string())?
+            .map_err(|error| error.to_string())
+    }
+
+    fn set_gc_barrier(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: Duration,
+    ) -> Result<(), String> {
+        let pd = self.store.store().pd_client();
+        let set = tikv_client::PdClient::set_keyspace_gc_barrier(pd, keyspace_id, barrier_id, barrier_ts, ttl);
+        self.store
+            .block_on(ctx.under(set))
+            .map_err(|ended| ended.to_string())?
+            .map(drop)
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Go `tikvStore` as `kv.Storage`.
@@ -356,6 +460,30 @@ impl<S> tidb_kv::kv_storage::Storage for TikvStorage<S>
 where
     S: StoreClient + 'static,
 {
+    fn get_oracle(&self) -> &dyn tidb_kv::kv_storage::Oracle {
+        self
+    }
+
+    fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.store.get_min_safe_ts(txn_scope)
+    }
+
+    fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
+        self.store.get_lock_waits()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        self.store.store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
+    }
+
+    fn get_keyspace(&self) -> &str {
+        self.store.get_keyspace()
+    }
+
+    fn get_pd_client(&self) -> Option<&dyn tidb_kv::kv_storage::PdClient> {
+        Some(self)
+    }
+
     fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {
         Some(self)
     }

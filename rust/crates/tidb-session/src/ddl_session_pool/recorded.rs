@@ -157,7 +157,7 @@ impl RecordedDdlSession {
         use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
         let transactions =
             RealClusterTransactions::new(self.opener.clone(), Duration::from_secs(20));
-        let at = transactions.fresh_timestamp().map_err(error)?;
+        let at = transactions.store().get_oracle().get_timestamp().map_err(error)?;
         let snapshot = transactions.open_snapshot_at(at, "").map_err(error)?;
         let after: BTreeMap<_, _> = pairs(&mut SnapshotMetaSnapshot::new(snapshot))?
             .into_iter()

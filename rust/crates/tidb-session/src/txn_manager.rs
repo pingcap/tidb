@@ -274,12 +274,12 @@ impl TxnContext for SessionTxnContext<'_> {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
                 counters.tso_request_count_inc();
             }
-            transactions.timestamp_future()
+            transactions.store().get_oracle().get_timestamp_async()
         })
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
-        self.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        self.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
 
     fn lock_wait_start_time(&self) -> std::time::SystemTime {

@@ -78,6 +78,22 @@ impl<S: Storage> InjectedStore<S> {
 }
 
 impl<S: Storage> Storage for InjectedStore<S> {
+    fn get_oracle(&self) -> &dyn crate::kv_storage::Oracle {
+        self.storage.get_oracle()
+    }
+
+    fn get_min_safe_ts(&self, txn_scope: &str) -> u64 {
+        self.storage.get_min_safe_ts(txn_scope)
+    }
+
+    fn get_lock_waits(&self) -> Result<Vec<tidb_proto::KvrpcWaitForEntry>, String> {
+        self.storage.get_lock_waits()
+    }
+
+    fn keyspace_id(&self) -> u32 {
+        self.storage.keyspace_id()
+    }
+
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {
         self.storage.as_helper_storage()
     }

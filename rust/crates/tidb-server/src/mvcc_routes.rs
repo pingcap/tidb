@@ -86,14 +86,14 @@ pub(crate) fn delete_key_response(r: &crate::http_status::Request<'_>) -> Result
     if r.method != "POST" {
         return Err("This api only support POST method".to_owned());
     }
-    let (schema, transactions) = (served(&r.server.schema)?, served(&r.server.transactions)?);
+    let (schema, store) = (served(&r.server.schema)?, served(&r.server.store)?);
     let index_name = r.vars.get(2).copied().unwrap_or_default();
-    handle_delete_key(schema.as_ref(), transactions, r.vars[0], r.vars[1], index_name, &parse_query(r.query)?)
+    handle_delete_key(schema.as_ref(), store, r.vars[0], r.vars[1], index_name, &parse_query(r.query)?)
 }
 
 fn handle_delete_key(
     schema: &Schema,
-    transactions: &std::sync::Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
+    store: &std::sync::Arc<dyn tidb_kv::kv_storage::Storage>,
     db_name: &str,
     table_name: &str,
     index_name: &str,
@@ -143,7 +143,7 @@ fn handle_delete_key(
             .0
     };
     let ctx = tidb_kv::with_internal_source_type(&tidb_gocontext::Context::background(), tidb_kv::INTERNAL_TXN_TOOLS);
-    tidb_kv::run_in_new_txn(&ctx, &*transactions.kv_storage(), true, |_, txn| txn.delete(encoded_key.clone()))
+    tidb_kv::run_in_new_txn(&ctx, store, true, |_, txn| txn.delete(encoded_key.clone()))
         .map_err(|error| error.to_string())?;
     to_json(&RowKeyDeleteResponse {
         key: upper_hex(&encoded_key),

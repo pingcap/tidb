@@ -1295,7 +1295,7 @@ pub(crate) mod tests {
         let schema = move || catalog_factory.catalog_snapshot();
         let routes = StatusRoutes {
             schema: Some(Arc::new(schema)),
-            transactions: Some(factory.transactions.clone()),
+            store: Some(factory.transactions.kv_storage()),
             ..StatusRoutes::default()
         };
         let answer = |method: &str, path: &str| {
@@ -1459,7 +1459,7 @@ pub(crate) mod tests {
     fn gc_resolve_locks_resolves_the_embedded_stores_locks_like_go() {
         use tidb_proto::{KvrpcMutation, KvrpcOp};
         let stack = stack();
-        let ts = || stack.factory.transactions.fresh_timestamp().unwrap();
+        let ts = || stack.factory.transactions.store().get_oracle().get_timestamp().unwrap();
         let handler = Arc::clone(stack.rpc.handler());
         let keyspace = stack.opener.store().store().keyspace();
         let prewrite = |key: &[u8], start: u64| {

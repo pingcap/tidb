@@ -61,7 +61,7 @@ pub struct Manager {
     ctx: Context,
     cancel: CancelFunc,
     /// Go `store`, which the daemons get.
-    store: Option<Arc<dyn crate::daemon::DaemonStore>>,
+    store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     task_mgr: Arc<dyn TaskManager>,
     wg: Mutex<Vec<JoinHandle<()>>>,
     scheduler_wg: Mutex<Vec<JoinHandle<()>>>,
@@ -93,7 +93,7 @@ impl Manager {
     #[must_use]
     pub fn new(
         ctx: &Context,
-        store: Option<Arc<dyn crate::daemon::DaemonStore>>,
+        store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
         task_mgr: Arc<dyn TaskManager>,
         server_id: &str,
         node_res: tidb_dxf::NodeResource,

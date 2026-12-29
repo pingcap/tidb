@@ -226,7 +226,7 @@ fn test_create_materialized_view_log_rollback_update_schema_version_failure_retr
     assert_eq!(answer(&mut tk, "show tables like '$mlog$t_create_mlog_rollback_retry'"), "RS:[]");
     // "A full InfoSchema reload can hide an invalid rollback diff."
     let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
-    let ts = domain.transactions.fresh_timestamp().unwrap();
+    let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
     let mut meta = domain.get_snapshot_meta(ts).unwrap();
     let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| {
         let version = reader.schema_version()?;

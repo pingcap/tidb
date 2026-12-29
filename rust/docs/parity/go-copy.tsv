@@ -913,6 +913,7 @@ type	tidb-kv::GcState tidb-unistore-tikv::GcState	3	read: different types with a
 type	tidb-kv::KvIterator tidb-kv::StorageIterator	5	read: different types with alike fields
 type	tidb-kv::KvIterator tidb-structure::RawKvIterator	4	read: different types with alike fields
 type	tidb-kv::KvIterator tikv-client-rs::KvIterator	5	read: different types with alike fields
+type	tidb-kv::Oracle tikv-client-rs::Oracle	5	the client's methods are futures over a transaction scope; kv.Storage's oracle is the call a goroutine blocks in, in the global scope
 type	tidb-kv::StorageIterator tidb-structure::RawKvIterator	4	read: different types with alike fields
 type	tidb-kv::StorageIterator tikv-client-rs::KvIterator	5	the object-safe form of kv.Iterator over StorageError; the client's own trait returns its error text and flags
 type	tidb-kv::StoreType tidb-planner-cardinality::RowSizeStore	4	read: different types with alike fields

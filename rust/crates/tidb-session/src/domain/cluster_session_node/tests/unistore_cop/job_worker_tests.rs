@@ -83,7 +83,7 @@ pub(super) fn durable_table(stack: &UnistoreClusterStack, tk: &mut crate::testki
     let table_id = catalog.table_info_by_name("test", name).expect(name).1.read().id;
     let session = tk.session();
     let domain = session.domain_services().unwrap().domain.upgrade().unwrap();
-    let ts = domain.transactions.fresh_timestamp().unwrap();
+    let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
     let mut meta = domain.get_snapshot_meta(ts).unwrap();
     tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.table(schema_id, table_id))
         .unwrap()

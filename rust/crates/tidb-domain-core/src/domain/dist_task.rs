@@ -205,8 +205,13 @@ impl Domain {
                 tidb_dxf_storage::set_task_manager(None);
             })
             .map_err(|err| err.to_string())?;
-        if let Err(error) = self.transactions.initialize_ingest_parameters() {
-            tidb_logutil::bg_logger().error("initialize global max batch split ranges failed", &[tidb_log::Field::string("error", error)]);
+        let ctx = tidb_kv::with_internal_source_type(&Context::background(), tidb_kv::INTERNAL_DIST_TASK);
+        let initialized = tidb_kv::run_in_new_txn(&ctx, self.transactions.store(), true, |_, txn| {
+            let m = tidb_meta::transaction::Mutator::new(tidb_meta::transaction::KvTransaction::new(txn));
+            Ok(tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&m)?)
+        });
+        if let Err(error) = initialized {
+            tidb_logutil::bg_logger().error("initialize global max batch split ranges failed", &[tidb_log::Field::string("error", error.to_string())]);
         }
         Ok(DistTaskLoop { exit: Some(exit_tx), manager_cancel, handle: Some(handle), _metering: metering })
     }
@@ -240,7 +245,7 @@ impl Domain {
             };
             let manager = tidb_dxf_scheduler::Manager::new(
                 &Context::background(),
-                self.transactions.dxf_daemon_store(self.store_keyspace()),
+                Some(self.transactions.kv_storage()),
                 Arc::clone(&task_manager) as Arc<dyn tidb_dxf_scheduler::TaskManager>,
                 server_id,
                 node_res,

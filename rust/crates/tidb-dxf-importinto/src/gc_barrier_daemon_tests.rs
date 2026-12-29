@@ -20,7 +20,8 @@ use std::time::Instant;
 
 use tidb_dxf::{Task, TaskState, TaskType};
 use tidb_dxf_scheduler::mock::MockTaskManager;
-use tidb_dxf_scheduler::{DaemonPdClient, DaemonStore, TaskManager};
+use tidb_dxf_scheduler::TaskManager;
+use tidb_kv::kv_storage::{PdClient, Storage, Transaction};
 use tidb_dxf_planner::LogicalPlan as _;
 use tidb_dxf_storage::StorageError;
 
@@ -73,10 +74,12 @@ impl ExpiringPd {
     }
 }
 
-impl DaemonPdClient for ExpiringPd {
-    fn load_keyspace_id(&self, _: &Context, name: &str) -> Result<u32, String> {
+impl PdClient for ExpiringPd {
+    fn load_keyspace(&self, _: &Context, name: &str) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta, String> {
         self.load_calls.fetch_add(1, Ordering::SeqCst);
-        self.ks_ids.get(name).copied().ok_or_else(|| format!("unknown keyspace {name}"))
+        let id = *self.ks_ids.get(name).ok_or_else(|| format!("unknown keyspace {name}"))?;
+        let id = Some(tikv_client::proto::keyspacepb::keyspace_meta::Keyspace::Id(id));
+        Ok(tikv_client::proto::keyspacepb::KeyspaceMeta { keyspace: id, name: name.to_owned(), ..Default::default() })
     }
 
     fn set_gc_barrier(&self, ctx: &Context, _: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
@@ -104,15 +107,24 @@ struct TestStore {
     pd: Option<Arc<ExpiringPd>>,
 }
 
-impl DaemonStore for TestStore {
-    fn get_keyspace(&self) -> String {
-        self.keyspace.clone()
+impl Storage for TestStore {
+    fn get_keyspace(&self) -> &str {
+        &self.keyspace
     }
     fn keyspace_id(&self) -> u32 {
         0
     }
-    fn pd_client(&self) -> Option<Arc<dyn DaemonPdClient>> {
-        self.pd.clone().map(|pd| pd as Arc<dyn DaemonPdClient>)
+    fn get_pd_client(&self) -> Option<&dyn PdClient> {
+        self.pd.as_deref().map(|pd| pd as &dyn PdClient)
+    }
+    fn begin(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+        unreachable!("the daemon opens no transaction")
+    }
+    fn begin_read_only(&self) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+        unreachable!("the daemon opens no transaction")
+    }
+    fn begin_read_only_at(&self, _: u64) -> Result<Box<dyn Transaction>, tidb_kv::Error> {
+        unreachable!("the daemon opens no transaction")
     }
 }
 

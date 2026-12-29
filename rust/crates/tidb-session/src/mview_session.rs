@@ -229,7 +229,7 @@ impl tidb_executor::mview::MvSession for Session {
 
     fn fresh_timestamp(&self) -> Result<u64, String> {
         let domain = self.domain_handle().ok_or("the session has no domain")?;
-        domain.transactions.fresh_timestamp()
+        domain.transactions.store().get_oracle().get_timestamp()
     }
 
     fn snapshot_meta(&self, ts: u64) -> Result<tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot, String> {

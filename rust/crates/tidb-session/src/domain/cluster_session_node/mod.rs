@@ -470,7 +470,7 @@ impl Session {
 
 impl NodeConn {
     /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
-    pub(crate) fn keyspace_id(&self) -> u32 { self.transactions.keyspace_id() }
+    pub(crate) fn keyspace_id(&self) -> u32 { self.transactions.store().keyspace_id() }
     /// Go `session.GetLatestInfoSchema`.
     pub(crate) fn latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {self.catalog.get_latest()}
     /// Go `domain.GetDomain(sctx)`.
@@ -863,7 +863,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `store.CurrentVersion(kv.GlobalTxnScope).Ver`.
     pub fn store_current_version(&self) -> Result<u64, String> {
-        self.node.transactions.fresh_timestamp()
+        self.node.transactions.store().get_oracle().get_timestamp()
     }
 
     /// Go `StmtCommit` + `CommitTxn` (`pkg/ddl/session.Session.Commit`).
@@ -1593,7 +1593,7 @@ impl<'s> ClusterServerSession<'s> {
         if let Some(created) = self.node.new_txn_in_stmt.replace(std::time::Instant::now()) {
             crate::txn_manager::record_new_txn_in_stmt_commit(&self.session, 0, created);
         }
-        let start_ts = self.node.transactions.fresh_timestamp().ok()?;
+        let start_ts = self.node.transactions.store().get_oracle().get_timestamp().ok()?;
         self.session.record_started_txn_info(start_ts);
         Some(start_ts)
     }
@@ -1843,7 +1843,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
     }
 
     fn new_txn_start_ts(&mut self) -> tidb_executor::ddl_exec::StartTsFuture {
-        self.node.transactions.timestamp_future()
+        self.node.transactions.store().get_oracle().get_timestamp_async()
     }
 
     fn record_new_txn_in_stmt(&mut self) {
@@ -1898,7 +1898,7 @@ impl tidb_executor::ddl_exec::DdlExec for ClusterServerSession<'_> {
         let now_ts = self
             .node
             .transactions
-            .fresh_timestamp()
+            .store().get_oracle().get_timestamp()
             .map_err(MysqlError::unknown)?;
         let now_ns = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

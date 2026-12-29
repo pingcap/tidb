@@ -126,7 +126,7 @@ pub struct StatusRoutes {
     /// The DDL history `/ddl/history` scans (Go reads the store's meta).
     pub ddl_history: Option<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
     /// Go `TxnGCStatesHandler`'s store, whose PD answers `/txn-gc-states`.
-    pub transactions: Option<Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>>,
+    pub store: Option<Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// Go `Domain.Reload`, which `/tiflash/replica?reload=true` runs first.
     pub schema_reload: Option<Arc<dyn Fn() -> Result<(), String> + Send + Sync>>,
     /// Go `StatsHandle().DumpStatsToJSON(db, table, nil, dumpPartitionStats)`
@@ -1376,7 +1376,7 @@ fn new_http_router(server: &StatusRoutes) -> Router<Handler> {
     }
 
     router.handle("/txn-gc-states", |r| {
-        respond(txn_gc_states_response(r.method, r.server.transactions.as_deref()))
+        respond(txn_gc_states_response(r.method, r.server.store.as_deref()))
     });
     // Go `fn.Wrap`'s `json.NewEncoder(w).Encode(config)`.
     router.handle("/config", |r| {
@@ -2204,14 +2204,15 @@ fn flash_replica_summary_response(query: &str, routes: &StatusRoutes) -> (u16, &
 /// `http.Error` 405 otherwise); the PD GC state of the store's keyspace.
 fn txn_gc_states_response(
     method: &str,
-    transactions: Option<&dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
+    store: Option<&dyn tidb_kv::kv_storage::Storage>,
 ) -> (u16, &'static str, String) {
     if method != "GET" {
         return (405, "text/plain; charset=utf-8", "This API only supports GET method\n".to_owned());
     }
-    let state = transactions
+    let state = store
+        .and_then(|store| store.as_helper_storage())
         .ok_or_else(|| "GC API only support storage with PD".to_owned())
-        .and_then(|transactions| transactions.get_gc_state());
+        .and_then(|store| store.get_gc_state());
     match state {
         // Go `WriteData` of `gc.GCState`, whose exported fields carry no
         // JSON tags.

@@ -277,7 +277,7 @@ fn report_min_start_ts<S: StoreClient + 'static>(
         let internal = processes
             .internal_session_start_ts(|id| tidb_stats_handle_util::GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
         // Go `store.CurrentVersion(kv.GlobalTxnScope)`.
-        let version = opener.store().get_timestamp_async().wait()?;
+        let version = tidb_kv::kv_storage::Oracle::get_timestamp(&opener)?;
         let max_wait = globals
             .get("tidb_gc_max_wait_time")
             .map_err(|error| format!("{error:?}"))?

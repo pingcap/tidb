@@ -146,16 +146,14 @@ pub async fn load_record_region_stats(
     pd_http_client: &tikv_client::pd_http::Client,
     keyspace: tikv_client::request::Keyspace,
     table_id: i64,
-    timeout: Duration,
 ) -> Result<RegionCountStats, String> {
     let pd_cli = pd_http_client.with_caller_id("tidb-store-helper");
     let request = tidb_store_helper::get_pd_region_stats(&pd_cli, keyspace, table_id, true);
     let stats = ctx
-        .under(tokio::time::timeout(timeout, request))
+        .under(request)
         .await
         .map_err(|error| error.to_string())?
-        .map_err(|_| "PD region statistics request timed out".to_owned())?
-    .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?;
     let count = usize::try_from(stats.count).map_err(|error| error.to_string())?;
     Ok(RegionCountStats {
         count,

@@ -47,7 +47,7 @@ fn assert_base_without_mviews(stack: &UnistoreClusterStack, base: &str) {
 /// Go `kv.RunInNewTxn` + `meta.NewMutator(txn).GetTable(dbID, tableID)`.
 pub(super) fn persisted_table(session: &mut Session, db_id: i64, table_id: i64) -> Option<tidb_model::TableInfo> {
     let domain = session.domain_services().unwrap().domain.upgrade().unwrap();
-    let ts = domain.transactions.fresh_timestamp().unwrap();
+    let ts = domain.transactions.store().get_oracle().get_timestamp().unwrap();
     let mut meta = domain.get_snapshot_meta(ts).unwrap();
     tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.table(db_id, table_id)).unwrap()
 }

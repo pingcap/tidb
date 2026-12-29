@@ -5149,7 +5149,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     txn.commit(&buffer).unwrap();
     assert_eq!(displayed(rows(&mut session, select)), [["1", "one"]]);
     exec_in_step_txn(&pool, 
-        domain.transactions.fresh_timestamp().unwrap(),
+        domain.transactions.store().get_oracle().get_timestamp().unwrap(),
         &MutationBuffer::new(),
         "SELECT 1",
         &[],

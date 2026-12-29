@@ -376,10 +376,10 @@ impl DomainSessions for Domain {
             session.set_restricted_sql_executor(Arc::clone(&restricted_sql) as _);
             let safe_ts_transactions = Arc::clone(&transactions);
             session.set_min_safe_ts_provider(Arc::new(move |txn_scope| {
-                safe_ts_transactions.min_safe_ts(txn_scope)
+                safe_ts_transactions.store().get_min_safe_ts(txn_scope)
             }));
             let stale_ts_transactions = Arc::clone(&transactions);
-            session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.stale_timestamp()));
+            session.set_stale_timestamp_provider(Arc::new(move || stale_ts_transactions.store().get_oracle().get_stale_timestamp()));
             session.set_snapshot_schema_provider(Arc::new(move |ts, resource_group, validate| {
                 let _hold = tidb_kv::ACTIVE_START_TS.hold(ts);
                 let snapshot = transactions
@@ -426,9 +426,7 @@ impl DomainSessions for Domain {
         session.attach_pushdown_blacklists(self.pushdown_blacklists.clone());
         session.set_data_lock_waits_provider(self.data_lock_waits.clone());
         session.set_tiflash_client(Arc::new(
-            tidb_domain_core::domain::ClusterTiFlashClient {
-                transactions: Arc::clone(&self.transactions),
-            },
+            tidb_domain_core::domain::ClusterTiFlashClient(self.transactions.kv_storage()),
         ));
         session.set_column_stats_usage_provider(Arc::new(ClusterColumnStatsUsageProvider {
             domain: self.binding_session_factory.clone(),
@@ -1219,7 +1217,7 @@ impl tidb_stats_handle_util::StatsSessionContext for ClusterStatsSessionContext 
             session
                 .node
                 .transactions
-                .fresh_timestamp()
+                .store().get_oracle().get_timestamp()
                 .map_err(stats_session_error)
         })
     }

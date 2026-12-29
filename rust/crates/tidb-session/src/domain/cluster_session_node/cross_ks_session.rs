@@ -130,7 +130,7 @@ pub(crate) fn create_cross_ks_session_over(
         target.schema_pins.clone(),
         connection_id,
     )));
-    session.set_min_safe_ts_provider(Arc::new(move |scope| transactions.min_safe_ts(scope)));
+    session.set_min_safe_ts_provider(Arc::new(move |scope| transactions.store().get_min_safe_ts(scope)));
     let catalogs = target.info_cache.clone();
     session.set_cluster_schema_version_source(Arc::new(move || {
         catalogs.get_latest().schema_meta_version()

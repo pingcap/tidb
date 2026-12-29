@@ -36,7 +36,7 @@ fn test_manager() {
     ));
     validator.set_mdl_enabled(true);
     validator.update(
-        target.factory.transactions.fresh_timestamp().unwrap(),
+        target.factory.transactions.store().get_oracle().get_timestamp().unwrap(),
         0,
         catalog.schema_meta_version(),
         None,

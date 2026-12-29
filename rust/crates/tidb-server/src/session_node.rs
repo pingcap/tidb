@@ -135,7 +135,7 @@ fn domain_routes(config: &NodeConfig, factory: &Arc<Domain>) -> StatusRoutes {
         server_info: factory.server_info(),
         ddl_owner: factory.ddl.owner_manager(),
         ddl_history: factory.ddl_job_history_store.get().cloned(),
-        transactions: Some(Arc::clone(&factory.transactions)),
+        store: Some(factory.transactions.kv_storage()),
         schema_reload: Some(Arc::new(move || ddl.reload_schema())),
         stats_dump: Some(crate::node_status::stats_dump(factory)),
         schema_storage: Some(crate::node_status::schema_storage(factory)),

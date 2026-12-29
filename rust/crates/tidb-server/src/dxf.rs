@@ -220,7 +220,10 @@ pub(crate) fn dxf_schedule_tune(r: &Request<'_>) -> Answer {
     let target_keyspace = &*form_value(&form, "keyspace");
     check_target_keyspace(target_keyspace)?;
     let domain = crate::http_status::served(&r.server.keyspace_domain).map_err(bad_request)?;
-    if let Err(error) = domain.transactions.load_keyspace(target_keyspace) {
+    let loaded = with_request_timeout(&Context::background(), |ctx| {
+        crate::keyspace_jobs::load_keyspace(&domain, ctx, target_keyspace)
+    });
+    if let Err(error) = loaded {
         bg_logger().warn(
             "failed to load keyspace from PD",
             &[Field::string("keyspace", target_keyspace), Field::string("error", error.clone())],

@@ -421,14 +421,14 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .get()
             .and_then(Weak::upgrade)
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
-        domain.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        domain.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
 
     fn min_safe_ts(&self) -> u64 {
         self.domain
             .get()
             .and_then(Weak::upgrade)
-            .map_or(0, |domain| domain.transactions.min_safe_ts("global"))
+            .map_or(0, |domain| domain.transactions.store().get_min_safe_ts("global"))
     }
 
     fn store_name(&self) -> &'static str {
@@ -638,11 +638,11 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
     }
 
     fn current_version(&self) -> Result<u64, MysqlError> {
-        self.resources.target.transactions.fresh_timestamp().map_err(MysqlError::unknown)
+        self.resources.target.transactions.store().get_oracle().get_timestamp().map_err(MysqlError::unknown)
     }
 
     fn min_safe_ts(&self) -> u64 {
-        self.resources.target.transactions.min_safe_ts("global")
+        self.resources.target.transactions.store().get_min_safe_ts("global")
     }
 
     fn get_global_var(&self, name: &str) -> Option<String> {
@@ -706,19 +706,7 @@ fn outside_the_step() -> String {
 impl ClusterTransactions for StepTransactions {
     /// Go `session.GetStore`: a DDL step retains its session's store.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> { self.inner.kv_storage() }
-    /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
-    fn keyspace_id(&self) -> u32 { self.inner.keyspace_id() }
-    fn fresh_timestamp(&self) -> Result<u64, String> {
-        self.inner.fresh_timestamp()
-    }
-
-    fn timestamp_future(&self) -> tidb_domain_core::cluster_transactions::TimestampFuture {
-        self.inner.timestamp_future()
-    }
-
-    fn external_timestamp(&self, value: Option<u64>) -> Result<u64, String> {
-        self.inner.external_timestamp(value)
-    }
+    fn store(&self) -> &dyn tidb_kv::kv_storage::Storage { self.inner.store() }
 
     fn prepare_snapshot(
         &self,
@@ -909,7 +897,7 @@ mod keyspace_tests {
         let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
         let inner = domain.domain().transactions.clone();
         let step = StepTransactions { inner: inner.clone(), start_ts: 1, binding: None };
-        assert_eq!(step.keyspace_id(), 16777214);
+        assert_eq!(step.store().keyspace_id(), 16777214);
         assert!(Arc::ptr_eq(&step.kv_storage(), &inner.kv_storage()));
     }
 }

@@ -183,7 +183,7 @@ pub trait TxnContext: isolation::ProviderSessionVars {
 }
 
 /// A timestamp request already sent (see [`Oracle`]).
-pub use tidb_domain_core::cluster_transactions::TimestampFuture as OracleFuture;
+pub use tidb_kv::kv_storage::TimestampFuture as OracleFuture;
 
 /// Go `newOracleFuture(ctx, sctx, txnScope)` bound to the session: each
 /// call sends a timestamp request (`requestTsoFromPD`) and returns its

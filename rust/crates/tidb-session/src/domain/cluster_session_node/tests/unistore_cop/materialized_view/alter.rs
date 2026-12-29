@@ -704,7 +704,7 @@ fn test_materialized_view_modify_column_filter_only() {
         history.schema_version
     };
     let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
-    let mut meta = domain.get_snapshot_meta(domain.transactions.fresh_timestamp().unwrap()).unwrap();
+    let mut meta = domain.get_snapshot_meta(domain.transactions.store().get_oracle().get_timestamp().unwrap()).unwrap();
     let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.schema_diff(version))
         .unwrap()
         .expect("the ALTER's diff");
@@ -751,7 +751,7 @@ fn test_materialized_view_schema_inference_isolation() {
 #[test]
 fn test_materialized_view_schema_inference_with_read_staleness() {
     let (_stack, _users, mut tk) = mview_test_kit();
-    let before_create = tk.domain_services().unwrap().domain.upgrade().unwrap().transactions.fresh_timestamp().unwrap();
+    let before_create = tk.domain_services().unwrap().domain.upgrade().unwrap().transactions.store().get_oracle().get_timestamp().unwrap();
     must_exec_all(&mut tk, &[
         "create table t_stale (k int not null, v int not null, index(k))",
         "create materialized view log on t_stale (k, v)",
