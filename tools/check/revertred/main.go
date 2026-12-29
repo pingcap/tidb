@@ -79,6 +79,7 @@ type pkgBaseResult struct {
 	Outcome      string
 	FailedTests  []string
 	RanTests     []string
+	PassedTests  []string
 	CompileLines []string
 	TailOutput   string
 	Duration     time.Duration
@@ -285,7 +286,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		switch r.Outcome {
 		case pkgOutcomePass:
 			fmt.Fprintf(stdout, "  [BASE] ./%s (%s) -> PASS on base (%s) <-- did not fail!\n",
-				pkg, strings.Join(r.RanTests, ","), dur.Round(100*time.Millisecond))
+				pkg, strings.Join(r.PassedTests, ","), dur.Round(100*time.Millisecond))
 		case pkgOutcomeRed:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> RED as expected (%s): failed=%v\n",
 				pkg, dur.Round(100*time.Millisecond), r.FailedTests)
@@ -671,7 +672,10 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	skippedSet := map[string]bool{}
 	activeSet := map[string]bool{}
 	failedSet := map[string]bool{}
-	testOutputs := map[string][]string{}
+	var testOutputs map[string][]string
+	if len(newFailpoints) > 0 {
+		testOutputs = map[string][]string{}
+	}
 	hasPanic := false
 
 	for _, line := range rawLines {
@@ -724,8 +728,8 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 				outLine := strings.TrimRight(ev.Output, "\r\n")
 				if outLine != "" {
 					plainLines = append(plainLines, outLine)
-					if selectedSet[topTest] {
-						testOutputs[topTest] = append(testOutputs[topTest], outLine)
+					if testOutputs != nil && ev.Test != "" && selectedSet[topTest] {
+						testOutputs[ev.Test] = append(testOutputs[ev.Test], outLine)
 					}
 					if strings.Contains(outLine, "panic:") {
 						hasPanic = true
@@ -749,6 +753,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 
 	allPlain := strings.Join(plainLines, "\n")
 	res.RanTests = sortedKeysBool(ranSet)
+	res.PassedTests = sortedKeysBool(passedSet)
 	res.TailOutput = tailLines(allPlain, 12)
 
 	if buildFail {
@@ -766,16 +771,44 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		return res
 	}
 
-	// Exclude only individual tests whose failure output indicates a missing newly-added failpoint;
-	// preserve independent failures in other selected tests within the same package.
+	// Evaluate missing-failpoint exemptions per exact test/subtest once (O(output)),
+	// only when the diff introduced new failpoints.
+	missingFPExact := map[string]bool{}
+	if len(newFailpoints) > 0 {
+		for testName, lines := range testOutputs {
+			if isMissingNewFailpoint(strings.Join(lines, "\n"), newFailpoints) {
+				missingFPExact[testName] = true
+			}
+		}
+	}
+
 	realFailed := map[string]bool{}
 	hasMissingFPTest := false
+	// First classify subtests (and leaf tests) so propagated parent failures can be resolved accurately.
+	parentHasSubFail := map[string]bool{}
+	parentHasRealSubFail := map[string]bool{}
 	for ft := range failedSet {
-		top := ft
-		if idx := strings.IndexByte(top, '/'); idx >= 0 {
-			top = top[:idx]
+		if idx := strings.IndexByte(ft, '/'); idx >= 0 {
+			parent := ft[:idx]
+			parentHasSubFail[parent] = true
+			if missingFPExact[ft] {
+				hasMissingFPTest = true
+				continue
+			}
+			parentHasRealSubFail[parent] = true
+			realFailed[ft] = true
 		}
-		if isMissingNewFailpoint(strings.Join(testOutputs[top], "\n"), newFailpoints) {
+	}
+	for ft := range failedSet {
+		if strings.ContainsRune(ft, '/') {
+			continue
+		}
+		if missingFPExact[ft] {
+			hasMissingFPTest = true
+			continue
+		}
+		if parentHasSubFail[ft] && !parentHasRealSubFail[ft] {
+			// Parent failed solely because its failing subtest(s) hit a missing new failpoint.
 			hasMissingFPTest = true
 			continue
 		}
@@ -792,6 +825,26 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		return res
 	}
 	if hasPanic && len(activeSet) > 0 {
+		// Check if the worker/active-test panic was caused by a missing newly-added failpoint.
+		if len(newFailpoints) > 0 {
+			activeMissing := false
+			realActive := make([]string, 0, len(activeSet))
+			for at := range activeSet {
+				if missingFPExact[at] {
+					activeMissing = true
+					continue
+				}
+				realActive = append(realActive, at)
+			}
+			if len(realActive) == 0 && activeMissing {
+				res.Outcome = pkgOutcomeMissingFP
+				return res
+			}
+			if len(missingFPExact) == 0 && isMissingNewFailpoint(allPlain, newFailpoints) {
+				res.Outcome = pkgOutcomeMissingFP
+				return res
+			}
+		}
 		res.Outcome = pkgOutcomeRed
 		res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeSet)...)
 		return res

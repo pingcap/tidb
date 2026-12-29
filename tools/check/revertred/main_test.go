@@ -317,6 +317,46 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 	if v := evaluateVerdict([]pkgBaseResult{teardownRes}, nil); v.Kind != verdictSkip || v.Reason != "SETUP-FAIL" {
 		t.Fatalf("expected SKIP(SETUP-FAIL) for teardown panic, got %+v", v)
 	}
+
+	// 11. PassedTests must exclude skipped sibling tests in the same package.
+	mixedPassSkipJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestA"}`,
+		`{"Action":"pass","Package":"example/p","Test":"TestA"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestB"}`,
+		`{"Action":"skip","Package":"example/p","Test":"TestB"}`,
+		`{"Action":"pass","Package":"example/p"}`,
+	}, "\n")
+	mixedPassSkip := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 0, mixedPassSkipJSON, time.Second, nil)
+	if mixedPassSkip.Outcome != pkgOutcomePass || !reflect.DeepEqual(mixedPassSkip.PassedTests, []string{"TestA"}) {
+		t.Fatalf("expected PassedTests=[TestA] excluding skipped TestB, got %+v", mixedPassSkip)
+	}
+
+	// 12. Sibling subtests: subA missing new failpoint must not exempt subB's real assertion failure.
+	mixedSubJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestX"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestX/subA"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestX/subA","Output":"failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestX/subA"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestX/subB"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestX/subB","Output":"real mismatch\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestX/subB"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestX"}`,
+	}, "\n")
+	mixedSub := classifyGoTestJSON("pkg/ddl", []string{"TestX"}, 1, mixedSubJSON, time.Second, []string{"newFP"})
+	if mixedSub.Outcome != pkgOutcomeRed || !reflect.DeepEqual(mixedSub.FailedTests, []string{"TestX", "TestX/subB"}) {
+		t.Fatalf("expected RED preserving TestX/subB, got %+v", mixedSub)
+	}
+
+	// 13. Worker-goroutine panic caused by missing new failpoint (no test fail event) => NEW_FAILPOINT.
+	workerPanicFPJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestWorkerFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestWorkerFP","Output":"panic: failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	workerPanicFP := classifyGoTestJSON("pkg/ddl", []string{"TestWorkerFP"}, 1, workerPanicFPJSON, time.Second, []string{"newFP"})
+	if workerPanicFP.Outcome != pkgOutcomeMissingFP {
+		t.Fatalf("expected NEW_FAILPOINT for worker panic on missing failpoint, got %+v", workerPanicFP)
+	}
 }
 
 func TestResolveModuleAndPkg(t *testing.T) {
