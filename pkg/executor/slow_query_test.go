@@ -23,6 +23,7 @@ import (
 	"math"
 	"os"
 	"runtime/pprof"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -698,6 +699,54 @@ select 7;`
 			require.NoError(t, retriever.close())
 		}
 		removeFiles(fileNames)
+	}
+
+	// issue:75151, the current file can be rotated while the log directory is being scanned.
+	fpPrefix := "github.com/pingcap/tidb/pkg/executor/"
+	for _, fpName := range []string{"beforeReadSlowLogDir", "afterReadSlowLogDir"} {
+		t.Run(fpName, func(t *testing.T) {
+			fileNames := []string{fileName2, fileName3}
+			prepareLogs(t, []string{logData2, logData3}, fileNames)
+			rotatedName := "tidb-slow-retriever-2020-04-15T19-04-05.01.log"
+			defer removeFiles(append(fileNames, rotatedName))
+			require.NoError(t, failpoint.EnableCall(fpPrefix+fpName, func() {
+				require.NoError(t, os.Rename(fileName3, rotatedName))
+				prepareLogs(t, []string{"# Time: 2020-04-16T18:00:00.000000+08:00\nselect 8;"}, []string{fileName3})
+			}))
+			defer func() {
+				require.NoError(t, failpoint.Disable(fpPrefix+fpName))
+			}()
+
+			startTime, err := ParseTime("2020-02-16T18:00:03.000000+08:00")
+			require.NoError(t, err)
+			endTime, err := ParseTime("2020-02-16T20:00:00.000000+08:00")
+			require.NoError(t, err)
+			sctx := mock.NewContext()
+			sctx.GetSessionVars().SlowQueryFile = fileName3
+			retriever, err := newSlowQueryRetriever()
+			require.NoError(t, err)
+			retriever.extractor = &plannercore.SlowQueryExtractor{
+				Enable:     true,
+				TimeRanges: []*plannercore.TimeRange{{StartTime: startTime, EndTime: endTime}},
+			}
+			require.NoError(t, retriever.initialize(context.Background(), sctx))
+			defer func() {
+				require.NoError(t, retriever.close())
+			}()
+			reader, err := retriever.getNextReader()
+			require.NoError(t, err)
+			require.NotNil(t, reader)
+			rows, err := parseLog(retriever, sctx, reader)
+			require.NoError(t, err)
+			queryIdx := slices.IndexFunc(retriever.outputCols, func(col *model.ColumnInfo) bool {
+				return col.Name.O == variable.SlowLogQuerySQLStr
+			})
+			queries := make([]string, 0, len(rows))
+			for _, row := range rows {
+				queries = append(queries, row[queryIdx].GetString())
+			}
+			require.Equal(t, []string{"select 4;", "select 5;"}, queries)
+		})
 	}
 }
 
