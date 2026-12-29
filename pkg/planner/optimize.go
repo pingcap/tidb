@@ -418,7 +418,6 @@ func OptimizeForForeignKeyCascade(ctx context.Context, sctx planctx.PlanContext,
 	defer planBuilderPool.Put(builder.ResetForReuse())
 	hintProcessor := hint.NewQBHintHandler(sctx.GetSessionVars().StmtCtx)
 	builder.Init(sctx, is, hintProcessor)
-	core.PlanBuilderOptIgnoreLocalTemporaryTables{}.Apply(builder)
 	p, err := builder.Build(ctx, node)
 	if err != nil {
 		return nil, err
