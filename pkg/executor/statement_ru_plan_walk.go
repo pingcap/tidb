@@ -168,6 +168,7 @@ func (a *ExecStmt) finishStatementRU(terminalErr error) float64 {
 
 	finalized := statementRUFinalizedSnapshot{failure: statementRUNotFinished}
 	publishFinalized := false
+	var terminalReport *statementRUFullReport
 	owner.finishOnce.Do(func() {
 		calculationSetup := owner.calculationSetup
 		owner.calculationSetup = statementRUCalculationSetup{}
@@ -208,28 +209,32 @@ func (a *ExecStmt) finishStatementRU(terminalErr error) float64 {
 			finalized.failure = statementRUIneligible
 			return
 		}
+		if calculationSetup.fullReport {
+			terminalReport = statementRUReportPool.Get().(*statementRUFullReport)
+		}
 		if planInfo.kind == statementRUPlanCommit {
 			if !owner.rootEOF.Load() {
 				return
 			}
 			// COMMIT has no flattened physical operator. Its transaction
 			// payload belongs here, after the session has committed successfully.
-			calculator := newStatementRUCalculator(calculationSetup)
+			calculator := newStatementRUCalculatorWithReport(calculationSetup, terminalReport)
 			writes := snapshotStatementRUWrites(sessVars.StmtCtx.GetExecDetails().CommitDetail)
 			calculator.units.WriteKeys = float64(writes.keys)
 			calculator.units.WriteBytes = float64(writes.bytes)
-			finalized, publishFinalized = calculator.finalize()
+			finalized, publishFinalized = calculator.finalizeWithTerminalReport(terminalReport)
 			finalized.sqlType = "commit" // An empty COMMIT still has its own statement type.
 			return
 		}
 
 		if planInfo.kind == statementRUPlanPointLookup {
-			finalized, publishFinalized = calculateStatementRUPointLookup(
+			finalized, publishFinalized = calculateStatementRUPointLookupWithReport(
 				planInfo.plan.ID(),
 				sessVars.StmtCtx.RuntimeStatsColl,
 				sessVars.RUV2Metrics,
 				calculationSetup,
 				owner.rootEOF.Load(),
+				terminalReport,
 			)
 			return
 		}
@@ -245,15 +250,22 @@ func (a *ExecStmt) finishStatementRU(terminalErr error) float64 {
 			finalized.failure = statementRUInvalid
 			return
 		}
-		finalized, publishFinalized = calculateStatementRU(
+		finalized, publishFinalized = calculateStatementRUInternal(
 			flat,
 			sessVars.StmtCtx.RuntimeStatsColl,
 			sessVars.RUV2Metrics,
 			snapshotStatementRUWrites(sessVars.StmtCtx.GetExecDetails().CommitDetail),
 			calculationSetup,
 			owner.rootEOF.Load(),
+			nil,
+			terminalReport,
 		)
 	})
+	// Only the finishOnce winner can have borrowed a report. Keep it through
+	// synchronous publication and return it even if calculation failed or panicked.
+	if terminalReport != nil {
+		defer terminalReport.release()
+	}
 	if publishFinalized {
 		finalized.ttlJob = owner.ttlJobAtInstall
 		publishStatementRUFinalizedSnapshot(a, finalized)
@@ -269,11 +281,22 @@ func calculateStatementRUPointLookup(
 	setup statementRUCalculationSetup,
 	rootEOF bool,
 ) (statementRUFinalizedSnapshot, bool) {
+	return calculateStatementRUPointLookupWithReport(planID, runtimeStatsColl, metrics, setup, rootEOF, nil)
+}
+
+func calculateStatementRUPointLookupWithReport(
+	planID int,
+	runtimeStatsColl *execdetails.RuntimeStatsColl,
+	metrics *execdetails.RUV2Metrics,
+	setup statementRUCalculationSetup,
+	rootEOF bool,
+	terminalReport *statementRUFullReport,
+) (statementRUFinalizedSnapshot, bool) {
 	if planID <= 0 {
 		return statementRUFailed(statementRUOperatorInvalid), false
 	}
-	calculator, ok := newStatementRUTerminalCalculator(metrics, setup, rootEOF)
-	if !ok {
+	var calculator statementRUCalculator
+	if !calculator.initForPlan(metrics, setup, rootEOF, terminalReport) {
 		return statementRUTerminalFailure(rootEOF), false
 	}
 	var beforePoint ruv2.StmtUnits
@@ -289,7 +312,7 @@ func calculateStatementRUPointLookup(
 		pointUnits := calculator.units.Sub(beforePoint)
 		calculator.report.addOperator(statementRUTiDB, statementRUPointLookup, pointUnits)
 	}
-	return calculator.finalize()
+	return calculator.finalizeWithTerminalReport(terminalReport)
 }
 
 // calculateStatementRU directly walks borrowed flat-plan occurrences without
@@ -305,7 +328,7 @@ func calculateStatementRU(
 	setup statementRUCalculationSetup,
 	rootEOF bool,
 ) (statementRUFinalizedSnapshot, bool) {
-	return calculateStatementRUInternal(flat, runtimeStatsColl, metrics, writes, setup, rootEOF, nil)
+	return calculateStatementRUInternal(flat, runtimeStatsColl, metrics, writes, setup, rootEOF, nil, nil)
 }
 
 func calculateStatementRUWithOperators(
@@ -317,7 +340,7 @@ func calculateStatementRUWithOperators(
 	rootEOF bool,
 ) (statementRUFinalizedSnapshot, *plannercore.ExplainRUResult, bool) {
 	operatorRUs := plannercore.NewExplainRUResult(flat)
-	finalized, ok := calculateStatementRUInternal(flat, runtimeStatsColl, metrics, writes, setup, rootEOF, operatorRUs)
+	finalized, ok := calculateStatementRUInternal(flat, runtimeStatsColl, metrics, writes, setup, rootEOF, operatorRUs, nil)
 	if !ok {
 		return finalized, nil, false
 	}
@@ -330,6 +353,8 @@ func calculateStatementRUWithOperators(
 //
 // operatorRUs is nil on the formal path: that path constructs no
 // ExplainRUResult and skips the per-operator RU projection and writes.
+// A non-nil terminalReport is borrowed by the result until synchronous
+// publication completes. Callers retaining the result must pass nil.
 //
 // The recursion still threads the optional output slice and snapshots
 // calculator units before each subtree and operator, so ResultOnly's
@@ -344,12 +369,13 @@ func calculateStatementRUInternal(
 	setup statementRUCalculationSetup,
 	rootEOF bool,
 	operatorRUs *plannercore.ExplainRUResult,
+	terminalReport *statementRUFullReport,
 ) (statementRUFinalizedSnapshot, bool) {
 	if flat == nil || len(flat.Main) == 0 || flat.Main[0] == nil || flat.Main[0].Origin == nil {
 		return statementRUFailed(statementRUOperatorInvalid), false
 	}
-	calculator, ok := newStatementRUTerminalCalculator(metrics, setup, rootEOF)
-	if !ok {
+	var calculator statementRUCalculator
+	if !calculator.initForPlan(metrics, setup, rootEOF, terminalReport) {
 		return statementRUTerminalFailure(rootEOF), false
 	}
 	planInfo := classifyStatementRUPlan(flat.Main[0].Origin)
@@ -407,35 +433,38 @@ func calculateStatementRUInternal(
 			return statementRUFailed(result.state), false
 		}
 	}
-	finalized, ok := calculator.finalize()
+	finalized, ok := calculator.finalizeWithTerminalReport(terminalReport)
 	if ok {
 		finalized.sqlType = planInfo.sqlType
 	}
 	return finalized, ok
 }
 
-func newStatementRUTerminalCalculator(
+// Initialize in place to avoid copying the per-engine accumulators on the
+// result-only path as well as when attaching the terminal report.
+func (calculator *statementRUCalculator) initForPlan(
 	metrics *execdetails.RUV2Metrics,
 	setup statementRUCalculationSetup,
 	rootEOF bool,
-) (statementRUCalculator, bool) {
+	terminalReport *statementRUFullReport,
+) bool {
 	if !rootEOF {
-		return statementRUCalculator{}, false
+		return false
 	}
-	calculator := newStatementRUCalculator(setup)
+	*calculator = newStatementRUCalculatorWithReport(setup, terminalReport)
 	// Add the statement-wide RUv2 TiKV coprocessor response bytes once.
 	// Per-reader accounting would count the same aggregate more than once.
 	if metrics != nil && !metrics.Bypass() {
 		netBytes := metrics.TiKVCoprocessorResponseBytes()
 		if netBytes < 0 {
-			return statementRUCalculator{}, false
+			return false
 		}
 		calculator.units.NetBytes = float64(netBytes)
 		if calculator.report != nil && netBytes != 0 {
 			calculator.report.add(statementRUTiKV, statementRUCopTransport, ruv2.StmtUnits{NetBytes: float64(netBytes)})
 		}
 	}
-	return calculator, true
+	return true
 }
 
 type statementRUForestKind uint8
