@@ -157,3 +157,26 @@ func TestWindowReturnColumnNullableAttribute(t *testing.T) {
 	checkNullable("rank()", false)
 	checkNullable("dense_rank()", false)
 }
+
+func TestWindowRowsFollowingOverflow(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("drop table if exists t")
+	tk.MustExec("create table t(id int, v int)")
+	tk.MustExec("insert into t values (1, 10), (2, 20), (3, 30)")
+	tk.MustExec("set @@tidb_enable_window_function = 1")
+	defer tk.MustExec("set @@tidb_enable_window_function = 0")
+
+	for _, pipelined := range []int{0, 1} {
+		tk.MustExec(fmt.Sprintf("set @@tidb_enable_pipelined_window_function = %d", pipelined))
+		for _, offset := range []string{"10", "18446744073709551613", "18446744073709551614", "18446744073709551615"} {
+			tk.MustQuery("select id, sum(v) over(order by id rows between current row and " + offset + " following), " +
+				"first_value(v) over(order by id rows between " + offset + " following and " + offset + " following), " +
+				"count(v) over(order by id rows between " + offset + " following and " + offset + " following) from t order by id").
+				Check(testkit.Rows("1 60 <nil> 0", "2 50 <nil> 0", "3 30 <nil> 0"))
+		}
+		tk.MustQuery("select id, sum(v) over(order by id rows between 1 following and 2 following) from t order by id").
+			Check(testkit.Rows("1 50", "2 30", "3 <nil>"))
+	}
+}
