@@ -704,30 +704,15 @@ pub fn cached_physical_query_plan(
         return Ok(None);
     }
     ctx.start_prepared_range_tracking();
-    // Go `optimize` tries `TryFastPlan` before the optimizer, for a cached
-    // statement too; the point plan keeps its parameter markers
-    // (`HandleConstant` / `IndexConstants`) so a hit rebuilds its keys.
-    let fast = match query {
-        tidb_ast::QueryStmt::Select(select) if ctx.isolation_read_contains_tikv() => {
-            crate::point_get_plan::try_fast_plan(select, catalog, current_database, ctx)?
-        }
-        tidb_ast::QueryStmt::Select(_) | tidb_ast::QueryStmt::SetOpr(_) => None,
+    let state = crate::optimize::PlanState::default();
+    let parts = crate::optimize::BuilderParts {
+        use_plan_cache: true,
+        ..state.parts(hooks, catalog, current_database, ctx)
     };
-    let physical = match fast {
-        Some(physical) => physical,
-        None => {
-            // Go `generateNewPlan` -> `Optimize`'s warm-up (`optimize.go:361`).
-            ctx.advise_txn_warmup();
-            let state = crate::optimize::PlanState::default();
-            let parts = crate::optimize::BuilderParts {
-                use_plan_cache: true,
-                ..state.parts(hooks, catalog, current_database, ctx)
-            };
-            crate::optimize::optimize_query(&parts, query, crate::optimize::BuildVisits::Check)
-                .map_err(crate::optimize::planner_error_to_driver)?
-                .1
-        }
-    };
+    // Go `generateNewPlan` -> `OptimizeAstNodeNoCache`. A fast plan keeps its
+    // parameter markers (`HandleConstant` / `IndexConstants`), so a hit
+    // rebuilds its keys.
+    let physical = crate::optimize::optimize_query_stmt(&parts, query)?;
     if ctx.skip_plan_cache() {
         return Ok(Some((physical, false)));
     }

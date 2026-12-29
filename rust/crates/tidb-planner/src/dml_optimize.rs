@@ -456,12 +456,9 @@ pub fn try_dml_point_plan(
         DmlWrite::Delete(_) => tidb_mysql::DeletePriv,
     };
     let select = write.read();
-    let check = |database: &str, table: &str| {
-        let privileges = [tidb_mysql::SelectPriv, privilege];
-        crate::privilege_check::check_fast_plan_privilege(ctx, catalog, database, table, &privileges)
-    };
+    let privileges = [tidb_mysql::SelectPriv, privilege];
     // Go answers no plan rather than an error.
-    crate::point_get_plan::try_dml_point_plan(&select, catalog, current_db, ctx, plan_ids, &check).ok().flatten()
+    crate::point_get_plan::try_dml_point_plan(&select, catalog, current_db, ctx, plan_ids, &privileges).ok().flatten()
 }
 
 /// The one table a single-table write names, read whole; `None` where the

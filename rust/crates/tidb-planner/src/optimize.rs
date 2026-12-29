@@ -1061,16 +1061,6 @@ pub fn optimize_query_stmt(
     let (catalog, current_db, ctx) = (parts.catalog, parts.current_database, parts.ctx);
     if let (tidb_ast::QueryStmt::Select(select), true) = (query, ctx.isolation_read_contains_tikv())
     {
-        // Go `TryFastPlan`'s `checkFastPlanPrivilege(..., mysql.SelectPriv)`.
-        let fast_plan_privilege = |database: &str, table: &str| {
-            crate::privilege_check::check_fast_plan_privilege(
-                ctx,
-                catalog,
-                database,
-                table,
-                &[tidb_mysql::SelectPriv],
-            )
-        };
         let fast = match crate::point_get_plan::handed_point_plan(
             ctx,
             crate::point_get_plan::PointPlanKind::Select,
@@ -1079,13 +1069,7 @@ pub fn optimize_query_stmt(
             // prefetch already tried (`PointPlanKey`), not `TryFastPlan`
             // again.
             Some(handed) => handed.plan.clone(),
-            None => crate::point_get_plan::try_fast_plan_checked(
-                select,
-                catalog,
-                current_db,
-                ctx,
-                &fast_plan_privilege,
-            )?,
+            None => crate::point_get_plan::try_fast_plan(select, catalog, current_db, ctx)?,
         };
         // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan it
         // refuses takes the normal planning.

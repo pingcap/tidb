@@ -296,8 +296,19 @@ impl<'a> PointGetTable<'a> {
     }
 
     /// Go `checkFastPlanPrivilege` over the point plan's one table.
-    fn passes(&self, check: &dyn Fn(&str, &str) -> bool) -> bool {
-        check(&tidb_hack::go_to_lower(self.database), self.table.read_meta().name.lowercase())
+    fn passes(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+        ctx: &tidb_sessionctx::StmtContext,
+        privileges: &[tidb_mysql::PrivilegeType],
+    ) -> bool {
+        crate::privilege_check::check_fast_plan_privilege(
+            ctx,
+            catalog,
+            &tidb_hack::go_to_lower(self.database),
+            self.table.read_meta().name.lowercase(),
+            privileges,
+        )
     }
 
     /// Go `indexIsAvailableByHints`; `None` asks about the integer handle.
@@ -339,27 +350,14 @@ impl<'a> PointGetTable<'a> {
 /// Go `TryFastPlan` for a query statement, producing the same complete
 /// physical root later consumed by `executorBuilder.build`. This is the
 /// optimizer stage; it never drains a source or constructs a separate
-/// executor pipeline.
+/// executor pipeline. A denied `checkFastPlanPrivilege` leaves no fast plan
+/// (and no `sql_select_limit` warning), so the ordinary planner builds the
+/// statement and its `CheckPrivilege` reports the denial.
 pub fn try_fast_plan(
     select: &tidb_ast::SelectStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &tidb_sessionctx::StmtContext,
-) -> Result<Option<PhysicalPlan>, DriverError> {
-    try_fast_plan_checked(select, catalog, current_db, ctx, &|_, _| true)
-}
-
-/// [`try_fast_plan`] with Go's `checkFastPlanPrivilege(ctx, fp.DBName,
-/// fp.TblInfo.Name.L, mysql.SelectPriv)`: `check` is asked about the point
-/// plan's lowercase `(database, table)`, and a denial leaves no fast plan
-/// (and no `sql_select_limit` warning), so the ordinary planner builds the
-/// statement and its `CheckPrivilege` reports the denial.
-pub fn try_fast_plan_checked(
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &tidb_sessionctx::StmtContext,
-    check: &dyn Fn(&str, &str) -> bool,
 ) -> Result<Option<PhysicalPlan>, DriverError> {
     if !fast_plan_is_allowed(select, ctx)
         || select.into_outfile.is_some()
@@ -390,7 +388,9 @@ pub fn try_fast_plan_checked(
     };
     // Go `maybeApplyPointGetMasking`, only for a real SELECT. Fail-closed:
     // when masking cannot be applied, the normal planner builds the statement.
-    if apply_point_get_masking(&mut plan, &target, catalog, ctx).is_err() || !target.passes(check) {
+    if apply_point_get_masking(&mut plan, &target, catalog, ctx).is_err()
+        || !target.passes(catalog, ctx, &[tidb_mysql::SelectPriv])
+    {
         return Ok(None);
     }
     let lock = get_lock_wait_time(ctx.pessimistic_lock_eligible(), lock.lock_type, lock.wait_sec);
@@ -416,17 +416,16 @@ pub fn try_fast_plan_checked(
 
 /// The point read of Go `tryUpdatePointPlan` / `tryDeletePointPlan`, planned
 /// from the SELECT the write's own clauses make; it answers the complete row
-/// and its handle, and the writing statement locks what it reads. `check` is
-/// their `checkFastPlanPrivilege(ctx, dbName, tbl.Name.L, mysql.SelectPriv,
-/// mysql.UpdatePriv / DeletePriv)` over the point plan's lowercase
-/// `(database, table)`; a denial leaves no fast plan.
+/// and its handle, and the writing statement locks what it reads.
+/// `privileges` are those their `checkFastPlanPrivilege` asks for; a denial
+/// leaves no fast plan.
 pub fn try_dml_point_plan(
     select: &tidb_ast::SelectStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &tidb_sessionctx::StmtContext,
     plan_ids: &PlanIdAllocator,
-    check: &dyn Fn(&str, &str) -> bool,
+    privileges: &[tidb_mysql::PrivilegeType],
 ) -> Result<Option<PhysicalPlan>, DriverError> {
     if !fast_plan_is_allowed(select, ctx) {
         return Ok(None);
@@ -440,7 +439,7 @@ pub fn try_dml_point_plan(
     let plan = try_point_get_plan(select, &target, &output, ctx, plan_ids, true)
         .or_else(|| try_where_in_2_batch_point_get(select, &target, &output, ctx, plan_ids));
     // Go returns the `PhysicalTableDual` before the privileges are checked.
-    Ok(plan.filter(|plan| matches!(plan, PhysicalPlan::TableDual(_)) || target.passes(check)))
+    Ok(plan.filter(|plan| matches!(plan, PhysicalPlan::TableDual(_)) || target.passes(catalog, ctx, privileges)))
 }
 
 /// Go `TryFastPlan`'s refusals for any statement.

@@ -928,15 +928,7 @@ pub fn try_point_plan(
         tidb_ast::Stmt::Query(query) => match query.as_ref() {
             tidb_ast::QueryStmt::Select(select) => (
                 PointPlanKind::Select,
-                super::point_get_plan::try_fast_plan_checked(select, catalog, current_db, ctx, &|database, table| {
-                    crate::table_privilege::check_fast_plan_privilege(
-                        ctx,
-                        catalog,
-                        database,
-                        table,
-                        &[tidb_mysql::SelectPriv],
-                    )
-                }),
+                super::point_get_plan::try_fast_plan(select, catalog, current_db, ctx),
             ),
             tidb_ast::QueryStmt::SetOpr(_) => (PointPlanKind::Other, Ok(None)),
         },

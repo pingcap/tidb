@@ -372,6 +372,37 @@ fn masking_policy_diagnostics_plan_cache() {
     assert!(diagnostics(&mut user, "select c from t where id = 1").is_empty());
 }
 
+/// Go `optimizeNoCache` records what a fast plan reads
+/// (`RecordFastPlanMaskingPolicyReads`) for a prepared statement as for a
+/// text one, when its plan is built and when the cache answers it.
+#[test]
+fn masking_policy_reads_of_a_prepared_point_plan() {
+    let (_stack, _users, mut root, mut user) = prepare();
+    for (session, value) in [(&mut root, "plain"), (&mut user, "?")] {
+        run(session, "prepare point from 'select c from t where id = ?'");
+        run(session, "prepare batch from 'select c from t where id in (?, ?)'");
+        run(session, "set @one = 1, @two = 2");
+        for sql in [
+            "select c from t where id = 1",
+            "execute point using @one",
+            "execute point using @one",
+            "select c from t where id in (1, 2)",
+            "execute batch using @one, @two",
+            "execute batch using @one, @two",
+        ] {
+            run(session, "begin");
+            assert!(!text(session, sql).is_empty(), "{sql}");
+            // The read marks its transaction, whose later warnings are redacted.
+            assert_eq!(
+                diagnostics(session, "select 1 from plain where cast(b as signed) > 0"),
+                [truncated("INTEGER", value)],
+                "{sql}"
+            );
+            run(session, "rollback");
+        }
+    }
+}
+
 /// Go `TestMaskingPolicyDiagnosticsCommit`.
 #[test]
 fn masking_policy_diagnostics_commit() {
