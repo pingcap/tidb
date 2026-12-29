@@ -329,7 +329,8 @@ func handleZeroDatetime(ec errctx.Context, mode mysql.SQLMode, ft *types.FieldTy
 func CastValue(sctx variable.SessionVarsProvider, val types.Datum, col *model.ColumnInfo, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
 	vars := sctx.GetSessionVars()
 	sc := vars.StmtCtx
-	return castColumnValue(sc.TypeCtx(), sc.ErrCtx(), vars.SQLMode, val, &col.FieldType, col.Name.O, vars.ConnectionID, returnErr, forceIgnoreTruncate)
+	return castColumnValue(sc.TypeCtx(), sc.ErrCtx(), vars.SQLMode, val, &col.FieldType,
+		col.Name.O, vars.ConnectionID, returnErr, forceIgnoreTruncate, !col.IsVirtualGenerated())
 }
 
 var strictCtx = types.NewContext(types.StrictFlags, time.UTC, context.IgnoreWarn)
@@ -338,7 +339,7 @@ var strictCtx = types.NewContext(types.StrictFlags, time.UTC, context.IgnoreWarn
 // Currently, it is used for inplace modify column without row reorg.
 func CastColumnValueWithStrictMode(val types.Datum, tp *types.FieldType) (casted types.Datum, err error) {
 	// The sql mode passed in is not used.
-	return castColumnValue(strictCtx, errctx.StrictNoWarningContext, mysql.ModeNone, val, tp, "", 0, true, false)
+	return castColumnValue(strictCtx, errctx.StrictNoWarningContext, mysql.ModeNone, val, tp, "", 0, true, false, false)
 }
 
 // CastColumnValue casts a value based on column type with expression BuildContext
@@ -355,7 +356,7 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 	}
 	casted, err = castColumnValue(
 		evalCtx.TypeCtx(), evalCtx.ErrCtx(), evalCtx.SQLMode(), val, ft,
-		col.Name.O, ctx.ConnectionID(), returnErr, forceIgnoreTruncate,
+		col.Name.O, ctx.ConnectionID(), returnErr, forceIgnoreTruncate, !col.IsVirtualGenerated(),
 	)
 	if needsLegacyEnumSetCollationOverride {
 		casted.SetCollation(col.GetCollate())
@@ -364,8 +365,18 @@ func CastColumnValue(ctx expression.BuildContext, val types.Datum, col *model.Co
 }
 
 // castColumnValue casts a value based on column type.
-func castColumnValue(tc types.Context, ec errctx.Context, sqlMode mysql.SQLMode, val types.Datum, ft *types.FieldType, colName string, connID uint64, returnErr, forceIgnoreTruncate bool) (casted types.Datum, err error) {
+func castColumnValue(tc types.Context, ec errctx.Context, sqlMode mysql.SQLMode, val types.Datum, ft *types.FieldType, colName string, connID uint64, returnErr, forceIgnoreTruncate, normalizeFloatZero bool) (casted types.Datum, err error) {
 	casted, err = val.ConvertTo(tc, ft)
+	// Match the row codec's positive zero before dependent expressions use the value.
+	// A caller that downgrades a conversion error can still use the converted datum.
+	if normalizeFloatZero &&
+		(casted.Kind() == types.KindFloat32 || casted.Kind() == types.KindFloat64) && casted.GetFloat64() == 0 {
+		if casted.Kind() == types.KindFloat32 {
+			casted.SetFloat32(0)
+		} else {
+			casted.SetFloat64(0)
+		}
+	}
 	// TODO: make sure all truncate errors are handled by ConvertTo.
 	if returnErr && err != nil {
 		return casted, err
