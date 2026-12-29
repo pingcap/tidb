@@ -53,6 +53,7 @@ const LOAD_REGIONS_BACKOFF_MS: u64 = 20_000;
 pub struct TikvRegionStore<S: tikv_client::PdClient = tikv_client::PdRpcClient> {
     pd_endpoints: Vec<String>,
     store: TikvStore<S>,
+    pd_client: crate::pd_client::CodecPdClient,
 }
 
 impl<S: tikv_client::PdClient> std::fmt::Debug for TikvRegionStore<S> {
@@ -70,9 +71,11 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
     /// from the store's PD HTTP client.
     #[must_use]
     pub fn new(store: TikvStore<S>, pd_endpoints: Vec<String>) -> Self {
+        let pd_client = crate::pd_client::CodecPdClient::new(std::sync::Arc::new(store.clone()), store.store().keyspace());
         Self {
             pd_endpoints,
             store,
+            pd_client,
         }
     }
 
@@ -86,13 +89,6 @@ impl<S: tikv_client::PdClient> TikvRegionStore<S> {
     /// expose logical boundaries to TiDB while the native cache stays physical.
     fn decode_range(&self, start: &[u8], end: &[u8]) -> Result<(Vec<u8>, Vec<u8>), String> {
         self.keyspace().decode_range(start, end).map_err(|error| error.to_string())
-    }
-
-    /// Go `CodecPDClient.decodeRegionKeyInPlace` for a PD region response.
-    fn decode_pd_region(&self, region: tikv_client::RegionWithLeader) -> Result<crate::region_map::PdRegion, String> {
-        let mut region = pd_region(region);
-        (region.start_key, region.end_key) = self.decode_range(&region.start_key, &region.end_key)?;
-        Ok(region)
     }
 
     fn block_on<F>(&self, future: F) -> F::Output
@@ -432,35 +428,6 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
         self.store.store().keyspace_meta()
     }
 
-    fn gc_states_keyspace_id(&self) -> Option<u32> {
-        Some(tidb_keyspace::KeyspaceCodec::keyspace_id(&self.store))
-    }
-
-    fn set_gc_barrier(
-        &self,
-        keyspace_id: u32,
-        barrier_id: &str,
-        barrier_ts: u64,
-        ttl: std::time::Duration,
-    ) -> Result<(), String> {
-        let pd = self.store.store().pd_client();
-        self.block_on(tikv_client::PdClient::set_keyspace_gc_barrier(
-            pd,
-            keyspace_id,
-            barrier_id,
-            barrier_ts,
-            ttl,
-        ))
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-    }
-
-    fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> Result<(), String> {
-        let pd = self.store.store().pd_client();
-        self.block_on(tikv_client::PdClient::delete_keyspace_gc_barrier(pd, keyspace_id, barrier_id))
-            .map_err(|error| error.to_string())
-    }
-
     fn wait_scatter_region_finish(
         &self,
         ctx: &tidb_gocontext::Context,
@@ -554,67 +521,19 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             .map(|stores| stores.len())
     }
 
-    fn pd_region_by_id(&self, region_id: u64) -> Result<crate::region_map::PdRegion, String> {
+    fn pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
+        Some(&self.pd_client)
+    }
+
+    fn list_region_ids_in_key_range(&self, start: &[u8], end: &[u8]) -> Result<Vec<u64>, String> {
         let pd = self.store.store().pd_client();
-        let region = self
-            .block_on(async move { pd.region_for_id(region_id).await })
-            .map_err(|error| error.to_string())?;
-        self.decode_pd_region(region)
+        let (start, end) = (self.keyspace().encode_key(start), self.keyspace().encode_key(end));
+        self.block_on(async move { pd.list_region_ids_in_key_range(start.into(), end.into()).await })
+            .map_err(|error| error.to_string())
     }
 
     fn get_pd_addrs(&self) -> Result<Vec<String>, String> {
         Ok(self.pd_endpoints.clone())
-    }
-
-    fn pd_get_all_stores(&self) -> Result<Vec<crate::region_map::PdStoreMeta>, String> {
-        let stores = self.store.get_all_stores(false).map_err(|error| error.to_string())?;
-        Ok(stores
-            .into_iter()
-            .map(|store| crate::region_map::PdStoreMeta {
-                id: store.id,
-                labels: store
-                    .labels
-                    .into_iter()
-                    .map(|label| (label.key, label.value))
-                    .collect(),
-            })
-            .collect())
-    }
-
-    fn pd_batch_scan_regions(
-        &self,
-        start: &[u8],
-        end: &[u8],
-    ) -> Result<Vec<crate::region_map::PdRegion>, String> {
-        let pd = self.store.store().pd_client();
-        let (start_key, end_key) = self.keyspace().encode_range(start, end);
-        let ranges = vec![tikv_client::proto::pdpb::KeyRange {
-            start_key,
-            end_key,
-        }];
-        let options = tikv_client::RegionScanOptions {
-            allow_follower_handle: true,
-            ..Default::default()
-        };
-        let regions = self
-            .block_on(async move { pd.batch_scan_regions(ranges, 0, options).await })
-            .map_err(|error| error.to_string())?;
-        regions.into_iter().map(|region| self.decode_pd_region(region)).collect()
-    }
-
-    fn pd_scan_regions(&self, start: &[u8], end: &[u8]) -> Result<Vec<crate::region_map::PdRegion>, String> {
-        let pd = self.store.store().pd_client();
-        let mut backoffer = tikv_client::retry::RetryBackoffer::with_variables(
-            tikv_client::async_util::Cancellation::default(),
-            LOAD_REGIONS_BACKOFF_MS,
-            tikv_client::kv::default_variables(),
-        );
-        let (start, end) = self.keyspace().encode_range(start, end);
-        let (start, end) = (start.into(), end.into());
-        let regions = self
-            .block_on(async move { pd.load_regions_in_key_range(start, end, &mut backoffer).await })
-            .map_err(|error| error.to_string())?;
-        regions.into_iter().map(|region| self.decode_pd_region(region)).collect()
     }
 
     fn mvcc_get_by_key(&self, encoded_key: &[u8]) -> Result<kvrpcpb::MvccGetByKeyResponse, String> {
@@ -765,31 +684,6 @@ impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
             .block_on(async move { pd.region_for_id(region_id).await })
             .map_err(|error| error.to_string())?;
         self.decode_range(&region.region.start_key, &region.region.end_key)
-    }
-}
-
-fn pd_peer(peer: &tikv_client::proto::metapb::Peer) -> crate::region_map::PdPeer {
-    crate::region_map::PdPeer {
-        id: peer.id,
-        store_id: peer.store_id,
-        role: peer.role,
-        is_witness: peer.is_witness,
-    }
-}
-
-/// client-go `pd.Region` of a cached region.
-fn pd_region(region: tikv_client::RegionWithLeader) -> crate::region_map::PdRegion {
-    crate::region_map::PdRegion {
-        id: region.region.id,
-        leader: region.leader.as_ref().map(pd_peer),
-        peers: region.region.peers.iter().map(pd_peer).collect(),
-        region_epoch: region
-            .region
-            .region_epoch
-            .as_ref()
-            .map(|epoch| (epoch.conf_ver, epoch.version)),
-        start_key: region.region.start_key.clone(),
-        end_key: region.region.end_key.clone(),
     }
 }
 

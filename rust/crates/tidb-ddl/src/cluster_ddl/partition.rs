@@ -1613,10 +1613,14 @@ pub(super) fn check_partition_replica(
         return Ok(false);
     }
 
-    let pd_cli = txn
-        .region_store()
+    let ctx = tidb_gocontext::Context::background();
+    let store = txn.region_store();
+    let pd_cli = store
+        .as_ref()
+        .and_then(|store| store.pd_client())
         .ok_or_else(|| DdlPlanError::plain_refusal("region cache unavailable"))?;
-    let stores = pd_cli.pd_get_all_stores().map_err(DdlPlanError::plain_refusal)?;
+    let pd_err = |error: tidb_kv::pd_client::Error| DdlPlanError::plain_refusal(error.to_string());
+    let stores = pd_cli.get_all_stores(&ctx, false).map_err(pd_err)?;
     // Check whether stores have `count` tiflash engines.
     let tiflash_store_count = stores
         .iter()
@@ -1630,14 +1634,19 @@ pub(super) fn check_partition_replica(
     for p_def in adding_definitions {
         let (start_key, end_key) = tidb_tablecodec::table_key::get_table_handle_key_range(p_def.id);
         let regions = pd_cli
-            .pd_batch_scan_regions(&start_key, &end_key)
-            .map_err(DdlPlanError::plain_refusal)?;
+            .batch_scan_regions(
+                &ctx,
+                &[tidb_proto::pdpb::KeyRange { start_key, end_key }],
+                0,
+                tikv_client::RegionScanOptions { allow_follower_handle: true, ..Default::default() },
+            )
+            .map_err(pd_err)?;
         // For every region in the partition, if it has some corresponding peers and
         // no pending peers, that means the replication has completed.
         for region in regions {
             #[allow(unused_mut)]
             let mut tiflash_peer_at_least_one =
-                check_tiflash_peer_store_at_least_one(&stores, &region.peers);
+                check_tiflash_peer_store_at_least_one(&stores, &region.meta.peers);
             #[cfg(feature = "failpoints")]
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/ForceTiflashNotAvailable", |val| {
                 tiflash_peer_at_least_one = val.bool();
@@ -1651,7 +1660,7 @@ pub(super) fn check_partition_replica(
                 "partition replicas check failed in replica-only DDL state",
                 &[
                     tidb_log::Field::new("pID", tidb_log::Value::I64(p_def.id)),
-                    tidb_log::Field::new("wait region ID", tidb_log::Value::U64(region.id)),
+                    tidb_log::Field::new("wait region ID", tidb_log::Value::U64(region.meta.id)),
                     tidb_log::Field::new(
                         "tiflash peer at least one",
                         tidb_log::Value::Bool(tiflash_peer_at_least_one),
@@ -1667,8 +1676,8 @@ pub(super) fn check_partition_replica(
 
 /// Go `checkTiFlashPeerStoreAtLeastOne`.
 fn check_tiflash_peer_store_at_least_one(
-    stores: &[tidb_kv::region_map::PdStoreMeta],
-    peers: &[tidb_kv::region_map::PdPeer],
+    stores: &[tidb_proto::metapb::Store],
+    peers: &[tidb_proto::metapb::Peer],
 ) -> bool {
     peers.iter().any(|peer| {
         stores
@@ -1678,9 +1687,9 @@ fn check_tiflash_peer_store_at_least_one(
 }
 
 /// Go `storeHasEngineTiFlashLabel`.
-fn store_has_engine_tiflash_label(store: &tidb_kv::region_map::PdStoreMeta) -> bool {
-    store.labels.iter().any(|(key, value)| {
-        key == tidb_placement::ENGINE_LABEL_KEY && value == tidb_placement::ENGINE_LABEL_TIFLASH
+fn store_has_engine_tiflash_label(store: &tidb_proto::metapb::Store) -> bool {
+    store.labels.iter().any(|label| {
+        label.key == tidb_placement::ENGINE_LABEL_KEY && label.value == tidb_placement::ENGINE_LABEL_TIFLASH
     })
 }
 

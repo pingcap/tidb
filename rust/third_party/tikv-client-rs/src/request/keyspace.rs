@@ -98,6 +98,15 @@ impl Keyspace {
         }
     }
 
+    /// Go `Store.GetCodec().DecodeRegionRange(start, end)` of a transactional
+    /// store: PD's bounds as the store's own keys.
+    pub fn decode_region_range(&self, start: &[u8], end: &[u8]) -> crate::Result<(Vec<u8>, Vec<u8>)> {
+        match self.response_codec(KeyMode::Txn) {
+            Some(codec) => codec.decode_region_range(start, end),
+            None => ApiV1Codec::new(KeyMode::Txn).decode_region_range(start, end),
+        }
+    }
+
     /// Go `codecV2` of a transactional store in this keyspace, `None` where
     /// keys are sent as they are.
     pub fn txn_codec(&self) -> Option<ApiV2Codec> {

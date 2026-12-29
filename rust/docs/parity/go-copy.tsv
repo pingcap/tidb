@@ -690,7 +690,6 @@ text	VALUES LESS THAN (	2	read: the same text for different jobs
 text	a JSON array element is missing	2	read: the same text for different jobs
 text	a JSON cell always carries its type code	2	read: the same text for different jobs
 text	a memory table was read without its rows being retrieved	2	read: the same text for different jobs
-text	a meta reader does not write	2	read: the same text for different jobs
 text	aggregate row does not match input schema	2	read: the same text for different jobs
 text	alter auto_random_base of a non auto_random table	2	read: the same text for different jobs
 text	async_resolve_async_commit_region_fallback	2	read: the same text for different jobs
@@ -971,9 +970,6 @@ words	tidb-br::archive_size@metautil.rs tidb-br::archive_size@writer.rs	4	two wr
 words	tidb-br::build_index_request tidb-executor::build_index_request	9	Go has both
 words	tidb-br::build_table_request tidb-executor::build_table_request	11	Go has both
 words	tidb-br::decrypt tidb-br::encrypt	16	two directions
-words	tidb-br::delete_gc_barrier tidb-kv::delete_gc_barrier	5	two adapters of the client's one delete_keyspace_gc_barrier, for BR's PDClient and the store's region interface
-words	tidb-br::from tikv-client-rs::from_response	9	the client is a library of its own
-words	tidb-br::get_store tidb-unistore-tikv::get_store	4	two stores
 words	tidb-br::grpc_code tikv-client-rs::grpc_code	6	the client is a library of its own
 words	tidb-br::parse_backup_group tidb-br::parse_restore_group	12	different key ranges and values
 words	tidb-cdcutil::valid_cluster_name tidb-mysql::valid_semver_identifier	5	different rules
@@ -1025,6 +1021,7 @@ words	tidb-ddl::on_drop_index tidb-ddl::plan_rollback_add_index	47	two jobs
 words	tidb-disjointset::write tidb-set::hash	9	unrelated code of the same shape
 words	tidb-domain-core::get_non_pseudo_physical_table_stats tidb-stats::stats_healthy	6	one copies fields into the service's row, the other computes the health percentage
 words	tidb-domain-core::load_privilege_in_loop tidb-domain-core::load_sys_var_cache_in_loop	17	Go writes both loops (loadPrivilegeInLoop, LoadSysVarCacheLoop), each with its own failpoint, metric and log level
+words	tidb-domain-core::persist_ru_stats tidb-session::mutate_meta_in_new_txn	7	both only call the one RunInNewTxn with a meta mutator
 words	tidb-domain-core::reload_interval tidb-session::async_stats_load_interval	5	two intervals
 words	tidb-domain-core::with_physical_table_stats tidb-stats-handle::with_physical_table_stats	4	two contexts
 words	tidb-domain-infosync::new tikv-client-rs::default_resource_group	10	the client is a library of its own
@@ -1093,7 +1090,9 @@ words	tidb-hint::hint_type_string tidb-planner::index_hints_from_plan	11	a name 
 words	tidb-infoschema-issyncer::count_get_latest tidb-infoschema::get_latest	3	metrics of a schema that is always published
 words	tidb-infoschema-perfschema::tables tidb-infoschema::tables	15	different table lists
 words	tidb-infoschema::handle_col_offsets tidb-planner::delete_read_keeps_non_public_column	11	different rules over the same columns
+words	tidb-kv::batch_scan_regions tikv-client-rs::batch_scan_regions	8	the client's codec keeps the keyspace prefix for its region cache; TiDB's answers the store's own keys
 words	tidb-kv::encode_tag_with_key tikv-client-rs::encode_element	9	the client is a library of its own
+words	tidb-kv::from tikv-client-rs::from_response	9	one reads PD's response, the other the client's region
 words	tidb-kv::get_store tidb-unistore-tikv::get_store	4	Go has pd.Client.GetStore in the PD client and MockPD.GetStore in the mock cluster
 words	tidb-kv::name@kv_contract.rs tidb-kv::name@store_type.rs	7	different charset tables
 words	tidb-kv::range_entries tikv-client-rs::key_range	7	the client is a library of its own

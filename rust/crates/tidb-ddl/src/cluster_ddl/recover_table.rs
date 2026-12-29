@@ -17,6 +17,7 @@
 //! `finishRecoverTable` / `finishRecoverSchema`: RECOVER / FLASHBACK TABLE
 //! and FLASHBACK DATABASE.
 
+use tidb_gocontext::Context;
 use super::table::{job_args, update_version_and_table_info};
 use super::*;
 use std::sync::Arc;
@@ -175,6 +176,15 @@ fn is_gc_barrier_unimplemented_err(error: &str) -> bool {
     error.contains("Unimplemented")
 }
 
+/// Go `w.store.(kv.StorageWithPD).GetPDClient()` and the keyspace of the
+/// store's codec, which names its GC states client; `None` without PD.
+fn gc_client(
+    store: Option<&dyn tidb_kv::region_map::RegionStore>,
+) -> Option<(&dyn tidb_kv::pd_client::PdClient, u32)> {
+    let store = store?;
+    Some((store.pd_client()?, store.keyspace().context_keyspace_id()?))
+}
+
 /// Go `setRecoverGCBarrier`: pins PD's GC safe point at `snapshot_ts` for the
 /// store's keyspace, so Unified GC (which ignores `tikv_gc_enable`) cannot
 /// collect the ranges being recovered. A store without PD sets none.
@@ -183,11 +193,15 @@ fn set_recover_gc_barrier(
     job_id: i64,
     snapshot_ts: u64,
 ) -> Result<(), String> {
-    let Some((store, keyspace_id)) = store.and_then(|store| Some((store, store.gc_states_keyspace_id()?))) else {
+    let Some((pd_cli, keyspace_id)) = gc_client(store) else {
         return Ok(());
     };
     let barrier_id = recover_gc_barrier_id(keyspace_id, job_id);
-    match store.set_gc_barrier(keyspace_id, &barrier_id, snapshot_ts, RECOVER_GC_BARRIER_TTL) {
+    let set = pd_cli
+        .set_gc_barrier(&Context::background(), keyspace_id, &barrier_id, snapshot_ts, RECOVER_GC_BARRIER_TTL)
+        .map(drop)
+        .map_err(|error| error.to_string());
+    match set {
         Err(error) if !tidb_config_kerneltype::is_next_gen() && is_gc_barrier_unimplemented_err(&error) => {
             tidb_ddl_logutil::ddl_logger().warn(
                 "PD does not support SetGCBarrier, skip setting recover GC barrier",
@@ -204,10 +218,13 @@ fn set_recover_gc_barrier(
 
 /// Go `deleteRecoverGCBarrier`.
 fn delete_recover_gc_barrier(store: Option<&dyn tidb_kv::region_map::RegionStore>, job_id: i64) -> Result<(), String> {
-    let Some((store, keyspace_id)) = store.and_then(|store| Some((store, store.gc_states_keyspace_id()?))) else {
+    let Some((pd_cli, keyspace_id)) = gc_client(store) else {
         return Ok(());
     };
-    match store.delete_gc_barrier(keyspace_id, &recover_gc_barrier_id(keyspace_id, job_id)) {
+    let deleted = pd_cli
+        .delete_gc_barrier(&Context::background(), keyspace_id, &recover_gc_barrier_id(keyspace_id, job_id))
+        .map_err(|error| error.to_string());
+    match deleted {
         Err(error) if !tidb_config_kerneltype::is_next_gen() && is_gc_barrier_unimplemented_err(&error) => Ok(()),
         result => result,
     }
@@ -226,7 +243,7 @@ struct RecoverGcBarrierRenewer {
 impl RecoverGcBarrierRenewer {
     fn start(store: Option<Arc<dyn tidb_kv::region_map::RegionStore>>, job_id: i64, snapshot_ts: u64) -> Self {
         let renew_err = Arc::new(tidb_goruntime::sync::Mutex::new(None));
-        let Some(store) = store.filter(|store| store.gc_states_keyspace_id().is_some()) else {
+        let Some(store) = store.filter(|store| store.pd_client().is_some()) else {
             return Self { stop: None, worker: None, renew_err };
         };
         let interval = std::time::Duration::from_millis(
@@ -1592,6 +1609,7 @@ mod recover_gc_barrier_tests {
     use tidb_goruntime::sync::Mutex;
     use std::time::Duration;
 
+    use tidb_kv::pd_client::PdClient;
     use tidb_kv::region_map::RegionStore;
 
     use super::*;
@@ -1619,27 +1637,44 @@ mod recover_gc_barrier_tests {
         fn load_regions_in_key_range(&self, _: &[u8], _: &[u8]) -> Result<Vec<tidb_kv::region_map::RegionMeta>, String> {
             Ok(Vec::new())
         }
-        fn gc_states_keyspace_id(&self) -> Option<u32> {
-            Some(42)
+        fn keyspace(&self) -> tikv_client::request::Keyspace {
+            tikv_client::request::Keyspace::Enable { keyspace_id: 42 }
         }
-        fn set_gc_barrier(&self, keyspace_id: u32, barrier_id: &str, barrier_ts: u64, ttl: Duration) -> Result<(), String> {
+        fn pd_client(&self) -> Option<&dyn PdClient> {
+            Some(self)
+        }
+    }
+
+    fn pd_error(message: &str) -> tidb_kv::pd_client::Error {
+        Box::<dyn std::error::Error + Send + Sync>::from(message).into()
+    }
+
+    impl PdClient for BarrierStore {
+        fn set_gc_barrier(
+            &self,
+            _: &Context,
+            keyspace_id: u32,
+            barrier_id: &str,
+            barrier_ts: u64,
+            ttl: Duration,
+        ) -> Result<(String, u64, Duration), tidb_kv::pd_client::Error> {
             assert_eq!(ttl, RECOVER_GC_BARRIER_TTL);
             if self.unimplemented {
-                return Err("Unimplemented feature".to_owned());
+                return Err(pd_error("Unimplemented feature"));
             }
             let mut sets = self.sets.lock().unwrap();
             *sets += 1;
             if self.fail_set_after.is_some_and(|after| *sets > after) {
-                return Err("injected renew failure".to_owned());
+                return Err(pd_error("injected renew failure"));
             }
             let mut barriers = self.barriers.lock().unwrap();
             barriers.retain(|(_, id, _)| id != barrier_id);
             barriers.push((keyspace_id, barrier_id.to_owned(), barrier_ts));
-            Ok(())
+            Ok((barrier_id.to_owned(), barrier_ts, ttl))
         }
-        fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> Result<(), String> {
+        fn delete_gc_barrier(&self, _: &Context, keyspace_id: u32, barrier_id: &str) -> Result<(), tidb_kv::pd_client::Error> {
             if self.unimplemented {
-                return Err("Unimplemented feature".to_owned());
+                return Err(pd_error("Unimplemented feature"));
             }
             self.barriers.lock().unwrap().retain(|(ks, id, _)| !(*ks == keyspace_id && id == barrier_id));
             Ok(())

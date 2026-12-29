@@ -54,6 +54,8 @@ tidb-variable = { path = "../tidb-variable" }
 tidb-kv = { path = "../tidb-kv" }
 
 [dev-dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-proto = { path = "../tidb-proto" }
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-planner-init = { path = "../tidb-planner-init" }

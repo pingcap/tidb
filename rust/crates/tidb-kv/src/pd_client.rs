@@ -19,7 +19,8 @@
 use std::sync::Arc;
 
 use tidb_gocontext::Context;
-use tidb_proto::metapb;
+use tidb_proto::{metapb, pdpb};
+use tikv_client::RegionScanOptions;
 
 use crate::driver::tikv_store::TikvStore;
 
@@ -156,11 +157,25 @@ pub trait PdClient: Send + Sync {
     fn scan_regions(&self, _ctx: &Context, _key: &[u8], _end_key: &[u8], _limit: usize) -> Result<Vec<Region>> {
         Err(not_implemented("ScanRegions"))
     }
+    /// Go `BatchScanRegions(keyRanges, limit, opts...)`; a zero `limit` is
+    /// Go's unlimited `-1`.
+    ///
+    /// # Errors
+    /// PD's error.
+    fn batch_scan_regions(
+        &self,
+        _ctx: &Context,
+        _key_ranges: &[pdpb::KeyRange],
+        _limit: usize,
+        _opts: RegionScanOptions,
+    ) -> Result<Vec<Region>> {
+        Err(not_implemented("BatchScanRegions"))
+    }
     /// Go `ScatterRegions(regionIDs, opt.WithSkipStoreLimit())`.
     ///
     /// # Errors
     /// PD's error.
-    fn scatter_regions(&self, _ctx: &Context, _region_ids: &[u64]) -> Result<tidb_proto::pdpb::ScatterRegionResponse> {
+    fn scatter_regions(&self, _ctx: &Context, _region_ids: &[u64]) -> Result<pdpb::ScatterRegionResponse> {
         Err(not_implemented("ScatterRegions"))
     }
     /// Go `ScatterRegion(regionID)`: the legacy one-region scatter.
@@ -174,7 +189,7 @@ pub trait PdClient: Send + Sync {
     ///
     /// # Errors
     /// PD's error.
-    fn get_operator(&self, _ctx: &Context, _region_id: u64) -> Result<tidb_proto::pdpb::GetOperatorResponse> {
+    fn get_operator(&self, _ctx: &Context, _region_id: u64) -> Result<pdpb::GetOperatorResponse> {
         Err(not_implemented("GetOperator"))
     }
 }
@@ -301,7 +316,18 @@ impl<S: tikv_client::PdClient> PdClient for TikvStore<S> {
         Ok(regions.into_iter().map(Region::from).collect())
     }
 
-    fn scatter_regions(&self, ctx: &Context, region_ids: &[u64]) -> Result<tidb_proto::pdpb::ScatterRegionResponse> {
+    fn batch_scan_regions(
+        &self,
+        ctx: &Context,
+        key_ranges: &[pdpb::KeyRange],
+        limit: usize,
+        opts: RegionScanOptions,
+    ) -> Result<Vec<Region>> {
+        let regions = self.pd_call(ctx, self.store().pd_client().pd_batch_scan_regions(key_ranges.to_vec(), limit, opts))?;
+        Ok(regions.into_iter().map(Region::from).collect())
+    }
+
+    fn scatter_regions(&self, ctx: &Context, region_ids: &[u64]) -> Result<pdpb::ScatterRegionResponse> {
         self.pd_call(ctx, self.store().pd_client().pd_scatter_regions_skip_store_limit(region_ids.to_vec()))
     }
 
@@ -309,7 +335,132 @@ impl<S: tikv_client::PdClient> PdClient for TikvStore<S> {
         self.pd_call(ctx, self.store().pd_client().pd_scatter_region(region_id)).map(drop)
     }
 
-    fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<tidb_proto::pdpb::GetOperatorResponse> {
+    fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
         self.pd_call(ctx, self.store().pd_client().get_operator(region_id))
+    }
+}
+
+/// client-go `CodecPDClient`: a PD client whose region calls take and answer
+/// the store's own keys, without the encoding and the keyspace prefix PD
+/// holds them with. The other calls are the client's.
+pub struct CodecPdClient {
+    client: Arc<dyn PdClient>,
+    codec: tikv_client::request::Keyspace,
+}
+
+impl CodecPdClient {
+    /// client-go `NewCodecPDClient` / `NewCodecPDClientWithKeyspace`.
+    #[must_use]
+    pub fn new(client: Arc<dyn PdClient>, codec: tikv_client::request::Keyspace) -> Self {
+        Self { client, codec }
+    }
+
+    /// client-go `processRegionResult`.
+    fn process_region_result(&self, region: Option<Region>) -> Result<Option<Region>> {
+        region.map(|region| self.decode_region_key(region)).transpose()
+    }
+
+    /// client-go `decodeRegionKeyInPlace`.
+    fn decode_region_key(&self, mut region: Region) -> Result<Region> {
+        (region.meta.start_key, region.meta.end_key) = self
+            .codec
+            .decode_region_range(&region.meta.start_key, &region.meta.end_key)
+            .map_err(from_client_error)?;
+        Ok(region)
+    }
+
+    fn decode_regions(&self, regions: Vec<Region>) -> Result<Vec<Region>> {
+        regions.into_iter().map(|region| self.decode_region_key(region)).collect()
+    }
+}
+
+impl PdClient for CodecPdClient {
+    fn get_region(&self, ctx: &Context, key: &[u8]) -> Result<Option<Region>> {
+        self.process_region_result(self.client.get_region(ctx, &self.codec.encode_region_range(key, &[]).0)?)
+    }
+
+    fn get_region_by_id(&self, ctx: &Context, region_id: u64) -> Result<Option<Region>> {
+        self.process_region_result(self.client.get_region_by_id(ctx, region_id)?)
+    }
+
+    fn scan_regions(&self, ctx: &Context, key: &[u8], end_key: &[u8], limit: usize) -> Result<Vec<Region>> {
+        let (key, end_key) = self.codec.encode_region_range(key, end_key);
+        self.decode_regions(self.client.scan_regions(ctx, &key, &end_key, limit)?)
+    }
+
+    fn batch_scan_regions(
+        &self,
+        ctx: &Context,
+        key_ranges: &[pdpb::KeyRange],
+        limit: usize,
+        opts: RegionScanOptions,
+    ) -> Result<Vec<Region>> {
+        let encoded_ranges = key_ranges
+            .iter()
+            .map(|range| {
+                let (start_key, end_key) = self.codec.encode_region_range(&range.start_key, &range.end_key);
+                pdpb::KeyRange { start_key, end_key }
+            })
+            .collect::<Vec<_>>();
+        self.decode_regions(self.client.batch_scan_regions(ctx, &encoded_ranges, limit, opts)?)
+    }
+
+    fn get_cluster_id(&self, ctx: &Context) -> u64 {
+        self.client.get_cluster_id(ctx)
+    }
+
+    fn get_all_stores(&self, ctx: &Context, exclude_tombstone: bool) -> Result<Vec<metapb::Store>> {
+        self.client.get_all_stores(ctx, exclude_tombstone)
+    }
+
+    fn get_store(&self, ctx: &Context, store_id: u64) -> Result<metapb::Store> {
+        self.client.get_store(ctx, store_id)
+    }
+
+    fn get_ts(&self, ctx: &Context) -> Result<(i64, i64)> {
+        self.client.get_ts(ctx)
+    }
+
+    fn update_gc_safe_point(&self, ctx: &Context, safe_point: u64) -> Result<u64> {
+        self.client.update_gc_safe_point(ctx, safe_point)
+    }
+
+    fn update_service_gc_safe_point(&self, ctx: &Context, service_id: &str, ttl: i64, safe_point: u64) -> Result<u64> {
+        self.client.update_service_gc_safe_point(ctx, service_id, ttl, safe_point)
+    }
+
+    fn get_keyspace_gc_safe_point(&self, ctx: &Context, keyspace_id: u32) -> Result<u64> {
+        self.client.get_keyspace_gc_safe_point(ctx, keyspace_id)
+    }
+
+    fn set_gc_barrier(
+        &self,
+        ctx: &Context,
+        keyspace_id: u32,
+        barrier_id: &str,
+        barrier_ts: u64,
+        ttl: std::time::Duration,
+    ) -> Result<(String, u64, std::time::Duration)> {
+        self.client.set_gc_barrier(ctx, keyspace_id, barrier_id, barrier_ts, ttl)
+    }
+
+    fn delete_gc_barrier(&self, ctx: &Context, keyspace_id: u32, barrier_id: &str) -> Result<()> {
+        self.client.delete_gc_barrier(ctx, keyspace_id, barrier_id)
+    }
+
+    fn load_keyspace(&self, ctx: &Context, name: &str) -> Result<tikv_client::proto::keyspacepb::KeyspaceMeta> {
+        self.client.load_keyspace(ctx, name)
+    }
+
+    fn scatter_regions(&self, ctx: &Context, region_ids: &[u64]) -> Result<pdpb::ScatterRegionResponse> {
+        self.client.scatter_regions(ctx, region_ids)
+    }
+
+    fn scatter_region(&self, ctx: &Context, region_id: u64) -> Result<()> {
+        self.client.scatter_region(ctx, region_id)
+    }
+
+    fn get_operator(&self, ctx: &Context, region_id: u64) -> Result<pdpb::GetOperatorResponse> {
+        self.client.get_operator(ctx, region_id)
     }
 }

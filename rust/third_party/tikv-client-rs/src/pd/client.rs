@@ -344,6 +344,23 @@ pub trait PdClient: Send + Sync + 'static {
         Err(crate::Error::Unimplemented)
     }
 
+    /// pd-client `BatchScanRegions(ranges, limit, opts...)` answered by PD; a
+    /// zero `limit` is unlimited.
+    async fn pd_batch_scan_regions(
+        self: Arc<Self>,
+        _ranges: Vec<pdpb::KeyRange>,
+        _limit: usize,
+        _options: crate::pd::retry::RegionScanOptions,
+    ) -> Result<Vec<RegionWithLeader>> {
+        Err(crate::Error::Unimplemented)
+    }
+
+    /// client-go `RegionCache.ListRegionIDsInKeyRange(bo, startKey, endKey)`:
+    /// the region holding `end_key` is listed too.
+    async fn list_region_ids_in_key_range(&self, _start_key: Key, _end_key: Key) -> Result<Vec<RegionId>> {
+        Err(crate::Error::Unimplemented)
+    }
+
     /// pd-client `GetStore(id)` answered by PD; `None` for an unknown store.
     async fn pd_get_store(self: Arc<Self>, _store_id: u64) -> Result<Option<metapb::Store>> {
         Err(crate::Error::Unimplemented)
@@ -2259,6 +2276,19 @@ where
         limit: usize,
     ) -> Result<Vec<RegionWithLeader>> {
         self.pd.clone().scan_regions(start_key, end_key, limit, Default::default()).await
+    }
+
+    async fn pd_batch_scan_regions(
+        self: Arc<Self>,
+        ranges: Vec<pdpb::KeyRange>,
+        limit: usize,
+        options: crate::pd::retry::RegionScanOptions,
+    ) -> Result<Vec<RegionWithLeader>> {
+        self.pd.clone().batch_scan_regions(ranges, limit, options).await
+    }
+
+    async fn list_region_ids_in_key_range(&self, start_key: Key, end_key: Key) -> Result<Vec<RegionId>> {
+        self.region_cache.list_region_ids_in_key_range(start_key, end_key).await
     }
 
     async fn pd_get_store(self: Arc<Self>, store_id: u64) -> Result<Option<metapb::Store>> {

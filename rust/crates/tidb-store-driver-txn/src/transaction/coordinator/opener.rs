@@ -44,6 +44,8 @@ pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
     resource_group_name: Option<Arc<str>>,
     /// Go `tikvStore.coprStore`.
     copr_store: Arc<tidb_copr::store::Store<S>>,
+    /// client-go `KVStore.pdClient`.
+    pd_client: Arc<tidb_kv::pd_client::CodecPdClient>,
 }
 
 impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
@@ -54,6 +56,7 @@ impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
             protocol: self.protocol,
             resource_group_name: self.resource_group_name.clone(),
             copr_store: Arc::clone(&self.copr_store),
+            pd_client: Arc::clone(&self.pd_client),
         }
     }
 }
@@ -105,6 +108,7 @@ where
         tidb_tablecodec::init();
         let store = Arc::new(store);
         let copr_cache = tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache;
+        let pd_client = Arc::new(tidb_kv::pd_client::CodecPdClient::new(Arc::clone(&store) as _, store.store().keyspace()));
         let copr_store = Arc::new(tidb_copr::store::Store::new(Arc::clone(&store), &copr_cache)?);
         Ok(Self {
             store,
@@ -112,6 +116,7 @@ where
             protocol: CommitProtocol::two_phase_only(),
             resource_group_name: None,
             copr_store,
+            pd_client,
         })
     }
 
@@ -445,7 +450,7 @@ where
     }
 
     fn get_pd_client(&self) -> Option<&dyn tidb_kv::pd_client::PdClient> {
-        Some(&*self.store)
+        Some(&*self.pd_client)
     }
 
     fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
