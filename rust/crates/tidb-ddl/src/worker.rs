@@ -47,7 +47,7 @@ use tidb_terror::MysqlError;
 use tidb_tracing::TraceCategory;
 use tidb_infoschema_issyncer::real_tikv_catalog::reload;
 use crate::real_tikv_ddl::{
-    load_history_persisted_ddl_job, run_persisted_ddl_job,
+    get_history_job_by_id, run_persisted_ddl_job,
     ClusterDdlReport,
     DdlSchemaSync, IndexBackfiller, PersistedDdlJobOutcome, SchemaVersionNotifier,
 };
@@ -2323,7 +2323,7 @@ where
                     cancellable = false;
                 }
             }
-            let history = match load_history_persisted_ddl_job(Arc::clone(&self.opener), ddl_job_id) {
+            let history = match get_history_job_by_id(&*self.opener, ddl_job_id) {
                 Ok(history) => history,
                 Err(error) => {
                     tidb_ddl_logutil::ddl_logger().error(
@@ -2901,7 +2901,7 @@ mod schema_sync_tests {
         );
         assert!(outcome.is_err());
         assert!(
-            load_history_persisted_ddl_job(opener.clone(), job.id)
+            get_history_job_by_id(&*opener, job.id)
                 .unwrap()
                 .is_none()
         );
@@ -2919,7 +2919,7 @@ mod schema_sync_tests {
             .unwrap()
             .is_empty());
         assert_eq!(
-            load_history_persisted_ddl_job(opener.clone(), job.id)
+            get_history_job_by_id(&*opener, job.id)
                 .unwrap()
                 .unwrap()
                 .state,
@@ -2962,7 +2962,7 @@ mod schema_sync_tests {
             &[(602, start + 1), (602, start + 1), (602, start + 2), (602, start + 3)]
         );
         assert!(
-            load_history_persisted_ddl_job(opener.clone(), job.id)
+            get_history_job_by_id(&*opener, job.id)
                 .unwrap()
                 .is_some()
         );
@@ -3131,13 +3131,13 @@ mod schema_sync_tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].state, JobState::DONE);
         assert_eq!(active[0].last_schema_version, before + 2);
-        assert!(load_history_persisted_ddl_job(opener.clone(), 500)
+        assert!(get_history_job_by_id(&*opener, 500)
             .unwrap()
             .is_none());
         assert!(barrier.cleaned.lock().unwrap().is_empty());
         barrier.fail.store(false, Ordering::Relaxed);
         run(500, Some(&FailedNotifier), &|| Ok(())).unwrap();
-        let history = load_history_persisted_ddl_job(opener.clone(), 500)
+        let history = get_history_job_by_id(&*opener, 500)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::SYNCED);
@@ -3176,7 +3176,7 @@ mod schema_sync_tests {
             ]
         );
         assert_eq!(
-            load_history_persisted_ddl_job(opener.clone(), 502)
+            get_history_job_by_id(&*opener, 502)
                 .unwrap()
                 .unwrap()
                 .state,
@@ -3203,11 +3203,11 @@ mod schema_sync_tests {
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].state, JobState::QUEUEING);
         assert_eq!(active[0].error_count, 2);
-        assert!(load_history_persisted_ddl_job(opener.clone(), 503)
+        assert!(get_history_job_by_id(&*opener, 503)
             .unwrap()
             .is_none());
         run(503, Some(&FailedNotifier), &|| Ok(())).unwrap();
-        let history = load_history_persisted_ddl_job(opener.clone(), 503)
+        let history = get_history_job_by_id(&*opener, 503)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
@@ -3276,7 +3276,7 @@ mod schema_sync_tests {
         assert_eq!(active[0].real_start_ts, pause_ts);
         assert_eq!(barrier.waits.lock().unwrap().len(), wait_count);
         assert_eq!(barrier.cleaned.lock().unwrap().len(), clean_count);
-        assert!(load_history_persisted_ddl_job(opener.clone(), 504)
+        assert!(get_history_job_by_id(&*opener, 504)
             .unwrap()
             .is_none());
         let catalog =
@@ -3317,7 +3317,7 @@ mod schema_sync_tests {
             run(504, None, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
-        let history = load_history_persisted_ddl_job(opener.clone(), 504)
+        let history = get_history_job_by_id(&*opener, 504)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::SYNCED);
@@ -3341,7 +3341,7 @@ mod schema_sync_tests {
         })));
         seed(&mut cancelled);
         run(600, Some(&FailedNotifier), &|| Ok(())).unwrap();
-        let history = load_history_persisted_ddl_job(opener.clone(), 600)
+        let history = get_history_job_by_id(&*opener, 600)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
@@ -3408,7 +3408,7 @@ mod schema_sync_tests {
             run(604, None, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
-        let history = load_history_persisted_ddl_job(opener.clone(), 604)
+        let history = get_history_job_by_id(&*opener, 604)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
@@ -3462,7 +3462,7 @@ mod schema_sync_tests {
         assert_eq!(active[0].state, JobState::CANCELLING);
         assert_eq!(tidb_vardef::ddl_error_count_limit(), 0);
         run(602, None, &|| Ok(())).unwrap();
-        let history = load_history_persisted_ddl_job(opener.clone(), 602)
+        let history = get_history_job_by_id(&*opener, 602)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
@@ -3498,7 +3498,7 @@ mod schema_sync_tests {
                     let active = active.iter().find(|job| job.id == id).unwrap();
                     assert_eq!(active.error_count, 1, "wait must follow the first commit");
                     assert!(active.error.is_some());
-                    assert!(load_history_persisted_ddl_job(opener.clone(), id)
+                    assert!(get_history_job_by_id(&*opener, id)
                         .unwrap()
                         .is_none());
                     if interrupt {
@@ -3522,7 +3522,7 @@ mod schema_sync_tests {
             } else {
                 assert_eq!(result.unwrap(), PersistedDdlJobOutcome::Finished);
             }
-            let history = load_history_persisted_ddl_job(opener.clone(), id)
+            let history = get_history_job_by_id(&*opener, id)
                 .unwrap()
                 .unwrap();
             assert_eq!(history.state, JobState::CANCELLED);
@@ -3635,7 +3635,7 @@ mod schema_sync_tests {
             active[0].error_count, 0,
             "the losing error transaction must not count"
         );
-        assert!(load_history_persisted_ddl_job(opener.clone(), 700)
+        assert!(get_history_job_by_id(&*opener, 700)
             .unwrap()
             .is_none());
         set_job_row_state(&opener, timeout, 700, JobState::QUEUEING);
@@ -3660,7 +3660,7 @@ mod schema_sync_tests {
         );
         assert_eq!(waits.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert_eq!(result.unwrap(), PersistedDdlJobOutcome::Finished);
-        let history = load_history_persisted_ddl_job(opener.clone(), 700)
+        let history = get_history_job_by_id(&*opener, 700)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::ROLLBACK_DONE);
@@ -3706,7 +3706,7 @@ mod schema_sync_tests {
             &|_| Ok(()),
         );
         assert!(matches!(result, Err(ClusterDdlError::SchemaSync(_))));
-        assert!(load_history_persisted_ddl_job(opener.clone(), 704)
+        assert!(get_history_job_by_id(&*opener, 704)
             .unwrap()
             .is_none());
         barrier.fail.store(false, Ordering::Relaxed);
@@ -3714,7 +3714,7 @@ mod schema_sync_tests {
             run(704, None, &|| Ok(())).unwrap(),
             PersistedDdlJobOutcome::Finished
         );
-        let history = load_history_persisted_ddl_job(opener.clone(), 704)
+        let history = get_history_job_by_id(&*opener, 704)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::ROLLBACK_DONE);
@@ -3790,7 +3790,7 @@ mod schema_sync_tests {
             &|_| panic!("this job must not wait after an action error"),
         );
         assert_eq!(result.unwrap(), PersistedDdlJobOutcome::Finished);
-        let history = load_history_persisted_ddl_job(opener.clone(), 702)
+        let history = get_history_job_by_id(&*opener, 702)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
@@ -3872,7 +3872,7 @@ mod schema_sync_tests {
         let active = load_active_persisted_ddl_jobs(opener.clone(), timeout, 0).unwrap();
         assert_eq!(active[0].state, JobState::PAUSED);
         assert_eq!(active[0].error_count, 0);
-        assert!(load_history_persisted_ddl_job(opener.clone(), 703)
+        assert!(get_history_job_by_id(&*opener, 703)
             .unwrap()
             .is_none());
         drop(pause_then_panic);
@@ -3903,7 +3903,7 @@ mod schema_sync_tests {
         );
         assert_eq!(waits.take(), 1);
         drop(panicking);
-        let history = load_history_persisted_ddl_job(opener.clone(), 703)
+        let history = get_history_job_by_id(&*opener, 703)
             .unwrap()
             .unwrap();
         assert_eq!(history.state, JobState::CANCELLED);
@@ -3947,7 +3947,7 @@ mod schema_sync_tests {
             return;
         }
         tidb_vardef::set_enable_mdl(true);
-        use crate::real_tikv_ddl::{load_history_persisted_ddl_job, JobDoneCh};
+        use crate::real_tikv_ddl::{get_history_job_by_id, JobDoneCh};
         use tidb_model::{
             ActionType, CreateSchemaArgs, DBInfo, GoField, GoShared, HistoryInfo, Job, JobState,
             JobVersion,
@@ -4017,7 +4017,7 @@ mod schema_sync_tests {
             move || {
                 assert!(done.wait_until(std::time::Instant::now() + Duration::from_secs(30)));
                 (
-                    load_history_persisted_ddl_job(Arc::clone(&opener), 700)
+                    get_history_job_by_id(&*opener, 700)
                         .unwrap()
                         .is_some(),
                     reorg_rows(&opener),

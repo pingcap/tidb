@@ -46,7 +46,6 @@ use tidb_infoschema_issyncer::catalog_watch::InfoCache;
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 use tidb_infoschema_isvalidator::SchemaValidator;
-use tidb_terror::MysqlError;
 use tidb_table::table_from_meta::TableAutoIds;
 use tidb_ddl::worker::ClusterDdl;
 use tidb_domain::global_sysvars::GlobalSysvars;
@@ -3082,66 +3081,6 @@ impl Domain {
     }
 }
 
-/// The node's global ID allocator (Go `meta.GenGlobalIDs`).
-pub struct ClusterGlobalIds {
-    /// The node's transactions.
-    pub transactions: Arc<dyn ClusterTransactions>,
-    /// The node's global system variables.
-    pub global_vars: GlobalSysvars,
-}
-
-impl std::fmt::Debug for ClusterGlobalIds {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("ClusterGlobalIds")
-    }
-}
-
-impl GlobalIdGenerator for ClusterGlobalIds {
-    fn gen_global_id(&self) -> Result<i64, tidb_driver_error::DriverError> {
-        // Go `allocateTableID`'s `kv.WithInternalSourceType(ctx,
-        // kv.InternalTxnCacheTable)`.
-        let source = tidb_kv::RequestSource {
-            internal: true,
-            source_type: std::borrow::Cow::Borrowed(tidb_kv::INTERNAL_TXN_CACHE_TABLE),
-            ..Default::default()
-        };
-        let allocate_once = || -> Result<i64, MysqlError> {
-            let snapshot = self
-                .transactions
-                .open_snapshot("default")
-                .map_err(MysqlError::unknown)?;
-            snapshot.set_request_source(&source);
-            let read_ts = snapshot.start_ts();
-            let (id, mutation) = tidb_ddl_jobsubmit::reserve_global_id(
-                &mut SnapshotMetaSnapshot::new(snapshot),
-            )
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
-            self.transactions.commit_optimistic_mutations(
-                vec![mutation],
-                read_ts,
-                "default",
-                tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions {
-                    request_source: Some(source.clone()),
-                    ..crate::session_transaction::restricted_transaction_options(&self.global_vars)
-                },
-            )?;
-            Ok(id)
-        };
-        let mut attempt = 0;
-        loop {
-            match allocate_once() {
-                Err(error) if error.code == 9007 && attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed) => {
-                    tidb_kv::back_off(attempt);
-                    attempt += 1;
-                }
-                result => {
-                    return result.map_err(tidb_driver_error::DriverError::from)
-                }
-            }
-        }
-    }
-}
-
 /// Go `priorityqueue`'s statistics source over the domain's system sessions.
 pub struct ClusterPriorityQueueSource {
     /// The domain.
@@ -3454,14 +3393,6 @@ impl std::fmt::Debug for ClusterExternalTimestamp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ClusterExternalTimestamp")
     }
-}
-
-/// Go `kv.RunInNewTxn(sctx.GetStore(), ..., m.GenGlobalID())`: one id from
-/// meta's global allocator, in its own transaction on the session's store
-/// (the local temporary table DDL's ids, `newTemporaryTableFromTableInfo`).
-pub trait GlobalIdGenerator: Send + Sync {
-    /// One id from meta's global allocator.
-    fn gen_global_id(&self) -> Result<i64, tidb_driver_error::DriverError>;
 }
 
 impl tidb_variable::vars::ExternalTimestampProvider for ClusterExternalTimestamp {

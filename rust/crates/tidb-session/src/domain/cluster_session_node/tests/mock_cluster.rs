@@ -409,42 +409,6 @@ impl PendingClusterSnapshot for MockPendingSnapshot {
     }
 }
 
-impl MockTransactions {
-    /// The mock's publication of a restricted write plan at `read_ts`.
-    fn publish(
-        &self,
-        buffer: &MutationBuffer,
-        read_ts: Option<u64>,
-        resource_group: &str,
-        commit_hook: Option<&CommitHook>,
-    ) -> Result<u64, MysqlError> {
-        self.0.record_resource_group(resource_group);
-        let staged = buffer.snapshot();
-        if staged.is_empty() {
-            return Ok(0);
-        }
-        if let Some(error) = self.0.injected_commit_failure() {
-            return Err(error);
-        }
-        // Autocommit publishes at the timestamp the statement READ at, which is
-        // what puts a commit that landed in between inside TiKV's conflict
-        // check. A statement that read nothing has none and takes a fresh one.
-        let start_ts = match read_ts {
-            Some(u64::MAX) => {
-                buffer.reset();
-                return Err(MysqlError::unknown(
-                    "refusing to publish at the max-ts read marker".to_owned(),
-                ));
-            }
-            Some(read_ts) => read_ts,
-            None => self.0.timestamp(),
-        };
-        let commit_ts = on_committed(commit_hook, start_ts, self.0.publish(staged, start_ts))?;
-        buffer.reset();
-        Ok(commit_ts)
-    }
-}
-
 /// The oracle of sessions whose transactions are [`MockTransactions`]'s; they
 /// open none through the store.
 impl tidb_kv::kv_storage::Oracle for MockTransactions {
@@ -584,18 +548,6 @@ impl ClusterTransactions for MockTransactions {
             pessimistic,
             commit_hook: options.commit_hook,
         }))
-    }
-
-    fn commit_optimistic_mutations(
-        &self,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
-        read_ts: u64,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<(), MysqlError> {
-        let buffer = tidb_store_driver_txn::cluster_table_storage::mutation_buffer_from_mutations(mutations)
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
-        self.publish(&buffer, Some(read_ts), resource_group, options.commit_hook.as_ref()).map(|_| ())
     }
 
     fn begin(

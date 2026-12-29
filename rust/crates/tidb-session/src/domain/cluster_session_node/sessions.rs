@@ -296,10 +296,7 @@ impl DomainSessions for Domain {
         session.set_domain_process_registry(self.processes.clone());
         session.set_stats_handle(stats_handle);
         session.set_global_binding_slot(self.binding_handle_slot());
-        session.set_global_id_generator(Arc::new(ClusterGlobalIds {
-            transactions: Arc::clone(&self.transactions),
-            global_vars: self.global_vars.clone(),
-        }));
+        session.set_store(self.transactions.kv_storage());
         if let Some(regions) = &self.region_store {
             session.set_region_store(Arc::clone(regions));
         }

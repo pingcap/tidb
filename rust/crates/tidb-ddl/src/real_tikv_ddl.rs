@@ -40,7 +40,6 @@ use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::TikvStorage;
 
-use tidb_infoschema::cluster_catalog::MetaSnapshot;
 use tidb_kv::kv_storage::Storage;
 use tidb_meta::transaction::{KvTransaction, Mutator};
 use crate::cluster_ddl::{transit_one_job_step, DdlWrite, PersistedDdlJobPlan};
@@ -1254,7 +1253,7 @@ fn wait_previous_version_synced<S: StoreClient>(
             clean_mdl_info(schema_state, schema_sync, job);
         }
     } else if job.last_schema_version > 0 {
-        wait_version_synced_without_mdl(opener, job, notifier, schema_sync)?;
+        wait_version_synced_without_mdl(opener.as_ref(), job, notifier, schema_sync)?;
     }
     tracker.set_already_run_once(job.id);
     Ok(())
@@ -1262,8 +1261,8 @@ fn wait_previous_version_synced<S: StoreClient>(
 
 /// Go `waitVersionSyncedWithoutMDL`: the latest version of a fresh snapshot,
 /// not the job's possibly older `LastSchemaVersion`.
-fn wait_version_synced_without_mdl<S: StoreClient>(
-    opener: &Arc<TikvStorage<S>>,
+fn wait_version_synced_without_mdl(
+    store: &dyn Storage,
     job: &tidb_model::Job,
     notifier: Option<&dyn SchemaVersionNotifier>,
     schema_sync: &dyn DdlSchemaSync,
@@ -1271,29 +1270,21 @@ fn wait_version_synced_without_mdl<S: StoreClient>(
     if !(job.is_running() || job.is_rollingback() || job.is_done() || job.is_rollback_done()) {
         return Ok(());
     }
-    let transaction = SessionTransaction::begin(Arc::clone(opener), ddl_transaction_options()).map_err(|error| {
-        let error = ClusterDdlError::from(error).to_string();
+    // "caller will retry after one second again": the delivery waits after a
+    // failed synchronization.
+    let failed = |message: &'static str, error: String| {
         tidb_ddl_logutil::ddl_logger().warn(
-            "get current version failed",
+            message,
             &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)), zap_error(&error)],
         );
         ClusterDdlError::SchemaSync(error)
-    })?;
-    let version = transaction.snapshot().map_err(ClusterDdlError::backfill_storage).and_then(|snapshot| {
-        tidb_infoschema_issyncer::catalog_reload::get_schema_version_with_non_empty_diff(&mut SnapshotMetaSnapshot::new(snapshot))
-            .map_err(|error| ClusterDdlError::from(DdlPlanError::from(error)))
-    });
-    let _ = transaction.rollback();
-    let version = version.map_err(|error| {
-        let error = error.to_string();
-        tidb_ddl_logutil::ddl_logger().warn(
-            "get global version failed",
-            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)), zap_error(&error)],
-        );
-        // "caller will retry after one second again": the delivery waits
-        // after a failed synchronization.
-        ClusterDdlError::SchemaSync(error)
-    })?;
+    };
+    let mut snapshot = store
+        .begin_read_only()
+        .map_err(|error| failed("get current version failed", error.to_string()))?;
+    let version = Mutator::new(KvTransaction::new(&mut *snapshot)).get_schema_version_with_non_empty_diff();
+    let _ = snapshot.rollback();
+    let version = version.map_err(|error| failed("get global version failed", error.to_string()))?;
     update_global_version_and_wait_synced(false, job, version, notifier, schema_sync)
 }
 
@@ -1779,36 +1770,12 @@ pub fn check_flashback_cluster_job(
     Ok(())
 }
 
-/// Reads one terminal DDL job from Go's authoritative meta history.
-pub fn load_history_persisted_ddl_job<S: StoreClient>(
-    opener: Arc<TikvStorage<S>>,
-    ddl_job_id: i64,
-) -> Result<Option<Job>, ClusterDdlError> {
-    let transaction = SessionTransaction::begin(
-        opener,
-        ddl_transaction_options(),
-    )?;
-    let history = {
-        let mut snapshot = SnapshotMetaSnapshot::new(
-            transaction
-                .snapshot()
-                .map_err(|error| ClusterDdlError::backfill_storage(error))?,
-        );
-        snapshot
-            .get(&tidb_meta::key::ddl_job_history_kv_key(ddl_job_id))
-            .map_err(DdlPlanError::Meta)?
-            .map(|encoded| {
-                let mut job = Job::default();
-                job.decode(&encoded)
-                    .map_err(|error| DdlPlanError::Encode(error.to_string()))?;
-                Ok::<Job, DdlPlanError>(job)
-            })
-            .transpose()?
-    };
-    transaction
-        .rollback()
-        .map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?;
-    Ok(history)
+/// Go `GetHistoryJobByID`: the finished DDL job `id` in meta's history.
+pub fn get_history_job_by_id(store: &dyn Storage, id: i64) -> Result<Option<Job>, ClusterDdlError> {
+    let mut txn = store.begin()?;
+    let job = Mutator::new(KvTransaction::new(&mut *txn)).get_history_ddl_job::<Job>(id);
+    let _ = txn.rollback();
+    job.map_err(|error| ClusterDdlError::Transaction(Arc::new(error)))
 }
 
 /// What a step delivered outside its transaction (Go's placement manager and

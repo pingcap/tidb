@@ -225,16 +225,6 @@ pub trait ClusterTransactions: Send + Sync {
         Err("stale reads need a cluster store".to_owned())
     }
 
-    /// Publishes one restricted-session write plan at the snapshot timestamp
-    /// that produced it.
-    fn commit_optimistic_mutations(
-        &self,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
-        read_ts: u64,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<(), MysqlError>;
-
     /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
     /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
     /// `BEGIN` -- Go's default is pessimistic (`DefTiDBTxnMode`), and the
@@ -701,31 +691,6 @@ where
             pipelined: None,
             options,
         }))
-    }
-
-    fn commit_optimistic_mutations(
-        &self,
-        mutations: Vec<tidb_kv::transaction::BufferMutation>,
-        read_ts: u64,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<(), MysqlError> {
-        if mutations.is_empty() {
-            return Ok(());
-        }
-        let mut transaction = self
-            .opener_for_resource_group(resource_group)
-            .begin_at(read_ts)
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
-        options.apply(&mut transaction);
-        // The statement's writes go into the MemBuffer, then Go `Commit`.
-        let committed = match transaction.stage_mutations(mutations) {
-            Ok(()) => transaction.commit(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), self.timeout).0),
-            Err(error) => Err(error),
-        };
-        committed.map(|_| ()).map_err(|error| {
-            tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error)
-        })
     }
 
     fn begin(

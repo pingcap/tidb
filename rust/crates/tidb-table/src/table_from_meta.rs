@@ -283,18 +283,11 @@ fn unavailable_counter() -> tidb_autoid::AutoIdStoreError {
     )
 }
 
-/// Go `temptable.newTemporaryTableFromTableInfo`: a LOCAL temporary table's
-/// `TableInfo` as the session's table, under the real table id the caller
-/// drew from meta's global counter (`GenGlobalID`), public, over the
-/// session's own row memory, with the in-memory allocator Go mocks for it
+/// Go `tables.TableFromMeta` of a LOCAL temporary table: over the session's
+/// own row memory, with the in-memory allocator Go mocks for it
 /// (`autoid.NewAllocatorFromTempTblInfo`).
-pub fn new_temporary_table_from_table_info(
-    mut table: TableInfo,
-    table_id: i64,
-) -> Result<TableCommon, MysqlError> {
-    table.id = table_id;
-    table.state = SchemaState::PUBLIC;
-    let mut kv_table = cluster_table(&table, &AutoIdSource::Unavailable)?;
+pub fn local_temporary_table(table: &TableInfo) -> Result<TableCommon, MysqlError> {
+    let mut kv_table = cluster_table(table, &AutoIdSource::Unavailable)?;
     kv_table.use_local_temporary_auto_id();
     Ok(kv_table)
 }

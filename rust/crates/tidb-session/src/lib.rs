@@ -265,7 +265,6 @@ use tidb_stats_handle_autoanalyze::analyze_jobs::AnalyzeStatusProvider;
 
 /// The cluster's BDR role, Go's meta key `BDRRole`, where a front end keeps
 /// it in a shared store rather than in its own catalog.
-use tidb_domain_core::domain::GlobalIdGenerator;
 
 
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
@@ -871,9 +870,8 @@ pub struct Session {
         std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider>,
     /// Pinned Go's fresh information-schema table-size reader.
     table_storage_stats: Option<std::sync::Arc<dyn TableStorageStatsProvider>>,
-    /// The session's store's meta global-id allocator, installed by the node
-    /// that opened the session (Go's `sctx.GetStore()`).
-    global_ids: Option<std::sync::Arc<dyn GlobalIdGenerator>>,
+    /// Go `session.store`, installed by the node that opened the session.
+    store: Option<std::sync::Arc<dyn tidb_kv::kv_storage::Storage>>,
     /// The session's store's regions (Go `sctx.GetStore()` as
     /// `kv.SplittableStore` and the region cache), installed by the node; a
     /// session with no store behind it keeps one in-process region map.
@@ -1343,7 +1341,7 @@ impl Session {
                 tidb_pdhelper::NoPdApproximateTableCounts::default(),
             ),
             table_storage_stats: None,
-            global_ids: None,
+            store: None,
             regions: std::sync::Arc::new(tidb_kv::region_map::LocalRegionStore::default()),
             ddl_job_history_store: None,
             statement_handles: StatementHandles::default(),
@@ -2221,21 +2219,18 @@ impl Session {
         std::sync::Arc::clone(&self.regions)
     }
 
-    /// Installs the session's store's global-id allocator.
-    pub fn set_global_id_generator(&mut self, ids: std::sync::Arc<dyn GlobalIdGenerator>) {
-        self.global_ids = Some(ids);
+    /// Installs the session's store.
+    pub fn set_store(&mut self, store: std::sync::Arc<dyn tidb_kv::kv_storage::Storage>) {
+        self.store = Some(store);
     }
 
-    /// Go `meta.Mutator.GenGlobalID` in a new transaction on the session's
-    /// store.
+    /// Go `session.GetStore`.
     ///
     /// # Panics
-    /// On a session no store installed an allocator in, as Go's nil store.
-    pub(crate) fn gen_global_id(&self) -> Result<i64, DriverError> {
-        self.global_ids
-            .as_ref()
-            .expect("the session's store is installed by the node that opened it")
-            .gen_global_id()
+    /// On a session no node opened.
+    #[must_use]
+    pub fn get_store(&self) -> &std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        self.store.as_ref().expect("the session's store is installed by the node that opened it")
     }
 
     /// Installs the cluster store `ADMIN SHOW DDL JOBS` and

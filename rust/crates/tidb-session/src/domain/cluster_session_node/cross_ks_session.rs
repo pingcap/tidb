@@ -107,10 +107,7 @@ pub(crate) fn create_cross_ks_session_over(
     let mut session = Session::over_catalog(crate::SharedCatalog::new((*loaded).clone()), node);
     session.cross_ks = true;
     session.set_transaction_store(Box::new(storage));
-    session.set_global_id_generator(Arc::new(ClusterGlobalIds {
-        transactions: transactions.clone(),
-        global_vars: target.global_vars.instance().clone(),
-    }));
+    session.set_store(target.store.clone());
     session.enable_privilege_bypass();
     session.set_connection_id(connection_id);
     // The session's own process entry: a system process that KILL reaches

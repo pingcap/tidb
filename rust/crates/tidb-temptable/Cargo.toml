@@ -13,7 +13,9 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-driver-error = { path = "../tidb-driver-error" }
-tidb-hack = { path = "../tidb-hack" }
+tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-meta = { path = "../tidb-meta" }
+tidb-terror = { path = "../tidb-terror" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-model = { path = "../tidb-model" }
 tidb-table = { path = "../tidb-table" }

@@ -722,16 +722,6 @@ impl ClusterTransactions for StepTransactions {
         Err(outside_the_step())
     }
 
-    fn commit_optimistic_mutations(
-        &self,
-        _mutations: Vec<tidb_kv::transaction::BufferMutation>,
-        _read_ts: u64,
-        _resource_group: &str,
-        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<(), tidb_terror::MysqlError> {
-        Err(tidb_terror::MysqlError::unknown(outside_the_step()))
-    }
-
     fn begin(
         &self,
         _pessimistic: bool,

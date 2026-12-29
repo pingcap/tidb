@@ -28,7 +28,7 @@ use tidb_pd_client::EtcdClient;
 use tidb_store_driver_txn::transaction::{StoreClient, TikvStorage};
 
 use crate::job_submitter::JobSubmitter;
-use crate::real_tikv_ddl::{load_history_persisted_ddl_job, DdlJobDoneChMap};
+use crate::real_tikv_ddl::{get_history_job_by_id, DdlJobDoneChMap};
 
 const DEFAULT_RETRY_CNT: usize = 5;
 const DEFAULT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -170,7 +170,7 @@ impl<S: StoreClient> DeadTableLockCleaner<S> {
             if let Some(error) = self.ctx.err() {
                 return Err(error.to_string());
             }
-            let history = load_history_persisted_ddl_job(Arc::clone(&self.opener), job_id)
+            let history = get_history_job_by_id(&*self.opener, job_id)
                 .map_err(|error| error.to_string())?;
             if let Some(job) = history {
                 return match job.error.as_ref() {

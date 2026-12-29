@@ -71,11 +71,8 @@ pub fn gc_worker_deps<S: tidb_store_driver_txn::transaction::StoreClient + 'stat
         sessions: Arc::new(NodeGcSessions::new(
             factory,
             Arc::new(move |job_id| {
-                tidb_ddl::real_tikv_ddl::load_history_persisted_ddl_job(
-                    Arc::clone(&opener),
-                    job_id,
-                )
-                .map_err(|error| error.to_string())
+                tidb_ddl::real_tikv_ddl::get_history_job_by_id(&*opener, job_id)
+                    .map_err(|error| error.to_string())
             }),
         )),
         rules: Arc::new(NodeGcRules),

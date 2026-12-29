@@ -2645,21 +2645,6 @@ impl TableCommon {
         )
     }
 
-    /// Go `temptable.TruncateLocalTemporaryTable` / `newTemporaryTableFrom
-    /// TableInfo`: the replacement is the `TableInfo` cloned under a new
-    /// global id (`StatePublic`), with `NewAllocatorFromTempTblInfo`'s
-    /// in-memory allocator; its rows start empty.
-    pub fn truncate_local_temporary_table(&mut self, table_id: i64) {
-        debug_assert_eq!(self.temp_table_type(), tidb_model::TempTableType::LOCAL);
-        self.update_meta_cloned(|meta| {
-            meta.id = table_id;
-            meta.state = tidb_model::SchemaState::PUBLIC;
-        });
-        self.table_id = table_id;
-        self.use_local_temporary_auto_id();
-        self.auto_random_id = AutoIdAllocator::new().into();
-    }
-
     /// Sets the table's name, used to qualify a duplicate-key error.
     pub fn set_name(&mut self, name: &str) {
         let name = {

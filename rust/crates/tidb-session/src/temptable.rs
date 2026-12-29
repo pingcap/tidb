@@ -89,8 +89,8 @@ impl tidb_temptable::TemporaryTableContext for Session {
         &mut self.local_temporary_tables
     }
 
-    fn gen_global_id(&mut self) -> Result<i64, DriverError> {
-        Session::gen_global_id(self)
+    fn get_store(&self) -> std::sync::Arc<dyn tidb_kv::kv_storage::Storage> {
+        std::sync::Arc::clone(Session::get_store(self))
     }
 
     fn temporary_table_data(&mut self) -> &mut Option<tidb_temptable::SessionData> {
