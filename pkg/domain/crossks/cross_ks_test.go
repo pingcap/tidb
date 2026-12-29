@@ -209,17 +209,18 @@ func TestManager(t *testing.T) {
 
 		pool, err := sysKSDom.GetKSSessPool(userKS)
 		require.NoError(t, err)
-		t.Cleanup(func() {
-			// we have to close the cross keyspace session manager, as the
-			// store will be closed by testkit.CreateMockStoreAndDomainForKS
-			sysKSDom.CloseKSSessMgr(userKS)
-		})
 
 		crossKSMgr := sysKSDom.GetCrossKSMgr()
 		sessMgr, ok := crossKSMgr.Get(userKS)
 		require.True(t, ok)
 		coordinator := sessMgr.Coordinator()
-		require.Zero(t, coordinator.InternalSessionCount())
+		t.Cleanup(func() {
+			// Close the manager before testkit closes the store.
+			sysKSDom.CloseKSSessMgr(userKS)
+			// The schema syncer and min job ID refresher share the pool, so
+			// only check the total once both have stopped.
+			require.Zero(t, coordinator.InternalSessionCount())
+		})
 
 		mgr := storage.NewTaskManager(pool)
 		ctx := util.WithInternalSourceType(context.Background(), kv.InternalDistTask)
@@ -235,9 +236,7 @@ func TestManager(t *testing.T) {
 			})
 			require.EqualValues(t, 1, tableIDCount)
 			require.True(t, coordinator.ContainsInternalSession(se))
-			require.EqualValues(t, 1, coordinator.InternalSessionCount())
 			return nil
 		}))
-		require.Zero(t, coordinator.InternalSessionCount())
 	})
 }
