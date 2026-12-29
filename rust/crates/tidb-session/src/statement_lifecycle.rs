@@ -904,11 +904,11 @@ impl StatementLifecycle<'_> {
         if let Some(transaction) = self.txn.explicit() {
             transaction
                 .set_activation_resource_group(resource_group)
-                .map_err(MysqlError::unknown)?;
+                .map_err(MysqlError::from)?;
             if let Some(group) = retarget {
                 transaction
                     .set_resource_group_name(&group)
-                    .map_err(MysqlError::unknown)?;
+                    .map_err(MysqlError::from)?;
             }
         }
         Ok(())
@@ -1096,7 +1096,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
                 .set_statement_assertion_level(
                     tidb_domain_core::session_transaction::assertion_level_on_txn_active(self.session.vars()),
                 )
-                .map_err(MysqlError::unknown)?;
+                .map_err(MysqlError::from)?;
         }
         Ok(())
     }

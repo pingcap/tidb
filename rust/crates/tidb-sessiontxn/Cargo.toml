@@ -16,7 +16,6 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-ast = { path = "../tidb-ast" }
-tidb-domain-core = { path = "../tidb-domain-core" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-log = { path = "../tidb-log" }
 tidb-logutil = { path = "../tidb-logutil" }
@@ -26,6 +25,7 @@ tidb-planner-core-operator-physicalop = { path = "../tidb-planner-core-operator-
 tidb-redact = { path = "../tidb-redact" }
 tidb-sessionctx = { path = "../tidb-sessionctx" }
 tidb-store-driver-error = { path = "../tidb-store-driver-error" }
+tidb-store-driver-txn = { path = "../tidb-store-driver-txn" }
 tidb-variable = { path = "../tidb-variable" }
 tikv-client = { workspace = true }
 

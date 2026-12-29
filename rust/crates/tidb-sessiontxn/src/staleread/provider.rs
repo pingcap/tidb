@@ -15,7 +15,7 @@
 //! Go `pkg/sessiontxn/staleread/provider.go`.
 
 use crate::{TxnContext, TxnContextProvider};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_terror::MysqlError;
 
@@ -46,7 +46,7 @@ impl TxnContextProvider for StalenessTxnContextProvider {
         &mut self,
         _cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
-        self.txn.snapshot().map_err(MysqlError::unknown)
+        self.txn.snapshot().map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(

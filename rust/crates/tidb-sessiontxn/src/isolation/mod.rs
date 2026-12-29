@@ -19,7 +19,7 @@ pub mod readcommitted;
 pub mod repeatable_read;
 pub mod serializable;
 
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_terror::MysqlError;
 
 /// The `*variable.SessionVars` fields Go's providers read.
@@ -47,7 +47,7 @@ pub(crate) fn for_update_ts_source(
     oracle: crate::Oracle,
     phase_durations: tidb_variable::phase_durations::SessionPhaseDurations,
     for_update_ts: tidb_variable::vars::CurrentTso,
-) -> tidb_domain_core::cluster_transactions::ForUpdateTsSource {
+) -> tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource {
     std::sync::Arc::new(move || {
         if !keep.load(std::sync::atomic::Ordering::Acquire) {
             for_update_ts.advance(wait_ts(oracle(), &phase_durations)?);
@@ -74,7 +74,7 @@ pub(crate) fn on_pessimistic_stmt_start(
     cx: &dyn crate::TxnContext,
 ) -> Result<(), MysqlError> {
     if cx.pessimistic_fair_locking() {
-        txn.start_fair_locking().map_err(MysqlError::unknown)?;
+        txn.start_fair_locking().map_err(MysqlError::from)?;
     }
     Ok(())
 }
@@ -88,7 +88,7 @@ pub(crate) fn on_pessimistic_stmt_end(
     is_successful: bool,
 ) -> Result<(), MysqlError> {
     if txn.is_in_fair_locking_mode() {
-        if is_successful { txn.done_fair_locking() } else { txn.cancel_fair_locking() }.map_err(MysqlError::unknown)?;
+        if is_successful { txn.done_fair_locking() } else { txn.cancel_fair_locking() }.map_err(MysqlError::from)?;
     }
     if let Some(cache) = txn.pessimistic_lock_cache() {
         if is_successful {
@@ -103,7 +103,7 @@ pub(crate) fn on_pessimistic_stmt_end(
 /// Go `basePessimisticTxnContextProvider.retryFairLockingIfNeeded`.
 pub(crate) fn retry_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> Result<(), MysqlError> {
     if txn.is_in_fair_locking_mode() {
-        txn.retry_fair_locking().map_err(MysqlError::unknown)?;
+        txn.retry_fair_locking().map_err(MysqlError::from)?;
     }
     Ok(())
 }
@@ -111,7 +111,7 @@ pub(crate) fn retry_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> 
 /// Go `basePessimisticTxnContextProvider.cancelFairLockingIfNeeded`.
 pub(crate) fn cancel_fair_locking_if_needed(txn: &dyn OpenClusterTransaction) -> Result<(), MysqlError> {
     if txn.is_in_fair_locking_mode() {
-        txn.cancel_fair_locking().map_err(MysqlError::unknown)?;
+        txn.cancel_fair_locking().map_err(MysqlError::from)?;
     }
     Ok(())
 }
@@ -126,6 +126,6 @@ pub(crate) fn on_stmt_retry(txn: &dyn OpenClusterTransaction) {
 
 /// Go `baseTxnContextProvider.getTxnStartTS`: activates the transaction.
 pub(crate) fn txn_start_ts(txn: &dyn OpenClusterTransaction) -> Result<u64, MysqlError> {
-    txn.activate().map_err(|error| error.to_mysql_error())?;
+    txn.activate().map_err(MysqlError::from)?;
     Ok(txn.start_ts())
 }

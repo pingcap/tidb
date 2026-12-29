@@ -749,7 +749,6 @@ text	no handle in index key or value	4	read: the same text for different jobs
 text	not exists in EvalContext	2	read: the same text for different jobs
 text	not ready, retry later	2	read: the same text for different jobs
 text	only CREATE TABLE is supported here	2	read: the same text for different jobs
-text	only a pessimistic transaction reads at a statement timestamp	2	read: the same text for different jobs
 text	other error for mpp stream	2	read: the same text for different jobs
 text	overflows the incremental bits, max allowed base is	2	read: the same text for different jobs
 text	panic in the recoverable goroutine	3	read: the same text for different jobs

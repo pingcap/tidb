@@ -42,11 +42,11 @@ use tidb_terror::MysqlError;
 
 use crate::session_traceevent::CommitTrace;
 use tidb_store_driver_txn::cluster_storage::{BufferCheckpoint, MutationBuffer};
+use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::SchemaLeaseChecker;
 
-use tidb_domain_core::cluster_transactions::{
-    ClusterTransactions, OpenClusterTransaction,
-};
+use tidb_domain_core::cluster_transactions::ClusterTransactions;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use crate::lazy_transaction::{ConstantFuture, LazyClusterTransaction, OracleFuture, TransactionOpener};
 use crate::Session;
 use tidb_metrics::ttl::TTL_INSERT_ROWS_COUNT;
@@ -694,7 +694,7 @@ impl TxnManager {
         options: SessionTransactionOptions,
     ) {
         let pending = self.transactions.prepare_stale_read(ts, resource_group, options.clone());
-        let opener: TransactionOpener = Box::new(move |_options| pending.and_then(|pending| pending.wait()));
+        let opener: TransactionOpener = Box::new(move |_options| pending.map_err(StorageError::Backend).and_then(|pending| pending.wait()));
         let txn: Box<dyn OpenClusterTransaction> =
             Box::new(LazyClusterTransaction::new_implicit_read(options, opener));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
@@ -936,8 +936,8 @@ impl TxnManager {
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
         session.phase_durations().set_duration_wait_ts(begin.elapsed());
-        let transaction = transaction.map_err(MysqlError::unknown)?;
-        check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(MysqlError::unknown)?;
+        let transaction = transaction.map_err(MysqlError::from)?;
+        check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(MysqlError::from)?;
         transaction.bind_mutation_buffer(&self.buffer);
         session.current_tso().publish(transaction.start_ts());
         if let Some(observer) = session.transaction_observer() {
@@ -1540,7 +1540,7 @@ impl TxnManager {
                 if let Some(observer) = session.transaction_observer() {
                     observer.finished();
                 }
-                result.map_err(MysqlError::unknown)
+                result.map_err(MysqlError::from)
             }
             None => {
                 self.end_stale();
@@ -1640,7 +1640,7 @@ fn oracle_opener(
 ) -> TransactionOpener {
     Box::new(move |_options| {
         let begin = tidb_goruntime::time::Instant::now();
-        let transaction = pending.and_then(|pending| pending.wait());
+        let transaction = pending.map_err(StorageError::Backend).and_then(|pending| pending.wait());
         // Go `txnFuture.wait`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
         read_ts.record_wait_ts(begin.elapsed());
@@ -1655,7 +1655,7 @@ fn oracle_opener(
 /// in the session" (a preset start timestamp -- a constant one, a
 /// `tidb_snapshot` read -- is not checked; those open no oracle
 /// transaction).
-fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) -> Result<(), String> {
+fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) -> Result<(), StorageError> {
     let last = last_commit_ts.load(std::sync::atomic::Ordering::Acquire);
     if last > 0 && last > start_ts {
         tidb_logutil::bg_logger().error(
@@ -1665,7 +1665,7 @@ fn check_start_ts(start_ts: u64, last_commit_ts: &std::sync::atomic::AtomicU64) 
                 tidb_log::Field::new("startTS", tidb_log::Value::U64(start_ts)),
             ],
         );
-        return Err(format!("txn start_ts:{start_ts} is before session last_commit_ts:{last}"));
+        return Err(StorageError::Backend(format!("txn start_ts:{start_ts} is before session last_commit_ts:{last}")));
     }
     Ok(())
 }

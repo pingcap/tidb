@@ -274,7 +274,7 @@ impl CommitTrace {
     /// `txn.commit.start`; `None` with the category off.
     pub(crate) fn start(
         session: &Session,
-        transaction: &dyn tidb_domain_core::cluster_transactions::OpenClusterTransaction,
+        transaction: &dyn tidb_store_driver_txn::open_transaction::OpenClusterTransaction,
         pipelined: bool,
         txn_size: isize,
     ) -> Option<Self> {

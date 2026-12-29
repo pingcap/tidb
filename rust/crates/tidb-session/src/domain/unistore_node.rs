@@ -47,6 +47,7 @@ use tidb_terror::MysqlError;
 mod transaction_buffer_tests {
     use tidb_store_driver_txn::cluster_storage_test_util::CommitMutations;
     use super::*;
+    use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
     use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
     use tidb_store_driver_txn::cluster_storage::MutationBuffer;
     use tidb_kv::{transaction::BufferMutation, AssertionOp, Key};

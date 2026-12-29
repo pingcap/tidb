@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_model::{ActionType, GoField, GoShared, InvolvingSchemaInfo, JobArgsValue};
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 
 use crate::real_tikv_ddl::{ClusterDdlError, DdlJobDoneChMap};

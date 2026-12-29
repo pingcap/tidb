@@ -59,6 +59,7 @@ use std::fmt;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
+use crate::open_transaction::OpenClusterTransaction;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use crate::cluster_storage::{MutationBuffer, TableInfoCache};
 use tidb_kv::storage::StorageError;
@@ -587,63 +588,13 @@ impl<S: StoreClient> fmt::Debug for SessionTransaction<S> {
 }
 
 impl<S: StoreClient> SessionTransaction<S> {
-    /// Go `TxnCtx`'s pessimistic lock cache of this transaction.
-    #[must_use]
-    pub fn pessimistic_lock_cache(&self) -> &Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache> {
-        &self.shared.pessimistic_lock_cache
-    }
-
-    /// Bind executor staging to the client's own transaction buffer.
-    pub fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
-        *self
-            .shared.bound_buffer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(buffer.clone());
-        buffer.bind_native(self.start_ts, |stages| {
-            self.shared.with_txn(|transaction| {
-                crate::cluster_storage::init_stmt_buf(transaction.mem_buffer(), stages);
-                Arc::downgrade(transaction.mem_buffer())
-            })
-        });
-    }
-
-    /// Wall clock of BEGIN (Go's transaction-duration start point).
-    pub fn opened_at(&self) -> std::time::Instant {
-        self.opened_at
-    }
-
-    /// Go `KVTxn.SetOption(kv.RequestSource...)`: every later request of the
-    /// transaction carries `source`.
-    pub fn set_request_source(&self, source: &tidb_kv::RequestSource) {
-        self.shared.with_txn(|transaction| transaction.set_request_source(source));
-    }
-
-    /// Go `txn.SetOption(kv.ResourceGroupName, name)`: the group of every
-    /// later request of the transaction, which each statement refreshes.
-    pub fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
-        self.shared
-            .with_txn(|transaction| tidb_kv::set_txn_resource_group(transaction, name))
-            .ok_or_else(invalid_txn)
-    }
-
-    /// Refreshes Go `newLockCtx`'s per-statement assertion setting without
-    /// changing the assertion level captured for commit at activation.
-    pub fn set_statement_assertion_level(
-        &self,
-        level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), StorageError> {
-        self.shared
-            .with_txn(|transaction| transaction.set_statement_assertion_level(level))
-            .ok_or_else(invalid_txn)
-    }
-
     /// Opens the transaction `BEGIN` holds, spending exactly one PD timestamp.
     ///
     /// The native buffer validates actual writes against configured byte limits.
     pub fn begin(
         opener: Arc<TikvStorage<S>>,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         let options = options.into();
         Ok(Self::opened(opener.begin_with_oracle(options.low_resolution_tso)?, options, false))
     }
@@ -657,7 +608,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         Ok(Self::opened(opener.begin_at(start_ts)?, options.into(), false))
     }
 
@@ -668,7 +619,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
         pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         Ok(Self::opened(opener.begin_pipelined_at(start_ts, pipelined)?, options.into(), false))
     }
 
@@ -679,7 +630,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         Ok(Self::opened(opener.begin_read_only_at(start_ts)?, options.into(), false))
     }
 
@@ -689,7 +640,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         opener: Arc<TikvStorage<S>>,
         start_ts: u64,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         Ok(Self::opened(opener.begin_at(start_ts)?, options.into(), true))
     }
 
@@ -700,7 +651,7 @@ impl<S: StoreClient> SessionTransaction<S> {
     pub fn begin_pessimistic(
         opener: Arc<TikvStorage<S>>,
         options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Self, tidb_kv::Error> {
+    ) -> Result<Box<Self>, tidb_kv::Error> {
         let options = options.into();
         Ok(Self::opened(opener.begin_with_oracle(options.low_resolution_tso)?, options, true))
     }
@@ -710,7 +661,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         mut transaction: Box<TikvTxn<S>>,
         options: crate::session_commit_protocol::SessionTransactionOptions,
         pessimistic: bool,
-    ) -> Self {
+    ) -> Box<Self> {
         options.apply(&mut transaction);
         let start_ts = transaction.start_ts();
         // Go's pessimistic providers' `onTxnActiveFunc`: only a pessimistic
@@ -718,7 +669,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         if pessimistic {
             transaction.set_pessimistic(true);
         }
-        Self {
+        Box::new(Self {
             opened_at: std::time::Instant::now(),
             shared: TxnShared::new(Some(transaction)),
             start_ts,
@@ -727,20 +678,7 @@ impl<S: StoreClient> SessionTransaction<S> {
             commit_ts_upper_bound_check: None,
             prewrite_encounter_lock_policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy::default(),
             txn_source: 0,
-        }
-    }
-
-    /// Whether this transaction locks per statement and commits with
-    /// pessimistic constraints.
-    #[must_use]
-    pub const fn is_pessimistic(&self) -> bool {
-        self.pessimistic
-    }
-
-    /// Go `KVTxn.IsReadOnly`: nothing written and nothing locked yet.
-    #[must_use]
-    pub fn is_read_only(&self) -> bool {
-        self.shared.with_txn(|transaction| transaction.kv_txn.inner().is_read_only()).unwrap_or(true)
+        })
     }
 
     /// `use_txn` of the transaction, its failure as the statement reports it.
@@ -751,110 +689,7 @@ impl<S: StoreClient> SessionTransaction<S> {
         self.shared
             .with_txn(use_txn)
             .ok_or_else(invalid_txn)?
-            .map_err(|error| StorageError::Backend(lock_error_to_sql_error(error.as_ref()).message))
-    }
-
-    /// Go `tikvTxn.StartFairLocking`.
-    ///
-    /// # Errors
-    ///
-    /// See [`TikvTxn::start_fair_locking`].
-    pub fn start_fair_locking(&self) -> Result<(), StorageError> {
-        self.with_valid_txn(TikvTxn::start_fair_locking)
-    }
-
-    /// Go `tikvTxn.RetryFairLocking`.
-    ///
-    /// # Errors
-    ///
-    /// See [`TikvTxn::retry_fair_locking`].
-    pub fn retry_fair_locking(&self) -> Result<(), StorageError> {
-        self.with_valid_txn(TikvTxn::retry_fair_locking)
-    }
-
-    /// Go `tikvTxn.CancelFairLocking`.
-    ///
-    /// # Errors
-    ///
-    /// See [`TikvTxn::cancel_fair_locking`].
-    pub fn cancel_fair_locking(&self) -> Result<(), StorageError> {
-        self.with_valid_txn(TikvTxn::cancel_fair_locking)
-    }
-
-    /// Go `tikvTxn.DoneFairLocking`.
-    ///
-    /// # Errors
-    ///
-    /// See [`TikvTxn::done_fair_locking`].
-    pub fn done_fair_locking(&self) -> Result<(), StorageError> {
-        self.with_valid_txn(TikvTxn::done_fair_locking)
-    }
-
-    /// Go `tikvTxn.IsInFairLockingMode`.
-    #[must_use]
-    pub fn is_in_fair_locking_mode(&self) -> bool {
-        self.shared.with_txn(TikvTxn::is_in_fair_locking_mode).unwrap_or(false)
-    }
-
-    /// See [`TikvTxn::reset_statement_reads`].
-    pub fn reset_statement_reads(&self) {
-        if self.pessimistic {
-            self.shared.with_txn(TikvTxn::reset_statement_reads);
-        }
-    }
-
-    /// Go `txn.LockKeys(ctx, lockCtx, keys)`: the statement's lock step
-    /// (`handlePessimisticDML`, `lockCtx` from `newLockCtx`, with the lazy
-    /// INSERT assertions the MemDB carries) and the internal callers that
-    /// build their own `kv.NewLockCtx`.
-    pub fn lock_keys(
-        &self,
-        lock_ctx: &mut tidb_kv::LockCtx,
-        keys: &[Key],
-        duplicate_hints: TableInfoCache,
-    ) -> Result<(), StorageError> {
-        self.shared
-            .with_txn(|transaction| {
-                lock_keys(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &duplicate_hints)
-            })
-            .ok_or_else(invalid_txn)?
-    }
-
-    /// The one timestamp every statement of this transaction reads at.
-    #[must_use]
-    pub const fn start_ts(&self) -> u64 {
-        self.start_ts
-    }
-
-    /// A read handle onto this transaction, for one statement to bind.
-    ///
-    /// Dropping it ends the statement, not the transaction: that is the
-    /// re-entry the shape exists for.
-    pub fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.snapshot_for(false)
-    }
-
-    /// [`Self::snapshot`] told whether the statement it serves takes LOCKS --
-    /// Go's `e.lock`, which is what admits the pessimistic lock cache
-    /// (`pkg/executor/point_get.go:677`).
-    pub fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        Ok(Box::new(self.session_snapshot(None, locking, None)))
-    }
-
-    /// One pessimistic statement's handle whose for-update timestamp is
-    /// resolved lazily, Go's statement timestamp future: the first read or
-    /// lock asks `source` (the provider's `getForUpdateTs`) and reads there.
-    pub fn deferred_statement_snapshot(
-        &self,
-        locking: bool,
-        source: ForUpdateTsSource,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        if !self.pessimistic {
-            return Err(StorageError::Backend(
-                "only a pessimistic transaction advances its locking snapshot".to_owned(),
-            ));
-        }
-        Ok(Box::new(self.session_snapshot(None, locking, Some(source))))
+            .map_err(|error| StorageError::Sql(lock_error_to_sql_error(error.as_ref())))
     }
 
     fn session_snapshot(
@@ -873,80 +708,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(locking),
         }
-    }
-
-    /// A read handle whose reads happen at `read_ts` instead of `start_ts`:
-    /// the retried pessimistic statement's view (Go rebuilds the retried
-    /// executor reading at `forUpdateTS`).
-    ///
-    /// Refused for an optimistic transaction: only the pessimistic statement
-    /// retry may read past `start_ts`, and an optimistic caller reaching here
-    /// would silently break snapshot isolation with mixed-timestamp reads.
-    pub fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        self.snapshot_at_for(read_ts, false)
-    }
-
-    /// [`Self::snapshot_at`] told whether the statement takes locks.
-    pub fn snapshot_at_for(
-        &self,
-        read_ts: u64,
-        locking: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
-        if !self.pessimistic {
-            return Err(StorageError::Backend(
-                "only a pessimistic transaction reads at a statement timestamp".to_owned(),
-            ));
-        }
-        Ok(Box::new(self.session_snapshot(
-            Some(read_ts),
-            locking,
-            None,
-        )))
-    }
-
-    /// Publishes every staged write of the transaction at its own `start_ts`.
-    ///
-    /// An empty buffer publishes nothing and takes no commit timestamp, as
-    /// Go's `COMMIT` of a transaction that wrote nothing does.
-    ///
-    /// # Errors
-    ///
-    /// Returns the client-visible error of any 2PC that did not commit -- the
-    /// 9007 of a lost race above all. The value is Go `CommitTS()`, 0 when
-    /// nothing was written.
-    pub fn commit(self, buffer: &MutationBuffer) -> Result<u64, MysqlError> {
-        // The bound native transaction already owns the staged entries.
-        // Commit consumes them directly without a second SQL mutation vector.
-        self.commit_with(buffer, Vec::new())
-    }
-
-    /// Binds the session's schema lease checker to this transaction's commit
-    /// (Go `txn.SetOption(kv.SchemaChecker, domain.NewSchemaChecker(...))`,
-    /// `base.go:606-615`). The physical tables the checker is asked about are
-    /// taken from the mutations at commit time.
-    pub fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
-        self.schema_lease_checker = Some(checker);
-    }
-
-    /// Go `txn.SetOption(kv.TxnSource, source)`, applied to the commit.
-    pub fn set_txn_source(&mut self, source: u64) {
-        self.txn_source = source;
-    }
-
-    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`.
-    pub fn set_prewrite_encounter_lock_policy(
-        &mut self,
-        policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
-    ) {
-        self.prewrite_encounter_lock_policy = policy;
-    }
-
-    /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`.
-    pub fn set_commit_ts_upper_bound_check(
-        &mut self,
-        check: crate::session_commit_protocol::CommitTsUpperBoundCheck,
-    ) {
-        self.commit_ts_upper_bound_check = Some(check);
     }
 
     /// Publishes the staged writes together with `extra`, as one transaction at
@@ -1031,14 +792,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             .map_err(|error| commit_sql_error(error.as_ref()))
     }
 
-    /// Ends the transaction without publishing anything.
-    ///
-    /// # Errors
-    ///
-    /// Returns the failure of ending the transaction's own read side.
-    pub fn rollback(self) -> Result<(), String> {
-        finish_session_transaction(&mut self.shared.txn()).map_err(|error| error.to_string())
-    }
 }
 
 fn finish_session_transaction<S: StoreClient>(txn: &mut Option<Box<TikvTxn<S>>>) -> Result<(), StorageError> {
@@ -1061,6 +814,252 @@ fn leave_session_transaction<S: StoreClient>(txn: &mut Option<Box<TikvTxn<S>>>) 
         return Ok(());
     }
     finish_session_transaction(txn)
+}
+
+impl<S: StoreClient> OpenClusterTransaction for SessionTransaction<S> {
+    /// Go `TxnCtx`'s pessimistic lock cache of this transaction.
+    fn pessimistic_lock_cache(&self) -> Option<Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>> {
+        Some(Arc::clone(&self.shared.pessimistic_lock_cache))
+    }
+
+    /// Bind executor staging to the client's own transaction buffer.
+    fn bind_mutation_buffer(&self, buffer: &MutationBuffer) {
+        *self
+            .shared.bound_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(buffer.clone());
+        buffer.bind_native(self.start_ts, |stages| {
+            self.shared.with_txn(|transaction| {
+                crate::cluster_storage::init_stmt_buf(transaction.mem_buffer(), stages);
+                Arc::downgrade(transaction.mem_buffer())
+            })
+        });
+    }
+
+    /// The one timestamp every statement of this transaction reads at.
+    fn start_ts(&self) -> u64 {
+        self.start_ts
+    }
+
+    /// Go `KVTxn.IsReadOnly`: nothing written and nothing locked yet.
+    fn is_read_only(&self) -> bool {
+        self.shared.with_txn(|transaction| transaction.kv_txn.inner().is_read_only()).unwrap_or(true)
+    }
+
+    /// Wall clock of BEGIN (Go's transaction-duration start point).
+    fn opened_at(&self) -> std::time::Instant {
+        self.opened_at
+    }
+
+    /// Go `txn.SetOption(kv.ResourceGroupName, name)`: the group of every
+    /// later request of the transaction, which each statement refreshes.
+    fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
+        self.shared
+            .with_txn(|transaction| tidb_kv::set_txn_resource_group(transaction, name))
+            .ok_or_else(invalid_txn)
+    }
+
+    /// Go `KVTxn.SetOption(kv.RequestSource...)`: every later request of the
+    /// transaction carries `source`.
+    fn set_request_source(&self, source: &tidb_kv::RequestSource) {
+        self.shared.with_txn(|transaction| transaction.set_request_source(source));
+    }
+
+    /// Refreshes Go `newLockCtx`'s per-statement assertion setting without
+    /// changing the assertion level captured for commit at activation.
+    fn set_statement_assertion_level(
+        &self,
+        level: tidb_proto::KvrpcAssertionLevel,
+    ) -> Result<(), StorageError> {
+        self.shared
+            .with_txn(|transaction| transaction.set_statement_assertion_level(level))
+            .ok_or_else(invalid_txn)
+    }
+
+    /// Binds the session's schema lease checker to this transaction's commit
+    /// (Go `txn.SetOption(kv.SchemaChecker, domain.NewSchemaChecker(...))`,
+    /// `base.go:606-615`). The physical tables the checker is asked about are
+    /// taken from the mutations at commit time.
+    fn set_schema_lease_checker(&mut self, checker: Arc<dyn SchemaLeaseChecker>) {
+        self.schema_lease_checker = Some(checker);
+    }
+
+    /// Go `txn.SetOption(kv.TxnSource, source)`, applied to the commit.
+    fn set_txn_source(&mut self, source: u64) {
+        self.txn_source = source;
+    }
+
+    /// Go `SetOptionsBeforeCommit`'s `kv.PrewriteEncounterLockPolicy`.
+    fn set_prewrite_encounter_lock_policy(
+        &mut self,
+        policy: crate::session_commit_protocol::PrewriteEncounterLockPolicy,
+    ) {
+        self.prewrite_encounter_lock_policy = policy;
+    }
+
+    /// Go `SetOptionsBeforeCommit`'s `kv.CommitTSUpperBoundCheck`.
+    fn set_commit_ts_upper_bound_check(
+        &mut self,
+        check: crate::session_commit_protocol::CommitTsUpperBoundCheck,
+    ) {
+        self.commit_ts_upper_bound_check = Some(check);
+    }
+
+    /// A read handle onto this transaction, for one statement to bind.
+    ///
+    /// Dropping it ends the statement, not the transaction: that is the
+    /// re-entry the shape exists for.
+    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
+        self.snapshot_for(false)
+    }
+
+    /// [`Self::snapshot`] told whether the statement it serves takes LOCKS --
+    /// Go's `e.lock`, which is what admits the pessimistic lock cache
+    /// (`pkg/executor/point_get.go:677`).
+    fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
+        Ok(Box::new(self.session_snapshot(None, locking, None)))
+    }
+
+    /// Publishes every staged write of the transaction at its own `start_ts`.
+    ///
+    /// An empty buffer publishes nothing and takes no commit timestamp, as
+    /// Go's `COMMIT` of a transaction that wrote nothing does.
+    ///
+    /// # Errors
+    ///
+    /// Returns the client-visible error of any 2PC that did not commit -- the
+    /// 9007 of a lost race above all. The value is Go `CommitTS()`, 0 when
+    /// nothing was written.
+    fn commit(self: Box<Self>, buffer: &MutationBuffer) -> Result<u64, MysqlError> {
+        // The bound native transaction already owns the staged entries.
+        // Commit consumes them directly without a second SQL mutation vector.
+        self.commit_with(buffer, Vec::new())
+    }
+
+    /// Ends the transaction without publishing anything.
+    ///
+    /// # Errors
+    ///
+    /// Returns the failure of ending the transaction's own read side.
+    fn rollback(self: Box<Self>) -> Result<(), StorageError> {
+        finish_session_transaction(&mut self.shared.txn())
+    }
+
+    /// Whether this transaction locks per statement and commits with
+    /// pessimistic constraints.
+    fn is_pessimistic(&self) -> bool {
+        self.pessimistic
+    }
+
+    /// See [`TikvTxn::reset_statement_reads`].
+    fn reset_statement_reads(&self) {
+        if self.pessimistic {
+            self.shared.with_txn(TikvTxn::reset_statement_reads);
+        }
+    }
+
+    /// Go `tikvTxn.StartFairLocking`.
+    ///
+    /// # Errors
+    ///
+    /// See [`TikvTxn::start_fair_locking`].
+    fn start_fair_locking(&self) -> Result<(), StorageError> {
+        self.with_valid_txn(TikvTxn::start_fair_locking)
+    }
+
+    /// Go `tikvTxn.RetryFairLocking`.
+    ///
+    /// # Errors
+    ///
+    /// See [`TikvTxn::retry_fair_locking`].
+    fn retry_fair_locking(&self) -> Result<(), StorageError> {
+        self.with_valid_txn(TikvTxn::retry_fair_locking)
+    }
+
+    /// Go `tikvTxn.CancelFairLocking`.
+    ///
+    /// # Errors
+    ///
+    /// See [`TikvTxn::cancel_fair_locking`].
+    fn cancel_fair_locking(&self) -> Result<(), StorageError> {
+        self.with_valid_txn(TikvTxn::cancel_fair_locking)
+    }
+
+    /// Go `tikvTxn.DoneFairLocking`.
+    ///
+    /// # Errors
+    ///
+    /// See [`TikvTxn::done_fair_locking`].
+    fn done_fair_locking(&self) -> Result<(), StorageError> {
+        self.with_valid_txn(TikvTxn::done_fair_locking)
+    }
+
+    /// Go `tikvTxn.IsInFairLockingMode`.
+    fn is_in_fair_locking_mode(&self) -> bool {
+        self.shared.with_txn(TikvTxn::is_in_fair_locking_mode).unwrap_or(false)
+    }
+
+    /// One pessimistic statement's handle whose for-update timestamp is
+    /// resolved lazily, Go's statement timestamp future: the first read or
+    /// lock asks `source` (the provider's `getForUpdateTs`) and reads there.
+    fn deferred_statement_snapshot(
+        &self,
+        locking: bool,
+        source: ForUpdateTsSource,
+    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
+        if !self.pessimistic {
+            return Err(StorageError::Backend(
+                "only a pessimistic transaction advances its locking snapshot".to_owned(),
+            ));
+        }
+        Ok(Box::new(self.session_snapshot(None, locking, Some(source))))
+    }
+
+    /// A read handle whose reads happen at `read_ts` instead of `start_ts`:
+    /// the retried pessimistic statement's view (Go rebuilds the retried
+    /// executor reading at `forUpdateTS`).
+    ///
+    /// Refused for an optimistic transaction: only the pessimistic statement
+    /// retry may read past `start_ts`, and an optimistic caller reaching here
+    /// would silently break snapshot isolation with mixed-timestamp reads.
+    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
+        self.snapshot_at_for(read_ts, false)
+    }
+
+    /// [`Self::snapshot_at`] told whether the statement takes locks.
+    fn snapshot_at_for(
+        &self,
+        read_ts: u64,
+        locking: bool,
+    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
+        if !self.pessimistic {
+            return Err(StorageError::Backend(
+                "only a pessimistic transaction reads at a statement timestamp".to_owned(),
+            ));
+        }
+        Ok(Box::new(self.session_snapshot(
+            Some(read_ts),
+            locking,
+            None,
+        )))
+    }
+
+    /// Go `txn.LockKeys(ctx, lockCtx, keys)`: the statement's lock step
+    /// (`handlePessimisticDML`, `lockCtx` from `newLockCtx`, with the lazy
+    /// INSERT assertions the MemDB carries) and the internal callers that
+    /// build their own `kv.NewLockCtx`.
+    fn lock_keys(
+        &self,
+        lock_ctx: &mut tidb_kv::LockCtx,
+        keys: &[Key],
+        duplicate_hints: TableInfoCache,
+    ) -> Result<(), StorageError> {
+        self.shared
+            .with_txn(|transaction| {
+                lock_keys(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &duplicate_hints)
+            })
+            .ok_or_else(invalid_txn)?
+    }
 }
 
 impl<S: StoreClient> Drop for SessionTransaction<S> {
@@ -1420,7 +1419,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 
 /// Go's storage error at the seam: a TiDB error (its cause, as
 /// `errors.Cause`) keeps its SQL identity; any other is its text.
-fn classify(error: tidb_kv::Error) -> StorageError {
+pub fn classify(error: tidb_kv::Error) -> StorageError {
     if let Some(crate::txn_error::TransactionError::WriteConflict { conflict, redaction, .. }) = error.downcast_ref() {
         let conflict = write_conflict_sql_error(crate::txn_error::new_write_conflict_args(conflict, *redaction));
         return StorageError::Sql(tidb_terror::MysqlError::from_terror(

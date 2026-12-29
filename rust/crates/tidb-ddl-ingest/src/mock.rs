@@ -12,12 +12,13 @@ use tidb_gocontext::Context;
 use tidb_store_driver_txn::{
     cluster_storage::MutationBuffer,
     cluster_table_storage::SessionTransaction,
+    open_transaction::OpenClusterTransaction,
     transaction::{TikvStorage, StoreClient},
 };
 /// Go `MockBackendCtx`.
 pub struct MockBackendCtx<S: StoreClient> {
     opener: Arc<TikvStorage<S>>,
-    transaction: Mutex<Option<SessionTransaction<S>>>,
+    transaction: Mutex<Option<Box<SessionTransaction<S>>>>,
     buffer: MutationBuffer,
     checkpoint: Option<Arc<CheckpointManager>>,
 }

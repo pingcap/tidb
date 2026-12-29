@@ -15,7 +15,7 @@
 //! Go `pkg/sessiontxn/isolation/readcommitted.go`.
 
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_errno::errcode::ErrWriteConflict;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -111,7 +111,7 @@ impl PessimisticRCTxnContextProvider {
             let phase_durations = cx.phase_durations();
             let rc_check_ts = self.rc_check_ts;
             let for_update_ts = cx.for_update_ts().clone();
-            let source: tidb_domain_core::cluster_transactions::ForUpdateTsSource = Arc::new(move || {
+            let source: tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource = Arc::new(move || {
                 prepare_stmt_ts(&stmt_ts, rc_check_ts, Some(&oracle));
                 let future = stmt_ts
                     .lock()
@@ -131,7 +131,7 @@ impl PessimisticRCTxnContextProvider {
             });
             self.txn.deferred_statement_snapshot(locking, source)
         }
-        .map_err(MysqlError::unknown)
+        .map_err(MysqlError::from)
     }
 }
 

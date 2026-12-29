@@ -26,6 +26,7 @@ pub mod cluster_storage;
 pub mod cluster_storage_test_util;
 pub mod cluster_table_storage;
 pub mod driver;
+pub mod open_transaction;
 pub mod transaction;
 pub mod txn_error;
 pub mod union_iter;

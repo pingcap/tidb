@@ -87,12 +87,12 @@ impl ClusterServerSession<'_> {
             return Ok(());
         }
         let transaction = self.node.txn.explicit().expect("checked above");
-        let mut snapshot = transaction.snapshot().map_err(MysqlError::unknown)?;
+        let mut snapshot = transaction.snapshot().map_err(MysqlError::from)?;
         set_resource_group_tagger_for_multi_stmt_prefetch(snapshot.as_mut(), sqls);
         let to_keys = |keys: &[Vec<u8>]| keys.iter().cloned().map(tidb_kv::Key::from_bytes).collect::<Vec<_>>();
         let idx_vals = snapshot
             .batch_get(&to_keys(&idx_keys))
-            .map_err(|error| MysqlError::unknown(error.to_string()))?;
+            .map_err(MysqlError::from)?;
         for (idx_key, idx_val) in idx_vals {
             let handle = tidb_tablecodec::decode_handle_in_index_value(&idx_val)
                 .map_err(|error| MysqlError::unknown(format!("{error:?}")))?;
@@ -116,7 +116,7 @@ impl ClusterServerSession<'_> {
             if let Err(error) = locked {
                 if matches!(&error, tidb_kv::storage::StorageError::Sql(error) if error.code == tidb_errno::errcode::ErrQueryInterrupted)
                 {
-                    return Err(MysqlError::unknown(error.to_string()));
+                    return Err(error.into());
                 }
                 // Suppress the lock error, we are not going to handle it
                 // here for simplicity.
@@ -128,7 +128,7 @@ impl ClusterServerSession<'_> {
         } else {
             snapshot
                 .batch_get(&to_keys(&row_keys))
-                .map_err(|error| MysqlError::unknown(error.to_string()))?;
+                .map_err(MysqlError::from)?;
         }
         Ok(())
     }

@@ -11,6 +11,7 @@ use tidb_infoschema::cluster_catalog::{ClusterCatalogError, MetaPairs, MetaSnaps
 use crate::real_tikv_ddl::{check_flashback_cluster_job, ddl_transaction_options};
 use tidb_ddl_build::session_context::DdlSessionContext;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
 use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 
 /// Go `executor.CreateTable`.

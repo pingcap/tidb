@@ -16,7 +16,7 @@
 
 use super::txn_start_ts;
 use crate::{error_action, no_idea, retry_ready, StmtErrorAction, StmtErrorHandlePoint, TxnContext, TxnContextProvider};
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_errno::errcode::ErrWriteConflict;
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -57,7 +57,7 @@ impl PessimisticRRTxnContextProvider {
     }
 
     fn retry_snapshot(&self, locking: bool) -> Option<Result<Box<dyn ClusterSnapshot>, MysqlError>> {
-        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(MysqlError::unknown))
+        self.retry_ts.map(|ts| self.txn.snapshot_at_for(ts, locking).map_err(MysqlError::from))
     }
 }
 
@@ -93,7 +93,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
         cx: &mut dyn TxnContext,
     ) -> Result<Box<dyn ClusterSnapshot>, MysqlError> {
         // No retry moves Go's `getTxnStartTS`.
-        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
+        self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::from)
     }
 
     fn get_snapshot_with_stmt_for_update_ts(
@@ -110,7 +110,7 @@ impl TxnContextProvider for PessimisticRRTxnContextProvider {
             );
             self.txn
                 .deferred_statement_snapshot(locking, source)
-                .map_err(MysqlError::unknown)
+                .map_err(MysqlError::from)
         })
     }
 
@@ -319,7 +319,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingTxn {
         calls: std::sync::Arc<Mutex<Vec<String>>>,
-        source: std::sync::Arc<Mutex<Option<tidb_domain_core::cluster_transactions::ForUpdateTsSource>>>,
+        source: std::sync::Arc<Mutex<Option<tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource>>>,
     }
 
     impl OpenClusterTransaction for RecordingTxn {
@@ -329,39 +329,39 @@ mod tests {
         fn opened_at(&self) -> std::time::Instant {
             std::time::Instant::now()
         }
-        fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
+        fn set_resource_group_name(&self, _name: &str) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
-        fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), String> {
+        fn set_statement_assertion_level(&self, _level: tidb_proto::KvrpcAssertionLevel) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
-        fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
-            Err("unused".to_owned())
+        fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
+            Err(tidb_kv::storage::StorageError::Backend("unused".to_owned()))
         }
         fn commit(self: Box<Self>, _buffer: &MutationBuffer) -> Result<u64, MysqlError> {
             Ok(0)
         }
-        fn rollback(self: Box<Self>) -> Result<(), String> {
+        fn rollback(self: Box<Self>) -> Result<(), tidb_kv::storage::StorageError> {
             Ok(())
         }
         fn is_in_fair_locking_mode(&self) -> bool {
             true
         }
-        fn retry_fair_locking(&self) -> Result<(), String> {
+        fn retry_fair_locking(&self) -> Result<(), tidb_kv::storage::StorageError> {
             self.calls.lock().unwrap().push("RetryFairLocking".to_owned());
             Ok(())
         }
-        fn cancel_fair_locking(&self) -> Result<(), String> {
+        fn cancel_fair_locking(&self) -> Result<(), tidb_kv::storage::StorageError> {
             self.calls.lock().unwrap().push("CancelFairLocking".to_owned());
             Ok(())
         }
         fn deferred_statement_snapshot(
             &self,
             _locking: bool,
-            source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
-        ) -> Result<Box<dyn ClusterSnapshot>, String> {
+            source: tidb_store_driver_txn::cluster_table_storage::ForUpdateTsSource,
+        ) -> Result<Box<dyn ClusterSnapshot>, tidb_kv::storage::StorageError> {
             *self.source.lock().unwrap() = Some(source);
-            Err("captured".to_owned())
+            Err(tidb_kv::storage::StorageError::Backend("captured".to_owned()))
         }
     }
 

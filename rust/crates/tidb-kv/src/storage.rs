@@ -87,6 +87,13 @@ impl StorageError {
     }
 }
 
+impl From<StorageError> for tidb_terror::MysqlError {
+    /// [`StorageError::to_mysql_error`].
+    fn from(error: StorageError) -> Self {
+        error.to_mysql_error()
+    }
+}
+
 /// client-go's scanner `Next` past its end: `errors.New("scanner iterator is
 /// invalid")` (`txnkv/txnsnapshot/scan.go`).
 #[must_use]

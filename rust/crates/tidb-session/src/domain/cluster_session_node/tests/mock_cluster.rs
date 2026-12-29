@@ -380,7 +380,7 @@ struct MockPendingTransaction {
 impl PendingClusterTransaction for MockPendingTransaction {
     /// The autocommit statement's implicit transaction turns valid: that is
     /// the statement opening its read, which `opened` counts.
-    fn wait(self: Box<Self>) -> Result<Box<dyn OpenClusterTransaction>, String> {
+    fn wait(self: Box<Self>) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
         self.cluster.opened.fetch_add(1, Ordering::AcqRel);
         Ok(Box::new(MockSessionTransaction {
             start_ts: self.start_ts,
@@ -603,11 +603,11 @@ impl ClusterTransactions for MockTransactions {
         pessimistic: bool,
         resource_group: &str,
         options: SessionTransactionOptions,
-    ) -> Result<Box<dyn OpenClusterTransaction>, String> {
+    ) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
         self.0.record_resource_group(resource_group);
         self.0.begun.fetch_add(1, Ordering::AcqRel);
         if self.0.fail_next_begin.swap(false, Ordering::AcqRel) {
-            return Err("mock transaction begin failed".to_owned());
+            return Err(StorageError::Backend("mock transaction begin failed".to_owned()));
         }
         if pessimistic {
             self.0.pessimistic_begun.fetch_add(1, Ordering::AcqRel);
@@ -651,7 +651,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.cluster.txn_sources.lock().unwrap().push(source);
     }
 
-    fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
+    fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         self.cluster.record_resource_group(name);
         Ok(())
     }
@@ -659,11 +659,11 @@ impl OpenClusterTransaction for MockSessionTransaction {
     fn set_statement_assertion_level(
         &self,
         _level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), String> {
+    ) -> Result<(), StorageError> {
         Ok(())
     }
 
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         if self.max_ts {
             self.cluster.opened_at_max_ts.fetch_add(1, Ordering::AcqRel);
         }
@@ -710,7 +710,7 @@ impl OpenClusterTransaction for MockSessionTransaction {
         Ok(commit_ts)
     }
 
-    fn rollback(self: Box<Self>) -> Result<(), String> {
+    fn rollback(self: Box<Self>) -> Result<(), StorageError> {
         Ok(())
     }
 
@@ -725,15 +725,15 @@ impl OpenClusterTransaction for MockSessionTransaction {
         &self,
         _locking: bool,
         source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
+    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         if !self.pessimistic {
-            return Err("only a pessimistic transaction reads at a statement timestamp".to_owned());
+            return Err(StorageError::Backend("only a pessimistic transaction reads at a statement timestamp".to_owned()));
         }
-        let read_ts = source()?.max(self.start_ts());
+        let read_ts = source().map_err(StorageError::Backend)?.max(self.start_ts());
         self.snapshot_at(read_ts)
     }
 
-    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.cluster.live.fetch_add(1, Ordering::AcqRel);
         Ok(Box::new(MockSnapshot {
             data: self.cluster.snapshot(),

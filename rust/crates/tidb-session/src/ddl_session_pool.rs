@@ -737,7 +737,7 @@ impl ClusterTransactions for StepTransactions {
         _pessimistic: bool,
         _resource_group: &str,
         _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::OpenClusterTransaction>, String> {
+    ) -> Result<Box<dyn tidb_store_driver_txn::open_transaction::OpenClusterTransaction>, tidb_kv::storage::StorageError> {
         Ok(Box::new(StepTransaction {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
@@ -756,7 +756,7 @@ struct StepTransaction {
     opened_at: std::time::Instant,
 }
 
-impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTransaction {
+impl tidb_store_driver_txn::open_transaction::OpenClusterTransaction for StepTransaction {
     /// Go `sess.Begin` on `w.sess`: the session's `Txn()` is the step's
     /// transaction, so its statements write into the step's MemDB.
     fn bind_mutation_buffer(&self, buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer) {
@@ -778,19 +778,19 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
         self.opened_at
     }
 
-    fn set_resource_group_name(&self, _name: &str) -> Result<(), String> {
+    fn set_resource_group_name(&self, _name: &str) -> Result<(), tidb_kv::storage::StorageError> {
         Ok(())
     }
 
     fn set_statement_assertion_level(
         &self,
         _level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), String> {
+    ) -> Result<(), tidb_kv::storage::StorageError> {
         Ok(())
     }
 
-    fn snapshot(&self) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, String> {
-        self.inner.open_snapshot_at(self.start_ts, "")
+    fn snapshot(&self) -> Result<Box<dyn tidb_kv::cluster_storage::ClusterSnapshot>, tidb_kv::storage::StorageError> {
+        self.inner.open_snapshot_at(self.start_ts, "").map_err(tidb_kv::storage::StorageError::Backend)
     }
 
     /// The writes stay in the step's buffer; the step commits them.
@@ -801,7 +801,7 @@ impl tidb_domain_core::cluster_transactions::OpenClusterTransaction for StepTran
         Ok(0)
     }
 
-    fn rollback(self: Box<Self>) -> Result<(), String> {
+    fn rollback(self: Box<Self>) -> Result<(), tidb_kv::storage::StorageError> {
         Ok(())
     }
 }

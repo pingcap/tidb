@@ -236,7 +236,8 @@ mod test_session;
 use tidb_domain_core::cluster_transactions as transactions;
 
 pub use ddl::{ClusterDdl, RealClusterDdl};
-pub use transactions::{ClusterTransactions, OpenClusterTransaction, RealClusterTransactions};
+pub use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
+pub use transactions::{ClusterTransactions, RealClusterTransactions};
 
 /// Go `Compile`'s plan kind for one statement, as the node dispatches on
 /// it: [`ClusterServerSession::compile`].

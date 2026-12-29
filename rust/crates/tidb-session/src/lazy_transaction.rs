@@ -46,13 +46,13 @@ use tidb_kv::storage::StorageError;
 use tidb_kv::transaction::SchemaLeaseChecker;
 use tidb_kv::Key;
 
-use tidb_domain_core::cluster_transactions::{OpenClusterTransaction, TxnFuturePreparer};
+use tidb_store_driver_txn::open_transaction::{OpenClusterTransaction, TxnFuturePreparer};
 use tidb_terror::MysqlError;
 
 /// Opens the store transaction from the options in force at the activation
 /// (Go `SetOptionsOnTxnActive`), and publishes its start timestamp.
 pub type TransactionOpener = Box<
-    dyn FnOnce(&SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, String> + Send,
+    dyn FnOnce(&SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> + Send,
 >;
 
 /// Go `newOracleFuture` with `PrepareTSFuture`'s `txnFuture`: requests the
@@ -264,8 +264,8 @@ impl Pending {
     }
 
     /// Fair locking ends before the transaction was active.
-    fn leave_pending_fair_locking(&mut self, not_started: &str) -> Result<(), String> {
-        if std::mem::take(&mut self.enter_fair_locking_on_valid) { Ok(()) } else { Err(not_started.to_owned()) }
+    fn leave_pending_fair_locking(&mut self, not_started: &str) -> Result<(), StorageError> {
+        if std::mem::take(&mut self.enter_fair_locking_on_valid) { Ok(()) } else { Err(StorageError::Backend(not_started.to_owned())) }
     }
 }
 
@@ -310,7 +310,7 @@ impl Shared {
             Opener::Future(opener) => opener(&state.options),
             Opener::Constant(constant, ts) => Ok(constant.open(ts)),
         };
-        let opened = opened.map_err(StorageError::Backend).and_then(|transaction| {
+        let opened = opened.and_then(|transaction| {
             let checked = related.map_or(Ok(()), |related| related.check_activated());
             match checked {
                 Ok(()) => Ok(transaction),
@@ -321,21 +321,17 @@ impl Shared {
             }
         });
         match opened {
-            Ok(transaction) => {
+            Ok(mut transaction) => {
                 if let Some(buffer) = &state.buffer {
                     transaction.bind_mutation_buffer(buffer);
                 }
                 if std::mem::take(&mut state.enter_fair_locking_on_valid) {
-                    transaction.start_fair_locking().map_err(StorageError::Backend)?;
+                    transaction.start_fair_locking()?;
                 }
                 if let Some(checker) = &state.checker {
-                    let mut transaction = transaction;
                     transaction.set_schema_lease_checker(Arc::clone(checker));
-                    Self::replay_statement_settings(state, transaction.as_ref()).map_err(StorageError::Backend)?;
-                    state.open = Some(transaction);
-                    return Ok(());
                 }
-                Self::replay_statement_settings(state, transaction.as_ref()).map_err(StorageError::Backend)?;
+                Self::replay_statement_settings(state, transaction.as_ref())?;
                 state.open = Some(transaction);
                 Ok(())
             }
@@ -349,7 +345,7 @@ impl Shared {
     fn replay_statement_settings(
         state: &Pending,
         transaction: &dyn OpenClusterTransaction,
-    ) -> Result<(), String> {
+    ) -> Result<(), StorageError> {
         if let Some(group) = &state.resource_group {
             transaction.set_resource_group_name(group)?;
         }
@@ -373,7 +369,7 @@ impl Shared {
             // Go `PrepareTSFuture`: the failpoint swaps the future for
             // `txnFailFuture`, whose `Wait` fails.
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/mockGetTSFail").is_some() {
-                state.opener = Some(Opener::Future(Box::new(|_| Err("mock get timestamp fail".to_owned()))));
+                state.opener = Some(Opener::Future(Box::new(|_| Err(StorageError::Backend("mock get timestamp fail".to_owned())))));
                 return;
             }
             state.opener = Some(Opener::Future(oracle(pipelined(), &state.options)));
@@ -383,7 +379,7 @@ impl Shared {
     /// Runs `use_open` against the activated transaction.
     fn with_open<T>(
         &self,
-        use_open: impl FnOnce(&dyn OpenClusterTransaction) -> Result<T, String>,
+        use_open: impl FnOnce(&dyn OpenClusterTransaction) -> Result<T, StorageError>,
     ) -> Result<T, StorageError> {
         let mut state = self.state();
         if let Err(error) = Self::activate_in(&mut state) {
@@ -391,12 +387,12 @@ impl Shared {
             tidb_logutil::bg_logger().warn("active transaction fail", &[tidb_logutil::zap_error(&error)]);
             return Err(error);
         }
-        use_open(state.open.as_deref().expect("just activated")).map_err(StorageError::Backend)
+        use_open(state.open.as_deref().expect("just activated"))
     }
 }
 
 impl TxnFuturePreparer for Shared {
-    fn prepare_txn(&self) -> Result<(), String> {
+    fn prepare_txn(&self) -> Result<(), StorageError> {
         Self::prepare_in(&mut self.state(), &mut || None);
         Ok(())
     }
@@ -404,7 +400,7 @@ impl TxnFuturePreparer for Shared {
     fn prepare_txn_pipelined(
         &self,
         pipelined: &mut dyn FnMut() -> Option<tikv_client::PipelinedTxnOptions>,
-    ) -> Result<(), String> {
+    ) -> Result<(), StorageError> {
         Self::prepare_in(&mut self.state(), pipelined);
         Ok(())
     }
@@ -414,13 +410,13 @@ impl TxnFuturePreparer for Shared {
         state.open.is_some() || state.opener.is_some()
     }
 
-    fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), String> {
+    fn force_prepare_const_start_ts(&self, ts: u64) -> Result<(), StorageError> {
         let mut state = self.state();
         if state.open.is_some() {
-            return Err("cannot force prepare const start ts because txn is active".to_owned());
+            return Err(StorageError::Backend("cannot force prepare const start ts because txn is active".to_owned()));
         }
         let Some(constant) = state.constant_future.take() else {
-            return Err("the transaction's start timestamp cannot be a constant".to_owned());
+            return Err(StorageError::Backend("the transaction's start timestamp cannot be a constant".to_owned()));
         };
         state.oracle_future = None;
         state.opener = Some(Opener::Constant(constant, ts));
@@ -506,13 +502,13 @@ impl LazyClusterTransaction {
     /// the snapshot `make` builds over it.
     fn lazy_snapshot(
         &self,
-        make: impl FnOnce(&dyn OpenClusterTransaction) -> Result<Box<dyn ClusterSnapshot>, String>
+        make: impl FnOnce(&dyn OpenClusterTransaction) -> Result<Box<dyn ClusterSnapshot>, StorageError>
             + Send
             + 'static,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
+    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         let already_open = self.shared.state().open.is_some();
         if already_open {
-            return self.shared.with_open(|transaction| make(transaction)).map_err(|error| error.to_string());
+            return self.shared.with_open(|transaction| make(transaction));
         }
         Ok(Box::new(LazySnapshot {
             opened: std::sync::OnceLock::new(),
@@ -597,7 +593,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.shared.created_at
     }
 
-    fn set_activation_resource_group(&self, name: &str) -> Result<(), String> {
+    fn set_activation_resource_group(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         if state.open.is_none() {
             state.resource_group = Some(name.to_owned());
@@ -605,7 +601,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         Ok(())
     }
 
-    fn set_resource_group_name(&self, name: &str) -> Result<(), String> {
+    fn set_resource_group_name(&self, name: &str) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         match state.open.as_ref() {
             Some(transaction) => transaction.set_resource_group_name(name),
@@ -619,7 +615,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     fn set_statement_assertion_level(
         &self,
         level: tidb_proto::KvrpcAssertionLevel,
-    ) -> Result<(), String> {
+    ) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         match state.open.as_ref() {
             Some(transaction) => transaction.set_statement_assertion_level(level),
@@ -666,11 +662,11 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn snapshot(&self) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.lazy_snapshot(|transaction| transaction.snapshot())
     }
 
-    fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn snapshot_for(&self, locking: bool) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.lazy_snapshot(move |transaction| transaction.snapshot_for(locking))
     }
 
@@ -695,7 +691,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         transaction.commit(buffer)
     }
 
-    fn rollback(self: Box<Self>) -> Result<(), String> {
+    fn rollback(self: Box<Self>) -> Result<(), StorageError> {
         let transaction = self.shared.state().open.take();
         match transaction {
             Some(transaction) => transaction.rollback(),
@@ -709,7 +705,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 
     // Go `LazyTxn`'s `kv.FairLockingController`: the store transaction's once
     // it is active, and `enterFairLockingOnValid` while it is pending.
-    fn start_fair_locking(&self) -> Result<(), String> {
+    fn start_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         match state.open.as_ref() {
             Some(transaction) => transaction.start_fair_locking(),
@@ -720,11 +716,11 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn retry_fair_locking(&self) -> Result<(), String> {
+    fn retry_fair_locking(&self) -> Result<(), StorageError> {
         self.shared.state().open.as_ref().map_or(Ok(()), |transaction| transaction.retry_fair_locking())
     }
 
-    fn cancel_fair_locking(&self) -> Result<(), String> {
+    fn cancel_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         match state.open.as_ref() {
             Some(transaction) => transaction.cancel_fair_locking(),
@@ -732,7 +728,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         }
     }
 
-    fn done_fair_locking(&self) -> Result<(), String> {
+    fn done_fair_locking(&self) -> Result<(), StorageError> {
         let mut state = self.shared.state();
         match state.open.as_ref() {
             Some(transaction) => transaction.done_fair_locking(),
@@ -758,11 +754,11 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         &self,
         locking: bool,
         source: tidb_domain_core::cluster_transactions::ForUpdateTsSource,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
+    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking, source))
     }
 
-    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, String> {
+    fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at(read_ts))
     }
 
@@ -770,7 +766,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         &self,
         read_ts: u64,
         locking: bool,
-    ) -> Result<Box<dyn ClusterSnapshot>, String> {
+    ) -> Result<Box<dyn ClusterSnapshot>, StorageError> {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at_for(read_ts, locking))
     }
 
@@ -782,7 +778,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
     ) -> Result<(), StorageError> {
         // Go `LazyTxn.LockKeysFunc`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
-        self.shared.with_open(|transaction| Ok(transaction.lock_keys(lock_ctx, keys, duplicate_hints)))?
+        self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {
@@ -791,7 +787,7 @@ impl OpenClusterTransaction for LazyClusterTransaction {
 }
 
 type SnapshotMaker =
-    Box<dyn FnOnce(&dyn OpenClusterTransaction) -> Result<Box<dyn ClusterSnapshot>, String> + Send>;
+    Box<dyn FnOnce(&dyn OpenClusterTransaction) -> Result<Box<dyn ClusterSnapshot>, StorageError> + Send>;
 
 struct LazySnapshotState {
     shared: Arc<Shared>,

@@ -29,7 +29,7 @@ pub mod failpoint;
 pub mod isolation;
 pub mod staleread;
 
-use tidb_domain_core::cluster_transactions::OpenClusterTransaction;
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_terror::MysqlError;
 
@@ -199,7 +199,7 @@ pub type Oracle = std::sync::Arc<dyn Fn() -> OracleFuture + Send + Sync>;
 /// the statement context that carries the advisor outlives the transaction
 /// (a retained plan keeps it), and the provider never outlives its
 /// transaction.
-pub type WeakTxnFuture = std::sync::Weak<dyn tidb_domain_core::cluster_transactions::TxnFuturePreparer>;
+pub type WeakTxnFuture = std::sync::Weak<dyn tidb_store_driver_txn::open_transaction::TxnFuturePreparer>;
 
 /// The transaction's future, weakly.
 #[must_use]
@@ -369,7 +369,7 @@ pub trait TxnContextProvider: Send {
     ///
     /// The transaction could not be activated.
     fn activate_txn(&mut self) -> Result<&dyn OpenClusterTransaction, MysqlError> {
-        self.txn().activate().map_err(|error| error.to_mysql_error())?;
+        self.txn().activate().map_err(MysqlError::from)?;
         Ok(self.txn())
     }
 }

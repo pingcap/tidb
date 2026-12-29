@@ -34,6 +34,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
+use tidb_store_driver_txn::open_transaction::OpenClusterTransaction as _;
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
 use tidb_model::{ActionType, Job};
 use tidb_store_driver_txn::transaction::StoreClient;
@@ -1806,7 +1807,7 @@ pub fn load_history_persisted_ddl_job<S: StoreClient>(
     };
     transaction
         .rollback()
-        .map_err(ClusterDdlError::NotCommitted)?;
+        .map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?;
     Ok(history)
 }
 
@@ -1912,11 +1913,11 @@ fn run_step_transaction<S: StoreClient>(
     let (step, delivered) = match planned {
         Ok((PersistedDdlJobPlan::Step(step), delivered)) => (step, delivered),
         Ok((PersistedDdlJobPlan::Paused, _)) => {
-            transaction.rollback().map_err(ClusterDdlError::NotCommitted)?;
+            transaction.rollback().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?;
             return Ok(DdlStepResult::Paused);
         }
         Ok((PersistedDdlJobPlan::Reorg(reorg), _)) => {
-            transaction.rollback().map_err(ClusterDdlError::NotCommitted)?;
+            transaction.rollback().map_err(|error| ClusterDdlError::NotCommitted(error.to_string()))?;
             return Ok(DdlStepResult::Reorg(Box::new(reorg)));
         }
         Err(error) => {
