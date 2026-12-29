@@ -168,6 +168,17 @@ func TestCreateMaterializedViewLogPurgeExprTypeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use function BENCHMARK()")
 	err = tk.ExecToErr("create materialized view log on t (a) purge start with if(true, now(), tidb_bounded_staleness(now(), now())) next now() + interval 1 hour")
 	require.ErrorContains(t, err, "PURGE START WITH expression cannot use functions that require additional session or server state")
+	const badTime = "date_add(now(), interval json_length('invalid') second)"
+	for _, schedule := range []string{
+		"start with now() + interval 1 hour next " + badTime,
+		"start with cast(null as datetime) next " + badTime,
+		"next " + badTime,
+		"start with " + badTime + " next now()",
+	} {
+		err = tk.ExecToErr("create materialized view log on t (a) purge " + schedule)
+		require.ErrorContains(t, err, "Invalid JSON text")
+	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view log'").Rows())
 	tk.MustExec("create table t_date_schedule (a int)")
 	tk.MustExec("create materialized view log on t_date_schedule (a) purge next cast('2030-01-02' as date)")
 	tk.MustExec("create table t_current_date_schedule (a int)")
@@ -290,6 +301,10 @@ func TestCreateMaterializedViewLogPurgeInfoNextUnixSecondsDerivation(t *testing.
 		"select NEXT_PURGE_UNIX_SECONDS is null from mysql.tidb_mlog_purge_info where MLOG_ID = %d",
 		mlogNoScheduleID,
 	)).Check(testkit.Rows("1"))
+
+	tk.MustExec("create table t_purge_null_start (a int)")
+	tk.MustExec("create materialized view log on t_purge_null_start (a) purge start with cast(null as datetime) next now() + interval 1 hour")
+	tk.MustQuery(fmt.Sprintf("select NEXT_PURGE_UNIX_SECONDS is null from mysql.tidb_mlog_purge_info where MLOG_ID = %d", getMLogID("t_purge_null_start"))).Check(testkit.Rows("1"))
 
 	tk.MustExec("create table t_purge_near_now (a int)")
 	tk.MustExec("create materialized view log on t_purge_near_now (a) purge start with now() next date_add(now(), interval 40 minute)")
@@ -502,9 +517,12 @@ func TestAlterMaterializedViewLogPurgeScheduleUTC(t *testing.T) {
 		"next " + badTime,
 		"start with " + badTime + " next now()",
 		"start with now() next " + badTime,
+		"start with now() + interval 1 hour next " + badTime,
+		"start with cast(null as datetime) next " + badTime,
 	} {
 		tk.MustGetErrCode("alter materialized view log on t purge "+schedule, mysql.ErrInvalidJSONText)
 	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='alter materialized view log purge'").Rows())
 	_, unchanged := getMLog()
 	require.Equal(t, info.PurgeNext, unchanged.PurgeNext)
 	require.Empty(t, unchanged.PurgeStartWith)

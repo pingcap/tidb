@@ -599,6 +599,10 @@ func (e *executor) CreateMaterializedViewLog(ctx sessionctx.Context, s *ast.Crea
 	if err != nil {
 		return err
 	}
+	mlog := mlogTableInfo.MaterializedViewLog
+	if err := e.validateMVSchedule(mlog.PurgeStartWith, mlog.PurgeNext, mlog.PurgeScheduleSQLMode); err != nil {
+		return err
+	}
 
 	job := &model.Job{
 		Version:    model.GetJobVerInUse(),
@@ -849,6 +853,9 @@ func (e *executor) CreateMaterializedView(ctx sessionctx.Context, s *ast.CreateM
 	if err != nil {
 		return err
 	}
+	if err := e.validateMVSchedule(refreshStartWith, refreshNext, sessionVars.SQLMode); err != nil {
+		return err
+	}
 	tzName, tzOffset := ddlutil.GetTimeZone(ctx)
 	mvTableInfo.MaterializedView = &model.MaterializedViewInfo{
 		BaseTableIDs:                    []int64{baseTableID},
@@ -1033,7 +1040,7 @@ func (e *executor) AlterMaterializedView(ctx sessionctx.Context, s *ast.AlterMat
 			if err != nil {
 				return err
 			}
-			if err := e.validateAlterMVSchedule(start, next, sessionVars.SQLMode); err != nil {
+			if err := e.validateMVSchedule(start, next, sessionVars.SQLMode); err != nil {
 				return err
 			}
 		case ast.AlterMaterializedViewActionAttributes:
@@ -1137,7 +1144,7 @@ func (e *executor) AlterMaterializedViewLog(ctx sessionctx.Context, s *ast.Alter
 			if err != nil {
 				return err
 			}
-			if err := e.validateAlterMVSchedule(start, next, sessionVars.SQLMode); err != nil {
+			if err := e.validateMVSchedule(start, next, sessionVars.SQLMode); err != nil {
 				return err
 			}
 		case ast.AlterMaterializedViewLogActionAddColumn:

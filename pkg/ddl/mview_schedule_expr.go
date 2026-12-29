@@ -107,9 +107,9 @@ func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNod
 	return exprSQL, nil
 }
 
-// Reject evaluation errors before any ALTER action publishes metadata. The
-// worker evaluates the schedule again after schema sync so NOW() stays current.
-func (e *executor) validateAlterMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode) error {
+// Validate both clauses before submitting DDL. A future or NULL START WITH
+// can skip NEXT when the worker computes the first run.
+func (e *executor) validateMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode) error {
 	if startExpr == "" && nextExpr == "" {
 		return nil
 	}
@@ -118,9 +118,25 @@ func (e *executor) validateAlterMVSchedule(startExpr, nextExpr string, sqlMode m
 		return errors.Trace(err)
 	}
 	defer e.sessPool.Put(sctx)
-	// Only the worker should log a NULL result when it updates NEXT.
-	_, _, err = deriveMaterializedScheduleNextUnixSecondsForDDL(e.ctx, sess.NewSession(sctx), "", "", startExpr, nextExpr, sqlMode, nil)
-	return err
+	restore := expression.SetMaterializedScheduleEvalSession(sctx, sqlMode)
+	defer restore()
+	// Refresh the statement timestamp cached by the pooled session.
+	if _, err := loadCreateMaterializedViewScheduleNow(e.ctx, sess.NewSession(sctx)); err != nil {
+		return errors.Trace(err)
+	}
+	for _, expr := range []string{startExpr, nextExpr} {
+		if expr == "" {
+			continue
+		}
+		at, err := expression.EvalMaterializedScheduleExpr(sctx, expr, sqlMode)
+		if err != nil {
+			return errors.Trace(err)
+		}
+		if _, err := expression.MaterializedScheduleTimeToUnixSeconds(at); err != nil {
+			return errors.Trace(err)
+		}
+	}
+	return nil
 }
 
 func deriveMaterializedScheduleNextUnixSecondsForDDL(
@@ -139,11 +155,6 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 	if startExpr == "" && nextExpr == "" {
 		return nil, true, nil
 	}
-	logNull := func(clause string) {
-		if logNullUpdate != nil {
-			logNullUpdate(schemaName, tableName, clause, startExpr, nextExpr)
-		}
-	}
 	restore := expression.SetMaterializedScheduleEvalSession(ddlSess.Session(), scheduleSQLMode)
 	defer restore()
 
@@ -159,7 +170,7 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 			return nil, false, errors.Trace(err)
 		}
 		if startAt == nil {
-			logNull("START WITH")
+			logNullUpdate(schemaName, tableName, "START WITH", startExpr, nextExpr)
 			return nil, true, nil
 		}
 		if nextExpr == "" {
@@ -178,7 +189,7 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 				return nil, false, errors.Trace(err)
 			}
 			if nextAt == nil {
-				logNull("NEXT")
+				logNullUpdate(schemaName, tableName, "NEXT", startExpr, nextExpr)
 				return nil, true, nil
 			}
 			nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
@@ -194,7 +205,7 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 			return nil, false, errors.Trace(err)
 		}
 		if nextAt == nil {
-			logNull("NEXT")
+			logNullUpdate(schemaName, tableName, "NEXT", startExpr, nextExpr)
 			return nil, true, nil
 		}
 		nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)

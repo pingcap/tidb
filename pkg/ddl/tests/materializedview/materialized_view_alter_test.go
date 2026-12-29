@@ -391,9 +391,12 @@ func TestAlterMaterializedViewRefreshScheduleUTC(t *testing.T) {
 		"next " + badTime,
 		"start with " + badTime + " next now()",
 		"start with now() next " + badTime,
+		"start with now() + interval 1 hour next " + badTime,
+		"start with cast(null as datetime) next " + badTime,
 	} {
 		tk.MustGetErrCode("alter materialized view mv refresh "+schedule, mysql.ErrInvalidJSONText)
 	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='alter materialized view refresh'").Rows())
 	_, unchanged := getMView()
 	require.Equal(t, info.RefreshNext, unchanged.RefreshNext)
 	require.Empty(t, unchanged.RefreshStartWith)
