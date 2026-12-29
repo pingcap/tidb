@@ -811,11 +811,11 @@ pub fn compile_dml_plan(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
+) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     let region = super::start_optimize_region();
     let (physical, _) = super::optimize_dml_stmt(write, catalog, current_db, ctx)?;
     region.end();
-    Ok(std::sync::Arc::new(physical))
+    Ok(physical)
 }
 
 /// Runs an UPDATE through its already optimized physical plan (Go
@@ -830,7 +830,7 @@ pub fn run_update_stmt_with_physical(
     physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
 ) -> Result<u64, DriverError> {
     let Some(plan) = physical_plan else {
-        let mut plan = compile_dml_plan(DmlWrite::Update(update), catalog, current_db, ctx)?;
+        let mut plan = std::sync::Arc::new(compile_dml_plan(DmlWrite::Update(update), catalog, current_db, ctx)?);
         return run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(&mut plan));
     };
     if is_table_dual(plan) {
@@ -1051,7 +1051,7 @@ pub fn run_delete_stmt_with_physical(
 ) -> Result<u64, DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     let Some(plan) = physical_plan else {
-        let mut plan = compile_dml_plan(DmlWrite::Delete(delete), catalog, current_db, ctx)?;
+        let mut plan = std::sync::Arc::new(compile_dml_plan(DmlWrite::Delete(delete), catalog, current_db, ctx)?);
         return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan), batch);
     };
     if is_table_dual(plan) {

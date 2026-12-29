@@ -287,8 +287,7 @@ impl Drop for CompileDepth {
     }
 }
 
-/// Go `ExecStmt` for an INSERT / UPDATE / DELETE ([`Session::compile_dml`]) or
-/// a locking SELECT ([`Session::compile_locking_query`]) the funnel compiled:
+/// Go `ExecStmt` for a write or a locking SELECT ([`Session::compile`]):
 /// the statement as compiled (its variables bound, its binding applied), its
 /// final plan, the statement's hints, and where its warnings began. A
 /// pessimistic retry executes the same plan again (Go
@@ -304,9 +303,22 @@ pub(crate) struct ExecStmt {
 /// [`ExecStmt`]'s plan.
 enum ExecPlan {
     Insert(tidb_executor::driver::CompiledInsert),
-    Update(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
-    Delete(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
-    LockingQuery(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+    Physical(std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+}
+
+/// An [`ExecPlan`] being executed, or the plan of a cache entry.
+enum ExecPlanMut<'a> {
+    Insert(&'a mut tidb_executor::driver::CompiledInsert),
+    Physical(&'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>),
+}
+
+impl ExecPlan {
+    fn as_mut(&mut self) -> ExecPlanMut<'_> {
+        match self {
+            Self::Insert(plan) => ExecPlanMut::Insert(plan),
+            Self::Physical(plan) => ExecPlanMut::Physical(plan),
+        }
+    }
 }
 
 /// An INSERT, UPDATE or DELETE: the statements the funnel compiles to a
@@ -2146,25 +2158,26 @@ impl Session {
         Ok(Some(PendingExecution::Complete(output)))
     }
 
-    /// Go `ResetContextOfStmt`'s DML arm (`ResetUpdateStmtCtx`,
-    /// `ResetDeleteStmtCtx`) and the plan's privilege check, the context a
-    /// DML statement compiles and executes under.
-    fn dml_stmt_ctx(&mut self, stmt: &Stmt) -> Result<tidb_sessionctx::StmtContext, DriverError> {
-        let Stmt::Dml(dml) = stmt else {
-            unreachable!("a compiled DML statement")
-        };
-        let ctx = match dml.as_ref() {
-            DmlStmt::Insert(insert) => self.reset_insert_stmt_ctx(insert, stmt),
-            DmlStmt::Update(update) => self.reset_update_stmt_ctx(update, stmt),
-            DmlStmt::Delete(delete) => self.reset_delete_stmt_ctx(delete, stmt),
-            _ => unreachable!("a compiled DML statement"),
+    /// Go `ResetContextOfStmt` and the plan's privilege check: the context a
+    /// write or a locking SELECT compiles and executes under.
+    fn exec_stmt_ctx(&mut self, stmt: &Stmt) -> Result<tidb_sessionctx::StmtContext, DriverError> {
+        let ctx = match stmt {
+            Stmt::Dml(dml) => match dml.as_ref() {
+                DmlStmt::Insert(insert) => self.reset_insert_stmt_ctx(insert, stmt),
+                DmlStmt::Update(update) => self.reset_update_stmt_ctx(update, stmt),
+                DmlStmt::Delete(delete) => self.reset_delete_stmt_ctx(delete, stmt),
+                _ => unreachable!("a compiled DML statement"),
+            },
+            _ => self.statement_context_for_stmt(stmt, false),
         };
         self.with_plan_privilege_check(ctx, stmt)
     }
 
-    /// Go `Compiler.Compile` for an INSERT / UPDATE / DELETE: its final plan
-    /// over the statement's context, which the first execution runs under.
-    fn compile_dml(
+    /// Go `Compiler.Compile` for a write or a locking SELECT (Go
+    /// `ExecStmt.isSelectForUpdate`): its final plan over the statement's
+    /// context, which the first execution runs under.
+    #[inline(never)]
+    fn compile(
         &mut self,
         stmt: Stmt,
         binding: Option<&tidb_planner::optimize::SqlBinding>,
@@ -2172,48 +2185,47 @@ impl Session {
     ) -> Result<(ExecStmt, tidb_sessionctx::StmtContext), DriverError> {
         use tidb_planner::dml_optimize::DmlWrite;
         let current_db = self.statement_db();
-        let ctx = self.dml_stmt_ctx(&stmt)?;
-        let Stmt::Dml(dml) = &stmt else {
-            unreachable!("a compiled DML statement")
+        let ctx = self.exec_stmt_ctx(&stmt)?;
+        let insert = match &stmt {
+            Stmt::Dml(dml) => match dml.as_ref() {
+                DmlStmt::Insert(insert) => Some(insert),
+                _ => None,
+            },
+            _ => None,
         };
-        let plan = match dml.as_ref() {
-            DmlStmt::Insert(insert) => {
-                if insert.source.is_some() {
-                    self.write_sli.set_invalid();
-                }
-                self.with_catalog_retrieving(&ctx, |catalog| {
-                    tidb_executor::driver::compile_insert_plan(insert, catalog, &current_db, &ctx)
-                })
-                .map(ExecPlan::Insert)
+        if insert.is_some_and(|insert| insert.source.is_some()) {
+            self.write_sli.set_invalid();
+        }
+        let plan = self.with_catalog_retrieving(&ctx, |catalog| {
+            if let Some(insert) = insert {
+                return tidb_executor::driver::compile_insert_plan(insert, catalog, &current_db, &ctx)
+                    .map(ExecPlan::Insert);
             }
-            DmlStmt::Update(update) => self
-                .with_catalog_retrieving(&ctx, |catalog| {
-                    tidb_executor::driver::compile_dml_plan(DmlWrite::Update(update), catalog, &current_db, &ctx)
-                })
-                .map(ExecPlan::Update),
-            DmlStmt::Delete(delete) => self
-                .with_catalog_retrieving(&ctx, |catalog| {
-                    tidb_executor::driver::compile_dml_plan(DmlWrite::Delete(delete), catalog, &current_db, &ctx)
-                })
-                .map(ExecPlan::Delete),
-            _ => unreachable!("a compiled DML statement"),
-        };
-        let plan = match plan {
-            Ok(plan) => plan,
-            Err(error) => {
-                self.drain_eval_warnings(&ctx);
-                if matches!(dml.as_ref(), DmlStmt::Insert(_)) {
-                    self.vars.statement_insert_id = ctx
-                        .published_last_insert_id()
-                        .filter(|&id| id > 0)
-                        .unwrap_or_else(|| ctx.given_insert_id());
+            let physical = match &stmt {
+                Stmt::Query(query) => tidb_executor::driver::compile_query_plan(query, catalog, &current_db, &ctx)?,
+                Stmt::Dml(dml) => {
+                    let write = match dml.as_ref() {
+                        DmlStmt::Update(update) => DmlWrite::Update(update),
+                        DmlStmt::Delete(delete) => DmlWrite::Delete(delete),
+                        _ => unreachable!("a compiled DML statement"),
+                    };
+                    tidb_executor::driver::compile_dml_plan(write, catalog, &current_db, &ctx)?
                 }
-                self.publish_statement_info(&ctx);
-                // Go `ExecuteStmt`: "Compiling evaluates the subqueries and
-                // constants of the statement" -- `RedactExecError(err)`.
-                return Err(tidb_executor::adapter::redact_exec_error(&ctx, error));
+                _ => unreachable!("a write or a locking SELECT"),
+            };
+            Ok(ExecPlan::Physical(std::sync::Arc::new(physical)))
+        });
+        let plan = plan.map_err(|error| {
+            // The warnings planning raised stay when it fails afterwards.
+            self.drain_eval_warnings(&ctx);
+            if insert.is_some() {
+                self.publish_insert_id(&ctx);
             }
-        };
+            self.publish_statement_info(&ctx);
+            // Go `ExecuteStmt`: "Compiling evaluates the subqueries and
+            // constants of the statement" -- `RedactExecError(err)`.
+            tidb_executor::adapter::redact_exec_error(&ctx, error)
+        })?;
         self.planned_with_binding(binding, &ctx);
         let stmt_hints = self.stmt_hints.clone();
         Ok((
@@ -2227,10 +2239,21 @@ impl Session {
         ))
     }
 
+    /// Go `session.LastInsertID()`, the OK packet's field:
+    /// `StmtCtx.LastInsertID` when the statement PUBLISHED an allocated id,
+    /// `StmtCtx.InsertID` -- the last explicit value -- otherwise.
+    fn publish_insert_id(&mut self, ctx: &tidb_sessionctx::StmtContext) {
+        self.vars.statement_insert_id = ctx
+            .published_last_insert_id()
+            .filter(|&id| id > 0)
+            .unwrap_or_else(|| ctx.given_insert_id());
+    }
+
     /// Go `ExecStmt.Exec` -> `handleNoDelayExecutor` for a compiled INSERT /
     /// UPDATE / DELETE: the executor over the final plan, under the
     /// compile's context the first time and a fresh one on a retry. A
     /// top-level statement keeps its compiled form for a pessimistic retry.
+    #[inline(never)]
     fn exec_compiled_dml(
         &mut self,
         mut compiled: ExecStmt,
@@ -2238,110 +2261,85 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         let ctx = match ctx {
             Some(ctx) => ctx,
-            None => self.dml_stmt_ctx(&compiled.stmt)?,
+            None => self.exec_stmt_ctx(&compiled.stmt)?,
         };
-        self.in_no_delay_executor = true;
-        let current_db = &*self.statement_db();
         let ExecStmt { stmt, plan, .. } = &mut compiled;
-        let Stmt::Dml(dml) = &*stmt else {
-            unreachable!("a compiled DML statement")
-        };
-        let output = match (dml.as_ref(), plan) {
-            (DmlStmt::Insert(insert), ExecPlan::Insert(plan)) => {
-                let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_batch_dml_catalog(|catalog, batch| {
-                        tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, &ctx, plan, batch)
-                    })
-                });
-                self.drain_eval_warnings(&ctx);
-                // Go `session.LastInsertID()`, the OK packet's field:
-                // `StmtCtx.LastInsertID` when the statement PUBLISHED an
-                // allocated id, `StmtCtx.InsertID` -- the last explicit value
-                // -- otherwise.
-                self.vars.statement_insert_id = ctx
-                    .published_last_insert_id()
-                    .filter(|&id| id > 0)
-                    .unwrap_or_else(|| ctx.given_insert_id());
-                // Go `InsertExec.setMessage`'s `Records: ...` text.
-                self.publish_statement_info(&ctx);
-                result.map(|(affected, _)| StmtOutput::Affected(affected))
-            }
-            (DmlStmt::Update(update), ExecPlan::Update(plan)) => {
-                let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_staged_catalog(|catalog| {
-                        tidb_executor::run_update_stmt_with_physical(update, catalog, current_db, &ctx, Some(&mut *plan))
-                    })
-                });
-                self.drain_eval_warnings(&ctx);
-                self.publish_statement_info(&ctx);
-                result.map(StmtOutput::Affected)
-            }
-            (DmlStmt::Delete(delete), ExecPlan::Delete(plan)) => {
-                let result = self.retrieving_memory_tables(&ctx, |session| {
-                    session.with_batch_dml_catalog(|catalog, batch| {
-                        tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, &ctx, Some(&mut *plan), batch)
-                    })
-                });
-                self.drain_eval_warnings(&ctx);
-                // Go's info is the statement context's message, which a
-                // DELETE's foreign-key cascade `UPDATE` sets.
-                self.publish_statement_info(&ctx);
-                result.map(StmtOutput::Affected)
-            }
-            _ => unreachable!("a compiled DML statement and its plan agree"),
-        };
-        // Go `handleNoDelayExecutor`: a write completes in its only Next.
-        if output.is_ok() {
-            ctx.record_statement_ru_root_eof();
-        }
+        let output = self.handle_no_delay_executor(stmt, plan.as_mut(), &ctx);
         if CompileDepth::depth() <= 1 {
             self.exec_stmt = Some(Box::new(compiled));
         }
-        // Go `ExecStmt.Exec`: `handleNoDelay`'s error is
-        // `StmtCtx.RedactExecError(err)`.
-        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
+        output
     }
 
-    /// Go `Compiler.Compile` for a locking SELECT (Go
-    /// `ExecStmt.isSelectForUpdate`): its final plan over the statement's
-    /// context, which the first open runs under.
-    fn compile_locking_query(
+    /// An INSERT, UPDATE or DELETE over the plan of its cache entry and the
+    /// bound AST.
+    fn exec_cached_dml(
         &mut self,
-        stmt: Stmt,
-        binding: Option<&tidb_planner::optimize::SqlBinding>,
-        warnings_start: usize,
-    ) -> Result<(ExecStmt, tidb_sessionctx::StmtContext), DriverError> {
-        let current_db = self.statement_db();
-        let ctx = self.with_plan_privilege_check(self.statement_context_for_stmt(&stmt, false), &stmt)?;
-        let Stmt::Query(query) = &stmt else {
-            unreachable!("a locking SELECT")
+        stmt: &Stmt,
+        plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
+        operator: &str,
+    ) -> Result<StmtOutput, DriverError> {
+        let plan = cached_dml_plan(plan, operator)?.expect("a statement without a cached plan was compiled");
+        let ctx = self.exec_stmt_ctx(stmt)?;
+        if matches!(stmt, Stmt::Dml(dml) if matches!(dml.as_ref(), DmlStmt::Insert(insert) if insert.source.is_some())) {
+            self.write_sli.set_invalid();
+        }
+        self.handle_no_delay_executor(stmt, ExecPlanMut::Physical(plan), &ctx)
+    }
+
+    /// Go `ExecStmt.handleNoDelayExecutor` for an INSERT, UPDATE or DELETE:
+    /// the executor over the statement's final plan completes in its only
+    /// Next, and what it leaves for the client is published.
+    fn handle_no_delay_executor(
+        &mut self,
+        stmt: &Stmt,
+        mut plan: ExecPlanMut<'_>,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<StmtOutput, DriverError> {
+        self.in_no_delay_executor = true;
+        let current_db = &*self.statement_db();
+        let Stmt::Dml(dml) = stmt else {
+            unreachable!("a DML statement")
         };
-        let physical = self
-            .with_catalog_retrieving(&ctx, |catalog| {
-                tidb_executor::driver::compile_query_plan(query, catalog, &current_db, &ctx)
-            })
-            .map_err(|error| {
-                // The warnings planning raised stay when it fails afterwards.
-                self.drain_eval_warnings(&ctx);
-                tidb_executor::adapter::redact_exec_error(&ctx, error)
-            })?;
-        self.planned_with_binding(binding, &ctx);
-        let stmt_hints = self.stmt_hints.clone();
-        Ok((
-            ExecStmt {
-                stmt,
-                plan: ExecPlan::LockingQuery(std::sync::Arc::new(physical)),
-                stmt_hints,
-                warnings_start,
-            },
-            ctx,
-        ))
+        let affected = self.retrieving_memory_tables(ctx, |session| match (dml.as_ref(), &mut plan) {
+            (DmlStmt::Insert(insert), ExecPlanMut::Insert(plan)) => session.with_batch_dml_catalog(|catalog, batch| {
+                tidb_executor::driver::run_compiled_insert(insert, catalog, current_db, ctx, plan, batch)
+                    .map(|(affected, _)| affected)
+            }),
+            (DmlStmt::Insert(insert), ExecPlanMut::Physical(plan)) => session.with_batch_dml_catalog(|catalog, batch| {
+                tidb_executor::run_insert_stmt_with_physical(insert, catalog, current_db, ctx, Some(plan), batch)
+                    .map(|(affected, _)| affected)
+            }),
+            (DmlStmt::Update(update), ExecPlanMut::Physical(plan)) => session.with_staged_catalog(|catalog| {
+                tidb_executor::run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(plan))
+            }),
+            (DmlStmt::Delete(delete), ExecPlanMut::Physical(plan)) => session.with_batch_dml_catalog(|catalog, batch| {
+                tidb_executor::run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(plan), batch)
+            }),
+            _ => unreachable!("a DML statement and its plan agree"),
+        });
+        self.drain_eval_warnings(ctx);
+        if matches!(dml.as_ref(), DmlStmt::Insert(_)) {
+            self.publish_insert_id(ctx);
+        }
+        // Go's info is the statement context's message, which a DELETE's
+        // foreign-key cascade `UPDATE` sets.
+        self.publish_statement_info(ctx);
+        if affected.is_ok() {
+            ctx.record_statement_ru_root_eof();
+        }
+        // Go `ExecStmt.Exec`: `handleNoDelay`'s error is
+        // `StmtCtx.RedactExecError(err)`.
+        affected
+            .map(StmtOutput::Affected)
+            .map_err(|error| tidb_executor::adapter::redact_exec_error(ctx, error))
     }
 
     /// Go `ExecStmt.Exec` for a compiled locking SELECT: the executors over
     /// the final plan and its opened record set, under the compile's context
     /// the first time and a fresh one on a retry. A top-level statement keeps
     /// its compiled form for a pessimistic retry.
+    #[inline(never)]
     fn open_compiled_locking_query(
         &mut self,
         mut compiled: ExecStmt,
@@ -2349,13 +2347,10 @@ impl Session {
     ) -> Result<PendingQuery, DriverError> {
         let ctx = match ctx {
             Some(ctx) => ctx,
-            None => self.with_plan_privilege_check(
-                self.statement_context_for_stmt(&compiled.stmt, false),
-                &compiled.stmt,
-            )?,
+            None => self.exec_stmt_ctx(&compiled.stmt)?,
         };
         let ExecStmt { stmt, plan, .. } = &mut compiled;
-        let (Stmt::Query(query), ExecPlan::LockingQuery(physical)) = (&*stmt, plan) else {
+        let (Stmt::Query(query), ExecPlan::Physical(physical)) = (&*stmt, plan) else {
             unreachable!("a locking SELECT")
         };
         let opened = self.with_catalog_retrieving(&ctx, |catalog| {
@@ -2961,134 +2956,6 @@ impl Session {
         Ok(PendingExecution::Complete(tidb_executor::StmtOutput::Affected(closed?)))
     }
 
-    /// Executes an INSERT over its cached plan. A statement without one
-    /// compiled its own (`compile_dml`).
-    fn exec_cached_insert(
-        &mut self,
-        insert: &tidb_ast::InsertStmt,
-        stmt: &Stmt,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    ) -> Result<StmtOutput, DriverError> {
-        let mut physical_plan = cached_dml_plan(dml_plan, "Insert")?;
-        let current_db = self.statement_db();
-        let ctx = self.reset_insert_stmt_ctx(insert, stmt);
-        let ctx = self.with_plan_privilege_check(ctx, stmt)?;
-        self.in_no_delay_executor = true;
-        if insert.source.is_some() {
-            self.write_sli.set_invalid();
-        }
-        let result = self.retrieving_memory_tables(&ctx, |session| {
-            session.with_batch_dml_catalog(|catalog, batch| {
-                // Go executes the statement the protocol
-                // BOUND (`pkg/server`'s `statement` /
-                // `executableParams` carry the values):
-                // re-parsing `sql` here would run a tree whose
-                // markers never met their execute-time values.
-                tidb_executor::run_insert_stmt_with_physical(
-                    insert,
-                    catalog,
-                    &current_db,
-                    &ctx,
-                    physical_plan.as_deref_mut(),
-                    batch,
-                )
-            })
-        });
-        self.drain_eval_warnings(&ctx);
-        // Go `session.LastInsertID()`, the OK packet's field:
-        // `StmtCtx.LastInsertID` when the statement PUBLISHED an
-        // allocated id, `StmtCtx.InsertID` -- the last explicit
-        // value -- otherwise. Both come off the same context the
-        // publication above reads, so the wire and
-        // `LAST_INSERT_ID()` cannot drift apart: what differs is
-        // only the fallback Go itself applies.
-        //
-        // Captured from TiDB: an allocating insert reports the id
-        // on both; `INSERT INTO t (id,v) VALUES (50,2)` reports 50
-        // on the wire while `LAST_INSERT_ID()` stays where it was;
-        // an `INSERT IGNORE` whose only row is a duplicate burns
-        // an id but reports 0 on the wire.
-        // The publication itself is promoted at the statement
-        // boundary by `publish_statement_status`, off the same
-        // cell this reads -- one channel, two readers.
-        self.vars.statement_insert_id = ctx
-            .published_last_insert_id()
-            .filter(|&id| id > 0)
-            .unwrap_or_else(|| ctx.given_insert_id());
-        // Go `InsertExec.setMessage`'s `Records: ...` text.
-        self.publish_statement_info(&ctx);
-        // Go `ExecStmt.Exec`: `RedactExecError`.
-        let (affected, _) =
-            result.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))?;
-        Ok(StmtOutput::Affected(affected))
-    }
-
-    /// An UPDATE over its cached plan and the bound AST, as
-    /// [`Self::exec_cached_insert`].
-    fn exec_cached_update(
-        &mut self,
-        update: &tidb_ast::UpdateStmt,
-        stmt: &Stmt,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    ) -> Result<StmtOutput, DriverError> {
-        let mut physical_plan = cached_dml_plan(dml_plan, "Update")?;
-        let current_db = self.statement_db();
-        let ctx = self.reset_update_stmt_ctx(update, stmt);
-        let ctx = self.with_plan_privilege_check(ctx, stmt)?;
-        self.in_no_delay_executor = true;
-        let output = self.retrieving_memory_tables(&ctx, |session| {
-            session.with_staged_catalog(|catalog| {
-                tidb_executor::run_update_stmt_with_physical(
-                    update,
-                    catalog,
-                    &current_db,
-                    &ctx,
-                    physical_plan.as_deref_mut(),
-                )
-                .map(StmtOutput::Affected)
-            })
-        });
-        self.drain_eval_warnings(&ctx);
-        self.publish_statement_info(&ctx);
-        // Go `ExecStmt.Exec`: `RedactExecError`.
-        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
-    }
-
-    /// A DELETE over its cached plan and the bound AST, as
-    /// [`Self::exec_cached_insert`].
-    fn exec_cached_delete(
-        &mut self,
-        delete: &tidb_ast::DeleteStmt,
-        stmt: &Stmt,
-        dml_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    ) -> Result<StmtOutput, DriverError> {
-        let mut physical_plan = cached_dml_plan(dml_plan, "Delete")?;
-        let current_db = self.statement_db();
-        let ctx = self.reset_delete_stmt_ctx(delete, stmt);
-        let ctx = self.with_plan_privilege_check(ctx, stmt)?;
-        self.in_no_delay_executor = true;
-        let output = self.retrieving_memory_tables(&ctx, |session| {
-            session.with_batch_dml_catalog(|catalog, batch| {
-                tidb_executor::run_delete_stmt_with_physical(
-                    delete,
-                    catalog,
-                    &current_db,
-                    &ctx,
-                    physical_plan.as_deref_mut(),
-                    batch,
-                )
-                .map(StmtOutput::Affected)
-            })
-        });
-        self.drain_eval_warnings(&ctx);
-        // Go's info is the statement context's message, which
-        // a DELETE's foreign-key cascade `UPDATE` sets
-        // (`UpdateExec.setMessage` from its `Close`).
-        self.publish_statement_info(&ctx);
-        // Go `ExecStmt.Exec`: `RedactExecError`.
-        output.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))
-    }
-
     /// Plans `stmt`, the statement as written or with the hints of `binding`,
     /// and executes it. While `binding` is still pending after an error, its
     /// hints gave no plan and nothing ran.
@@ -3173,7 +3040,7 @@ impl Session {
             {
                 return Ok(cached);
             }
-            let (compiled, ctx) = self.compile_dml(stmt, binding, warnings_start)?;
+            let (compiled, ctx) = self.compile(stmt, binding, warnings_start)?;
             return self
                 .exec_compiled_dml(compiled, Some(ctx))
                 .map(PendingExecution::Complete);
@@ -3187,7 +3054,7 @@ impl Session {
             && query_has_lock(&stmt)
             && !self.stmt_ctx_shared.for_share_lock_enabled_by_noop()
         {
-            let (compiled, ctx) = self.compile_locking_query(stmt, binding, warnings_start)?;
+            let (compiled, ctx) = self.compile(stmt, binding, warnings_start)?;
             return self
                 .open_compiled_locking_query(compiled, Some(ctx))
                 .map(PendingExecution::Query);
@@ -3200,9 +3067,9 @@ impl Session {
         let output = match &stmt {
             Stmt::Query(query) => return self.open_query_stmt(&stmt, query, binding, select_plan, non_prepared),
             Stmt::Dml(dml) => match &**dml {
-                DmlStmt::Insert(insert) => self.exec_cached_insert(insert, &stmt, dml_plan),
-                DmlStmt::Update(update) => self.exec_cached_update(update, &stmt, dml_plan),
-                DmlStmt::Delete(delete) => self.exec_cached_delete(delete, &stmt, dml_plan),
+                DmlStmt::Insert(_) => self.exec_cached_dml(&stmt, dml_plan, "Insert"),
+                DmlStmt::Update(_) => self.exec_cached_dml(&stmt, dml_plan, "Update"),
+                DmlStmt::Delete(_) => self.exec_cached_dml(&stmt, dml_plan, "Delete"),
                 DmlStmt::Call(_) => {
                     // go's unsupported-statement wall names the AST node:
                     // `executor/executor.go`'s `Unsupported type
