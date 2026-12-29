@@ -642,3 +642,53 @@ func badFreeCloseFunc(ctx context.Context, s Storage) error {
 	Close(r)
 	return nil
 }
+
+func badCallbackOverwritten(ctx context.Context, s Storage) error {
+	r1, err := s.Open(ctx, "cb_ow_struct.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r1.Close() }}
+	c.fn = func() {}
+	defer c.fn()
+
+	r2, err := s.Open(ctx, "cb_ow_slice.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	cs := []func(){func() { _ = r2.Close() }}
+	cs[0] = func() {}
+	defer cs[0]()
+	return nil
+}
+
+func badMapLookupBeforeStore(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "map_before_store.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	m := map[string]objectio.Reader{"x": other}
+	defer m["x"].Close()
+	m["x"] = r
+	return nil
+}
+
+func badSliceWrongIndexClose(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "slice_wrong_idx.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := []objectio.Reader{r, other}
+	defer rs[1].Close()
+	return nil
+}
+
+func goodSliceRightIndexClose(ctx context.Context, s Storage, other objectio.Reader) error {
+	r, err := s.Open(ctx, "slice_right_idx.csv")
+	if err != nil {
+		return err
+	}
+	rs := []objectio.Reader{r, other}
+	defer rs[0].Close()
+	return nil
+}
