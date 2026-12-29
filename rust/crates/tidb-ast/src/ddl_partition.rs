@@ -130,7 +130,7 @@ pub enum AlterPartitionAction {
     },
 }
 
-/// Restores the partition envelope with Go's canonical bytes.
+/// Go `AlterTableSpec.Restore`'s partition arms.
 pub(super) fn restore_alter_action(
     out: &mut String,
     action: &AlterPartitionAction,

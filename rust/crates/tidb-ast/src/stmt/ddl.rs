@@ -298,6 +298,146 @@ pub enum DdlStmt {
     CleanupTableLock(Box<CleanupTableLockStmt>),
 }
 
+impl FlashbackDatabaseStmt {
+    /// Go `FlashbackDatabaseStmt.Restore`.
+    fn restore_into(&self, out: &mut String) {
+        out.push_str("FLASHBACK DATABASE ");
+        out.push_str(&back_quote(&self.name));
+        if let Some(new_name) = &self.new_name {
+            out.push_str(" TO ");
+            out.push_str(&back_quote(new_name));
+        }
+    }
+}
+
+impl RecoverTableStmt {
+    /// Go `RecoverTableStmt.Restore`.
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        out.push_str("RECOVER TABLE ");
+        if let Some(table) = &self.table {
+            crate::select::restore_table_name(table, out, context);
+            if self.job_num > 0 {
+                out.push(' ');
+                out.push_str(&self.job_num.to_string());
+            }
+        } else {
+            out.push_str("BY JOB ");
+            out.push_str(&self.job_id.to_string());
+        }
+    }
+}
+
+impl FlashbackToTimestampStmt {
+    /// Go `FlashbackToTimestampStmt.Restore`.
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        out.push_str("FLASHBACK ");
+        if !self.tables.is_empty() {
+            out.push_str("TABLE ");
+            crate::select::restore_table_names(&self.tables, out, context);
+        } else if !self.database_name.is_empty() {
+            out.push_str("DATABASE ");
+            out.push_str(&back_quote(&self.database_name));
+        } else {
+            out.push_str("CLUSTER");
+        }
+        if self.flashback_tso == 0 {
+            out.push_str(" TO TIMESTAMP ");
+            self
+                .flashback_ts
+                .as_ref()
+                .expect("FLASHBACK TO TIMESTAMP requires an expression")
+                .restore_into(out);
+        } else {
+            out.push_str(" TO TSO ");
+            out.push_str(&self.flashback_tso.to_string());
+        }
+    }
+}
+
+impl FlashbackTableStmt {
+    /// Go `FlashbackTableStmt.Restore`.
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        out.push_str("FLASHBACK TABLE ");
+        crate::select::restore_table_name(
+            self
+                .table
+                .as_ref()
+                .expect("FLASHBACK TABLE requires a table"),
+            out,
+            context,
+        );
+        if !self.new_name.is_empty() {
+            out.push_str(" TO ");
+            out.push_str(&back_quote(&self.new_name));
+        }
+    }
+}
+
+impl OptimizeTableStmt {
+    /// Go `OptimizeTableStmt.Restore`.
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        out.push_str("OPTIMIZE ");
+        if self.no_write_to_binlog {
+            out.push_str("NO_WRITE_TO_BINLOG ");
+        }
+        out.push_str("TABLE ");
+        crate::select::restore_table_names(&self.tables, out, context);
+    }
+}
+
+impl RepairTableStmt {
+    /// Go `RepairTableStmt.Restore`.
+    fn restore_into(&self, out: &mut String, context: &RestoreContext) {
+        out.push_str("ADMIN REPAIR TABLE ");
+        crate::select::restore_table_name(&self.table, out, context);
+        out.push(' ');
+        self.create.restore_into_with_context(out, context);
+    }
+}
+
+/// Go `AlterDatabaseStmt.Restore`.
+fn restore_alter_database(
+    name: Option<&str>,
+    options: &[DatabaseOption],
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    let skip_placement = context.flags().has_skip_placement_rule_for_restore();
+    let only_placement = !options.is_empty()
+        && options
+            .iter()
+            .all(|option| matches!(option, DatabaseOption::PlacementPolicy(_)));
+    if skip_placement && only_placement {
+        return;
+    }
+
+    let restore = |out: &mut String| {
+        out.push_str("ALTER DATABASE");
+        if let Some(name) = name {
+            out.push(' ');
+            out.push_str(&back_quote(name));
+        }
+        for option in options {
+            out.push(' ');
+            if skip_placement && matches!(option, DatabaseOption::PlacementPolicy(_)) {
+                continue;
+            }
+            if !only_placement && matches!(option, DatabaseOption::PlacementPolicy(_)) {
+                context.write_with_tidb_special_comment(out, "placement", |out| {
+                    option.restore_into(out);
+                });
+            } else {
+                option.restore_into(out);
+            }
+        }
+    };
+    if only_placement && context.flags().has_tidb_special_comment() {
+        context.write_with_tidb_special_comment(out, "placement", restore);
+    } else {
+        restore(out);
+    }
+}
+
 impl DdlStmt {
     pub(crate) fn restore_into_bytes(&self, out: &mut Vec<u8>, context: &RestoreContext) {
         match self {
@@ -333,42 +473,7 @@ impl DdlStmt {
                     option.restore_into(out);
                 }
             }
-            Self::AlterDatabase { name, options } => {
-                let skip_placement = context.flags().has_skip_placement_rule_for_restore();
-                let only_placement = !options.is_empty()
-                    && options
-                        .iter()
-                        .all(|option| matches!(option, DatabaseOption::PlacementPolicy(_)));
-                if skip_placement && only_placement {
-                    return;
-                }
-
-                let restore = |out: &mut String| {
-                    out.push_str("ALTER DATABASE");
-                    if let Some(name) = name {
-                        out.push(' ');
-                        out.push_str(&back_quote(name));
-                    }
-                    for option in options {
-                        out.push(' ');
-                        if skip_placement && matches!(option, DatabaseOption::PlacementPolicy(_)) {
-                            continue;
-                        }
-                        if !only_placement && matches!(option, DatabaseOption::PlacementPolicy(_)) {
-                            context.write_with_tidb_special_comment(out, "placement", |out| {
-                                option.restore_into(out);
-                            });
-                        } else {
-                            option.restore_into(out);
-                        }
-                    }
-                };
-                if only_placement && context.flags().has_tidb_special_comment() {
-                    context.write_with_tidb_special_comment(out, "placement", restore);
-                } else {
-                    restore(out);
-                }
-            }
+            Self::AlterDatabase { name, options } => restore_alter_database(name.as_deref(), options, out, context),
             Self::CreatePlacementPolicy(statement) => {
                 // Go's Restore consults `RestoreTiDBSpecialComment` itself;
                 // `SkipPlacementRuleForRestore` suppresses only the options,
@@ -410,12 +515,7 @@ impl DdlStmt {
                 if *if_exists {
                     out.push_str("IF EXISTS ");
                 }
-                for (index, name) in names.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    crate::select::restore_table_name(name, out, context);
-                }
+                crate::select::restore_table_names(names, out, context);
             }
             Self::DropDatabase { if_exists, name } => {
                 out.push_str("DROP DATABASE ");
@@ -451,89 +551,12 @@ impl DdlStmt {
             Self::CreateSequence(sequence) => sequence.restore_into(out, context),
             Self::AlterSequence(sequence) => sequence.restore_into(out, context),
             Self::DropSequence(sequence) => sequence.restore_into(out, context),
-            Self::FlashbackDatabase(statement) => {
-                out.push_str("FLASHBACK DATABASE ");
-                out.push_str(&back_quote(&statement.name));
-                if let Some(new_name) = &statement.new_name {
-                    out.push_str(" TO ");
-                    out.push_str(&back_quote(new_name));
-                }
-            }
-            Self::RecoverTable(statement) => {
-                out.push_str("RECOVER TABLE ");
-                if let Some(table) = &statement.table {
-                    crate::select::restore_table_name(table, out, context);
-                    if statement.job_num > 0 {
-                        out.push(' ');
-                        out.push_str(&statement.job_num.to_string());
-                    }
-                } else {
-                    out.push_str("BY JOB ");
-                    out.push_str(&statement.job_id.to_string());
-                }
-            }
-            Self::FlashbackToTimestamp(statement) => {
-                out.push_str("FLASHBACK ");
-                if !statement.tables.is_empty() {
-                    out.push_str("TABLE ");
-                    for (index, table) in statement.tables.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        crate::select::restore_table_name(table, out, context);
-                    }
-                } else if !statement.database_name.is_empty() {
-                    out.push_str("DATABASE ");
-                    out.push_str(&back_quote(&statement.database_name));
-                } else {
-                    out.push_str("CLUSTER");
-                }
-                if statement.flashback_tso == 0 {
-                    out.push_str(" TO TIMESTAMP ");
-                    statement
-                        .flashback_ts
-                        .as_ref()
-                        .expect("FLASHBACK TO TIMESTAMP requires an expression")
-                        .restore_into(out);
-                } else {
-                    out.push_str(" TO TSO ");
-                    out.push_str(&statement.flashback_tso.to_string());
-                }
-            }
-            Self::FlashbackTable(statement) => {
-                out.push_str("FLASHBACK TABLE ");
-                crate::select::restore_table_name(
-                    statement
-                        .table
-                        .as_ref()
-                        .expect("FLASHBACK TABLE requires a table"),
-                    out,
-                    context,
-                );
-                if !statement.new_name.is_empty() {
-                    out.push_str(" TO ");
-                    out.push_str(&back_quote(&statement.new_name));
-                }
-            }
-            Self::OptimizeTable(statement) => {
-                out.push_str("OPTIMIZE ");
-                if statement.no_write_to_binlog {
-                    out.push_str("NO_WRITE_TO_BINLOG ");
-                }
-                out.push_str("TABLE ");
-                for (index, table) in statement.tables.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    crate::select::restore_table_name(table, out, context);
-                }
-            }
-            Self::RepairTable(statement) => {
-                out.push_str("ADMIN REPAIR TABLE ");
-                crate::select::restore_table_name(&statement.table, out, context);
-                out.push(' ');
-                statement.create.restore_into_with_context(out, context);
-            }
+            Self::FlashbackDatabase(statement) => statement.restore_into(out),
+            Self::RecoverTable(statement) => statement.restore_into(out, context),
+            Self::FlashbackToTimestamp(statement) => statement.restore_into(out, context),
+            Self::FlashbackTable(statement) => statement.restore_into(out, context),
+            Self::OptimizeTable(statement) => statement.restore_into(out, context),
+            Self::RepairTable(statement) => statement.restore_into(out, context),
             Self::CleanupTableLock(cleanup) => cleanup.restore_into(out, context),
         }
     }

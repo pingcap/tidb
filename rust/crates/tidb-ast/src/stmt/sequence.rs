@@ -98,12 +98,7 @@ impl DropSequenceStmt {
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        for (index, name) in self.names.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            crate::select::restore_table_name(name, out, context);
-        }
+        crate::select::restore_table_names(&self.names, out, context);
     }
 }
 

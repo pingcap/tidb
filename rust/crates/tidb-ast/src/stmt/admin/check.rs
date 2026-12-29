@@ -54,12 +54,7 @@ impl AdminCheckStmt {
         match self {
             Self::Table { tables } => {
                 out.push_str("ADMIN CHECK TABLE ");
-                for (i, table) in tables.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    crate::select::restore_table_name(table, out, context);
-                }
+                crate::select::restore_table_names(tables, out, context);
             }
             Self::Index {
                 table,
@@ -101,12 +96,7 @@ pub struct AdminChecksumStmt {
 impl AdminChecksumStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN CHECKSUM TABLE ");
-        for (index, table) in self.tables.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            crate::select::restore_table_name(table, out, context);
-        }
+        crate::select::restore_table_names(&self.tables, out, context);
     }
 }
 
@@ -131,12 +121,7 @@ pub struct CleanupTableLockStmt {
 impl CleanupTableLockStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str("ADMIN CLEANUP TABLE LOCK ");
-        for (index, table) in self.tables.iter().enumerate() {
-            if index > 0 {
-                out.push_str(", ");
-            }
-            crate::select::restore_table_name(table, out, context);
-        }
+        crate::select::restore_table_names(&self.tables, out, context);
     }
 }
 
