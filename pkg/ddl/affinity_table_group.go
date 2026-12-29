@@ -442,8 +442,15 @@ func checkAffinityTableGroupNotInUse(jobCtx *jobContext, group *model.AffinityTa
 	if is := jobCtx.infoCache.GetLatest(); is != nil && is.SchemaMetaVersion() == currVer {
 		return checkAffinityTableGroupNotInUseFromInfoSchema(is, group)
 	}
+	stepCtx := affinityTableGroupStepCtx(jobCtx)
 	return jobCtx.metaMut.IterDatabases(func(dbInfo *model.DBInfo) error {
+		if err := stepCtx.Err(); err != nil {
+			return err
+		}
 		return jobCtx.metaMut.IterTables(dbInfo.ID, func(tblInfo *model.TableInfo) error {
+			if err := stepCtx.Err(); err != nil {
+				return err
+			}
 			return checkAffinityTableGroupNotUsedByTable(tblInfo, group)
 		})
 	})
@@ -574,6 +581,9 @@ func checkAffinityTableGroupMemberDefinition(ctx sessionctx.Context, dbInfo *mod
 		if idx.IsColumnarIndex() {
 			return invalid("columnar, vector or full-text index '%s' is not supported", idx.Name.O)
 		}
+	}
+	if tbInfo.TiFlashReplica != nil && tbInfo.TiFlashReplica.Count > 0 {
+		return invalid("TiFlash replica is not supported")
 	}
 	if ref := tbInfo.PlacementPolicyRef; ref != nil {
 		if dbInfo.PlacementPolicyRef != nil && dbInfo.PlacementPolicyRef.ID == ref.ID {

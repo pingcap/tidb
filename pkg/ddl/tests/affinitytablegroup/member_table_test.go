@@ -176,6 +176,14 @@ func TestMemberTableAdmission(t *testing.T) {
 	require.Zero(t, e.nextSlot(group))
 
 	e.tk.MustExec("create table db_policy.t (a int) placement policy = default" + hash)
+	createSQL := e.tk.MustQuery("show create table db_policy.t").Rows()[0][1].(string)
+	require.Contains(t, createSQL, "/*T![placement] PLACEMENT POLICY=DEFAULT */")
+	e.tk.MustExec(strings.Replace(createSQL, "`t`", "`db_policy`.`t2`", 1))
+	replayed, err := e.dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_policy"), ast.NewCIStr("t2"))
+	require.NoError(t, err)
+	require.Nil(t, replayed.Meta().PlacementPolicyRef)
+	require.Equal(t, group.ID, replayed.Meta().Affinity.GroupID)
+	require.EqualValues(t, 2, e.nextSlot(group))
 	// The session default for pre-splitting is ignored, unlike the table option.
 	e.tk.MustExec("set tidb_shard_row_id_bits = 2, tidb_pre_split_regions = 2")
 	e.tk.MustExec("create table t (a int)" + hash)
@@ -243,25 +251,41 @@ func TestMemberTableAndDropGroup(t *testing.T) {
 	)
 	// runDuring submits sql while the first step of a job with the type is about to run.
 	runDuring := func(tp model.ActionType, sql, during string) (err, duringErr error) {
+		duringTK := testkit.NewTestKit(t, e.store)
+		duringTK.MustExec("use test")
+		pollTK := testkit.NewTestKit(t, e.store)
 		var once sync.Once
 		done := make(chan error, 1)
+		defer e.onStep(tp, func(*model.Job) {})
 		e.onStep(tp, func(*model.Job) {
 			once.Do(func() {
 				go func() {
-					tk := testkit.NewTestKit(t, e.store)
-					tk.MustExec("use test")
-					done <- tk.ExecToErr(during)
+					done <- duringTK.ExecToErr(during)
 				}()
-				tk := testkit.NewTestKit(t, e.store)
 				// Do not use require, which would stop the DDL worker and hang the statements.
 				assert.Eventually(t, func() bool {
-					return tk.MustQuery("select count(*) from mysql.tidb_ddl_job").Rows()[0][0] == "2"
+					rs, qErr := pollTK.Exec("select count(*) from mysql.tidb_ddl_job")
+					if qErr != nil {
+						return false
+					}
+					defer func() { _ = rs.Close() }()
+					chk := rs.NewChunk(nil)
+					if qErr = rs.Next(context.Background(), chk); qErr != nil || chk.NumRows() == 0 {
+						return false
+					}
+					return chk.GetRow(0).GetInt64(0) == 2
 				}, 10*time.Second, 10*time.Millisecond)
 			})
 		})
 		err = e.tk.ExecToErr(sql)
-		duringErr = <-done
-		e.onStep(tp, func(*model.Job) {})
+		if err != nil {
+			return err, nil
+		}
+		select {
+		case duringErr = <-done:
+		case <-time.After(30 * time.Second):
+			duringErr = fmt.Errorf("timed out waiting for concurrent DDL: %s", during)
+		}
 		return err, duringErr
 	}
 
@@ -404,6 +428,12 @@ func TestMemberTableOtherDDL(t *testing.T) {
 	err = e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{freshMember})
 	require.ErrorContains(t, err, "[ddl:8287]")
 	require.ErrorContains(t, err, "batch creation")
+
+	tiFlashMember := freshMember.Clone()
+	tiFlashMember.TiFlashReplica = &model.TiFlashReplicaInfo{Count: 1}
+	err = e.dom.DDLExecutor().CreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), tiFlashMember, nil)
+	require.ErrorContains(t, err, "[ddl:8287]")
+	require.ErrorContains(t, err, "TiFlash replica")
 
 	err = e.dom.DDLExecutor().BatchCreateTableWithInfo(e.tk.Session(), ast.NewCIStr("test"), []*model.TableInfo{member.Clone()}, ddl.WithIDAllocated(true))
 	require.ErrorContains(t, err, "[ddl:8287]")
