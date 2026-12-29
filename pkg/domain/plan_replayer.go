@@ -16,13 +16,8 @@ package domain
 
 import (
 	"context"
-<<<<<<< HEAD
 	"fmt"
 	"os"
-=======
-	"io"
-	"net"
->>>>>>> 40a24ee562f (executor, planner: prevent SQL injection in plan replayer capture (#72730))
 	"path/filepath"
 	"strconv"
 	"strings"
