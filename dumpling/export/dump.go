@@ -1947,6 +1947,7 @@ func tidbSetPDClientForGC(d *Dumper) error {
 		tctx.L().Info("meet some problem while fetching pd addrs. This won't affect dump process", log.ShortError(err))
 		return nil
 	}
+<<<<<<< HEAD
 	if len(pdAddrs) == 0 {
 		return nil
 	}
@@ -1982,6 +1983,18 @@ func firstNonEmpty(vals ...string) string {
 	for _, val := range vals {
 		if val != "" {
 			return val
+=======
+	if len(pdAddrs) > 0 {
+		doPdGC, err := checkSameCluster(tctx, pool, pdAddrs)
+		if err != nil {
+			tctx.L().Info("meet error while check whether fetched pd addr and TiDB belong to one cluster. This won't affect dump process", log.ShortError(err), zap.Strings("pdAddrs", pdAddrs))
+		} else if doPdGC {
+			pdClient, err := pd.NewClientWithContext(tctx, caller.Component("dumpling-gc"), pdAddrs, pd.SecurityOption{})
+			if err != nil {
+				tctx.L().Info("create pd client to control GC failed. This won't affect dump process", log.ShortError(err), zap.Strings("pdAddrs", pdAddrs))
+			}
+			d.tidbPDClientForGC = pdClient
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 		}
 	}
 	return ""

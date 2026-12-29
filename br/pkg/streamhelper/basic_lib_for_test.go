@@ -41,7 +41,10 @@ import (
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/opt"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/pkg/caller"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -340,6 +343,7 @@ type mockPDClient struct {
 	fakeRegions []*fakecluster.Region
 }
 
+<<<<<<< HEAD
 func (p *mockPDClient) ScanRegions(
 	ctx context.Context,
 	key []byte,
@@ -348,6 +352,9 @@ func (p *mockPDClient) ScanRegions(
 	_ ...opt.GetRegionOption,
 ) ([]*router.Region, error) {
 	_ = ctx
+=======
+func (p *mockPDClient) ScanRegions(ctx context.Context, key, endKey []byte, limit int, _ ...opt.GetRegionOption) ([]*router.Region, error) {
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	sort.Slice(p.fakeRegions, func(i, j int) bool {
 		return bytes.Compare(p.fakeRegions[i].Range.StartKey, p.fakeRegions[j].Range.StartKey) < 0
 	})
@@ -370,7 +377,12 @@ func (p *mockPDClient) GetStore(_ context.Context, storeID uint64, _ ...opt.GetS
 	}, nil
 }
 
+<<<<<<< HEAD
 func (p *mockPDClient) GetAllStores(_ context.Context, _ ...opt.GetStoreOption) ([]*metapb.Store, error) {
+=======
+func (p *mockPDClient) GetAllStores(ctx context.Context, opts ...opt.GetStoreOption) ([]*metapb.Store, error) {
+	// only used for GetRegionCache once in resolve lock
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	return []*metapb.Store{
 		{
 			Id:      1,
@@ -384,16 +396,23 @@ func (p *mockPDClient) GetClusterID(ctx context.Context) uint64 {
 	return 1
 }
 
+<<<<<<< HEAD
 func (p *mockPDClient) WithCallerComponent(_ caller.Component) pd.Client {
 	return p
 }
 
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 func newMockRegion(regionID uint64, startKey []byte, endKey []byte) *router.Region {
 	leader := &metapb.Peer{
 		Id:      regionID,
 		StoreId: 1,
 		Role:    metapb.PeerRole_Voter,
 	}
+<<<<<<< HEAD
+=======
+
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	return &router.Region{
 		Meta: &metapb.Region{
 			Id:       regionID,

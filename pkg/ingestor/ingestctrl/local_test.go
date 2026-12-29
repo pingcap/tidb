@@ -72,8 +72,11 @@ import (
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/http"
 	"github.com/tikv/pd/client/opt"
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/local_test.go
 	"github.com/tikv/pd/client/pkg/caller"
 	atomic2 "go.uber.org/atomic"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/local_test.go
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/encoding"
@@ -668,7 +671,10 @@ type mockPdClient struct {
 	pd.Client
 	stores  []*metapb.Store
 	regions []*router.Region
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/local_test.go
 	closed  bool
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/local_test.go
 }
 
 func (c *mockPdClient) GetAllStores(ctx context.Context, opts ...opt.GetStoreOption) ([]*metapb.Store, error) {

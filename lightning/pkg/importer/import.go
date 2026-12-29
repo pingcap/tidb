@@ -72,7 +72,10 @@ import (
 	kvutil "github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
 	pdhttp "github.com/tikv/pd/client/http"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/opt"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/client/pkg/retry"
 	clientv3 "go.etcd.io/etcd/client/v3"
@@ -385,9 +388,13 @@ func NewImportControllerWithPauser(
 		}
 
 		addrs := strings.Split(cfg.TiDB.PdAddr, ",")
+<<<<<<< HEAD
 		// Disable router QueryRegion streams so newer Lightning can import into older PD clusters.
 		pdClientOptions := append(ingestctrl.PDClientOptions(), opt.WithEnableRouterClient(false))
 		pdCli, err = pd.NewClientWithAPIContext(ctx, apiContext, componentName, addrs, tls.ToPDSecurityOption(), pdClientOptions...)
+=======
+		pdCli, err = pd.NewClientWithContext(ctx, componentName, addrs, tls.ToPDSecurityOption())
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 		if err != nil {
 			return nil, errors.Trace(err)
 		}
@@ -1218,10 +1225,14 @@ const (
 func (rc *Controller) keepPauseGCForDupeRes(ctx context.Context) (<-chan struct{}, error) {
 	tlsOpt := rc.tls.ToPDSecurityOption()
 	addrs := strings.Split(rc.cfg.TiDB.PdAddr, ",")
+<<<<<<< HEAD
 	// Disable router QueryRegion streams for older PD clusters during duplicate resolution.
 	pdCli, err := pd.NewClientWithAPIContext(
 		ctx, rc.apiContext, componentName, addrs, tlsOpt, opt.WithEnableRouterClient(false),
 	)
+=======
+	pdCli, err := pd.NewClientWithContext(ctx, componentName, addrs, tlsOpt)
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	if err != nil {
 		return nil, errors.Trace(err)
 	}

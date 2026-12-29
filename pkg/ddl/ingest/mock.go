@@ -31,12 +31,49 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/table"
+<<<<<<< HEAD
 	"go.uber.org/zap"
 )
 
 // NewMockBackendCtx creates a MockBackendCtx.
 func NewMockBackendCtx(job *model.Job, sessCtx sessionctx.Context, cpOp CheckpointOperator) BackendCtx {
 	logutil.DDLIngestLogger().Info("mock backend mgr register", zap.Int64("jobID", job.ID))
+=======
+	sd "github.com/tikv/pd/client/servicediscovery"
+	clientv3 "go.etcd.io/etcd/client/v3"
+	"go.uber.org/zap"
+)
+
+// MockBackendCtxMgr is a mock backend context manager.
+type MockBackendCtxMgr struct {
+	sessCtxProvider func() sessionctx.Context
+	runningJobs     map[int64]*MockBackendCtx
+}
+
+var _ BackendCtxMgr = (*MockBackendCtxMgr)(nil)
+
+// NewMockBackendCtxMgr creates a new mock backend context manager.
+func NewMockBackendCtxMgr(sessCtxProvider func() sessionctx.Context) *MockBackendCtxMgr {
+	return &MockBackendCtxMgr{
+		sessCtxProvider: sessCtxProvider,
+		runningJobs:     make(map[int64]*MockBackendCtx),
+	}
+}
+
+// CheckMoreTasksAvailable implements BackendCtxMgr.CheckMoreTaskAvailable interface.
+func (m *MockBackendCtxMgr) CheckMoreTasksAvailable() (bool, error) {
+	return len(m.runningJobs) == 0, nil
+}
+
+// Register implements BackendCtxMgr.Register interface.
+func (m *MockBackendCtxMgr) Register(ctx context.Context, jobID int64, unique bool, etcdClient *clientv3.Client,
+	pdSvcDiscovery sd.ServiceDiscovery, resourceGroupName string, importConc int, maxWriteSpeed int, initTS uint64) (BackendCtx, error) {
+	logutil.DDLIngestLogger().Info("mock backend mgr register", zap.Int64("jobID", jobID))
+	if mockCtx, ok := m.runningJobs[jobID]; ok {
+		return mockCtx, nil
+	}
+	sessCtx := m.sessCtxProvider()
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	mockCtx := &MockBackendCtx{
 		mu:            sync.Mutex{},
 		sessCtx:       sessCtx,

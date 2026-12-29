@@ -74,7 +74,11 @@ import (
 	"github.com/tikv/pd/client/opt"
 	"github.com/tikv/pd/client/pkg/caller"
 	"github.com/tikv/pd/client/pkg/retry"
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/local.go
 	"go.uber.org/atomic"
+=======
+	sd "github.com/tikv/pd/client/servicediscovery"
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/local.go
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
@@ -616,7 +620,11 @@ func NewBackend(
 	ctx context.Context,
 	tls *common.TLS,
 	config BackendConfig,
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/local.go
 	callerOwnedCodecPDCli *tikvclient.CodecPDClient,
+=======
+	pdSvcDiscovery sd.ServiceDiscovery,
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/local.go
 ) (b *Backend, err error) {
 	var (
 		pdHTTPCli            pdhttp.Client
@@ -635,8 +643,29 @@ func NewBackend(
 		}
 	}()
 	config.adjust()
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/local.go
 	pdSvcDiscovery := callerOwnedCodecPDCli.GetServiceDiscovery()
 	pdAddrs := pdSvcDiscovery.GetServiceURLs()
+=======
+	var pdAddrs []string
+	if pdSvcDiscovery != nil {
+		pdAddrs = pdSvcDiscovery.GetServiceURLs()
+		// TODO(lance6716): if PD client can support creating a client with external
+		// service discovery, we can directly pass pdSvcDiscovery.
+	} else {
+		pdAddrs = strings.Split(config.PDAddr, ",")
+	}
+	pdCli, err = pd.NewClientWithContext(
+		ctx, caller.Component("lightning-local-backend"), pdAddrs, tls.ToPDSecurityOption(),
+		opt.WithGRPCDialOptions(maxCallMsgSize...),
+		// If the time too short, we may scatter a region many times, because
+		// the interface `ScatterRegions` may time out.
+		opt.WithCustomTimeoutOption(60*time.Second),
+	)
+	if err != nil {
+		return nil, common.NormalizeOrWrapErr(common.ErrCreatePDClient, err)
+	}
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/local.go
 
 	pdHTTPCli = pdhttp.NewClientWithServiceDiscovery(
 		"lightning",

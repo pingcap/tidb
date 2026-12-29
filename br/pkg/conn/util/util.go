@@ -17,10 +17,14 @@ import (
 	"github.com/pingcap/tidb/br/pkg/logutil"
 	"github.com/pingcap/tidb/br/pkg/utils"
 	"github.com/pingcap/tidb/pkg/util/engine"
+<<<<<<< HEAD
 	"github.com/tikv/client-go/v2/oracle"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
 	"go.uber.org/zap"
+=======
+	"github.com/tikv/pd/client/opt"
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 )
 
 // StoreBehavior is the action to do in GetAllTiKVStores when a non-TiKV

@@ -56,7 +56,10 @@ import (
 	"github.com/tikv/client-go/v2/testutils"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/pd/client/clients/router"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/constants"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"go.uber.org/zap"
 )
 

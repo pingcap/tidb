@@ -37,7 +37,10 @@ import (
 	"github.com/stretchr/testify/require"
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/opt"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/pkg/caller"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"google.golang.org/grpc/keepalive"
 )
 

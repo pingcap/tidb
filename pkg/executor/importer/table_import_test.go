@@ -220,13 +220,21 @@ func TestGetRegionSplitSizeKeys(t *testing.T) {
 	t.Cleanup(func() {
 		NewClientWithAPIContext = bak
 	})
+<<<<<<< HEAD
 	NewClientWithAPIContext = func(_ context.Context, _ pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
+=======
+	NewClientWithContext = func(_ context.Context, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 		return nil, errors.New("mock error")
 	}
 	_, _, err := GetRegionSplitSizeKeys(context.Background())
 	require.ErrorContains(t, err, "mock error")
 
+<<<<<<< HEAD
 	NewClientWithAPIContext = func(_ context.Context, _ pd.APIContext, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
+=======
+	NewClientWithContext = func(_ context.Context, _ caller.Component, _ []string, _ pd.SecurityOption, _ ...opt.ClientOption) (pd.Client, error) {
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 		return &mockPDClient{}, nil
 	}
 	_, _, err = GetRegionSplitSizeKeys(context.Background())

@@ -43,8 +43,11 @@ import (
 	pd "github.com/tikv/pd/client"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/opt"
+<<<<<<< HEAD
 	"github.com/tikv/pd/client/pkg/caller"
 	"go.uber.org/zap"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 )
 
 func newMockRegion(regionID uint64, startKey []byte, endKey []byte) *router.Region {
@@ -69,16 +72,22 @@ type mockPDClient struct {
 	t  *testing.T
 	mu sync.Mutex
 	pd.Client
+<<<<<<< HEAD
 
 	nextRegionID  uint64
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	regions       []*router.Region
 	regionsSorted bool
 }
 
 func (c *mockPDClient) ScanRegions(_ context.Context, key, endKey []byte, limit int, _ ...opt.GetRegionOption) ([]*router.Region, error) {
+<<<<<<< HEAD
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	if len(c.regions) == 0 {
 		return []*router.Region{newMockRegion(1, []byte{}, []byte{0xFF, 0xFF})}, nil
 	}
@@ -300,8 +309,37 @@ func (s *mockTiKVStore) addRegionWithTablePrefix(tableID int64, start kv.Handle,
 	return s
 }
 
+<<<<<<< HEAD
 func (s *mockTiKVStore) addRegion(start, end []byte) *mockTiKVStore {
 	s.pdClient.addRegion(start, end)
+=======
+func (s *mockTiKVStore) addRegion(key, endKey []byte) *mockTiKVStore {
+	require.True(s.t, kv.Key(endKey).Cmp(key) > 0)
+	if len(s.pdClient.regions) > 0 {
+		lastRegion := s.pdClient.regions[len(s.pdClient.regions)-1]
+		require.True(s.t, kv.Key(endKey).Cmp(lastRegion.Meta.EndKey) >= 0)
+	}
+
+	regionID := s.nextRegionID
+	s.nextRegionID++
+	leader := &metapb.Peer{
+		Id:      regionID,
+		StoreId: 1,
+		Role:    metapb.PeerRole_Voter,
+	}
+
+	s.pdClient.regions = append(s.pdClient.regions, &router.Region{
+		Meta: &metapb.Region{
+			Id:       regionID,
+			StartKey: key,
+			EndKey:   endKey,
+			Peers:    []*metapb.Peer{leader},
+		},
+		Leader: leader,
+	})
+
+	s.pdClient.regionsSorted = false
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	s.refreshCache()
 	return s
 }

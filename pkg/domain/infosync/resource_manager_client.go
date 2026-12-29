@@ -26,7 +26,10 @@ import (
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/resourcegroup"
 	pd "github.com/tikv/pd/client"
+<<<<<<< HEAD
 	metastorage "github.com/tikv/pd/client/clients/metastorage"
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 	"github.com/tikv/pd/client/opt"
 )
 
@@ -148,6 +151,7 @@ func (*mockResourceManagerClient) LoadResourceGroups(context.Context) ([]*rmpb.R
 	return nil, 0, nil
 }
 
+<<<<<<< HEAD
 func (*mockResourceManagerClient) Get(context.Context, []byte, ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
 	return &meta_storagepb.GetResponse{Header: &meta_storagepb.ResponseHeader{}}, nil
 }
@@ -158,6 +162,10 @@ func (*mockResourceManagerClient) Put(context.Context, []byte, []byte, ...opt.Me
 
 func (m *mockResourceManagerClient) Watch(_ context.Context, key []byte, _ ...opt.MetaStorageOption) (chan *metastorage.WatchResponse, error) {
 	if bytes.Equal(pd.GroupSettingsPathPrefixBytes(m.keyspaceID), key) {
+=======
+func (m *mockResourceManagerClient) Watch(_ context.Context, key []byte, _ ...opt.MetaStorageOption) (chan []*meta_storagepb.Event, error) {
+	if bytes.Equal(pd.GroupSettingsPathPrefixBytes, key) {
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 		return m.eventCh, nil
 	}
 	return nil, nil

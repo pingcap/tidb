@@ -132,8 +132,11 @@ go_library(
         "@com_github_tikv_pd_client//constants",
         "@com_github_tikv_pd_client//http",
         "@com_github_tikv_pd_client//opt",
+<<<<<<< HEAD
         "@com_github_tikv_pd_client//pkg/caller",
         "@com_github_tikv_pd_client//pkg/circuitbreaker",
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
         "@com_github_tikv_pd_client//resource_group/controller",
         "@io_etcd_go_etcd_client_v3//:client",
         "@io_etcd_go_etcd_client_v3//concurrency",
@@ -219,10 +222,14 @@ go_test(
         "@com_github_tikv_client_go_v2//tikvrpc",
         "@com_github_tikv_client_go_v2//txnkv/transaction",
         "@com_github_tikv_pd_client//:client",
+<<<<<<< HEAD
         "@com_github_tikv_pd_client//errs",
         "@com_github_tikv_pd_client//opt",
         "@com_github_tikv_pd_client//resource_group/controller",
         "@io_etcd_go_etcd_client_v3//:client",
+=======
+        "@com_github_tikv_pd_client//opt",
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
         "@io_etcd_go_etcd_tests_v3//integration",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//status",

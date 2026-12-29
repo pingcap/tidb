@@ -102,6 +102,10 @@ go_library(
         "@com_github_tikv_pd_client//opt",
         "@com_github_tikv_pd_client//pkg/caller",
         "@com_github_tikv_pd_client//pkg/retry",
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/BUILD.bazel
+=======
+        "@com_github_tikv_pd_client//servicediscovery",
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/BUILD.bazel
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//backoff",
         "@org_golang_google_grpc//codes",
@@ -208,7 +212,10 @@ go_test(
         "@com_github_tikv_pd_client//errs",
         "@com_github_tikv_pd_client//http",
         "@com_github_tikv_pd_client//opt",
+<<<<<<< HEAD:pkg/ingestor/ingestctrl/BUILD.bazel
         "@com_github_tikv_pd_client//pkg/caller",
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440)):pkg/lightning/backend/local/BUILD.bazel
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//encoding",

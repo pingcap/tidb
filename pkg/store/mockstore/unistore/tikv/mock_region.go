@@ -43,11 +43,16 @@ import (
 	"github.com/pingcap/tidb/pkg/util/codec"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/tikv/client-go/v2/oracle"
+<<<<<<< HEAD
 	pdgc "github.com/tikv/pd/client/clients/gc"
 	"github.com/tikv/pd/client/clients/router"
 	"github.com/tikv/pd/client/constants"
 	"github.com/tikv/pd/client/opt"
 	"go.uber.org/zap"
+=======
+	"github.com/tikv/pd/client/clients/router"
+	"github.com/tikv/pd/client/opt"
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
 )
 
 // MPPTaskHandlerMap is a map of *cophandler.MPPTaskHandler.

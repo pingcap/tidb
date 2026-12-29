@@ -43,7 +43,10 @@ go_test(
         "@com_github_tikv_client_go_v2//testutils",
         "@com_github_tikv_client_go_v2//tikv",
         "@com_github_tikv_pd_client//clients/router",
+<<<<<<< HEAD
         "@com_github_tikv_pd_client//constants",
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
         "@org_uber_go_goleak//:goleak",
         "@org_uber_go_zap//:zap",
     ],

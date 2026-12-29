@@ -44,7 +44,10 @@ go_library(
         "@com_github_tikv_pd_client//clients/router",
         "@com_github_tikv_pd_client//http",
         "@com_github_tikv_pd_client//opt",
+<<<<<<< HEAD
         "@com_github_tikv_pd_client//pkg/caller",
+=======
+>>>>>>> 14a469ab9d4 (*: upgrade the PD client to adopt the latest refactor (#58440))
         "@org_golang_google_grpc//:grpc",
         "@org_golang_google_grpc//codes",
         "@org_golang_google_grpc//credentials",
