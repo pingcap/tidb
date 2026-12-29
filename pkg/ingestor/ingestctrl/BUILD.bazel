@@ -23,6 +23,7 @@ go_library(
         "local_unix_generic.go",
         "local_windows.go",
         "localhelper.go",
+        "partition_range.go",
         "rate_limiter.go",
         "rate_limiter_param.go",
         "region_job.go",
