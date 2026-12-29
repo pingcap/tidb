@@ -1537,10 +1537,10 @@ impl<'sql> Parser<'sql> {
     /// has been parsed.
     fn parse_do_stmt(&mut self) -> PResult<Vec<Expr>> {
         self.expect_kw(kw::DO)?;
-        let mut exprs = vec![self.parse_expr(prec::NONE)?];
+        let mut exprs = vec![self.parse_expression(prec::NONE)?];
         while self.is_op(",") {
             self.advance();
-            exprs.push(self.parse_expr(prec::NONE)?);
+            exprs.push(self.parse_expression(prec::NONE)?);
         }
         Ok(exprs)
     }
@@ -1626,7 +1626,7 @@ impl<'sql> Parser<'sql> {
     /// the inner statement reuses the ordinary statement parser. A bare
     /// table target is Go's shared `ShowColumns` fallback, not an explain
     /// wrapper, and therefore produces [`AdminStmt::DescribeTable`].
-    fn parse_explain(&mut self) -> PResult<Stmt> {
+    fn parse_explain_stmt(&mut self) -> PResult<Stmt> {
         self.expect_kw(kw::EXPLAIN)?;
         self.parse_explain_tail()
     }
@@ -1816,7 +1816,7 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::STATS)?;
             self.expect_kw(kw::AS_OF)?;
             self.expect_kw(kw::TIMESTAMP)?;
-            Some(Box::new(self.parse_expr(prec::NONE)?))
+            Some(Box::new(self.parse_expression(prec::NONE)?))
         } else {
             None
         };
@@ -1882,7 +1882,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::QUERY)?;
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
-            Some(Box::new(self.parse_expr(prec::NONE)?))
+            Some(Box::new(self.parse_expression(prec::NONE)?))
         } else {
             None
         };
@@ -2132,7 +2132,7 @@ impl<'sql> Parser<'sql> {
         ) {
             return Err(self.err_here("expected a number"));
         }
-        self.parse_prefix(prec::UNARY)
+        self.parse_prefix_expr(prec::UNARY)
     }
 
     /// [`Parser::parse_num_literal`] as Go's `%v` prints its value.

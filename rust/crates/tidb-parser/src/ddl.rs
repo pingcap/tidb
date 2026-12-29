@@ -76,7 +76,7 @@ impl<'sql> Parser<'sql> {
         Ok(masking)
     }
 
-    pub(crate) fn parse_recover_table(&mut self) -> PResult<RecoverTableStmt> {
+    pub(crate) fn parse_recover_table_stmt(&mut self) -> PResult<RecoverTableStmt> {
         self.expect_kw(kw::RECOVER)?;
         self.expect_kw(kw::TABLE)?;
         if self.is_kw(kw::BY) {
@@ -103,7 +103,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `FlashbackToTimestampStmt`, `FlashbackTableStmt` and
     /// `FlashbackDatabaseStmt`.
-    pub(crate) fn parse_flashback_statement(&mut self) -> PResult<DdlStmt> {
+    pub(crate) fn parse_flashback_stmt(&mut self) -> PResult<DdlStmt> {
         self.expect_kw(kw::FLASHBACK)?;
         if self.is_kw(kw::CLUSTER) {
             self.advance();
@@ -183,14 +183,9 @@ impl<'sql> Parser<'sql> {
         })))
     }
 
-    pub(crate) fn parse_optimize_table(&mut self) -> PResult<OptimizeTableStmt> {
+    pub(crate) fn parse_optimize_table_stmt(&mut self) -> PResult<OptimizeTableStmt> {
         self.expect_kw(kw::OPTIMIZE)?;
-        let no_write_to_binlog = if self.is_kw(kw::LOCAL) || self.is_kw(kw::NO_WRITE_TO_BINLOG) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        let no_write_to_binlog = self.accept_no_write_to_binlog();
         if self.is_kw(kw::TABLE) || self.is_kw(kw::TABLES) {
             self.advance();
         } else {
@@ -235,7 +230,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `AlterDatabaseStmt`. Without a name it alters the current
     /// database. `CHARSET` and `ENCRYPTION` right after `DATABASE` are names.
-    pub(crate) fn parse_alter_database(
+    pub(crate) fn parse_alter_database_stmt(
         &mut self,
     ) -> PResult<(Option<String>, Vec<DatabaseOption>)> {
         self.expect_kw(kw::ALTER)?;
@@ -344,7 +339,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `LockTablesStmt`.
-    pub(crate) fn parse_lock_tables(&mut self) -> PResult<Vec<TableLock>> {
+    pub(crate) fn parse_lock_tables_stmt(&mut self) -> PResult<Vec<TableLock>> {
         self.expect_kw(kw::LOCK)?;
         if self.is_kw(kw::TABLES) {
             self.advance();
@@ -382,7 +377,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses Go's `UNLOCK TABLE[S]` grammar from `admin_stmt_parser.go`.
-    pub(crate) fn parse_unlock_tables(&mut self) -> PResult<()> {
+    pub(crate) fn parse_unlock_tables_stmt(&mut self) -> PResult<()> {
         self.expect_kw(kw::UNLOCK)?;
         if self.is_kw(kw::TABLES) {
             self.advance();
@@ -423,7 +418,7 @@ impl<'sql> Parser<'sql> {
     /// Parses Go's standalone region-management grammar:
     /// `SPLIT [REGION FOR] [PARTITION] TABLE name [PARTITION (...)] [INDEX name]`
     /// followed by either `BY` point tuples or `BETWEEN` bounds.
-    pub(crate) fn parse_split_region(&mut self) -> PResult<SplitRegionStmt> {
+    pub(crate) fn parse_split_region_stmt(&mut self) -> PResult<SplitRegionStmt> {
         self.expect_kw(kw::SPLIT)?;
         let region_for = if self.is_kw(kw::REGION) {
             self.advance();
@@ -559,7 +554,7 @@ impl<'sql> Parser<'sql> {
     /// definer and `SQL SECURITY DEFINER`; explicit clauses replace those
     /// typed payloads. Execution still has an explicit unsupported boundary
     /// because the seed catalog has no privilege-aware view semantics.
-    pub(crate) fn parse_create_view(&mut self) -> PResult<CreateViewStmt> {
+    pub(crate) fn parse_create_view_stmt(&mut self) -> PResult<CreateViewStmt> {
         self.expect_kw(kw::CREATE)?;
         let or_replace = if self.is_kw(kw::OR) {
             self.advance();
@@ -702,7 +697,7 @@ impl<'sql> Parser<'sql> {
     /// form (`ADD [CONSTRAINT] FOREIGN KEY`, ...) is an honest
     /// `ParseError`.
 
-    pub(crate) fn parse_alter_table_statement(&mut self) -> PResult<Stmt> {
+    pub(crate) fn parse_alter_table_stmt(&mut self) -> PResult<Stmt> {
         self.expect_kw(kw::ALTER)?;
         if self.is_kw(kw::IGNORE) {
             self.advance();
@@ -798,7 +793,7 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("expected ALTER TABLE action after comma"));
             }
             let action = self
-                .parse_alter_table_action()?
+                .parse_alter_table_spec()?
                 .ok_or_else(|| self.err_in_phrases(ALTER_TABLE_HEADS, "expected ALTER TABLE action"))?;
             actions.push(action);
             expects_action = self.is_op(",");
@@ -808,7 +803,7 @@ impl<'sql> Parser<'sql> {
         }
         if self.starts_alter_table_spec_single() {
             let action = self
-                .parse_alter_table_action()?
+                .parse_alter_table_spec()?
                 .ok_or_else(|| self.err_in_phrases(ALTER_TABLE_HEADS, "expected ALTER TABLE action"))?;
             if is_affinity_policy(&action)
                 && !matches!(actions.as_slice(), [] | [AlterTableAction::Algorithm(_)])
@@ -828,360 +823,356 @@ impl<'sql> Parser<'sql> {
                 .any(|&word| self.is_kw(word))
     }
 
-    /// Parses exactly one typed `ALTER TABLE` action. `None` is a strict
-    /// no-op so the statement-level loop owns spec separators and ordering.
-    fn parse_alter_table_action(&mut self) -> PResult<Option<AlterTableAction>> {
+    /// Go `parseAlterTableSpec`: `None` when no specification starts here.
+    fn parse_alter_table_spec(&mut self) -> PResult<Option<AlterTableAction>> {
         if self.is_masking_policy_alter_action() {
             return self.parse_masking_policy_alter_action().map(Some);
-        }
-        if self.is_kw(kw::ENABLE) || self.is_kw(kw::DISABLE) {
-            let enabled = self.is_kw(kw::ENABLE);
-            self.advance();
-            self.expect_kw(kw::KEYS)?;
-            return Ok(Some(AlterTableAction::SetKeysEnabled(enabled)));
-        }
-        // Go's `parseAlterTableSpec` owns WITH/WITHOUT VALIDATION as a
-        // standalone ordered specification. Keep the lookahead exact: a
-        // bare WITH/WITHOUT is not an ALTER action and must remain a parse
-        // error rather than being consumed by a wider branch.
-        if self.is_kw(kw::WITH) || self.is_kw(kw::WITHOUT) {
-            let with = self.is_kw(kw::WITH);
-            self.advance();
-            self.expect_kw(kw::VALIDATION)?;
-            return Ok(Some(if with {
-                AlterTableAction::WithValidation
-            } else {
-                AlterTableAction::WithoutValidation
-            }));
         }
         if let Some(action) = partition::parse_alter_partition_action(self)? {
             return Ok(Some(AlterTableAction::Partition(action)));
         }
-        let action = if let Some(action) = alter::lock::parse(self)? {
-            action
-        } else if let Some(action) = alter::cache::parse(self)? {
-            action
-        } else if let Some(action) = alter::ttl::parse(self)? {
-            action
-        } else if self.is_kw(kw::FORCE) && !self.starts_table_option() {
-            self.advance();
-            AlterTableAction::Force
-        } else if self.is_kw(kw::ALGORITHM) {
-            AlterTableAction::Algorithm(self.parse_algorithm_clause()?)
-        } else if self.is_kw(kw::READ) {
-            self.advance();
-            let read_only = if self.is_kw(kw::ONLY) {
+        let tiflash = 1 + usize::from(self.is_kw_at(1, kw::HYPO));
+        match self.peek().keyword {
+            kw::ADD if self.is_kw_at(1, kw::STATS_EXTENDED) => self.parse_alter_add_stats_extended(),
+            kw::ADD => self.parse_alter_add(),
+            kw::DROP => self.parse_alter_drop(),
+            kw::MODIFY => self.parse_alter_modify(),
+            kw::CHANGE => self.parse_alter_change(),
+            kw::RENAME => self.parse_alter_rename(),
+            kw::ORDER => self.parse_alter_order_by(),
+            kw::ALTER => return self.parse_alter_alter(),
+            kw::SPLIT => {
                 self.advance();
-                true
-            } else {
-                self.expect_kw(kw::WRITE)?;
-                false
-            };
-            AlterTableAction::ReadOnly(read_only)
-        } else if self.is_kw(kw::SECONDARY_LOAD) || self.is_kw(kw::SECONDARY_UNLOAD) {
-            let load = self.is_kw(kw::SECONDARY_LOAD);
-            self.advance();
-            self.warn_near_next(if load {
-                "The SECONDARY_LOAD clause is parsed but not implement yet."
-            } else {
-                "The SECONDARY_UNLOAD VALIDATION clause is parsed but not implement yet."
+                let (target, option) = self.parse_split_index_option()?;
+                Ok(AlterTableAction::SplitRegion { target, option })
+            }
+            kw::SET if self.is_kw_at(tiflash, kw::TIFLASH) => self.parse_alter_set_tiflash_replica(),
+            _ => return self.parse_alter_table_options(),
+        }
+        .map(Some)
+    }
+
+    /// Go `parseAlterAdd`, but for its partitions, which
+    /// `parse_alter_partition_action` takes.
+    fn parse_alter_add(&mut self) -> PResult<AlterTableAction> {
+        self.advance();
+        // Unlike in CREATE TABLE, VECTOR and COLUMNAR name no column here.
+        if self.is_table_constraint_start() || self.is_kw(kw::VECTOR) || self.is_kw(kw::COLUMNAR) {
+            return Ok(match self.parse_table_constraint()? {
+                TableConstraint::Index(index) => AlterTableAction::AddIndexConstraint(index),
+                TableConstraint::ForeignKey(key) => AlterTableAction::AddForeignKey(key),
+                TableConstraint::Check(check) => AlterTableAction::AddCheck(check),
             });
-            AlterTableAction::SecondaryLoad(load)
-        } else if self.is_kw(kw::IMPORT) || self.is_kw(kw::DISCARD) {
-            let import = self.is_kw(kw::IMPORT);
+        }
+        let masking = self.starts_masking_column()?;
+        if self.is_kw(kw::COLUMN) {
             self.advance();
-            self.expect_kw(kw::TABLESPACE)?;
-            self.warn_near_next(if import {
-                "The IMPORT TABLESPACE clause is parsed but ignored by all storage engines."
-            } else {
-                "The DISCARD TABLESPACE clause is parsed but ignored by all storage engines."
-            });
-            AlterTableAction::TablespaceImport(import)
-        } else if self.is_kw(kw::CONVERT) {
-            AlterTableAction::ConvertCharacterSet {
-                charset: self.parse_alter_convert_character_set()?,
-                collation: self.parse_optional_alter_collation()?,
-            }
-        } else if self.is_kw(kw::ATTRIBUTES) {
-            // Direct Go `parseAlterTableOptions` transition. ATTRIBUTES is
-            // its own `AlterTableAttributes` spec: it accepts an optional
-            // equals sign followed by exactly DEFAULT or a string literal.
+        }
+        let if_not_exists = self.parse_if_not_exists()?;
+        if self.is_op("(") {
             self.advance();
-            if self.is_op("=") {
-                self.advance();
-            }
-            let attributes = if self.is_kw(kw::DEFAULT) {
-                self.advance();
-                None
-            } else {
-                let token = self.peek().clone();
-                if token.kind != TokenKind::Str {
-                    return Err(self.err_here("expected ATTRIBUTES string literal or DEFAULT"));
-                }
-                self.advance();
-                Some(self.decode_string(&token.text))
-            };
-            AlterTableAction::SetAttributes(tidb_ast::AttributesSpec { attributes })
-        } else if self.peek().kind == TokenKind::Ident {
-            let policy = self.parse_affinity_policy_literal()?;
-            AlterTableAction::SetAffinityPolicy {
-                policy,
-                no_backslash_escapes: self.no_backslash_escapes,
-            }
-        } else if self.is_kw(kw::STATS_OPTIONS) {
-            // Go gives STATS_OPTIONS its own AlterTableStatsOptions spec and
-            // StatsOptionsSpec child rather than treating it as a table
-            // option. Preserve the optional equals sign and the closed
-            // DEFAULT-or-string payload.
-            self.advance();
-            if self.is_op("=") {
-                self.advance();
-            }
-            let options = if self.is_kw(kw::DEFAULT) {
-                self.advance();
-                None
-            } else {
-                let token = self.peek().clone();
-                if token.kind != TokenKind::Str {
-                    return Err(self.err_here("expected STATS_OPTIONS string literal or DEFAULT"));
-                }
-                self.advance();
-                Some(self.decode_string(&token.text))
-            };
-            AlterTableAction::SetStatsOptions(tidb_ast::StatsOptionsSpec { options })
-        } else if let Some(first_option) = self.parse_table_option()? {
-            // Go delegates every remaining option to the shared
-            // `parseTableOption` loop. One parser owns CREATE and ALTER table
-            // option boundaries; no second selector list can drift.
-            let mut options = vec![first_option];
-            while let Some(option) = self.parse_table_option()? {
-                options.push(option);
-            }
-            AlterTableAction::SetTableOptions { options }
-        } else if self.is_kw(kw::ADD) && self.is_kw_at(1, kw::STATS_EXTENDED) {
-            self.advance();
-            self.advance();
-            let if_not_exists = self.parse_if_not_exists()?;
-            let name = self.parse_identifier()?;
-            let stats_type = if self.is_kw(kw::CARDINALITY) {
-                self.advance();
-                tidb_ast::ExtendedStatsType::Cardinality
-            } else if self.is_kw(kw::DEPENDENCY) {
-                self.advance();
-                tidb_ast::ExtendedStatsType::Dependency
-            } else if self.is_kw(kw::CORRELATION) {
-                self.advance();
-                tidb_ast::ExtendedStatsType::Correlation
-            } else {
-                return Err(self.err_here(
-                    "expected CARDINALITY, DEPENDENCY, or CORRELATION after STATS_EXTENDED name",
-                ));
-            };
-            self.expect_op("(")?;
-            let mut columns = vec![self.parse_column_name()?];
-            while self.is_op(",") {
-                self.advance();
-                columns.push(self.parse_column_name()?);
-            }
+            let (columns, constraints) = self.parse_table_element_list()?;
             self.expect_op(")")?;
-            AlterTableAction::AddStatistics {
+            return Ok(AlterTableAction::AddColumns {
                 if_not_exists,
-                name,
-                stats_type,
                 columns,
-            }
-        } else if self.is_kw(kw::DROP) && self.is_kw_at(1, kw::STATS_EXTENDED) {
+                constraints,
+            });
+        }
+        let mut column = self.parse_column_def()?;
+        if masking {
+            // Go names the column of this form itself.
+            column.name = "masking".into();
+        }
+        let position = self.parse_column_position()?;
+        Ok(AlterTableAction::AddColumn {
+            if_not_exists,
+            column,
+            position,
+        })
+    }
+
+    fn parse_alter_add_stats_extended(&mut self) -> PResult<AlterTableAction> {
+        self.advance();
+        self.advance();
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_identifier()?;
+        let stats_type = self.parse_extended_stats_type()?;
+        let columns = self.parse_parenthesized_column_names()?;
+        Ok(AlterTableAction::AddStatistics {
+            if_not_exists,
+            name,
+            stats_type,
+            columns,
+        })
+    }
+
+    /// Go `parseAlterDrop`, but for its partitions.
+    fn parse_alter_drop(&mut self) -> PResult<AlterTableAction> {
+        self.advance();
+        if self.is_kw(kw::STATS_EXTENDED) {
             self.advance();
-            self.advance();
-            AlterTableAction::DropStatistics {
+            return Ok(AlterTableAction::DropStatistics {
                 if_exists: self.parse_if_exists()?,
                 name: self.parse_identifier()?,
-            }
-        } else if self.is_kw(kw::ADD) {
+            });
+        }
+        if let Some(action) = alter::drop_foreign_key::parse(self)? {
+            return Ok(action);
+        }
+        if let Some(action) = alter::drop_check::parse(self)? {
+            return Ok(action);
+        }
+        if let Some(action) = alter::drop_primary_key::parse(self)? {
+            return Ok(action);
+        }
+        if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
             self.advance();
-            // Unlike in CREATE TABLE, VECTOR and COLUMNAR name no column here.
-            if self.is_table_constraint_start()
-                || self.is_kw(kw::VECTOR)
-                || self.is_kw(kw::COLUMNAR)
-            {
-                match self.parse_table_constraint()? {
-                    TableConstraint::Index(index) => AlterTableAction::AddIndexConstraint(index),
-                    TableConstraint::ForeignKey(key) => AlterTableAction::AddForeignKey(key),
-                    TableConstraint::Check(check) => AlterTableAction::AddCheck(check),
-                }
-            } else {
-                let masking = self.starts_masking_column()?;
-                if self.is_kw(kw::COLUMN) {
-                    self.advance();
-                }
-                let if_not_exists = self.parse_if_not_exists()?;
-                if self.is_op("(") {
-                    self.advance();
-                    let (columns, constraints) = self.parse_table_element_list()?;
-                    self.expect_op(")")?;
-                    AlterTableAction::AddColumns {
-                        if_not_exists,
-                        columns,
-                        constraints,
-                    }
-                } else {
-                    let mut column = self.parse_column_def()?;
-                    if masking {
-                        // Go names the column of this form itself.
-                column.name = "masking".into();
-                    }
-                    let position = self.parse_column_position()?;
-                    AlterTableAction::AddColumn {
-                        if_not_exists,
-                        column,
-                        position,
-                    }
-                }
-            }
-        } else if self.is_kw(kw::DROP) {
+            return Ok(AlterTableAction::DropIndex {
+                if_exists: self.parse_if_exists()?,
+                name: self.parse_identifier()?,
+            });
+        }
+        let masking = self.starts_masking_column()?;
+        if self.is_kw(kw::COLUMN) {
             self.advance();
-            if let Some(action) = alter::drop_foreign_key::parse(self)? {
-                action
-            } else if let Some(action) = alter::drop_check::parse(self)? {
-                action
-            } else if let Some(action) = alter::drop_primary_key::parse(self)? {
-                action
-            } else if self.is_kw(kw::PARTITION) {
-                unreachable!("partition action was consumed by ddl_partition")
-            } else if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
-                self.advance();
-                let if_exists = if self.is_kw(kw::IF) {
-                    self.advance();
-                    self.expect_kw(kw::EXISTS)?;
-                    true
-                } else {
-                    false
-                };
-                AlterTableAction::DropIndex {
-                    if_exists,
-                    name: self.parse_identifier()?,
-                }
-            } else {
-                let masking = self.starts_masking_column()?;
-                if self.is_kw(kw::COLUMN) {
-                    self.advance();
-                }
-                let if_exists = self.parse_if_exists()?;
-                let mut name = self.parse_column_name()?;
-                if masking {
-                    name = tidb_ast::NamePath::from(["masking"]);
-                }
-                // MySQL's optional RESTRICT/CASCADE suffix is accepted by
-                // Go and intentionally omitted by AlterTableSpec.Restore.
-                if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {
-                    self.advance();
-                }
-                AlterTableAction::DropColumn { if_exists, name }
-            }
-        } else if let Some(action) = alter::index_visibility::parse(self)? {
-            action
-        } else if let Some(action) = alter::check::parse(self)? {
-            action
-        } else if let Some(action) = alter::column_default::parse(self)? {
-            action
-        } else if self.is_kw(kw::MODIFY) {
+        }
+        let if_exists = self.parse_if_exists()?;
+        let mut name = self.parse_column_name()?;
+        if masking {
+            name = tidb_ast::NamePath::from(["masking"]);
+        }
+        // MySQL's optional RESTRICT/CASCADE suffix is accepted by
+        // Go and intentionally omitted by AlterTableSpec.Restore.
+        if self.is_kw(kw::RESTRICT) || self.is_kw(kw::CASCADE) {
             self.advance();
-            let masking = self.starts_masking_column()?;
-            if self.is_kw(kw::COLUMN) {
-                self.advance();
-            }
-            let if_exists = self.parse_if_exists()?;
-            let mut column = self.parse_column_def()?;
-            if masking {
-                // Go names the column of this form itself.
-                column.name = "masking".into();
-            }
-            let position = self.parse_column_position()?;
-            AlterTableAction::ModifyColumn {
-                if_exists,
-                column,
-                position,
-            }
-        } else if self.is_kw(kw::CHANGE) {
+        }
+        Ok(AlterTableAction::DropColumn { if_exists, name })
+    }
+
+    fn parse_alter_modify(&mut self) -> PResult<AlterTableAction> {
+        self.advance();
+        let masking = self.starts_masking_column()?;
+        if self.is_kw(kw::COLUMN) {
             self.advance();
-            if self.is_kw(kw::COLUMN) {
-                self.advance();
-            }
-            let if_exists = self.parse_if_exists()?;
-            let old_name = self.parse_column_name()?;
-            let column = self.parse_column_def()?;
-            let position = self.parse_column_position()?;
-            AlterTableAction::ChangeColumn {
-                if_exists,
-                old_name,
-                column,
-                position,
-            }
-        } else if let Some(action) = alter::rename_column::parse(self)? {
-            action
-        } else if let Some(action) = alter::rename_index::parse(self)? {
-            action
-        } else if self.is_kw(kw::RENAME) {
+        }
+        let if_exists = self.parse_if_exists()?;
+        let mut column = self.parse_column_def()?;
+        if masking {
+            // Go names the column of this form itself.
+            column.name = "masking".into();
+        }
+        let position = self.parse_column_position()?;
+        Ok(AlterTableAction::ModifyColumn {
+            if_exists,
+            column,
+            position,
+        })
+    }
+
+    fn parse_alter_change(&mut self) -> PResult<AlterTableAction> {
+        self.advance();
+        if self.is_kw(kw::COLUMN) {
             self.advance();
-            if (self.is_kw(kw::TO) && !self.starts_flashback_point()) || self.is_kw(kw::AS) || self.is_op("=") {
-                self.advance();
-            }
-            AlterTableAction::RenameTable {
-                new_name: self.parse_table_name()?,
-            }
-        } else if self.is_kw(kw::ORDER) {
+        }
+        let if_exists = self.parse_if_exists()?;
+        let old_name = self.parse_column_name()?;
+        let column = self.parse_column_def()?;
+        let position = self.parse_column_position()?;
+        Ok(AlterTableAction::ChangeColumn {
+            if_exists,
+            old_name,
+            column,
+            position,
+        })
+    }
+
+    /// Go `parseAlterAlter`.
+    fn parse_alter_alter(&mut self) -> PResult<Option<AlterTableAction>> {
+        if let Some(action) = alter::index_visibility::parse(self)? {
+            return Ok(Some(action));
+        }
+        if let Some(action) = alter::check::parse(self)? {
+            return Ok(Some(action));
+        }
+        alter::column_default::parse(self)
+    }
+
+    /// Go `parseAlterRename`.
+    fn parse_alter_rename(&mut self) -> PResult<AlterTableAction> {
+        if let Some(action) = alter::rename_column::parse(self)? {
+            return Ok(action);
+        }
+        if let Some(action) = alter::rename_index::parse(self)? {
+            return Ok(action);
+        }
+        self.advance();
+        if (self.is_kw(kw::TO) && !self.starts_flashback_point()) || self.is_kw(kw::AS) || self.is_op("=") {
             self.advance();
-            self.expect_kw(kw::BY)?;
-            let mut items = Vec::new();
-            loop {
-                let column = self.parse_column_name()?;
-                let desc = if self.is_kw(kw::DESC) {
-                    self.advance();
-                    true
-                } else {
-                    if self.is_kw(kw::ASC) {
-                        self.advance();
-                    }
-                    false
-                };
-                items.push(AlterOrderItem { column, desc });
-                if !self.is_op(",") {
-                    break;
-                }
-                self.advance();
-            }
-            AlterTableAction::OrderByColumns { items }
-        } else if self.is_kw(kw::SET)
-            && (self.is_kw_at(1, kw::TIFLASH)
-                || (self.is_kw_at(1, kw::HYPO) && self.is_kw_at(2, kw::TIFLASH)))
-        {
-            // Direct translation of Go `parseAlterTableSpec`'s TiFlash
-            // branch (`pkg/parser/ddl_alter_parser.go`): HYPO affects the
-            // AST payload but Go restore intentionally omits it.
-            self.advance(); // SET
-            let hypo = if self.is_kw(kw::HYPO) {
+        }
+        Ok(AlterTableAction::RenameTable {
+            new_name: self.parse_table_name()?,
+        })
+    }
+
+    fn parse_alter_order_by(&mut self) -> PResult<AlterTableAction> {
+        self.advance();
+        self.expect_kw(kw::BY)?;
+        let mut items = Vec::new();
+        loop {
+            let column = self.parse_column_name()?;
+            let desc = if self.is_kw(kw::DESC) {
                 self.advance();
                 true
             } else {
+                if self.is_kw(kw::ASC) {
+                    self.advance();
+                }
                 false
             };
-            self.expect_kw(kw::TIFLASH)?;
-            self.expect_kw(kw::REPLICA)?;
-            let count = self.parse_length_num()?;
-            let labels = self.parse_location_labels()?;
-            AlterTableAction::SetTiFlashReplica {
-                hypo,
-                count,
-                labels,
+            items.push(AlterOrderItem { column, desc });
+            if !self.is_op(",") {
+                break;
             }
-        } else if self.is_kw(kw::SPLIT) {
             self.advance();
-            let (target, option) = self.parse_split_index_option()?;
-            AlterTableAction::SplitRegion { target, option }
+        }
+        Ok(AlterTableAction::OrderByColumns { items })
+    }
+
+    /// `SET [HYPO] TIFLASH REPLICA`: HYPO affects the AST payload, but Go
+    /// restore intentionally omits it.
+    fn parse_alter_set_tiflash_replica(&mut self) -> PResult<AlterTableAction> {
+        self.advance(); // SET
+        let hypo = if self.is_kw(kw::HYPO) {
+            self.advance();
+            true
         } else {
-            return Ok(None);
+            false
+        };
+        self.expect_kw(kw::TIFLASH)?;
+        self.expect_kw(kw::REPLICA)?;
+        let count = self.parse_length_num()?;
+        let labels = self.parse_location_labels()?;
+        Ok(AlterTableAction::SetTiFlashReplica {
+            hypo,
+            count,
+            labels,
+        })
+    }
+
+    /// Go `parseAlterTableOptions`.
+    fn parse_alter_table_options(&mut self) -> PResult<Option<AlterTableAction>> {
+        if let Some(action) = alter::lock::parse(self)? {
+            return Ok(Some(action));
+        }
+        if let Some(action) = alter::cache::parse(self)? {
+            return Ok(Some(action));
+        }
+        if let Some(action) = alter::ttl::parse(self)? {
+            return Ok(Some(action));
+        }
+        let keyword = self.peek().keyword;
+        let action = match keyword {
+            kw::ENABLE | kw::DISABLE => {
+                self.advance();
+                self.expect_kw(kw::KEYS)?;
+                AlterTableAction::SetKeysEnabled(keyword == kw::ENABLE)
+            }
+            // A bare WITH/WITHOUT is not an ALTER action and must remain a
+            // parse error.
+            kw::WITH | kw::WITHOUT => {
+                self.advance();
+                self.expect_kw(kw::VALIDATION)?;
+                if keyword == kw::WITH {
+                    AlterTableAction::WithValidation
+                } else {
+                    AlterTableAction::WithoutValidation
+                }
+            }
+            kw::FORCE if !self.starts_table_option() => {
+                self.advance();
+                AlterTableAction::Force
+            }
+            kw::ALGORITHM => AlterTableAction::Algorithm(self.parse_algorithm_clause()?),
+            kw::READ => {
+                self.advance();
+                let read_only = self.is_kw(kw::ONLY);
+                if read_only {
+                    self.advance();
+                } else {
+                    self.expect_kw(kw::WRITE)?;
+                }
+                AlterTableAction::ReadOnly(read_only)
+            }
+            kw::SECONDARY_LOAD => {
+                self.advance();
+                self.warn_near_next("The SECONDARY_LOAD clause is parsed but not implement yet.");
+                AlterTableAction::SecondaryLoad(true)
+            }
+            kw::SECONDARY_UNLOAD => {
+                self.advance();
+                self.warn_near_next("The SECONDARY_UNLOAD VALIDATION clause is parsed but not implement yet.");
+                AlterTableAction::SecondaryLoad(false)
+            }
+            kw::IMPORT => {
+                self.advance();
+                self.expect_kw(kw::TABLESPACE)?;
+                self.warn_near_next("The IMPORT TABLESPACE clause is parsed but ignored by all storage engines.");
+                AlterTableAction::TablespaceImport(true)
+            }
+            kw::DISCARD => {
+                self.advance();
+                self.expect_kw(kw::TABLESPACE)?;
+                self.warn_near_next("The DISCARD TABLESPACE clause is parsed but ignored by all storage engines.");
+                AlterTableAction::TablespaceImport(false)
+            }
+            kw::CONVERT => AlterTableAction::ConvertCharacterSet {
+                charset: self.parse_alter_convert_character_set()?,
+                collation: self.parse_optional_alter_collation()?,
+            },
+            kw::ATTRIBUTES => {
+                self.advance();
+                let attributes =
+                    self.parse_eq_default_or_string("expected ATTRIBUTES string literal or DEFAULT")?;
+                AlterTableAction::SetAttributes(tidb_ast::AttributesSpec { attributes })
+            }
+            kw::STATS_OPTIONS => {
+                self.advance();
+                let options =
+                    self.parse_eq_default_or_string("expected STATS_OPTIONS string literal or DEFAULT")?;
+                AlterTableAction::SetStatsOptions(tidb_ast::StatsOptionsSpec { options })
+            }
+            _ if self.peek().kind == TokenKind::Ident => AlterTableAction::SetAffinityPolicy {
+                policy: self.parse_affinity_policy_literal()?,
+                no_backslash_escapes: self.no_backslash_escapes,
+            },
+            _ => {
+                let mut options = Vec::new();
+                while let Some(option) = self.parse_table_option()? {
+                    options.push(option);
+                }
+                if options.is_empty() {
+                    return Ok(None);
+                }
+                AlterTableAction::SetTableOptions { options }
+            }
         };
         Ok(Some(action))
+    }
+
+    /// `[=] DEFAULT | 'text'`; `None` is the default.
+    pub(crate) fn parse_eq_default_or_string(&mut self, expected: &str) -> PResult<Option<String>> {
+        if self.is_op("=") {
+            self.advance();
+        }
+        if self.is_kw(kw::DEFAULT) {
+            self.advance();
+            return Ok(None);
+        }
+        if self.peek().kind != TokenKind::Str {
+            return Err(self.err_here(expected));
+        }
+        Ok(Some(self.bumped_string()))
     }
 
     /// `CONVERT TO CharsetKw {CharsetName | DEFAULT}`; `None` is `DEFAULT`.
@@ -1209,7 +1200,7 @@ impl<'sql> Parser<'sql> {
     /// Parses `RENAME TABLE old1 TO new1 [, old2 TO new2 ...]` — a
     /// different top-level statement from `ALTER TABLE ... RENAME`, though
     /// both rename a table.
-    pub(crate) fn parse_rename_table(&mut self) -> PResult<RenameTableStmt> {
+    pub(crate) fn parse_rename_table_stmt(&mut self) -> PResult<RenameTableStmt> {
         self.expect_kw(kw::RENAME)?;
         self.expect_kw(kw::TABLE)?;
         let mut pairs = Vec::new();

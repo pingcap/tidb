@@ -114,7 +114,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `CreateBindingStmt`.
-    pub(crate) fn parse_create_binding(&mut self) -> PResult<CreateBindingStmt> {
+    pub(crate) fn parse_create_binding_stmt(&mut self) -> PResult<CreateBindingStmt> {
         self.expect_kw(kw::CREATE)?;
         let scope = self.parse_binding_scope();
         self.expect_kw(kw::BINDING)?;
@@ -156,7 +156,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `DropBindingStmt`.
-    pub(crate) fn parse_drop_binding(&mut self) -> PResult<DropBindingStmt> {
+    pub(crate) fn parse_drop_binding_stmt(&mut self) -> PResult<DropBindingStmt> {
         self.expect_kw(kw::DROP)?;
         let scope = self.parse_binding_scope();
         self.expect_kw(kw::BINDING)?;

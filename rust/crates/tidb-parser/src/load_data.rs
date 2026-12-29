@@ -30,7 +30,7 @@ impl<'sql> Parser<'sql> {
     /// Reading client/server/external files and coordinating TiDB's import
     /// pipeline remain an executor concern. The seed executor rejects this
     /// typed statement before transaction or catalog mutation.
-    pub(crate) fn parse_load_data(&mut self) -> PResult<LoadDataStmt> {
+    pub(crate) fn parse_load_data_stmt(&mut self) -> PResult<LoadDataStmt> {
         self.expect_kw(kw::LOAD)?;
         self.expect_kw(kw::DATA)?;
         let low_priority = if self.is_kw(kw::LOW_PRIORITY) {

@@ -33,10 +33,10 @@ impl<'sql> Parser<'sql> {
                 });
             }
             self.expect_op("(")?;
-            let mut list = vec![self.parse_expr(prec::NONE)?];
+            let mut list = vec![self.parse_expression(prec::NONE)?];
             while self.is_op(",") {
                 self.advance();
-                list.push(self.parse_expr(prec::NONE)?);
+                list.push(self.parse_expression(prec::NONE)?);
             }
             self.expect_op(")")?;
             Ok(Expr::In {
@@ -54,7 +54,7 @@ impl<'sql> Parser<'sql> {
             // with the note "precUnary excludes all binary arithmetic/
             // bitwise operators". A binary operator after the pattern has no
             // place in the grammar: `'a' LIKE 'a' + 0` is a syntax error.
-            let pattern = self.parse_expr(prec::UNARY)?;
+            let pattern = self.parse_expression(prec::UNARY)?;
             let escape = self.parse_opt_escape_clause()?;
             Ok(Expr::Like {
                 expr: Box::new(left),
@@ -69,7 +69,7 @@ impl<'sql> Parser<'sql> {
             // `pkg/parser/expr_parser.go`'s `parseRegexpExpr` is
             // `parseExpression(precUnary)` under the note "yacc: BitExpr
             // RegexpOrNotOp SimpleExpr — pattern is SimpleExpr".
-            let pattern = self.parse_expr(prec::UNARY)?;
+            let pattern = self.parse_expression(prec::UNARY)?;
             Ok(Expr::Regexp {
                 expr: Box::new(left),
                 pattern: Box::new(pattern),
@@ -77,9 +77,9 @@ impl<'sql> Parser<'sql> {
             })
         } else if self.is_kw(kw::BETWEEN) {
             self.advance();
-            let low = self.parse_expr(prec::PREDICATE + 1)?;
+            let low = self.parse_expression(prec::PREDICATE + 1)?;
             self.expect_kw(kw::AND)?;
-            let high = self.parse_expr(prec::PREDICATE)?;
+            let high = self.parse_expression(prec::PREDICATE)?;
             Ok(Expr::Between {
                 expr: Box::new(left),
                 low: Box::new(low),

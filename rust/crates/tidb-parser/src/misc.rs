@@ -25,7 +25,7 @@ use tidb_lexer::kw;
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_trace(&mut self) -> PResult<TraceStmt> {
+    pub(crate) fn parse_trace_stmt(&mut self) -> PResult<TraceStmt> {
         self.expect_kw(kw::TRACE)?;
         let mut format = "row".to_string();
         let mut trace_plan = false;
@@ -125,14 +125,14 @@ impl<'sql> Parser<'sql> {
         self.parse_named_func()
     }
 
-    pub(crate) fn parse_binlog(&mut self) -> PResult<BinlogStmt> {
+    pub(crate) fn parse_binlog_stmt(&mut self) -> PResult<BinlogStmt> {
         self.expect_kw(kw::BINLOG)?;
         Ok(BinlogStmt {
             value: self.parse_misc_string("BINLOG payload")?,
         })
     }
 
-    pub(crate) fn parse_kill(&mut self) -> PResult<KillStmt> {
+    pub(crate) fn parse_kill_stmt(&mut self) -> PResult<KillStmt> {
         self.expect_kw(kw::KILL)?;
         let tidb_extension = if self.is_kw(kw::TIDB) {
             self.advance();
@@ -225,12 +225,8 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_create_statistics(&mut self) -> PResult<CreateStatisticsStmt> {
-        self.expect_kw(kw::CREATE)?;
-        self.expect_kw(kw::STATISTICS)?;
-        let if_not_exists = self.parse_if_not_exists()?;
-        let name = self.parse_identifier()?;
-        self.expect_op("(")?;
+    /// The kind of an extended statistics object.
+    pub(crate) fn parse_extended_stats_type(&mut self) -> PResult<ExtendedStatsType> {
         let stats_type = match self.peek().keyword {
             kw::CARDINALITY => ExtendedStatsType::Cardinality,
             kw::DEPENDENCY => ExtendedStatsType::Dependency,
@@ -238,16 +234,37 @@ impl<'sql> Parser<'sql> {
             _ => return Err(self.err_here("expected CARDINALITY, DEPENDENCY or CORRELATION")),
         };
         self.advance();
+        Ok(stats_type)
+    }
+
+    /// Go `'(' ColumnNameList ')'`.
+    pub(crate) fn parse_parenthesized_column_names(&mut self) -> PResult<Vec<tidb_ast::NamePath>> {
+        self.expect_op("(")?;
+        let columns = self.parse_comma_list(Self::parse_column_name)?;
+        self.expect_op(")")?;
+        Ok(columns)
+    }
+
+    /// Go `acceptNoWriteToBinlog`.
+    pub(crate) fn accept_no_write_to_binlog(&mut self) -> bool {
+        let present = self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL);
+        if present {
+            self.advance();
+        }
+        present
+    }
+
+    pub(crate) fn parse_create_statistics_stmt(&mut self) -> PResult<CreateStatisticsStmt> {
+        self.expect_kw(kw::CREATE)?;
+        self.expect_kw(kw::STATISTICS)?;
+        let if_not_exists = self.parse_if_not_exists()?;
+        let name = self.parse_identifier()?;
+        self.expect_op("(")?;
+        let stats_type = self.parse_extended_stats_type()?;
         self.expect_op(")")?;
         self.expect_kw(kw::ON)?;
         let table = self.parse_table_name()?;
-        self.expect_op("(")?;
-        let mut columns = vec![self.parse_column_name()?];
-        while self.is_op(",") {
-            self.advance();
-            columns.push(self.parse_column_name()?);
-        }
-        self.expect_op(")")?;
+        let columns = self.parse_parenthesized_column_names()?;
         Ok(CreateStatisticsStmt {
             if_not_exists,
             name,
@@ -272,7 +289,7 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    pub(crate) fn parse_calibrate_resource(&mut self) -> PResult<CalibrateResourceStmt> {
+    pub(crate) fn parse_calibrate_resource_stmt(&mut self) -> PResult<CalibrateResourceStmt> {
         self.expect_kw(kw::CALIBRATE)?;
         self.expect_kw(kw::RESOURCE)?;
         if self.is_kw(kw::WORKLOAD) {
@@ -315,11 +332,11 @@ impl<'sql> Parser<'sql> {
         self.advance();
         self.accept_eq();
         Ok(match keyword {
-            kw::START_TIME => CalibrateResourceOption::StartTime(self.parse_expr(prec::NONE)?),
-            kw::END_TIME => CalibrateResourceOption::EndTime(self.parse_expr(prec::NONE)?),
+            kw::START_TIME => CalibrateResourceOption::StartTime(self.parse_expression(prec::NONE)?),
+            kw::END_TIME => CalibrateResourceOption::EndTime(self.parse_expression(prec::NONE)?),
             _ if self.is_kw(kw::INTERVAL) => {
                 self.advance();
-                let value = self.parse_expr(prec::NONE)?;
+                let value = self.parse_expression(prec::NONE)?;
                 let unit = self.parse_time_unit()?;
                 CalibrateResourceOption::DurationInterval { value, unit }
             }

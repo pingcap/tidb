@@ -24,12 +24,7 @@ impl<'sql> Parser<'sql> {
     /// Parses Go's `ANALYZE INCREMENTAL TABLE`, which only takes indexes.
     pub(crate) fn parse_analyze_incremental(&mut self) -> PResult<AnalyzeIncrementalStmt> {
         self.expect_kw(kw::ANALYZE)?;
-        let no_write_to_binlog = if self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        let no_write_to_binlog = self.accept_no_write_to_binlog();
         self.expect_kw(kw::INCREMENTAL)?;
         self.expect_kw(kw::TABLE)?;
         let ordinary = self.parse_analyze_table_body(no_write_to_binlog, true)?;

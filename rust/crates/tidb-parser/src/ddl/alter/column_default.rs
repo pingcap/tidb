@@ -43,7 +43,7 @@ pub(crate) fn parse(parser: &mut Parser) -> PResult<Option<AlterTableAction>> {
         parser.expect_kw(kw::DEFAULT)?;
         Some(if parser.is_op("(") {
             parser.bump();
-            let expression = parser.parse_expr(prec::NONE)?;
+            let expression = parser.parse_expression(prec::NONE)?;
             parser.expect_op(")")?;
             preserve_parenthesized_expression(expression)
         } else {
@@ -99,18 +99,18 @@ pub(crate) fn parse_signed_literal(parser: &mut Parser) -> PResult<Expr> {
         }
         return Ok(Expr::Unary(
             operator,
-            Box::new(parser.parse_prefix(prec::NONE)?),
+            Box::new(parser.parse_prefix_expr(prec::NONE)?),
         ));
     }
     if !starts_signed_literal(parser, 0) {
         return Err(parser.err_here("expected default literal"));
     }
-    parser.parse_prefix(prec::NONE)
+    parser.parse_prefix_expr(prec::NONE)
 }
 
 /// Go's parenthesized literal AST restore omits redundant parentheses, while
 /// expressions and function calls retain their written grouping. The outer
-/// grammar parentheses were consumed before `parse_expr`, so reconstruct a
+/// grammar parentheses were consumed before `parse_expression`, so reconstruct a
 /// `Paren` node exactly for the latter case.
 fn preserve_parenthesized_expression(expression: Expr) -> Expr {
     if is_signed_literal(&expression) {

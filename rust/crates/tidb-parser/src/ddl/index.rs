@@ -25,7 +25,7 @@ use tidb_lexer::kw;
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_create_index(&mut self) -> PResult<CreateIndexStmt> {
+    pub(crate) fn parse_create_index_stmt(&mut self) -> PResult<CreateIndexStmt> {
         self.expect_kw(kw::CREATE)?;
         let kind = if self.is_kw(kw::UNIQUE) {
             self.advance();
@@ -161,7 +161,7 @@ impl<'sql> Parser<'sql> {
                 }
             } else if self.is_kw(kw::WHERE) {
                 self.advance();
-                options.condition = Some(self.parse_expr(prec::NONE)?);
+                options.condition = Some(self.parse_expression(prec::NONE)?);
             } else if self.is_kw(kw::GLOBAL) {
                 self.advance();
                 options.global = true;
@@ -421,7 +421,7 @@ impl<'sql> Parser<'sql> {
         loop {
             let mut part = if self.is_op("(") {
                 self.advance();
-                let expr = self.parse_expr(prec::NONE)?;
+                let expr = self.parse_expression(prec::NONE)?;
                 self.expect_op(")")?;
                 IndexPart::Expr { expr, desc: false }
             } else {

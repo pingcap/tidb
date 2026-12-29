@@ -28,14 +28,9 @@ use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     /// Parses Go's complete `AnalyzeTableStmt` grammar.
-    pub(crate) fn parse_analyze_table(&mut self) -> PResult<AnalyzeTableStmt> {
+    pub(crate) fn parse_analyze_table_stmt(&mut self) -> PResult<AnalyzeTableStmt> {
         self.expect_kw(kw::ANALYZE)?;
-        let no_write_to_binlog = if self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        let no_write_to_binlog = self.accept_no_write_to_binlog();
         self.expect_kw(kw::TABLE)?;
 
         self.parse_analyze_table_body(no_write_to_binlog, false)

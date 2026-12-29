@@ -133,7 +133,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("NOT not allowed at this precedence"));
         }
         self.advance();
-        Ok(match self.parse_expr(precedence)? {
+        Ok(match self.parse_expression(precedence)? {
             // `NOT EXISTS (...)` restores as written.
             Expr::Exists { subquery, not } => Expr::Exists { subquery, not: !not },
             operand => Expr::Unary(op, Box::new(operand)),
@@ -212,9 +212,9 @@ impl<'sql> Parser<'sql> {
     fn parse_mod_func(&mut self) -> PResult<Expr> {
         self.advance(); // MOD
         self.expect_op("(")?;
-        let left = self.parse_expr(prec::NONE)?;
+        let left = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
-        let right = self.parse_expr(prec::NONE)?;
+        let right = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Binary(BinaryOp::Mod, Box::new(left), Box::new(right)))
     }
@@ -235,10 +235,10 @@ impl<'sql> Parser<'sql> {
         let origin_position = self.peek().offset;
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let mut args = vec![self.parse_expr(prec::NONE)?];
+        let mut args = vec![self.parse_expression(prec::NONE)?];
         for _ in 0..2 {
             self.expect_op(",")?;
-            args.push(self.parse_expr(prec::NONE)?);
+            args.push(self.parse_expression(prec::NONE)?);
         }
         self.expect_op(")")?;
         Ok(Expr::Func {

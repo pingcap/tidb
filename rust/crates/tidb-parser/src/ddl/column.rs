@@ -75,7 +75,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `Type`.
     pub(crate) fn parse_column_type(&mut self) -> PResult<ColumnType> {
-        let mut ty = self.parse_plain_column_type()?;
+        let mut ty = self.parse_field_type()?;
         if self.is_kw(kw::BINARY)
             || self.starts_charset_kw()
             || self.is_kw(kw::ASCII)

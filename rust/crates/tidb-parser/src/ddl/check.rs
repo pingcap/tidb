@@ -33,7 +33,7 @@ impl<'sql> Parser<'sql> {
         allow_not_null: bool,
     ) -> PResult<(CheckConstraintDefinition, bool)> {
         self.expect_op("(")?;
-        let expression = self.parse_expr(prec::NONE)?;
+        let expression = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         let mut injected_not_null = false;
         let enforced = if self.is_kw(kw::NOT) {

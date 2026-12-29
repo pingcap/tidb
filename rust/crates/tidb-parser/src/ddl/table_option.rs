@@ -331,7 +331,7 @@ impl<'sql> Parser<'sql> {
         {
             return Err(self.err_here("expected a literal"));
         }
-        self.parse_prefix(prec::NONE)
+        self.parse_prefix_expr(prec::NONE)
     }
 
     pub(super) fn parse_table_option_string(&mut self, keyword: &str) -> PResult<String> {

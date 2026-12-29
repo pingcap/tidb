@@ -646,10 +646,10 @@ fn row_constructor() {
 /// `INTERVAL(N, N1, N2, ...)` (immediately followed by `(`) is a totally
 /// unrelated generic scalar function (an index-lookup among a sorted
 /// numeric list) — NOT `INTERVAL value unit`'s own date-arithmetic
-/// prefix-expression grammar (see `parse_prefix`'s own `"INTERVAL"` arm
+/// prefix-expression grammar (see `parse_prefix_expr`'s own `"INTERVAL"` arm
 /// doc). A REGRESSION TEST: adding [`Expr::Row`]'s bare-paren-comma-list
 /// grammar initially broke this — `parse_interval`'s own `value =
-/// self.parse_expr(prec::NONE)` started silently absorbing
+/// self.parse_expression(prec::NONE)` started silently absorbing
 /// `INTERVAL(...)`'s ENTIRE argument list (including the closing paren)
 /// into a single `Row` value, then misinterpreting the outer `SELECT`'s
 /// own `FROM` keyword as the interval's time unit — a genuine parse
@@ -678,7 +678,7 @@ fn interval_function_vs_date_arithmetic() {
 }
 
 /// `COLLATION`/`WEIGHT_STRING`/`APPROX_COUNT_DISTINCT` are lexer keywords
-/// (matching real TiDB) that otherwise hit `parse_prefix`'s generic
+/// (matching real TiDB) that otherwise hit `parse_prefix_expr`'s generic
 /// "unsupported keyword in expression" catch-all — found via a fresh
 /// stratified sample of the coverage-measurement's own unhandled bucket.
 /// `COLLATION`/`APPROX_COUNT_DISTINCT` needed no new parsing logic at
@@ -1472,7 +1472,7 @@ fn odbc_escape_literal() {
 
 /// Adjacent bare string-literal tokens concatenate into ONE value at parse
 /// time, no operator between them (`'a' 'b'` -> `'ab'`) — see
-/// `tidb_parser::Parser::parse_prefix`'s own `TokenKind::Str` arm doc.
+/// `tidb_parser::Parser::parse_prefix_expr`'s own `TokenKind::Str` arm doc.
 /// Every assertion here was cross-checked against real TiDB via `godump
 /// restore`.
 #[test]
@@ -1885,7 +1885,7 @@ fn sequence_functions() {
 #[test]
 fn sequence_keyword_calls_take_a_table_name() {
     let mut parser = Parser::new("lastval(c)");
-    let Expr::Func { args, .. } = parser.parse_expr(crate::prec::NONE).unwrap() else {
+    let Expr::Func { args, .. } = parser.parse_expression(crate::prec::NONE).unwrap() else {
         panic!("expected function call");
     };
     assert!(matches!(args.as_slice(), [Expr::TableName(_)]), "{args:?}");

@@ -114,7 +114,7 @@ fn drop_tables_plural_is_go_alias_for_drop_table() {
 fn lock_tables_leaf_grammar_matches_go_ast_restore_contract() {
     let mut parser = Parser::new("lock table `select` read local, app.t write, *.all_tables read");
     let locks = parser
-        .parse_lock_tables()
+        .parse_lock_tables_stmt()
         .expect("parse Go LOCK TABLE[S] leaf grammar");
     assert!(parser.at_eof());
     assert_eq!(locks.len(), 3);
@@ -134,7 +134,7 @@ fn lock_tables_leaf_grammar_matches_go_ast_restore_contract() {
 
     let mut unlock = Parser::new("unlock table");
     unlock
-        .parse_unlock_tables()
+        .parse_unlock_tables_stmt()
         .expect("parse singular UNLOCK TABLE spelling");
     assert!(unlock.at_eof());
     assert_eq!(

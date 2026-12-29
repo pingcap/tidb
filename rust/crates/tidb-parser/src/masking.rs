@@ -23,16 +23,7 @@ use tidb_lexer::kw;
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn is_create_masking_policy_source_statement(&self) -> bool {
-        (self.is_kw(kw::CREATE) && self.is_kw_at(1, kw::MASKING) && self.is_kw_at(2, kw::POLICY))
-            || (self.is_kw(kw::CREATE)
-                && self.is_kw_at(1, kw::OR)
-                && self.is_kw_at(2, kw::REPLACE)
-                && self.is_kw_at(3, kw::MASKING)
-                && self.is_kw_at(4, kw::POLICY))
-    }
-
-    pub(crate) fn parse_create_masking_policy_source_statement(&mut self) -> PResult<DdlStmt> {
+    pub(crate) fn parse_create_masking_policy_stmt(&mut self) -> PResult<DdlStmt> {
         self.expect_kw(kw::CREATE)?;
         let or_replace = if self.is_kw(kw::OR) {
             self.advance();
@@ -51,7 +42,7 @@ impl<'sql> Parser<'sql> {
         let column = self.parse_identifier()?;
         self.expect_op(")")?;
         self.expect_kw(kw::AS)?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         let restrict_ops = self.parse_masking_policy_restrict_on_opt()?;
         let state = self.parse_masking_policy_state_opt();
         if or_replace && if_not_exists {
@@ -93,7 +84,7 @@ impl<'sql> Parser<'sql> {
             let column = self.parse_identifier()?;
             self.expect_op(")")?;
             self.expect_kw(kw::AS)?;
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             let restrict_ops = self.parse_masking_policy_restrict_on_opt()?;
             let state = self.parse_masking_policy_state_opt();
             AlterMaskingPolicyAction::Add {
@@ -115,7 +106,7 @@ impl<'sql> Parser<'sql> {
             } else {
                 let option = self.parse_identifier()?;
                 self.expect_op("=")?;
-                let expr = self.parse_expr(prec::NONE)?;
+                let expr = self.parse_expression(prec::NONE)?;
                 if !option.eq_ignore_ascii_case("expression") {
                     return Err(self.err_action(&format!("unsupported masking policy modify option: {option}")));
                 }

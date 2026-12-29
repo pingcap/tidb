@@ -23,29 +23,7 @@ use tidb_lexer::kw;
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn is_traffic_source_statement(&self) -> bool {
-        self.is_kw(kw::TRAFFIC)
-            || ((self.is_kw(kw::SHOW) || self.is_kw(kw::CANCEL)) && self.is_kw_at(1, kw::TRAFFIC))
-            || (self.is_kw(kw::REFRESH) && self.is_kw_at(1, kw::STATS))
-    }
-
-    pub(crate) fn parse_traffic_source_statement(&mut self) -> PResult<AdminStmt> {
-        if self.is_kw(kw::TRAFFIC) {
-            Ok(AdminStmt::Traffic(Box::new(self.parse_traffic()?)))
-        } else if self.is_kw(kw::SHOW) {
-            self.advance();
-            self.parse_traffic_jobs(TrafficStmt::ShowJobs)
-        } else if self.is_kw(kw::CANCEL) {
-            self.advance();
-            self.parse_traffic_jobs(TrafficStmt::CancelJobs)
-        } else {
-            Ok(AdminStmt::RefreshStats(Box::new(
-                self.parse_refresh_stats()?,
-            )))
-        }
-    }
-
-    fn parse_traffic(&mut self) -> PResult<TrafficStmt> {
+    pub(crate) fn parse_traffic_stmt(&mut self) -> PResult<TrafficStmt> {
         self.expect_kw(kw::TRAFFIC)?;
         if self.is_kw(kw::CAPTURE) {
             self.advance();
@@ -100,13 +78,13 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    fn parse_traffic_jobs(&mut self, statement: TrafficStmt) -> PResult<AdminStmt> {
+    pub(crate) fn parse_traffic_jobs(&mut self, statement: TrafficStmt) -> PResult<AdminStmt> {
         self.expect_kw(kw::TRAFFIC)?;
         self.expect_kw(kw::JOBS)?;
         Ok(AdminStmt::Traffic(Box::new(statement)))
     }
 
-    fn parse_refresh_stats(&mut self) -> PResult<RefreshStatsStmt> {
+    pub(crate) fn parse_refresh_stats(&mut self) -> PResult<RefreshStatsStmt> {
         self.expect_kw(kw::REFRESH)?;
         self.expect_kw(kw::STATS)?;
         let objects = self.parse_stats_object_list()?;

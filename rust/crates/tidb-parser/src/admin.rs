@@ -37,7 +37,7 @@ mod flush_plan_cache;
 
 impl<'sql> Parser<'sql> {
     /// Routes the complete `AdminStmtType` family with the `ADMIN` leader.
-    pub(crate) fn parse_admin_statement(&mut self) -> PResult<AdminStmt> {
+    pub(crate) fn parse_admin_stmt(&mut self) -> PResult<AdminStmt> {
         if let Some(scope) = flush_plan_cache::parse(self)? {
             return Ok(AdminStmt::FlushPlanCache(scope));
         }
@@ -337,7 +337,7 @@ impl<'sql> Parser<'sql> {
         };
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
-            Some(self.parse_expr(crate::prec::NONE)?)
+            Some(self.parse_expression(crate::prec::NONE)?)
         } else {
             None
         };

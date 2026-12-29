@@ -57,7 +57,7 @@ impl<'sql> Parser<'sql> {
 
         self.expect_op("(")?;
         let expression_start = self.peek().offset;
-        let expression = self.parse_expr(prec::NONE)?;
+        let expression = self.parse_expression(prec::NONE)?;
         let expression_end = self.peek().offset;
         let expression_text = if expression_end > expression_start {
             self.source[expression_start..expression_end]

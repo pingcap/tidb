@@ -25,7 +25,7 @@ use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
     /// Parses `CREATE SEQUENCE [IF NOT EXISTS] name [options...]`.
-    pub(crate) fn parse_create_sequence(&mut self) -> PResult<CreateSequenceStmt> {
+    pub(crate) fn parse_create_sequence_stmt(&mut self) -> PResult<CreateSequenceStmt> {
         self.expect_kw(kw::CREATE)?;
         self.expect_kw(kw::SEQUENCE)?;
         let if_not_exists = self.parse_if_not_exists()?;
@@ -53,7 +53,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses `ALTER SEQUENCE [IF EXISTS] name option [option ...]`.
-    pub(crate) fn parse_alter_sequence(&mut self) -> PResult<AlterSequenceStmt> {
+    pub(crate) fn parse_alter_sequence_stmt(&mut self) -> PResult<AlterSequenceStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::SEQUENCE)?;
         let if_exists = self.parse_if_exists()?;
@@ -73,7 +73,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses `DROP SEQUENCE [IF EXISTS] name [, name2 ...]`.
-    pub(crate) fn parse_drop_sequence(&mut self) -> PResult<DropSequenceStmt> {
+    pub(crate) fn parse_drop_sequence_stmt(&mut self) -> PResult<DropSequenceStmt> {
         self.expect_kw(kw::DROP)?;
         self.expect_kw(kw::SEQUENCE)?;
         let if_exists = self.parse_if_exists()?;
@@ -91,7 +91,7 @@ impl<'sql> Parser<'sql> {
     /// Parses the only state constructible by Go's
     /// `parseAlterInstanceStmt`: `ALTER INSTANCE RELOAD TLS` plus its
     /// optional rollback qualifier.
-    pub(crate) fn parse_alter_instance(&mut self) -> PResult<AlterInstanceStmt> {
+    pub(crate) fn parse_alter_instance_stmt(&mut self) -> PResult<AlterInstanceStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::INSTANCE)?;
         self.expect_kw(kw::RELOAD)?;
@@ -111,7 +111,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Parses `ALTER RANGE name placement_option`.
-    pub(crate) fn parse_alter_range(&mut self) -> PResult<AlterRangeStmt> {
+    pub(crate) fn parse_alter_range_stmt(&mut self) -> PResult<AlterRangeStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::RANGE)?;
         let range_name = self.parse_identifier()?;

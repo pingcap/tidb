@@ -33,7 +33,7 @@ impl<'sql> Parser<'sql> {
         let name = tidb_ast::Name::new(&*self.bump().text);
         let value = if self.is_op("(") && (simple || !self.starts_subquery()) {
             self.advance();
-            let first = self.parse_expr(prec::NONE)?;
+            let first = self.parse_expression(prec::NONE)?;
             if self.is_op(",") {
                 self.advance();
                 let mut args = vec![first];
@@ -49,11 +49,11 @@ impl<'sql> Parser<'sql> {
                 return Err(self.err_here("INTERVAL is not a simple expression"));
             }
             self.expect_op(")")?;
-            self.parse_operators(Expr::Paren(Box::new(first)), u8::MAX, prec::NONE)?
+            self.parse_infix_expr(Expr::Paren(Box::new(first)), u8::MAX, prec::NONE)?
         } else if simple {
             return Err(self.err_here("INTERVAL is not a simple expression"));
         } else {
-            self.parse_expr(prec::NONE)?
+            self.parse_expression(prec::NONE)?
         };
         Ok(Interval::Value(Expr::Interval {
             value: Box::new(value),
@@ -65,7 +65,7 @@ impl<'sql> Parser<'sql> {
     pub(super) fn parse_interval_value(&mut self) -> PResult<Expr> {
         self.expect_kw(kw::INTERVAL)?;
         Ok(Expr::Interval {
-            value: Box::new(self.parse_expr(prec::NONE)?),
+            value: Box::new(self.parse_expression(prec::NONE)?),
             unit: self.parse_time_unit()?,
         })
     }
@@ -76,7 +76,7 @@ impl<'sql> Parser<'sql> {
         self.expect_op("(")?;
         let unit = self.parse_time_unit()?;
         self.expect_kw(kw::FROM)?;
-        let value = self.parse_expr(prec::NONE)?;
+        let value = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Extract {
             name,
@@ -130,9 +130,9 @@ impl<'sql> Parser<'sql> {
         self.expect_op("(")?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
-        let interval = self.parse_expr(prec::NONE)?;
+        let interval = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::TimestampAdd {
             name,
@@ -149,9 +149,9 @@ impl<'sql> Parser<'sql> {
         self.expect_op("(")?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
-        let expr1 = self.parse_expr(prec::NONE)?;
+        let expr1 = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
-        let expr2 = self.parse_expr(prec::NONE)?;
+        let expr2 = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::TimestampDiff {
             name,
@@ -166,7 +166,7 @@ impl<'sql> Parser<'sql> {
         let origin_position = self.peek().offset;
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let date = self.parse_expr(prec::NONE)?;
+        let date = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
         let interval = self.parse_interval_value()?;
         self.expect_op(")")?;
@@ -182,19 +182,19 @@ impl<'sql> Parser<'sql> {
     pub(super) fn parse_adddate_or_subdate(&mut self) -> PResult<Expr> {
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let date = self.parse_expr(prec::NONE)?;
+        let date = self.parse_expression(prec::NONE)?;
         self.expect_op(",")?;
         let interval = if self.is_kw(kw::INTERVAL) {
             match self.parse_interval(false)? {
                 Interval::Value(interval) if self.is_op(")") => interval,
                 Interval::Value(interval) => {
                     let sum = self.parse_interval_plus(interval)?;
-                    days(self.parse_operators(sum, prec::ADD_SUB, prec::NONE)?)
+                    days(self.parse_infix_expr(sum, prec::ADD_SUB, prec::NONE)?)
                 }
-                Interval::Call(call) => days(self.parse_operators(call, u8::MAX, prec::NONE)?),
+                Interval::Call(call) => days(self.parse_infix_expr(call, u8::MAX, prec::NONE)?),
             }
         } else {
-            days(self.parse_expr(prec::NONE)?)
+            days(self.parse_expression(prec::NONE)?)
         };
         self.expect_op(")")?;
         Ok(Expr::Func {
@@ -223,7 +223,7 @@ impl<'sql> Parser<'sql> {
             return Err(self.err_here("expected DATE, TIME, DATETIME, or TIMESTAMP"));
         };
         self.expect_op(",")?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::GetFormat {
             name,
@@ -242,14 +242,14 @@ impl<'sql> Parser<'sql> {
         let value = if self.is_kw(kw::WHEN) {
             None
         } else {
-            Some(Box::new(self.parse_expr(prec::NONE)?))
+            Some(Box::new(self.parse_expression(prec::NONE)?))
         };
         let mut when_clauses = Vec::new();
         while self.is_kw(kw::WHEN) {
             self.advance();
-            let cond = self.parse_expr(prec::NONE)?;
+            let cond = self.parse_expression(prec::NONE)?;
             self.expect_kw(kw::THEN)?;
-            let result = self.parse_expr(prec::NONE)?;
+            let result = self.parse_expression(prec::NONE)?;
             when_clauses.push((cond, result));
         }
         if when_clauses.is_empty() {
@@ -257,7 +257,7 @@ impl<'sql> Parser<'sql> {
         }
         let else_clause = if self.is_kw(kw::ELSE) {
             self.advance();
-            Some(Box::new(self.parse_expr(prec::NONE)?))
+            Some(Box::new(self.parse_expression(prec::NONE)?))
         } else {
             None
         };
@@ -275,15 +275,15 @@ impl<'sql> Parser<'sql> {
     /// `pkg/parser/expr_prefix_parser.go`'s `parsePrefixKeywordExpr`,
     /// `case row:`). See [`tidb_ast::Expr::Row`]'s own doc for why a bare
     /// `(expr, expr, ...)` (no `ROW` keyword) builds the identical node —
-    /// that shape is handled by the primary `"("` case in `parse_prefix`,
+    /// that shape is handled by the primary `"("` case in `parse_prefix_expr`,
     /// not here.
     pub(crate) fn parse_row_constructor(&mut self) -> PResult<Expr> {
         self.advance(); // ROW
         self.expect_op("(")?;
-        let mut values = vec![self.parse_expr(prec::NONE)?];
+        let mut values = vec![self.parse_expression(prec::NONE)?];
         while self.is_op(",") {
             self.advance();
-            values.push(self.parse_expr(prec::NONE)?);
+            values.push(self.parse_expression(prec::NONE)?);
         }
         if values.len() < 2 {
             return Err(self.err_here("ROW constructor requires at least 2 elements"));
@@ -321,10 +321,10 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_char_func(&mut self) -> PResult<Expr> {
         self.advance(); // CHAR
         self.expect_op("(")?;
-        let mut args = vec![self.parse_expr(prec::NONE)?];
+        let mut args = vec![self.parse_expression(prec::NONE)?];
         while self.is_op(",") {
             self.advance();
-            args.push(self.parse_expr(prec::NONE)?);
+            args.push(self.parse_expression(prec::NONE)?);
         }
         if self.is_kw(kw::USING) {
             self.advance();
@@ -353,7 +353,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_weight_string(&mut self) -> PResult<Expr> {
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         let as_type = if self.is_kw(kw::AS) {
             self.advance();
             let ty = if self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) {
@@ -396,9 +396,9 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_position_func(&mut self) -> PResult<Expr> {
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let substr = self.parse_expr(prec::PREDICATE + 1)?;
+        let substr = self.parse_expression(prec::PREDICATE + 1)?;
         self.expect_kw(kw::IN)?;
-        let str = self.parse_expr(prec::NONE)?;
+        let str = self.parse_expression(prec::NONE)?;
         self.expect_op(")")?;
         Ok(Expr::Position {
             name,
@@ -413,17 +413,17 @@ impl<'sql> Parser<'sql> {
         let origin_position = self.peek().offset;
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let mut args = vec![self.parse_expr(prec::NONE)?];
+        let mut args = vec![self.parse_expression(prec::NONE)?];
         let from = self.is_kw(kw::FROM);
         if from {
             self.advance();
         } else {
             self.expect_op(",")?;
         }
-        args.push(self.parse_expr(prec::NONE)?);
+        args.push(self.parse_expression(prec::NONE)?);
         if if from { self.is_kw(kw::FOR) } else { self.is_op(",") } {
             self.advance();
-            args.push(self.parse_expr(prec::NONE)?);
+            args.push(self.parse_expression(prec::NONE)?);
         }
         self.expect_op(")")?;
         Ok(Expr::Func {
@@ -462,10 +462,10 @@ impl<'sql> Parser<'sql> {
             let remstr = if self.is_kw(kw::FROM) {
                 Expr::String(" ".to_string())
             } else {
-                self.parse_expr(prec::NONE)?
+                self.parse_expression(prec::NONE)?
             };
             self.expect_kw(kw::FROM)?;
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             self.expect_op(")")?;
             return Ok(Expr::Trim {
                 name,
@@ -474,10 +474,10 @@ impl<'sql> Parser<'sql> {
                 direction: Some(direction),
             });
         }
-        let first = self.parse_expr(prec::NONE)?;
+        let first = self.parse_expression(prec::NONE)?;
         if self.is_kw(kw::FROM) {
             self.advance();
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             self.expect_op(")")?;
             return Ok(Expr::Trim {
                 name,
@@ -561,7 +561,7 @@ impl<'sql> Parser<'sql> {
             _ => None,
         };
         if let Some((style, cast_type)) = typed {
-            let value = self.parse_expr(prec::NONE)?;
+            let value = self.parse_expression(prec::NONE)?;
             self.expect_op("}")?;
             return Ok(Expr::Cast(CastExpr {
                 expr: Box::new(value),
@@ -570,7 +570,7 @@ impl<'sql> Parser<'sql> {
                 array: false,
             }));
         }
-        let inner = self.parse_expr(prec::NONE)?;
+        let inner = self.parse_expression(prec::NONE)?;
         self.expect_op("}")?;
         Ok(inner)
     }
@@ -594,7 +594,7 @@ impl<'sql> Parser<'sql> {
         self.expect_op(")")?;
         self.expect_kw(kw::AGAINST)?;
         self.expect_op("(")?;
-        let against = self.parse_expr(prec::PREDICATE + 1)?;
+        let against = self.parse_expression(prec::PREDICATE + 1)?;
         let modifier = if self.is_kw(kw::IN) {
             self.advance();
             if self.is_kw(kw::BOOLEAN) {

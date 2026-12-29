@@ -15,7 +15,7 @@
 //! Complete structural translation of `pkg/parser/ddl_placement_parser.go`.
 
 use tidb_ast::{
-    AlterPlacementPolicyStmt, CreatePlacementPolicyStmt, DdlStmt, DropPlacementPolicyStmt,
+    AlterPlacementPolicyStmt, CreatePlacementPolicyStmt, DropPlacementPolicyStmt,
     PlacementOption,
 };
 use tidb_lexer::kw;
@@ -23,34 +23,7 @@ use tidb_lexer::kw;
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn is_placement_policy_source_statement(&self) -> bool {
-        ((self.is_kw(kw::CREATE) || self.is_kw(kw::ALTER) || self.is_kw(kw::DROP))
-            && self.is_kw_at(1, kw::PLACEMENT)
-            && self.is_kw_at(2, kw::POLICY))
-            || (self.is_kw(kw::CREATE)
-                && self.is_kw_at(1, kw::OR)
-                && self.is_kw_at(2, kw::REPLACE)
-                && self.is_kw_at(3, kw::PLACEMENT)
-                && self.is_kw_at(4, kw::POLICY))
-    }
-
-    pub(crate) fn parse_placement_policy_source_statement(&mut self) -> PResult<DdlStmt> {
-        if self.is_kw(kw::CREATE) {
-            Ok(DdlStmt::CreatePlacementPolicy(Box::new(
-                self.parse_create_placement_policy()?,
-            )))
-        } else if self.is_kw(kw::ALTER) {
-            Ok(DdlStmt::AlterPlacementPolicy(Box::new(
-                self.parse_alter_placement_policy()?,
-            )))
-        } else {
-            Ok(DdlStmt::DropPlacementPolicy(Box::new(
-                self.parse_drop_placement_policy()?,
-            )))
-        }
-    }
-
-    fn parse_create_placement_policy(&mut self) -> PResult<CreatePlacementPolicyStmt> {
+    pub(crate) fn parse_create_placement_policy_stmt(&mut self) -> PResult<CreatePlacementPolicyStmt> {
         self.expect_kw(kw::CREATE)?;
         let or_replace = if self.is_kw(kw::OR) {
             self.advance();
@@ -72,7 +45,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    fn parse_alter_placement_policy(&mut self) -> PResult<AlterPlacementPolicyStmt> {
+    pub(crate) fn parse_alter_placement_policy_stmt(&mut self) -> PResult<AlterPlacementPolicyStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::PLACEMENT)?;
         self.expect_kw(kw::POLICY)?;
@@ -86,7 +59,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    fn parse_drop_placement_policy(&mut self) -> PResult<DropPlacementPolicyStmt> {
+    pub(crate) fn parse_drop_placement_policy_stmt(&mut self) -> PResult<DropPlacementPolicyStmt> {
         self.expect_kw(kw::DROP)?;
         self.expect_kw(kw::PLACEMENT)?;
         self.expect_kw(kw::POLICY)?;
