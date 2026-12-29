@@ -90,13 +90,13 @@ fn append_decimal_average(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, sum: 
         .div_mysql_with_warning(&Decimal::from_int(count), sctx.div_precision_increment())
         .ok_or_else(|| ExecError::internal("AVG divided by a zero count"))?;
     if let Some(error) = error {
-        return Err(crate::aggfuncs::decimal_error(error));
+        return Err(error.into());
     }
     let mut frac = base.ret_tp.decimal();
     if frac == -1 {
         frac = MaxDecimalScale;
     }
-    let final_result = final_result.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
+    let final_result = final_result.round_with_error(frac as i32, true)?;
     chk.append_datum(base.ordinal, &Datum::Decimal(final_result));
     Ok(())
 }

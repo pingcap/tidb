@@ -46,6 +46,7 @@ fn mview_delta_merge_agg_func_name(kind: AggKind) -> &'static str {
     match kind {
         AggKind::CountStar | AggKind::Count => names::COUNT,
         AggKind::Sum => names::SUM,
+        AggKind::Avg => names::AVG,
         AggKind::Min => names::MIN,
         AggKind::Max => names::MAX,
     }

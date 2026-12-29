@@ -324,6 +324,27 @@ fn test_import_query_plan_execution() {
         assert_eq!(worker.vars.in_mview_maintenance, in_maintenance);
     }
 
+    // "MV decimal AVG returns truncation errors"
+    exec_all(&mut tk, &[
+        "create table query_avg_src (g int, v decimal(65,30))",
+        "insert into query_avg_src values (1, 99999999999999999999999999999999999.123456789012345678901234567890)",
+        "set div_precision_increment=30",
+    ]);
+    let sql = "import into unused_target from select /*+ HASH_AGG() */ avg(v) from query_avg_src group by g";
+    tk.vars.in_mview_maintenance = true;
+    exec_all(&mut tk, &["begin"]);
+    let captured = capture_import_query(&mut tk, sql);
+    exec_all(&mut tk, &["rollback"]);
+    tk.vars.in_mview_maintenance = false;
+    exec_all(&mut tk, &["set div_precision_increment=8"]);
+    let (tx, rx) = tidb_goruntime::chan::bounded::<QueryChunk>(1);
+    let mut worker = stack.factory.open_session(session_context(18)).expect("session opens");
+    let error = worker
+        .run_import_query(&tidb_gocontext::Context::background(), &import_query(&captured, sql, 1, &Arc::default()), &tx)
+        .unwrap_err();
+    assert!(format!("{error:?}").contains("1265"), "{error:?}");
+    assert!(rx.is_empty());
+
     // "statement time"
     let sql = "import into unused_target from select unix_timestamp(now())";
     exec_all(&mut tk, &["set @@timestamp = 1000000000", "begin"]);

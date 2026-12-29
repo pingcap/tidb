@@ -18,7 +18,7 @@
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::row::Row;
-use tidb_datatype::{add_int64, add_uint64, sub_int64, sub_uint64, OverflowError};
+use tidb_datatype::{add_int64, add_uint64, sub_int64, sub_uint64};
 use tidb_driver_error::ExecError;
 use tidb_set::Int64SetWithMemoryUsage;
 
@@ -72,11 +72,6 @@ impl BaseSumIntAggFunc {
     }
 }
 
-/// Go `types.AddInt64`'s `ErrOverflow`.
-fn overflow(error: OverflowError) -> ExecError {
-    ExecError::from(tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()))
-}
-
 /// Go `sumInt` and `sumUint`: the same sum over `i64` and `u64`.
 macro_rules! sum_int {
     (
@@ -97,7 +92,7 @@ macro_rules! sum_int {
                     p.not_null_row_count = 1;
                     return Ok(());
                 }
-                p.val = $add(p.val, value).map_err(overflow)?;
+                p.val = $add(p.val, value)?;
                 p.not_null_row_count += 1;
                 Ok(())
             }
@@ -146,7 +141,7 @@ macro_rules! sum_int {
                     *p2 = p1;
                     return Ok(0);
                 }
-                p2.val = $add(p2.val, p1.val).map_err(overflow)?;
+                p2.val = $add(p2.val, p1.val)?;
                 p2.not_null_row_count += p1.not_null_row_count;
                 Ok(0)
             }
@@ -178,14 +173,14 @@ macro_rules! sum_int {
                     let Some(value) = self.input(sctx, get_row(last_start.wrapping_add(i))?)? else {
                         continue;
                     };
-                    p.val = $sub(p.val, value).map_err(overflow)?;
+                    p.val = $sub(p.val, value)?;
                     p.not_null_row_count -= 1;
                 }
                 for i in 0..shift_end {
                     let Some(value) = self.input(sctx, get_row(last_end.wrapping_add(i))?)? else {
                         continue;
                     };
-                    p.val = $add(p.val, value).map_err(overflow)?;
+                    p.val = $add(p.val, value)?;
                     p.not_null_row_count += 1;
                 }
                 Ok(())
@@ -252,7 +247,7 @@ macro_rules! sum_distinct_int {
                 }
                 let mut sum: $val = 0;
                 for key in p.val_set.iter() {
-                    sum = $add(sum, *key as $val).map_err(overflow)?;
+                    sum = $add(sum, *key as $val)?;
                 }
                 chk.$append(self.0.base.ordinal, sum);
                 Ok(())

@@ -95,6 +95,25 @@ impl From<tidb_table::column::CastError> for ExecError {
     }
 }
 
+/// The Go error a decimal operation returns beside its bounded value.
+impl From<tidb_datatype::DecimalCodecWarning> for ExecError {
+    #[cold]
+    fn from(error: tidb_datatype::DecimalCodecWarning) -> Self {
+        Self::Eval(EvalError::Conversion(match error {
+            tidb_datatype::DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+            tidb_datatype::DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
+        }))
+    }
+}
+
+/// Go `types.AddInt64` and its siblings' `ErrOverflow`.
+impl From<tidb_datatype::OverflowError> for ExecError {
+    #[cold]
+    fn from(error: tidb_datatype::OverflowError) -> Self {
+        Self::from(tidb_datatype::types_errors::ERR_OVERFLOW.generate(error.to_string()))
+    }
+}
+
 impl From<EvalError> for ExecError {
     #[cold]
     fn from(err: EvalError) -> Self {

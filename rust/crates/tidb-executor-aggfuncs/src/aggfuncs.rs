@@ -241,14 +241,6 @@ pub fn group_concat_bytes(value: &Datum) -> Result<Vec<u8>, ExecError> {
     })
 }
 
-/// The Go error a decimal operation returns beside its bounded value.
-pub(crate) fn decimal_error(error: tidb_datatype::DecimalCodecWarning) -> ExecError {
-    ExecError::Eval(tidb_exprctx::EvalError::Conversion(match error {
-        tidb_datatype::DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-        tidb_datatype::DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-    }))
-}
-
 /// Go `MyDecimal.ToHashKey`'s `ErrBadNumber`.
 pub(crate) fn bad_number(_: tidb_datatype::DecimalCodecError) -> ExecError {
     ExecError::Eval(tidb_exprctx::EvalError::Conversion(

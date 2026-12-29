@@ -760,7 +760,7 @@ fn test_build_min_max_nullable_dependency_order() {
             }
             AggKind::Max => require_dependencies(ai, &[2, 3, 4, 5, 12]),
             AggKind::Min => require_dependencies(ai, &[6, 7, 8, 9, 12]),
-            AggKind::Sum => {}
+            AggKind::Sum | AggKind::Avg => {}
         }
     }
 }
@@ -819,6 +819,56 @@ fn test_build_sum_nullable_with_duplicate_count_expr() {
 }
 
 #[test]
+fn test_build_avg_uses_count_star_for_not_null_arg() {
+    let (base, mlog, mut mv) = build_over_t(
+        (41, 42, 43),
+        "mv_avg_not_null_tbl",
+        &[("cnt_star", FieldTypeCode::LongLong), ("avg_b", FieldTypeCode::NewDecimal), ("sum_b", FieldTypeCode::NewDecimal)],
+        "select a, count(1), avg(t.B), sum(b) from t group by a",
+    );
+    for offset in [0, 1] {
+        col_at(&base, offset).write().field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    }
+    let build = |mv: &TableInfo| {
+        let is = mock_info_schema(&[&base, &mlog, mv]);
+        mview::build(&parse, &is, mv, BuildOptions { from_ts: 10, to_ts: 0 }, None).unwrap()
+    };
+    let res = build(&mv);
+    assert_eq!(1, res.count_star_mv_offset);
+    let kinds: Vec<_> = res.agg_infos.iter().map(|ai| ai.kind).collect();
+    assert_eq!(kinds, [AggKind::CountStar, AggKind::Avg, AggKind::Sum]);
+    require_dependencies(&res.agg_infos[0], &[0]);
+    require_dependencies(&res.agg_infos[1], &[5, 3, 3]);
+    require_dependencies(&res.agg_infos[2], &[1, 3]);
+    assert!(res.agg_infos[1..].iter().all(|ai| ai.arg_col_name == "b"));
+
+    // Go subtest `first matching SUM and COUNT`.
+    (_, _, mv) = build_over_t(
+        (41, 42, 43),
+        "mv_avg_not_null_tbl",
+        &[
+            ("cnt_star", FieldTypeCode::LongLong),
+            ("avg_b", FieldTypeCode::NewDecimal),
+            ("sum_b", FieldTypeCode::NewDecimal),
+            ("cnt_b", FieldTypeCode::LongLong),
+            ("sum_b_again", FieldTypeCode::NewDecimal),
+            ("cnt_b_again", FieldTypeCode::LongLong),
+            ("avg_b_again", FieldTypeCode::NewDecimal),
+        ],
+        "select a, count(1), avg(t.B), sum(b), count(b), sum(t.b), count(t.b), avg(b) from t group by a",
+    );
+    let res = build(&mv);
+    let base_offset = res.delta_column_count;
+    let avgs: Vec<_> = res.agg_infos.iter().filter(|ai| ai.kind == AggKind::Avg).collect();
+    assert_eq!(2, avgs.len());
+    for ai in avgs {
+        require_dependencies(ai, &[base_offset + 3, base_offset + 4, base_offset + 1]);
+    }
+    let sum = res.agg_infos.iter().find(|ai| ai.mv_offset == 3).unwrap();
+    assert_eq!((2, base_offset + 4), (sum.dependencies.len(), sum.dependencies[1]));
+}
+
+#[test]
 fn test_build_min_max_nullable_with_duplicate_count_expr() {
     let (base, mlog, mv) = build_over_t(
         (212, 222, 232),
@@ -848,7 +898,7 @@ fn test_build_min_max_nullable_with_duplicate_count_expr() {
             }
             AggKind::Max => require_dependencies(ai, &[3, 4, 5, 6, 13]),
             AggKind::Min => require_dependencies(ai, &[7, 8, 9, 10, 13]),
-            AggKind::Sum => {}
+            AggKind::Sum | AggKind::Avg => {}
         }
     }
 }

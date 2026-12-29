@@ -175,16 +175,12 @@ enum SumValue {
     Decimal(MyDecimal),
 }
 
-fn overflow(error: tidb_datatype::OverflowError) -> ExecError {
-    err(error.to_string())
-}
-
 /// Go `types.DecimalAdd`.
 fn decimal_add(old: &MyDecimal, delta: &MyDecimal) -> Result<MyDecimal, ExecError> {
     let (sum, warning) =
         tidb_datatype::Decimal::from_my_decimal(old).add_mysql(&tidb_datatype::Decimal::from_my_decimal(delta));
     if let Some(warning) = warning {
-        return Err(err(format!("{warning:?}")));
+        return Err(warning.into());
     }
     sum.to_my_decimal().map_err(|e| err(format!("{e:?}")))
 }
@@ -194,12 +190,10 @@ impl SumMerger {
     fn add(&self, cols: &SumMergeColumns<'_>, row_idx: usize) -> Result<SumValue, ExecError> {
         Ok(match self.kind {
             SumKind::Int => SumValue::Int(
-                tidb_datatype::add_int64(cols.old_col.get_int64(row_idx), cols.delta_col.get_int64(row_idx))
-                    .map_err(overflow)?,
+                tidb_datatype::add_int64(cols.old_col.get_int64(row_idx), cols.delta_col.get_int64(row_idx))?,
             ),
             SumKind::Uint => SumValue::Uint(
-                tidb_datatype::add_integer(cols.old_col.get_uint64(row_idx), cols.delta_col.get_int64(row_idx))
-                    .map_err(overflow)?,
+                tidb_datatype::add_integer(cols.old_col.get_uint64(row_idx), cols.delta_col.get_int64(row_idx))?,
             ),
             SumKind::Float64 => {
                 SumValue::Float64(cols.old_col.get_float64(row_idx) + cols.delta_col.get_float64(row_idx))
@@ -217,7 +211,7 @@ impl SumMerger {
             SumKind::Int => SumValue::Int(cols.delta_col.get_int64(row_idx)),
             // Go `types.AddInteger(0, delta)`.
             SumKind::Uint => {
-                SumValue::Uint(tidb_datatype::add_integer(0, cols.delta_col.get_int64(row_idx)).map_err(overflow)?)
+                SumValue::Uint(tidb_datatype::add_integer(0, cols.delta_col.get_int64(row_idx))?)
             }
             SumKind::Float64 => SumValue::Float64(cols.delta_col.get_float64(row_idx)),
             SumKind::Decimal => SumValue::Decimal(cols.delta_col.get_my_decimal(row_idx)),

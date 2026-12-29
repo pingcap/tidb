@@ -310,7 +310,7 @@ impl AggFunc for Sum4Decimal {
             frac = MaxDecimalScale;
         }
         // Go `p.val.Round(&p.val, frac, types.ModeHalfUp)`.
-        p.val = p.val.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
+        p.val = p.val.round_with_error(frac as i32, true)?;
         chk.append_datum(self.base.ordinal, &Datum::Decimal(p.val.clone()));
         Ok(())
     }

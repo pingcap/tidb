@@ -76,6 +76,11 @@ fn test_create_materialized_view_validation_coverage() {
     );
     exec_err_contains(
         &mut tk,
+        "create materialized view mv_bit_or (a, bit_or_b, cnt) as select a, bit_or(b), count(1) from t_mv_validation group by a",
+        "unsupported aggregate function in CREATE MATERIALIZED VIEW: agg bit_or",
+    );
+    exec_err_contains(
+        &mut tk,
         "create materialized view mv_rand (a, cnt) as select a, count(1) from t_mv_validation where rand() > 0 group by a",
         "WHERE clause must be deterministic",
     );
@@ -95,6 +100,22 @@ fn test_create_materialized_view_validation_coverage() {
     assert_eq!(info.refresh_schedule_sql_mode, tk.vars().sql_mode().0);
     assert!(info.definition_time_zone.name.is_empty());
     assert_eq!(info.definition_time_zone.offset, 8 * 60 * 60);
+
+    // "AVG maintains its value from the explicit SUM and COUNT state."
+    must_exec_all(&mut tk, &["create materialized view mv_avg_column (a, avg_b, sum_b, cnt_b, cnt) as select a, avg(b), sum(b), count(b), count(1) from t_mv_validation group by a"]);
+    assert_eq!(
+        answer(&mut tk, "select a, avg_b, sum_b, cnt_b, cnt from mv_avg_column order by a"),
+        r#"RS:[["1","7.5000","15","2","2"],["2","7.0000","7","1","1"]]"#
+    );
+    must_exec_all(&mut tk, &["create materialized view mv_avg_not_null (a, avg_b, sum_b, cnt) as select a, avg(b), sum(b), count(1) from t_mv_validation group by a"]);
+    assert_eq!(
+        answer(&mut tk, "select a, avg_b, sum_b, cnt from mv_avg_not_null order by a"),
+        r#"RS:[["1","7.5000","15","2"],["2","7.0000","7","1"]]"#
+    );
+    assert_eq!(
+        mview_info(&stack, "mv_avg_column").definition_div_precision_increment.to_string(),
+        tk.vars().get_system("div_precision_increment").unwrap()
+    );
 
     // "Aggregate function names are case-insensitive."
     must_exec_all(&mut tk, &["create materialized view mv_upper_aggregate (a, s, cnt) as select a, SUM(b), COUNT(1) from t_mv_validation group by a"]);
@@ -160,6 +181,37 @@ fn test_create_materialized_view_validation_coverage() {
         "create materialized view mv_missing_count_column (a, cnt_b, cnt) as select a, count(b), count(1) from t_mv_missing_column group by a",
         "does not contain column b",
     );
+
+    // "decimal AVG physical precision"
+    must_exec_all(&mut tk, &[
+        "set div_precision_increment=4",
+        "create table t_mv_decimal_avg (a int not null, b decimal(65,30))",
+        "insert into t_mv_decimal_avg values (1,10),(1,20)",
+        "create materialized view log on t_mv_decimal_avg(a,b)",
+        "create materialized view mv_decimal_avg(a,av,s,c,n) as select a,avg(b),sum(b),count(b),count(*) from t_mv_decimal_avg group by a",
+    ]);
+    assert_eq!(
+        single_value(&mut tk, "select column_type from information_schema.columns where table_schema='test' and table_name='mv_decimal_avg' and column_name='av'"),
+        "decimal(65,30)"
+    );
+    assert_eq!(single_value(&mut tk, "select av from mv_decimal_avg"), "15.000000000000000000000000000000");
+
+    // "AVG floating-point scale"
+    must_exec_all(&mut tk, &[
+        "create table t_mv_avg_float (a int not null, f float not null, d double not null, fp float(24) not null, f2 float(8,2) not null, d2 double(8,2) not null, f0 float(8,0) not null, d0 double(8,0) not null)",
+        "create materialized view log on t_mv_avg_float (a, f, d, fp, f2, d2, f0, d0)",
+    ]);
+    for col in ["f2", "d2", "f0", "d0"] {
+        exec_err_contains(
+            &mut tk,
+            &format!("create materialized view mv_avg_{col} (a, av, s, n) as select a, avg({col}), sum({col}), count(*) from t_mv_avg_float group by a"),
+            "AVG does not support FLOAT(M,D) or DOUBLE(M,D)",
+        );
+    }
+    must_exec_all(&mut tk, &[
+        "create materialized view mv_avg_float (a, avf, sf, avd, sd, avp, sp, n) as select a, avg(f), sum(f), avg(d), sum(d), avg(fp), sum(fp), count(*) from t_mv_avg_float group by a",
+        "create materialized view mv_sum_float (a, sf2, sd2, sf0, sd0, n) as select a, sum(f2), sum(d2), sum(f0), sum(d0), count(*) from t_mv_avg_float group by a",
+    ]);
 }
 
 #[test]

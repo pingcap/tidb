@@ -659,6 +659,24 @@ fn unsupported_aggregate(name: &str) -> MysqlError {
     general_unsupported(format!("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {name}"))
 }
 
+/// Go master `validateCreateMaterializedViewQuery`'s check of an AVG
+/// argument's type.
+fn check_mview_avg_column(field_type: &tidb_datatype::FieldType) -> Result<(), MysqlError> {
+    use tidb_datatype::FieldTypeCode as Code;
+    match field_type.code() {
+        Code::Tiny | Code::Short | Code::Int24 | Code::Long | Code::LongLong | Code::NewDecimal => Ok(()),
+        // A fixed-scale floating-point SUM is rounded before the next FAST refresh.
+        Code::Float | Code::Double if field_type.decimal() != tidb_datatype::UNSPECIFIED_LENGTH => {
+            Err(general_unsupported("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)"))
+        }
+        Code::Float | Code::Double => Ok(()),
+        code => Err(general_unsupported_ddl(format!(
+            "CREATE MATERIALIZED VIEW AVG does not support column type {}",
+            code.mysql_type()
+        ))),
+    }
+}
+
 /// Go master `extractSingleTableNameAndAliasFromSelect`: the table path and
 /// its alias.
 fn extract_single_table_name_and_alias_from_select(
@@ -921,6 +939,8 @@ pub(crate) fn validate_create_materialized_view_query(
     let mut group_by_not_null: Vec<bool> = Vec::new();
     let mut count_expr_cols: Vec<String> = Vec::new();
     let mut nullable_sum_cols: Vec<String> = Vec::new();
+    let mut sum_expr_cols: Vec<String> = Vec::new();
+    let mut avg_expr_cols: Vec<String> = Vec::new();
     let mut used_cols: Vec<String> = Vec::new();
     let use_col = |used: &mut Vec<String>, name: &str| {
         if !used.iter().any(|seen| seen == name) {
@@ -991,7 +1011,7 @@ pub(crate) fn validate_create_materialized_view_query(
             }
             tidb_ast::Expr::Aggregate { name, written, args, .. } => {
                 let agg = name.to_ascii_lowercase();
-                if !matches!(agg.as_str(), "count" | "sum" | "min" | "max") {
+                if !matches!(agg.as_str(), "count" | "sum" | "min" | "max" | "avg") {
                     return Err(unsupported_aggregate(written.as_deref().unwrap_or(name)));
                 }
                 if agg == "count" {
@@ -1023,10 +1043,11 @@ pub(crate) fn validate_create_materialized_view_query(
                     ));
                 };
                 let name = resolve(path)?;
+                let column = base_column(&name);
+                let code = column.field_type.code();
                 if agg == "sum" {
                     has_sum = true;
-                    let column = base_column(&name);
-                    let code = column.field_type.code();
+                    use_col(&mut sum_expr_cols, &name);
                     if code.is_type_time() || code == tidb_datatype::FieldTypeCode::Duration {
                         return Err(general_unsupported(
                             "CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column",
@@ -1035,6 +1056,9 @@ pub(crate) fn validate_create_materialized_view_query(
                     if !column.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
                         use_col(&mut nullable_sum_cols, &name);
                     }
+                } else if agg == "avg" {
+                    check_mview_avg_column(&column.field_type)?;
+                    use_col(&mut avg_expr_cols, &name);
                 } else {
                     has_min_or_max = true;
                 }
@@ -1051,6 +1075,11 @@ pub(crate) fn validate_create_materialized_view_query(
     if let Some(column) = nullable_sum_cols.iter().find(|column| !count_expr_cols.contains(column)) {
         return Err(general_unsupported(format!(
             "CREATE MATERIALIZED VIEW SUM on nullable column {column} requires matching COUNT({column}) in SELECT list"
+        )));
+    }
+    if let Some(column) = avg_expr_cols.iter().find(|column| !sum_expr_cols.contains(column)) {
+        return Err(general_unsupported_ddl(format!(
+            "unsupported aggregate function: CREATE MATERIALIZED VIEW AVG on column {column} requires matching SUM({column}) in SELECT list"
         )));
     }
     let mut group_by_infos = Vec::with_capacity(select.group_by.len());

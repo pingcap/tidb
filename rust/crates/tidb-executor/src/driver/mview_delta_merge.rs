@@ -97,6 +97,7 @@ fn format_agg_dependency(info: &AggInfo) -> String {
             let kind = match kind {
                 AggKind::Count => "count",
                 AggKind::Sum => "sum",
+                AggKind::Avg => "avg",
                 AggKind::Min => "min",
                 AggKind::Max => "max",
                 AggKind::CountStar => unreachable!(),
@@ -501,6 +502,7 @@ pub fn run_mview_delta_merge(
     let mut exec = tidb_executor_mviewdeltamergeagg::Exec::new(source);
     exec.agg_mappings = agg_mappings;
     exec.delta_agg_col_count = delta as i64;
+    exec.div_precision_increment = ctx.div_precision_increment();
     exec.min_max_recompute = min_max_recompute;
     exec.target_table = Some(Box::new(target));
     exec.target_handle_cols = Some(build.mv_table_pk_cols.clone());

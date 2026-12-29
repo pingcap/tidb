@@ -1911,6 +1911,10 @@ pub fn init_m_view_session(
     current_db: &str,
     resource_group: &str,
 ) -> Result<MViewSessionRestore, tidb_terror::MysqlError> {
+    let max_increment = tidb_variable::sysvar::get_sys_var("div_precision_increment").map_or(0, |var| var.max_value);
+    if !u64::try_from(mview_info.definition_div_precision_increment).is_ok_and(|value| value <= max_increment) {
+        return Err(tidb_terror::MysqlError::unknown("materialized view: invalid maintenance numeric metadata"));
+    }
     mview_info
         .definition_time_zone
         .get_location()
@@ -4051,6 +4055,26 @@ mod mview_worker_tests {
             assert!(keep, "{name}");
             assert_eq!(expected, value, "{name}");
         }
+
+        let mut definition = tidb_model::table::MaterializedViewInfo {
+            definition_time_zone: tidb_model::TimeZoneLocation::new("UTC", 0),
+            ..Default::default()
+        };
+        let restore = super::init_m_view_session(&mut sess_vars, &definition, "mv_db", "mv_group").unwrap();
+        assert_eq!(tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT, i64::from(sess_vars.div_precision_increment()));
+        let (value, keep) = sess_vars.get_session_states_system_var("div_precision_increment").unwrap();
+        assert!(keep);
+        assert_eq!("0", value);
+        worker_vars.set_system_var("div_precision_increment", value).unwrap();
+        assert_eq!(sess_vars.div_precision_increment(), worker_vars.div_precision_increment());
+        restore.restore(&mut sess_vars);
+        assert_eq!(2, sess_vars.div_precision_increment());
+
+        definition.definition_div_precision_increment =
+            i64::try_from(tidb_variable::sysvar::get_sys_var("div_precision_increment").unwrap().max_value).unwrap() + 1;
+        let error = super::init_m_view_session(&mut sess_vars, &definition, "mv_db", "mv_group").err().unwrap();
+        assert!(error.error_string().contains("invalid maintenance numeric metadata"), "{error}");
+        assert_eq!(2, sess_vars.div_precision_increment());
     }
 
     #[test]

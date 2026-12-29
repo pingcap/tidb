@@ -8953,6 +8953,7 @@ dependencies = [
  "tidb-table",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
 ]
 
 [[package]]
