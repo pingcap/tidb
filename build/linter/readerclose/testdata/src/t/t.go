@@ -602,3 +602,43 @@ func badCallbackHelperNoop(ctx context.Context, s Storage) error {
 	defer runCBNoop(c)
 	return nil
 }
+
+func badReslicedCallbackOffset(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_reslice.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	cs := make([]func(), 2)
+	cs[0] = func() { _ = r.Close() }
+	cs[1] = func() {}
+	defer runCBSlice(cs[1:])
+	return nil
+}
+
+func cbHop(c *cbBox)   { runCBBox(c) }
+func cbDeep3(c *cbBox) { cbHop(c) }
+func cbDeep2(c *cbBox) { cbDeep3(c) }
+func cbDeep1(c *cbBox) { cbDeep2(c) }
+
+func goodCallbackRevisitShallower(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_revisit.csv")
+	if err != nil {
+		return err
+	}
+	c := &cbBox{cleanup: func() { _ = r.Close() }}
+	defer cbDeep1(c)
+	defer cbHop(c)
+	return nil
+}
+
+// Close is a free no-op function (not a receiver method) and must NOT suppress leaks.
+func Close(_ objectio.Reader) {}
+
+func badFreeCloseFunc(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "free_close.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	Close(r)
+	return nil
+}

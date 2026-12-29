@@ -207,9 +207,16 @@ func borrowedFromHandledInput(call *ssa.Call, readerVal ssa.Value) bool {
 	return isHandled(call.Call.Args[paramIdx], 0, true, nil)
 }
 
+type unchangedParamRes struct {
+	param *ssa.Parameter
+	isNil bool
+	ok    bool
+}
+
 func returnedUnchangedParam(fn *ssa.Function, resIdx int) (int, bool) {
 	var matched *ssa.Parameter
 	seenReturn := false
+	memo := map[ssa.Value]unchangedParamRes{}
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
 			ret, ok := instr.(*ssa.Return)
@@ -220,16 +227,16 @@ func returnedUnchangedParam(fn *ssa.Function, resIdx int) (int, bool) {
 			if resIdx >= len(ret.Results) {
 				return -1, false
 			}
-			p, isNil, ok := resolveUnchangedParam(ret.Results[resIdx], map[ssa.Value]bool{})
-			if !ok {
+			res, _ := resolveUnchangedParam(ret.Results[resIdx], map[ssa.Value]bool{}, memo)
+			if !res.ok {
 				return -1, false
 			}
-			if isNil {
+			if res.isNil {
 				continue
 			}
 			if matched == nil {
-				matched = p
-			} else if matched != p {
+				matched = res.param
+			} else if matched != res.param {
 				return -1, false
 			}
 		}
@@ -241,44 +248,63 @@ func returnedUnchangedParam(fn *ssa.Function, resIdx int) (int, bool) {
 	return idx, idx >= 0
 }
 
-func resolveUnchangedParam(v ssa.Value, onPath map[ssa.Value]bool) (*ssa.Parameter, bool, bool) {
-	if v == nil || onPath[v] {
-		return nil, false, false
+func resolveUnchangedParam(v ssa.Value, onPath map[ssa.Value]bool, memo map[ssa.Value]unchangedParamRes) (unchangedParamRes, bool) {
+	if v == nil {
+		return unchangedParamRes{}, false
+	}
+	if onPath[v] {
+		return unchangedParamRes{}, true
+	}
+	if cached, ok := memo[v]; ok {
+		return cached, false
 	}
 	onPath[v] = true
 	defer delete(onPath, v)
+	var res unchangedParamRes
+	var hitCycle bool
 	switch x := v.(type) {
 	case *ssa.Parameter:
-		return x, false, true
+		res = unchangedParamRes{param: x, ok: true}
 	case *ssa.Const:
-		return nil, x.IsNil(), x.IsNil()
+		res = unchangedParamRes{isNil: x.IsNil(), ok: x.IsNil()}
 	case *ssa.ChangeInterface:
-		return resolveUnchangedParam(x.X, onPath)
+		res, hitCycle = resolveUnchangedParam(x.X, onPath, memo)
 	case *ssa.ChangeType:
-		return resolveUnchangedParam(x.X, onPath)
+		res, hitCycle = resolveUnchangedParam(x.X, onPath, memo)
 	case *ssa.Phi:
 		var matched *ssa.Parameter
+		allOK := true
 		for _, edge := range x.Edges {
-			p, isNil, ok := resolveUnchangedParam(edge, onPath)
-			if !ok {
-				return nil, false, false
+			edgeRes, cyc := resolveUnchangedParam(edge, onPath, memo)
+			if cyc {
+				hitCycle = true
 			}
-			if isNil {
+			if !edgeRes.ok {
+				allOK = false
+				break
+			}
+			if edgeRes.isNil {
 				continue
 			}
 			if matched == nil {
-				matched = p
-			} else if matched != p {
-				return nil, false, false
+				matched = edgeRes.param
+			} else if matched != edgeRes.param {
+				allOK = false
+				break
 			}
 		}
-		if matched == nil {
-			return nil, true, true
+		if allOK {
+			if matched == nil {
+				res = unchangedParamRes{isNil: true, ok: true}
+			} else {
+				res = unchangedParamRes{param: matched, ok: true}
+			}
 		}
-		return matched, false, true
-	default:
-		return nil, false, false
 	}
+	if !hitCycle {
+		memo[v] = res
+	}
+	return res, hitCycle
 }
 
 const maxDepth = 4
@@ -534,9 +560,9 @@ func enqueueMatchingClosureSlot(addr ssa.Value, depth int, enqueue func(ssa.Valu
 	case *ssa.Alloc:
 		enqueue(a)
 	case *ssa.FieldAddr:
-		enqueueStructFieldReads(a.X, a.Field, depth, enqueue, map[ssa.Value]bool{})
+		enqueueStructFieldReads(a.X, a.Field, depth, enqueue, map[ssa.Value]int{})
 	case *ssa.IndexAddr:
-		enqueueSliceIndexReads(a.X, a.Index, depth, enqueue, map[ssa.Value]bool{})
+		enqueueSliceIndexReads(a.X, a.Index, depth, enqueue, map[ssa.Value]int{})
 	}
 }
 
@@ -553,11 +579,22 @@ func callCommonOf(instr ssa.Instruction) *ssa.CallCommon {
 	}
 }
 
-func enqueueStructFieldReads(base ssa.Value, field, depth int, enqueue func(ssa.Value), seen map[ssa.Value]bool) {
-	if base == nil || seen[base] {
+func isZeroOffset(low ssa.Value) bool {
+	if low == nil {
+		return true
+	}
+	c, ok := low.(*ssa.Const)
+	return ok && c.Value != nil && c.Value.Kind() == constant.Int && c.Int64() == 0
+}
+
+func enqueueStructFieldReads(base ssa.Value, field, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
+	if base == nil {
 		return
 	}
-	seen[base] = true
+	if prev, ok := bestDepth[base]; ok && prev <= depth {
+		return
+	}
+	bestDepth[base] = depth
 	refs := base.Referrers()
 	if refs == nil {
 		return
@@ -574,11 +611,11 @@ func enqueueStructFieldReads(base ssa.Value, field, depth int, enqueue func(ssa.
 			}
 		case *ssa.UnOp:
 			if x.Op == token.MUL && x.X == base {
-				enqueueStructFieldReads(x, field, depth, enqueue, seen)
+				enqueueStructFieldReads(x, field, depth, enqueue, bestDepth)
 			}
 		case *ssa.Store:
 			if x.Val == base {
-				enqueueStructFieldReads(x.Addr, field, depth, enqueue, seen)
+				enqueueStructFieldReads(x.Addr, field, depth, enqueue, bestDepth)
 			}
 		case *ssa.Call, *ssa.Defer, *ssa.Go:
 			if depth >= maxDepth {
@@ -591,23 +628,26 @@ func enqueueStructFieldReads(base ssa.Value, field, depth int, enqueue func(ssa.
 			}
 			for i, arg := range common.Args {
 				if arg == base && i < len(callee.Params) {
-					enqueueStructFieldReads(callee.Params[i], field, depth+1, enqueue, seen)
+					enqueueStructFieldReads(callee.Params[i], field, depth+1, enqueue, bestDepth)
 				}
 			}
 		}
 	}
 }
 
-func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, depth int, enqueue func(ssa.Value), seen map[ssa.Value]bool) {
-	if base == nil || seen[base] {
+func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
+	if base == nil {
 		return
 	}
-	seen[base] = true
+	if prev, ok := bestDepth[base]; ok && prev <= depth {
+		return
+	}
+	bestDepth[base] = depth
 	_, idxIsConst := idx.(*ssa.Const)
 	containers := []ssa.Value{base}
 	if refs := base.Referrers(); refs != nil {
 		for _, r := range *refs {
-			if sl, ok := r.(*ssa.Slice); ok && sl.X == base {
+			if sl, ok := r.(*ssa.Slice); ok && sl.X == base && isZeroOffset(sl.Low) {
 				containers = append(containers, sl)
 			}
 		}
@@ -629,11 +669,11 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, depth int, enqueue fu
 				}
 			case *ssa.Store:
 				if x.Val == c {
-					enqueueSliceIndexReads(x.Addr, idx, depth, enqueue, seen)
+					enqueueSliceIndexReads(x.Addr, idx, depth, enqueue, bestDepth)
 				}
 			case *ssa.UnOp:
 				if x.Op == token.MUL && x.X == c {
-					enqueueSliceIndexReads(x, idx, depth, enqueue, seen)
+					enqueueSliceIndexReads(x, idx, depth, enqueue, bestDepth)
 				}
 			case *ssa.Call, *ssa.Defer, *ssa.Go:
 				if depth >= maxDepth {
@@ -646,7 +686,7 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, depth int, enqueue fu
 				}
 				for i, arg := range common.Args {
 					if arg == c && i < len(callee.Params) {
-						enqueueSliceIndexReads(callee.Params[i], idx, depth+1, enqueue, seen)
+						enqueueSliceIndexReads(callee.Params[i], idx, depth+1, enqueue, bestDepth)
 					}
 				}
 			}
@@ -1199,8 +1239,8 @@ func handleCallCommon(
 		return false
 	}
 
-	// Direct call to Close() method on cur.
-	if callee.Name() == "Close" && len(common.Args) >= 1 && common.Args[0] == cur {
+	// Direct call to Close() method on cur (must be a receiver method, not a free function).
+	if callee.Name() == "Close" && callee.Signature.Recv() != nil && len(common.Args) >= 1 && common.Args[0] == cur {
 		return true
 	}
 
