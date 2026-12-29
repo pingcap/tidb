@@ -203,13 +203,16 @@ fn process_admin_batch_sem_target_defaults_and_caller_active_roles() {
     boot.run("SET DEFAULT ROLE NONE TO protected").unwrap();
     bob.run(&kill_victim).unwrap();
     assert_eq!(target.0.load(std::sync::atomic::Ordering::SeqCst), 3);
-    // Go matches global_grants independently of the selected user row.
-    boot.run("CREATE USER 'protected'@'::1'").unwrap();
     boot.run("GRANT RESTRICTED_USER_ADMIN ON *.* TO 'protected'@'%'").unwrap();
     crate::tests_support::assert_err(bob.run(&kill_victim), 1227, "Access denied; you need (at least one of) the RESTRICTED_CONNECTION_ADMIN privilege(s) for this operation");
-    tidb_sem::disable();
+    // Go `resolveUserForVerification`: the victim's address now matches an
+    // account of its own, which the wildcard account's grant doesn't cover.
+    boot.run("CREATE USER 'protected'@'::1'").unwrap();
     bob.run(&kill_victim).unwrap();
     assert_eq!(target.0.load(std::sync::atomic::Ordering::SeqCst), 4);
+    tidb_sem::disable();
+    bob.run(&kill_victim).unwrap();
+    assert_eq!(target.0.load(std::sync::atomic::Ordering::SeqCst), 5);
 }
 
 #[test]

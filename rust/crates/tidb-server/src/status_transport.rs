@@ -173,7 +173,7 @@ pub(crate) fn server_tls_config(
     ))
     .with_safe_default_protocol_versions()
     .map_err(io::Error::other)?;
-    // Go ToTLSConfig has NoClientCert unless SetCNChecker installs an allowlist.
+    // Go ToTLSConfig has NoClientCert unless `SetClusterCNChecker` installs an allowlist.
     let builder = if security.verify_cn().is_empty() {
         builder.with_no_client_auth()
     } else {

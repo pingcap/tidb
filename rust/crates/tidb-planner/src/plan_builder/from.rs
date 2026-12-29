@@ -1615,14 +1615,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if view.security_definer {
             if let Some(verifier) = self.source.privilege_verifier() {
                 for visit in &body_visit_info {
-                    if !verifier.verify_with_user(
-                        &view.definer_user,
-                        &view.definer_host,
-                        &visit.database,
-                        &visit.table,
-                        &visit.column,
-                        visit.privilege,
-                    ) {
+                    if !view.definer.as_deref().is_some_and(|definer| {
+                        verifier.request_verification_with_user(
+                            &visit.database,
+                            &visit.table,
+                            &visit.column,
+                            visit.privilege,
+                            definer,
+                        )
+                    }) {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_VIEW_INVALID
                                 .gen_with_stack_by_args(&[

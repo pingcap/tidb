@@ -121,10 +121,6 @@ impl Session {
         self.node_conn().close();
         self.process.take();
     }
-    /// Go `UserPrivileges.GetAuthWithoutVerification`.
-    pub fn auth_without_verification(&mut self) {
-        self.privilege_extras.set_auth_plugin(None);
-    }
 
     /// Go `session.SetExtensions` and `SessionVars.ConnectionInfo`.
     pub fn set_extensions(&mut self, extensions: SessionExtensions, info: ConnectionInfo) {

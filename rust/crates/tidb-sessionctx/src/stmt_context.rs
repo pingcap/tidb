@@ -74,10 +74,9 @@ use tidb_variable::session_vars::DdlReorgVars;
 
 /// Go `privilege.Manager.RequestVerificationWithUser`, as the planner asks it
 /// for a `SQL SECURITY DEFINER` view's definer: may this definer hold this
-/// privilege on this object, `(user, host, database, table, column,
-/// privilege)`.
+/// privilege on this object, `(database, table, column, privilege, user)`.
 pub type ViewDefinerPrivilegeCheck = Arc<
-    dyn Fn(&str, &str, &str, &str, &str, tidb_mysql::PrivilegeType) -> bool + Send + Sync,
+    dyn Fn(&str, &str, &str, tidb_mysql::PrivilegeType, &tidb_parser::auth::UserIdentity) -> bool + Send + Sync,
 >;
 
 /// Go `privilege.Manager.RequestVerification(activeRoles, ...)`: does this

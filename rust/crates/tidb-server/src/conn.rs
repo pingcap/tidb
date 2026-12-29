@@ -648,6 +648,29 @@ fn login_error(code: u16, state: [u8; 5], message: impl Into<String>) -> MysqlEr
     MysqlError::new(code, state, message).with_identity(identity)
 }
 
+/// The error of a login that `failure` refused.
+fn authentication_error(failure: AuthenticationFailure, user: &str, host: &str, auth: &[u8]) -> MysqlError {
+    match failure {
+        AuthenticationFailure::SecureTransportRequired => secure_transport_required(),
+        AuthenticationFailure::AccountLocked => {
+            login_error(ErrAccountHasBeenLocked, *b"HY000", account_locked_message(user, host))
+        }
+        // The account locked itself after too many wrong passwords.
+        AuthenticationFailure::AutoLocked(lockout) => {
+            login_error(ErUserAccessDeniedForUserAccountBlockedByPasswordLock, *b"HY000", lockout.message())
+        }
+        // The password is right but has expired, and the server does not
+        // admit expired logins into a sandbox session.
+        AuthenticationFailure::PasswordExpired => {
+            login_error(ErrMustChangePasswordLogin, *b"HY000", tidb_privilege::PasswordExpiredLogin.message())
+        }
+        AuthenticationFailure::Storage(error) => error,
+        AuthenticationFailure::AccessDenied => {
+            login_error(ErrAccessDenied, *b"28000", access_denied_message(user, host, auth))
+        }
+    }
+}
+
 /// Go `TiDBDriver.OpenCtx` runs `session.SetCollation`
 /// with the handshake's collation id as soon as the session exists, before the
 /// initial database: character_set_client/connection/results take the
@@ -1162,29 +1185,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
                 self.tls_conn_state.as_ref(),
                 Some(&mut self.pkt),
             )
-            .map_err(|failure| match failure {
-                AuthenticationFailure::SecureTransportRequired => secure_transport_required(),
-                AuthenticationFailure::AccountLocked => {
-                    login_error(ErrAccountHasBeenLocked, *b"HY000", account_locked_message(&self.user, &host))
-                }
-                // The account locked itself after too many wrong passwords.
-                AuthenticationFailure::AutoLocked(lockout) => {
-                    login_error(ErUserAccessDeniedForUserAccountBlockedByPasswordLock, *b"HY000", lockout.message())
-                }
-                // The password is right but has expired, and the server does
-                // not admit expired logins into a sandbox session.
-                AuthenticationFailure::PasswordExpired => login_error(
-                    ErrMustChangePasswordLogin,
-                    *b"HY000",
-                    tidb_privilege::PasswordExpiredLogin.message(),
-                ),
-                AuthenticationFailure::Storage(error) => error,
-                AuthenticationFailure::AccessDenied => login_error(
-                    ErrAccessDenied,
-                    *b"28000",
-                    access_denied_message(&self.user, &host, auth),
-                ),
-            })?;
+            .map_err(|failure| authentication_error(failure, &self.user, &host, auth))?;
         self.refused_as = ConnectionExit::SessionRejected;
         // The server has work now (see `hold_huge_heap`).
         tidb_goruntime::huge_text::allow_huge_heap();
@@ -1461,32 +1462,37 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
         self.open_session_and_do_auth(&resp.auth, &resp.auth_plugin)
     }
 
-    /// Go `clientConn.handleResetConnection`: a new session for the same user
-    /// on the connection's database.
+    /// Go `clientConn.handleResetConnection`: a new session for the account
+    /// authenticated at login, on the connection's database. The old session
+    /// stays until both the account and the database are restored.
     fn handle_reset_connection(&mut self) -> Result<(), MysqlConnectionError> {
-        // Go closes the session first and goes on, once refused, with one that
-        // has no user, which no privilege check stops. The session stays as it
-        // is here.
-        let identity = self
-            .identity
-            .as_ref()
-            .and_then(|identity| self.users.match_again(identity, &self.user, &self.peer.host()))
-            .ok_or_else(|| MysqlError::unknown("Could not reset connection"))?;
-        self.identity = Some(identity);
-        if let Some(ctx) = &mut self.ctx {
+        let could_not_reset = || MysqlError::unknown("Could not reset connection");
+        let current = self.identity.as_ref().ok_or_else(could_not_reset)?;
+        let identity = self.users.verify_reset_connection_account(current).map_err(|failure| {
+            let error = authentication_error(failure, &self.user, &self.peer.host(), b"YES");
+            self.logger.warn(
+                "account verification failed during connection reset",
+                &[
+                    tidb_log::Field::new("user", tidb_log::Value::Str(current.username().to_owned())),
+                    tidb_log::Field::new("host", tidb_log::Value::Str(current.host().to_owned())),
+                    crate::zap_error(error.error_string()),
+                ],
+            );
+            could_not_reset()
+        })?;
+        let in_sandbox_mode = identity.in_sandbox_mode();
+        let last_identity = self.identity.replace(identity.out_of_sandbox());
+        let last_ctx = self.ctx.take();
+        let restored = self.open_ctx().and_then(|()| {
+            self.ctx.as_mut().expect("the new session").reset_connection(&self.dbname, in_sandbox_mode)
+        });
+        // The connection keeps what the login said of its password.
+        self.identity = last_identity;
+        let replaced = if restored.is_ok() { last_ctx } else { std::mem::replace(&mut self.ctx, last_ctx) };
+        if let Some(mut ctx) = replaced {
             ctx.close_for_reset();
         }
-        self.stmts = PreparedStatementRegistry::default();
-        self.open_ctx()?;
-        self.ctx.as_mut().expect("the new session").auth_without_verification();
-        // The new session is the connection's before its database is selected:
-        // when that is gone, the client still gets a clean one.
-        if !self.dbname.is_empty() {
-            let dbname = std::mem::take(&mut self.dbname);
-            let (_, used) = self.use_db(&dbname);
-            self.dbname = dbname;
-            used?;
-        }
+        restored?;
         self.handle_common_connection_reset()
     }
 
@@ -1994,20 +2000,11 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
 
     /// Go `clientConn.useDB`: also the statement, for the extensions.
     fn use_db(&mut self, db: &str) -> (Option<Stmt>, Result<(), MysqlConnectionError>) {
-        let sql = format!("use `{db}`");
-        let ctx = self.ctx.as_mut().expect("an open session");
-        let (text, stmt) = match ctx.parse(&sql) {
-            Ok(stmts) => stmts.into_iter().next().expect("a USE statement"),
-            Err(error) => return (None, Err(error.into())),
-        };
-        let used = ctx
-            .begin_parsed_statement(&text, &stmt)
-            .and_then(|()| ctx.execute_stmt(&text, &stmt).map(drop));
-        ctx.finish_multi_statements();
+        let (stmt, used) = crate::driver::use_db(self.ctx(), db);
         if used.is_ok() {
             db.clone_into(&mut self.dbname);
         }
-        (Some(stmt), used.map_err(Into::into))
+        (stmt, used.map_err(Into::into))
     }
 
     /// Go `clientConn.handleQuery`: the text parses as a whole, and its

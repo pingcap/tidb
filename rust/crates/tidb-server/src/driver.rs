@@ -29,6 +29,18 @@ use tidb_terror::MysqlError;
 use tidb_variable::wire_status::WireStatus;
 use tidb_globalconn::Allocator;
 
+/// Go `clientConn.useDB`'s statement, and what became of it.
+pub(crate) fn use_db<S: QuerySession + ?Sized>(ctx: &mut S, db: &str) -> (Option<Stmt>, Result<(), MysqlError>) {
+    let sql = format!("use `{db}`");
+    let (text, stmt) = match ctx.parse(&sql) {
+        Ok(stmts) => stmts.into_iter().next().expect("a USE statement"),
+        Err(error) => return (None, Err(error)),
+    };
+    let used = ctx.begin_parsed_statement(&text, &stmt).and_then(|()| ctx.execute_stmt(&text, &stmt).map(drop));
+    ctx.finish_multi_statements();
+    (Some(stmt), used)
+}
+
 /// Query capability retained entirely inside one fixed worker thread.
 pub trait QuerySession {
     /// Go `SetExtensions` and `SessionVars.ConnectionInfo`.
@@ -66,8 +78,11 @@ pub trait QuerySession {
     fn session_user_for_log(&self) -> String {
         String::new()
     }
-    /// Go `AuthWithoutVerification` does not bind plugin authorization callbacks.
-    fn auth_without_verification(&mut self) {}
+    /// Go `session.ResetConnection` once the account is verified: restores
+    /// the connection's database, and the sandbox of an expired password.
+    fn reset_connection(&mut self, db_name: &str, _in_sandbox_mode: bool) -> Result<(), MysqlError> {
+        if db_name.is_empty() { Ok(()) } else { use_db(self, db_name).1 }
+    }
 
     /// Shared SQL state used by connection-owned migration handlers.
     fn migration_session(&mut self) -> Option<&mut tidb_session::Session> { None }

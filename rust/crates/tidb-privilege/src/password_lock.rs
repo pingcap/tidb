@@ -68,6 +68,30 @@ impl AccountLockout {
     }
 }
 
+impl PasswordLocking {
+    /// Go `PasswordLocking.CheckAutoLock`: whether the account is marked as
+    /// locked, its lock run out. Both cached and stored records use it.
+    ///
+    /// # Errors
+    ///
+    /// The lock is still in effect.
+    pub fn check_auto_lock(&self, user: &str, host: &str, now: i64) -> Result<bool, AccountLockout> {
+        if !self.auto_account_locked {
+            return Ok(false);
+        }
+        let days = self.password_lock_time_days;
+        if days == -1 {
+            return Err(lockout(user, host, self, "unlimited".into()));
+        }
+        let elapsed = now - self.auto_locked_last_changed;
+        if elapsed > days * SECONDS_PER_DAY {
+            return Ok(true);
+        }
+        let remaining = (days as f64 - elapsed as f64 / SECONDS_PER_DAY as f64).ceil() as i64;
+        Err(lockout(user, host, self, remaining.to_string()))
+    }
+}
+
 /// The three Go login tracking operations, shared by cached and durable accounts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoginPolicyAction {
@@ -91,23 +115,12 @@ impl LoginPolicyAction {
     ) -> Result<(), AccountLockout> {
         match self {
             Self::Verify => {
-                if !locking.auto_account_locked {
-                    return Ok(());
-                }
-                if locking.password_lock_time_days == -1 {
-                    return Err(lockout(user, host, locking, "unlimited".into()));
-                }
-                let elapsed = now - locking.auto_locked_last_changed;
-                if elapsed > locking.password_lock_time_days * SECONDS_PER_DAY {
+                if locking.check_auto_lock(user, host, now)? {
                     locking.auto_account_locked = false;
                     locking.failed_login_count = 0;
                     locking.auto_locked_last_changed = now;
-                    return Ok(());
                 }
-                let remaining = (locking.password_lock_time_days as f64
-                    - elapsed as f64 / SECONDS_PER_DAY as f64)
-                    .ceil() as i64;
-                Err(lockout(user, host, locking, remaining.to_string()))
+                Ok(())
             }
             Self::Failure | Self::Success => {
                 if locking.auto_account_locked {
@@ -120,7 +133,7 @@ impl LoginPolicyAction {
                     }
                     return Ok(());
                 }
-                if !locking.tracking_enabled() {
+                if !locking.auto_lock_enabled() {
                     return Ok(());
                 }
                 locking.failed_login_count = locking.failed_login_count.wrapping_add(1);

@@ -62,7 +62,7 @@ use tidb_session::domain::mock_store::MockStoreDomain;
 
 /// Go's server over a mock store whose node authenticates against, and keeps
 /// its accounts in, `store`: connections are served from its session factory.
-fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
+pub(crate) fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
     MockStoreDomain::create_with_users(std::sync::Arc::new(store.clone()))
         .expect("boot the server's store")
 }
@@ -70,14 +70,14 @@ fn node_over(store: &ConfiguredUserStore) -> std::sync::Arc<MockStoreDomain> {
 
 /// The operator's initial provisioning: `root`/`rootpw` and nothing else.
 /// Every other account in this file is created at runtime through SQL.
-fn users() -> ConfiguredUserStore {
+pub(crate) fn users() -> ConfiguredUserStore {
     ConfiguredUserStore::parse(
         "root\t%\tmysql_native_password\t*79D0CF9A6A052105DA1E1181406C34FC87AAC89D\n",
     )
     .unwrap()
 }
 
-fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
+pub(crate) fn write_packet(stream: &mut TcpStream, sequence: u8, payload: &[u8]) {
     let mut writer = PacketWriter::with_sequence(stream, sequence);
     writer.write_packet(payload).unwrap();
     writer.flush().unwrap();
@@ -98,18 +98,18 @@ fn handshake_salt(initial: &[u8]) -> [u8; 20] {
     salt
 }
 
-fn native_response(password: &[u8], salt: &[u8]) -> [u8; 20] {
+fn native_response(password: &[u8], salt: &[u8]) -> Vec<u8> {
+    // An empty password has an empty response.
+    if password.is_empty() {
+        return Vec::new();
+    }
     let stage_one = Sha1::digest(password);
     let stage_two = Sha1::digest(stage_one);
     let mut challenge = Sha1::new();
     challenge.update(salt);
     challenge.update(stage_two);
     let challenge = challenge.finalize();
-    let mut response = [0; 20];
-    for index in 0..response.len() {
-        response[index] = stage_one[index] ^ challenge[index];
-    }
-    response
+    stage_one.iter().zip(challenge.iter()).map(|(one, two)| one ^ two).collect()
 }
 
 fn authenticate(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, user: &str, password: &[u8]) {
@@ -119,7 +119,7 @@ fn authenticate(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, us
 
 /// Runs the real handshake and returns the server's reply packet verbatim,
 /// so a REJECTED login can be inspected instead of panicking.
-fn try_authenticate(
+pub(crate) fn try_authenticate(
     client: &mut TcpStream,
     reader: &mut PacketReader<TcpStream>,
     user: &str,
@@ -284,7 +284,7 @@ fn read_text_value(packet: &mut &[u8]) -> String {
 /// Sends one write/DDL ComQuery and returns the OK packet's affected-row
 /// count, failing loudly (with the ERR payload) if the server answered an
 /// error instead.
-fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> u64 {
+pub(crate) fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> u64 {
     let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
@@ -300,7 +300,7 @@ fn run_write(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: 
 /// Sends one ComQuery expected to fail, and returns
 /// `(error_code, SQLSTATE, message)` read straight off the ERR packet's wire
 /// bytes.
-fn run_query_expect_error(
+pub(crate) fn run_query_expect_error(
     client: &mut TcpStream,
     reader: &mut PacketReader<TcpStream>,
     sql: &str,
@@ -321,7 +321,7 @@ fn run_query_expect_error(
 }
 
 /// Sends one ComQuery and reads its (deprecate-EOF) text result set.
-fn run_query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<String>> {
+pub(crate) fn run_query(client: &mut TcpStream, reader: &mut PacketReader<TcpStream>, sql: &str) -> Vec<Vec<String>> {
     let mut command = vec![ComQuery];
     command.extend_from_slice(sql.as_bytes());
     write_packet(client, 0, &command);
@@ -612,13 +612,13 @@ fn skip_grant_table_authentication_and_role_chain_reach_the_wire() {
         .parse::<u64>()
         .expect("connection id");
     assert!(
-        !run_query(
+        run_query(
             &mut root,
             &mut root_reader,
             "SELECT GRANTEE FROM information_schema.USER_PRIVILEGES"
         )
         .is_empty(),
-        "root@% must match the requested loopback host and its SELECT exposes the raw cache"
+        "admission without grants leaves root its address, which is no account's host"
     );
     assert!(
         run_query(

@@ -38,7 +38,54 @@ pub struct UserPrivileges<'a> {
     pub extension_access_check_funcs: &'a [AccessCheckFunc],
 }
 
+/// The account a statement runs as, owned: what a check outside the session
+/// builds its [`UserPrivileges`] from.
+#[derive(Clone)]
+pub struct StatementAccount {
+    /// The grants.
+    pub registry: PrivilegeRegistry,
+    /// Go `UserPrivileges.user`.
+    pub user: String,
+    /// Go `UserPrivileges.host`.
+    pub host: String,
+    /// Go `SessionVars.ActiveRoles`.
+    pub roles: Vec<Account>,
+    /// Go `extensionAccessCheckFuncs`.
+    pub access_checks: Vec<AccessCheckFunc>,
+    /// Go `authPluginRequestVerification` / `authPluginRequestDynamicVerification`.
+    pub auth_plugin: Option<AuthPluginVerification>,
+}
+
+impl StatementAccount {
+    /// The account's privilege manager.
+    #[must_use]
+    pub fn privileges(&self) -> UserPrivileges<'_> {
+        UserPrivileges {
+            user: &self.user,
+            host: &self.host,
+            handle: &self.registry,
+            auth_plugin: self.auth_plugin.as_ref(),
+            extension_access_check_funcs: &self.access_checks,
+        }
+    }
+}
+
 impl UserPrivileges<'_> {
+    /// Go `DBIsVisible`: whether the account, or a role it reaches, sees the
+    /// schema.
+    #[must_use]
+    pub fn db_is_visible(&self, active_roles: &[Account], db: &str) -> bool {
+        // If SEM is enabled, respect hard rules about certain schemas being
+        // invisible before checking the grants.
+        if tidb_sem_compat::is_enabled()
+            && tidb_sem_compat::is_invisible_schema(db)
+            && !self.request_dynamic_verification(active_roles, "RESTRICTED_TABLES_ADMIN", false)
+        {
+            return false;
+        }
+        self.handle.db_is_visible_with_roles(self.user, self.host, active_roles, db)
+    }
+
     /// Go `UserPrivileges.HasExplicitlyGrantedDynamicPrivilege`: an
     /// unauthenticated handle passes; otherwise the account or one of its
     /// active roles holds the explicit row (no SUPER fallback).

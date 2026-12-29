@@ -680,6 +680,12 @@ pub const fn is_numeric_ascii(value: u8) -> bool {
     value.is_ascii_digit()
 }
 
+/// Go `EqualFoldASCII`: whether `a` and `b` are equal under ASCII case-folding.
+#[must_use]
+pub fn equal_fold_ascii(a: &str, b: &str) -> bool {
+    a.eq_ignore_ascii_case(b)
+}
+
 /// Lowercases ASCII letters in place and leaves every other byte unchanged.
 pub fn lower_one_string(value: &mut [u8]) {
     for byte in value {
@@ -1261,6 +1267,31 @@ mod tests {
         expected.extend_from_slice(b"\xe7\x81Az\xf0\x9f");
         assert_eq!(lower_one_string_excluding_escape_char(&mut text, b'\\'), b'\\');
         assert_eq!(text, expected);
+    }
+
+    #[test]
+    fn test_equal_fold_ascii() {
+        let cases = [
+            ("", "", true),
+            ("localhost", "localhost", true),
+            ("LocalHost", "localhost", true),
+            ("EXAMPLE.COM", "example.com", true),
+            ("127.0.0.1", "127.0.0.2", false),
+            ("localhost", "localhos", false),
+            // Non-ASCII characters that fold to ASCII under Unicode
+            // SimpleFold must stay distinct.
+            ("localho\u{17f}t", "localhost", false),
+            ("host\u{212a}", "hostk", false),
+            ("host\u{212a}", "hostK", false),
+            // Identical non-ASCII bytes with ASCII case differences still
+            // fold on ASCII bytes.
+            ("localho\u{17f}t", "LOCALHO\u{17f}T", true),
+            ("localho\u{17f}t", "localho\u{17e}t", false),
+        ];
+        for (a, b, equal) in cases {
+            assert_eq!(equal_fold_ascii(a, b), equal, "{a:?} {b:?}");
+            assert_eq!(equal_fold_ascii(b, a), equal, "{b:?} {a:?}");
+        }
     }
 
     #[test]

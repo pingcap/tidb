@@ -69,16 +69,15 @@ pub struct DefinerVerifier {
 }
 
 impl crate::table_source::PrivilegeVerifier for DefinerVerifier {
-    fn verify_with_user(
+    fn request_verification_with_user(
         &self,
-        user: &str,
-        host: &str,
         database: &str,
         table: &str,
         column: &str,
         privilege: tidb_mysql::PrivilegeType,
+        user: &tidb_parser::auth::UserIdentity,
     ) -> bool {
-        (self.definer)(user, host, database, table, column, privilege)
+        (self.definer)(database, table, column, privilege, user)
     }
 
     fn request_verification(
@@ -504,7 +503,6 @@ fn source_view(
 ) -> SourceView {
     let table = info.read();
     let view = table.view.as_ref().expect("a view entry holds a view").read();
-    let definer = view.definer.as_deref();
     let db_name = db.read().name.original().to_owned();
     SourceView {
         db_name,
@@ -520,8 +518,7 @@ fn source_view(
                 memory_column(offset, column.name.original(), &column.field_type)
             })
             .collect(),
-        definer_user: definer.map(|definer| definer.username.clone()).unwrap_or_default(),
-        definer_host: definer.map(|definer| definer.hostname.clone()).unwrap_or_default(),
+        definer: view.definer.clone(),
         security_definer: view.security == tidb_ast::ViewSecurity::DEFINER,
         db_info: Some(db),
         table_info: Some(info.clone()),

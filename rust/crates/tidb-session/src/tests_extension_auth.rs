@@ -230,6 +230,28 @@ fn test_auth_plugin() {
         .contains(&("SYSTEM_VARIABLES_ADMIN".into(), false)));
 }
 
+/// Go `UserPrivileges`: the plugin has its say in every check a session
+/// makes, the rows of `information_schema`, the visible schemas and the
+/// process list among them.
+#[test]
+fn the_plugin_filters_information_schema_and_the_process_list() {
+    let (_registered, calls) = register(true);
+    let (store, users, mut root) = fixture();
+    root.run("create user u2@localhost identified with 'authentication_test_plugin' as 'rawpassword'").unwrap();
+    root.run("create table t1(id int primary key) partition by hash(id) partitions 2").unwrap();
+    root.run("grant select, process, RESTRICTED_TABLES_ADMIN on *.* to u2@localhost").unwrap();
+    let mut user = login(&store, &users, "u2", b"1");
+    // PARTITIONS asks for SELECT, which the plugin then refuses.
+    let partitions = "select count(*) from information_schema.partitions where table_schema='test'";
+    assert_eq!(query_text(&mut user, partitions).1, [["2"]]);
+    assert!(user.has_process_privilege());
+    calls.lock().unwrap().reject_select = true;
+    assert_eq!(query_text(&mut user, partitions).1, [["0"]]);
+    calls.lock().unwrap().static_privs.clear();
+    assert!(user.has_process_privilege());
+    assert_eq!(calls.lock().unwrap().static_privs, [tidb_mysql::ProcessPriv]);
+}
+
 /// Go `TestAuthPluginSwitchPlugins`.
 #[test]
 fn test_auth_plugin_switch_plugins() {

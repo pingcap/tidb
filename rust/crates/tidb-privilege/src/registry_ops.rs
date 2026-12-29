@@ -61,6 +61,31 @@ pub fn compare_host(left: &str, right: &str) -> Comparison {
     }
 }
 
+/// Go `baseRecord.exactMatch`: the row is the account `user`@`host` itself,
+/// whose host is ASCII case-insensitive.
+///
+/// MySQL matches the authenticated account strictly in the per-account tables
+/// (`mysql.user`, `global_grants`, `default_roles`, `role_edges`,
+/// `USER_PRIVILEGES`, `USER_ATTRIBUTES`): a host pattern there would let a
+/// specific account such as `u`@`127.0.0.1` use the rows of its wildcard
+/// sibling `u`@`%`. `mysql.db`, `tables_priv` and `columns_priv` keep MySQL's
+/// host patterns.
+#[must_use]
+pub fn exact_match(row_user: &str, row_host: &str, user: &str, host: &str) -> bool {
+    row_user == user && tidb_stringutil::equal_fold_ascii(row_host, host)
+}
+
+/// Go `MySQLPrivilege.matchExactUser`'s row; of rows whose hosts differ only
+/// in letter case, the one spelled as asked comes first.
+fn exact_user<'a>(users: &'a AccountMap<UserRecord>, user: &str, host: &str) -> Option<(&'a Account, &'a UserRecord)> {
+    users.get_key_value(&(user, host) as &dyn AccountRef).or_else(|| {
+        users
+            .iter()
+            .filter(|((row_user, row_host), _)| exact_match(row_user, row_host, user, host))
+            .min_by(|((_, left), _), ((_, right), _)| compare_host(left, right))
+    })
+}
+
 /// Go `UserRecord`'s host match: an IPv4 network with its mask, `localhost` for a
 /// loopback address, else a pattern.
 #[must_use]
@@ -317,49 +342,42 @@ impl PrivilegeRegistry {
         lookup_addr(host).iter().find_map(|name| self.matching_account(user, name))
     }
 
-    /// Whether this stored account row matches a presented user and host.
-    ///
-    /// Go's raw `USER_PRIVILEGES` cache tests every row, rather than only
-    /// the most-specific account authentication selected. Consequently both
-    /// `alice@127.%` and `alice@%` are visible to `alice@127.0.0.1`.
+    /// Go `MySQLPrivilege.matchExactUser`: the account `user`@`host` itself.
     #[must_use]
-    pub fn account_matches(&self, account: &Account, user: &str, host: &str) -> bool {
-        account.0 == user && host_matches(&account.1, host)
+    pub fn match_exact_user(&self, user: &str, host: &str) -> Option<Account> {
+        exact_user(&self.read_users(), user, host).map(|(account, _)| account.clone())
     }
 
-    /// Go `RequestVerification` against the raw cache for a presented host.
-    ///
-    /// The user and schema tables each select their own most-specific host
-    /// pattern. They need not use the same pattern: `alice@localhost` can be
-    /// the account row while an `alice@%` `mysql.db` row supplies `SELECT ON
-    /// mysql.*`.
+    /// The global privileges of [`Self::match_exact_user`]'s account.
+    fn exact_user_privs(&self, user: &str, host: &str) -> u64 {
+        exact_user(&self.read_users(), user, host).map_or(0, |(_, record)| record.privs)
+    }
+
+    /// Go `UserPrivileges.resolveUserForVerification`: the account a check
+    /// about `user` is made for, and its default roles. An authenticated
+    /// identity names its account. Any other is an account named in SQL (a
+    /// DEFINER, the target of ALTER or DROP USER) or a client's address
+    /// (KILL): the account itself when it exists, else the one that a login
+    /// from there would match.
     #[must_use]
-    pub fn has_matching_global_or_schema_priv(
-        &self,
-        user: &str,
-        host: &str,
-        database: &str,
-        mask: u64,
-    ) -> bool {
+    pub fn resolve_user_for_verification(&self, user: &tidb_parser::auth::UserIdentity) -> (Account, Vec<Account>) {
+        let authenticated = !user.auth_username.is_empty() || !user.auth_hostname.is_empty();
+        let (name, host) =
+            if authenticated { user.auth_account() } else { (user.username.as_str(), user.hostname.as_str()) };
+        self.log_ensure_active_user(name);
         let _view = self.read_view();
-        if self
-            .matching_account(user, host)
-            .is_some_and(|account| self.has_global_priv_mask(&account.0, &account.1, mask))
-        {
-            return true;
-        }
-        self.match_db(user, host, database) & mask != 0
+        let account = (!authenticated)
+            .then(|| self.match_exact_user(name, host).or_else(|| self.matching_account(name, host)))
+            .flatten()
+            .unwrap_or_else(|| (name.to_owned(), host.to_owned()));
+        let roles = self.default_roles(&account);
+        (account, roles)
     }
 
     /// Go `MySQLPrivilege.matchUser`: the global privileges of the account
-    /// row that serves `user` at `host`. A session carries the host its
-    /// account row was stored with, so that row is looked up first.
+    /// row that serves `user` at `host`, a client's.
     fn match_user(&self, user: &str, host: &str) -> u64 {
-        let users = self.read_users();
-        if let Some(record) = users.get(&(user, host) as &dyn AccountRef) {
-            return record.privs;
-        }
-        users
+        self.read_users()
             .iter()
             .filter(|((row_user, row_host), _)| row_user == user && host_matches(row_host, host))
             .min_by(|((_, left), _), ((_, right), _)| compare_host(left, right))
@@ -990,9 +1008,29 @@ impl PrivilegeRegistry {
         // Go `findRole`.
         self.log_ensure_active_user(&account.0);
         self.log_ensure_active_user(&role.0);
-        self.lock_role_edges()
-            .get(account)
-            .is_some_and(|roles| roles.contains(role))
+        let _view = self.read_view();
+        !self.granted_among(account, std::slice::from_ref(role)).is_empty()
+    }
+
+    /// The ones of `roles` that Go `MySQLPrivilege.FindRole` finds granted to
+    /// `account`: both the account and the role still exist.
+    fn granted_among(&self, account: &Account, roles: &[Account]) -> Vec<Account> {
+        let users = self.read_users();
+        let Some(grantee) = exact_user(&users, &account.0, &account.1).map(|(row, _)| row.clone()) else {
+            return Vec::new();
+        };
+        let found: Vec<(&Account, Account)> = roles
+            .iter()
+            .filter_map(|role| {
+                let row = exact_user(&users, &role.0, &role.1)
+                    .or_else(|| if role.1.is_empty() { exact_user(&users, &role.0, "%") } else { None });
+                row.map(|(row, _)| (role, row.clone()))
+            })
+            .collect();
+        drop(users);
+        let edges = self.lock_role_edges();
+        let Some(granted) = edges.get(&grantee) else { return Vec::new() };
+        found.into_iter().filter(|(_, row)| granted.contains(row)).map(|(role, _)| role.clone()).collect()
     }
 
     /// Go `MySQLPrivilege.FindAllUserEffectiveRoles`: the identities whose
@@ -1005,14 +1043,12 @@ impl PrivilegeRegistry {
     /// direct-only, but INHERITANCE through an activated role is transitive.
     #[must_use]
     pub fn find_all_user_effective_roles(&self, account: &Account, active: &[Account]) -> Vec<Account> {
+        if active.is_empty() {
+            return Vec::new();
+        }
         let _view = self.read_view();
+        let mut queue = self.granted_among(account, active);
         let edges = self.lock_role_edges();
-        let granted = edges.get(account);
-        let mut queue: Vec<Account> = active
-            .iter()
-            .filter(|role| granted.is_some_and(|roles| roles.contains(*role)))
-            .cloned()
-            .collect();
         let mut visited: BTreeSet<Account> = BTreeSet::new();
         let mut effective = Vec::new();
         let mut head = 0;
@@ -1030,14 +1066,18 @@ impl PrivilegeRegistry {
         effective
     }
 
-    /// The account's `mysql.default_roles` rows, sorted -- the roles a fresh
-    /// session activates and the ones `SET ROLE DEFAULT` restores.
+    /// Go `MySQLPrivilege.getDefaultRoles`: the account's
+    /// `mysql.default_roles` rows, sorted -- the roles a fresh session
+    /// activates and the ones `SET ROLE DEFAULT` restores.
     #[must_use]
     pub fn default_roles(&self, account: &Account) -> Vec<Account> {
-        self.lock_default_roles()
-            .get(account)
-            .map(|roles| roles.iter().cloned().collect())
-            .unwrap_or_default()
+        let rows = self.lock_default_roles();
+        let roles: BTreeSet<&Account> = rows
+            .iter()
+            .filter(|((row_user, row_host), _)| exact_match(row_user, row_host, &account.0, &account.1))
+            .flat_map(|(_, roles)| roles)
+            .collect();
+        roles.into_iter().cloned().collect()
     }
 
     /// `SET DEFAULT ROLE`: replaces the account's whole `default_roles` set
@@ -1094,10 +1134,10 @@ impl PrivilegeRegistry {
     }
 
     fn has_global_priv_mask(&self, user: &str, host: &str, mask: u64) -> bool {
-        self.match_user(user, host) & mask != 0
+        self.exact_user_privs(user, host) & mask != 0
     }
 
-    /// Go `MySQLPrivilege.RequestVerification`'s global-scope arm: the
+    /// Go `MySQLPrivilege.requestVerification`'s global-scope arm: the
     /// account's own privileges OR those of every role it reaches through
     /// `active_roles`. Go checks the user's own record first and each
     /// effective role's afterwards; ORing the masks is the same answer in
@@ -1156,10 +1196,9 @@ impl PrivilegeRegistry {
         with_grant: bool,
     ) -> bool {
         let name = go_to_upper(name);
-        // Go `record.match(u, h)`: any row whose host pattern matches counts.
         self.lock_dynamic()
             .iter()
-            .filter(|((row_user, row_host), _)| row_user == user && host_matches(row_host, host))
+            .filter(|((row_user, row_host), _)| exact_match(row_user, row_host, user, host))
             .filter_map(|(_, privs)| privs.get(&name))
             .any(|grantable| !with_grant || *grantable)
     }
@@ -1241,45 +1280,41 @@ impl PrivilegeRegistry {
             })
     }
 
-    /// Go `RequestDynamicVerificationWithUser`: target users carry a presented
-    /// host, not necessarily the account's stored host pattern. Default-role
-    /// and dynamic-grant rows each match that host independently.
+    /// Go `UserPrivileges.RequestVerificationWithUser`: whether `user`, a
+    /// view's definer, holds any of the privileges of `privilege`, with its
+    /// default roles active. It asks the grants alone: neither the security
+    /// enhanced mode nor an extension's access check.
     #[must_use]
-    pub fn request_dynamic_verification_with_user(&self, user: &str, host: &str, name: &str) -> bool {
-        self.log_ensure_active_user(user);
-        let _view = self.read_view();
-        let defaults = self
-            .lock_default_roles()
-            .iter()
-            .filter(|((candidate, pattern), _)| candidate == user && host_matches(pattern, host))
-            .flat_map(|(_, roles)| roles.iter().cloned())
-            .collect::<Vec<_>>();
-        let mut identities = vec![(user.to_owned(), host.to_owned())];
-        if let Some(account) = self.matching_account(user, host) {
-            identities.extend(self.find_all_user_effective_roles(&account, &defaults));
-        }
-        let name = go_to_upper(name);
+    pub fn request_verification_with_user(
+        &self,
+        db: &str,
+        table: &str,
+        column: &str,
+        privilege: tidb_mysql::PrivilegeType,
+        user: &tidb_parser::auth::UserIdentity,
+    ) -> bool {
+        if user.username.is_empty() && user.hostname.is_empty()
+            || db.go_equal_fold("information_schema")
+            || privilege == tidb_mysql::UsagePriv
         {
-            let grants = self.lock_dynamic();
-            if identities.iter().any(|(user, host)| {
-                grants.iter().any(|((candidate, pattern), privileges)| {
-                    candidate == user
-                        && host_matches(pattern, host)
-                        && privileges.contains_key(&name)
-                })
-            }) {
-                return true;
-            }
+            return true;
         }
-        if tidb_sem_compat::is_enabled()
-            && tidb_sem_compat::is_restricted_privilege(&name)
-        {
-            return false;
-        }
-        identities.iter().any(|(user, host)| {
-            self.matching_account(user, host)
-                .is_some_and(|(user, host)| self.has_global_priv(&user, &host, tidb_mysql::SuperPriv))
-        })
+        let ((name, host), roles) = self.resolve_user_for_verification(user);
+        self.has_priv_mask_with_roles(&name, &host, &roles, db, table, privilege.0)
+            || self.has_column_priv_mask_with_roles(&name, &host, &roles, db, table, column, privilege.0)
+    }
+
+    /// Go `UserPrivileges.RequestDynamicVerificationWithUser`: whether another
+    /// user holds a dynamic privilege, with its default roles active.
+    #[must_use]
+    pub fn request_dynamic_verification_with_user(
+        &self,
+        priv_name: &str,
+        grantable: bool,
+        user: &tidb_parser::auth::UserIdentity,
+    ) -> bool {
+        let ((name, host), roles) = self.resolve_user_for_verification(user);
+        self.has_dynamic_priv_with_roles(&name, &host, &roles, priv_name, grantable)
     }
 
     /// Sets every bit in `mask` on the account's `(database)` row, creating
@@ -1389,7 +1424,7 @@ impl PrivilegeRegistry {
         table: &str,
         mask: u64,
     ) -> bool {
-        self.match_user(user, host) & mask != 0
+        self.exact_user_privs(user, host) & mask != 0
             || self.match_db(user, host, database) & mask != 0
             || self.match_tables(user, host, database, table) & mask != 0
     }
@@ -1569,7 +1604,12 @@ impl PrivilegeRegistry {
     /// measured against Go.
     #[must_use]
     pub fn db_is_visible(&self, user: &str, host: &str, database: &str) -> bool {
-        let global = self.match_user(user, host);
+        self.db_is_visible_with(self.match_user(user, host), user, host, database)
+    }
+
+    /// Go `MySQLPrivilege.dbIsVisible`, of an account whose global
+    /// privileges are `global`.
+    fn db_is_visible_with(&self, global: u64, user: &str, host: &str, database: &str) -> bool {
         if global & global_db_visible() != 0 {
             return true;
         }
@@ -1605,11 +1645,9 @@ impl PrivilegeRegistry {
             .any(|row| scoped(&row.user, &row.host, &row.database) && row.privs != 0)
     }
 
-    /// [`Self::db_is_visible`] over the account and every role it reaches --
-    /// Go's `UserPrivileges.DBIsVisible`, which asks the account first and
-    /// then each effective role.
-    #[must_use]
-    pub fn db_is_visible_with_roles(
+    /// [`Self::db_is_visible`] over the account and every role it reaches:
+    /// the grants' half of [`crate::UserPrivileges::db_is_visible`].
+    pub(crate) fn db_is_visible_with_roles(
         &self,
         user: &str,
         host: &str,
@@ -1617,21 +1655,12 @@ impl PrivilegeRegistry {
         database: &str,
     ) -> bool {
         let _view = self.read_view();
-        if tidb_sem_compat::is_enabled()
-            && tidb_sem_compat::is_invisible_schema(database)
-            && !self.has_dynamic_priv_with_roles(
-                user,
-                host,
-                active_roles,
-                "RESTRICTED_TABLES_ADMIN",
-                false,
-            )
-        {
-            return false;
-        }
         self.identities_for_check(user, host, active_roles)
             .into_iter()
-            .any(|(role_user, role_host)| self.db_is_visible(&role_user, &role_host, database))
+            .any(|(role_user, role_host)| {
+                let global = self.exact_user_privs(&role_user, &role_host);
+                self.db_is_visible_with(global, &role_user, &role_host, database)
+            })
     }
 
     /// [`Self::has_table_priv`] over the account and every role it reaches,
@@ -2011,7 +2040,9 @@ mod tests {
         assert!(!may("a08yx1", select));
         assert!(may("wildcat", select) && may("td", select) && !may("tdx", select));
         assert!(registry.has_column_priv_mask_with_roles("u", "127.0.0.1", &[], "cd", "t", "a", select));
-        assert!(registry.request_dynamic_verification("u", "127.0.0.1", "backup_admin", false));
+        // Go `HasExplicitlyGrantedDynamicPrivilege` reads the account's own rows.
+        assert!(!registry.request_dynamic_verification("u", "127.0.0.1", "backup_admin", false));
+        assert!(registry.request_dynamic_verification("u", "%", "backup_admin", false));
         for db in ["a08_x1", "wildcat", "td", "cd"] {
             assert!(registry.db_is_visible("u", "127.0.0.1", db), "{db}");
         }

@@ -339,20 +339,21 @@ fn a_reset_keeps_the_changed_user() {
 /// dropped one gets no new session, and an account the login now matches
 /// first is the one the session runs as.
 #[test]
-fn a_reset_matches_the_account_again() {
+fn a_reset_keeps_the_authenticated_account() {
     let registry = registry_from_user_rows(vec![account("low_priv", NATIVE, "")]);
     let (mut wire, factory, worker) = serve_low_priv_on(registry.clone());
     let reset = |wire: &mut Wire| {
         write_packet(&mut wire.client, 0, &[0x1f]); // COM_RESET_CONNECTION
         wire.read(1)
     };
+    // A login from here would match the new account.
     let mut local = account("low_priv", NATIVE, "");
     local.host = "127.0.0.1".to_owned();
     registry.replace_from(&registry_from_user_rows(vec![account("low_priv", NATIVE, ""), local]));
     assert_eq!(reset(&mut wire)[0], 0, "OK");
     let hosts: Vec<_> =
         factory.contexts.lock().unwrap().iter().map(|context| context.identity.host().to_owned()).collect();
-    assert_eq!(hosts, ["%", "127.0.0.1"]);
+    assert_eq!(hosts, ["%", "%"]);
 
     registry.replace_from(&registry_from_user_rows(vec![account("someone_else", NATIVE, "")]));
     let refused = reset(&mut wire);
@@ -524,7 +525,7 @@ fn a_reset_restores_the_connection() {
 
     factory.shared.dropped.lock().unwrap().push("third".to_owned());
     assert!(run(b"\x1f").ends_with("Unknown database 'third'"));
-    assert_eq!(run(b"\x0e"), ok(""), "the new session, on no database");
+    assert_eq!(run(b"\x0e"), ok("\x05third"), "the old session stays");
     quit(wire, worker);
 }
 

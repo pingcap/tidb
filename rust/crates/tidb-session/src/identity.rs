@@ -160,10 +160,10 @@ impl Session {
     /// once and shared by every check (each used to clone the registry, the
     /// account and the roles for itself). `None` without an identity or a
     /// registry.
-    fn statement_account(&self) -> Option<Arc<StatementAccount>> {
+    fn statement_account(&self) -> Option<Arc<tidb_privilege::StatementAccount>> {
         let (user, host) = self.current_identity()?;
         let registry = self.privileges.as_ref()?;
-        Some(Arc::new(StatementAccount {
+        Some(Arc::new(tidb_privilege::StatementAccount {
             registry: registry.clone(),
             user: user.to_owned(),
             host: host.to_owned(),
@@ -174,7 +174,7 @@ impl Session {
     }
 
     /// The statement context's privilege checks, over one
-    /// [`StatementAccount`]. A bypassed session enforces none of them but the
+    /// [`tidb_privilege::StatementAccount`]. A bypassed session enforces none of them but the
     /// read-only-schema check, which reports it as an admin.
     ///
     /// Go's `StmtCtx` reaches the session's privilege manager; here the
@@ -224,7 +224,7 @@ impl Session {
     /// for the statement context.
     fn schema_read_only_write_check_over(
         &self,
-        account: Option<Arc<StatementAccount>>,
+        account: Option<Arc<tidb_privilege::StatementAccount>>,
     ) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
         let bypass = self.vars.schema_read_only_bypass.clone();
         if account.is_none() && bypass.is_empty() {
@@ -288,17 +288,8 @@ impl Session {
     /// with the catalog borrowed and cannot ask the session anything.
     #[must_use]
     pub(crate) fn schema_visibility(&self) -> tidb_executor::infoschema_reader::SchemaVisibility {
-        match self.privilege_context() {
-            Some((registry, user, host)) => {
-                tidb_executor::infoschema_reader::SchemaVisibility::for_session(
-                    registry.clone(),
-                    user,
-                    host,
-                    self.active_roles(),
-                )
-            }
-            None => tidb_executor::infoschema_reader::SchemaVisibility::unrestricted(),
-        }
+        let account = if self.privilege_bypassed { None } else { self.statement_account() };
+        tidb_executor::infoschema_reader::SchemaVisibility::for_session(account)
     }
 
     /// What the account tables read of this session (see
@@ -336,7 +327,14 @@ impl Session {
         let Some((registry, user, host)) = self.privilege_context() else {
             return true;
         };
-        registry.db_is_visible_with_roles(user, host, self.active_roles(), database)
+        tidb_privilege::UserPrivileges {
+            user,
+            host,
+            handle: registry,
+            extension_access_check_funcs: &[],
+            auth_plugin: self.privilege_extras.auth_plugin.as_ref(),
+        }
+        .db_is_visible(self.active_roles(), database)
     }
 
 
@@ -405,7 +403,12 @@ impl Session {
         let Some(registry) = self.privileges.as_ref() else {
             return false;
         };
-        registry.request_dynamic_verification_with_user(user, host, name)
+        let user = tidb_parser::auth::UserIdentity {
+            username: user.to_owned(),
+            hostname: host.to_owned(),
+            ..Default::default()
+        };
+        registry.request_dynamic_verification_with_user(name, false, &user)
     }
 
     /// Go's `CheckPrivilege` (`planner/core/optimizer.go` around line 187)
@@ -2040,32 +2043,14 @@ struct CachedPrivilegeChecks {
     schema_read_only_bypass: Vec<String>,
     checks: Arc<tidb_sessionctx::StatementPrivilegeChecks>,
 }
-
-pub(crate) struct StatementAccount {
-    registry: tidb_privilege::PrivilegeRegistry,
-    user: String,
-    host: String,
-    roles: Vec<tidb_privilege::Account>,
-    access_checks: Vec<tidb_extension::AccessCheckFunc>,
-    auth_plugin: Option<tidb_privilege::AuthPluginVerification>,
-}
-
-fn dynamic_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::DynamicPrivilegeCheck {
+fn dynamic_privilege_check_over(account: &Arc<tidb_privilege::StatementAccount>) -> tidb_sessionctx::DynamicPrivilegeCheck {
     let account = Arc::clone(account);
     Arc::new(move |name: &str, grantable: bool| {
-        dynamic_privilege(
-            &account.registry,
-            &account.user,
-            &account.host,
-            &account.roles,
-            account.auth_plugin.as_ref(),
-            name,
-            grantable,
-        )
+        account.privileges().request_dynamic_verification(&account.roles, name, grantable)
     })
 }
 
-fn session_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::SessionPrivilegeCheck {
+fn session_privilege_check_over(account: &Arc<tidb_privilege::StatementAccount>) -> tidb_sessionctx::SessionPrivilegeCheck {
     let account = Arc::clone(account);
     Arc::new(
         move |database: &str, table: &str, _column: &str, privilege: tidb_mysql::PrivilegeType| {
@@ -2088,30 +2073,10 @@ fn session_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_session
     )
 }
 
-/// Go `RequestVerificationWithUser`: the view definer's grants, read from
-/// the registry alone.
-fn view_definer_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::ViewDefinerPrivilegeCheck {
+/// Go `RequestVerificationWithUser`, asked for a view's definer.
+fn view_definer_privilege_check_over(account: &Arc<tidb_privilege::StatementAccount>) -> tidb_sessionctx::ViewDefinerPrivilegeCheck {
     let account = Arc::clone(account);
-    Arc::new(
-        move |user: &str,
-              host: &str,
-              database: &str,
-              table: &str,
-              _column: &str,
-              privilege: tidb_mysql::PrivilegeType| {
-            let registry = &account.registry;
-            registry.log_ensure_active_user(user);
-            let definer = registry
-                .matching_account(user, host)
-                .unwrap_or_else(|| (user.to_owned(), host.to_owned()));
-            let roles = registry.default_roles(&definer);
-            tidb_executor::table_privilege::global_privileges_of(privilege)
-                .into_iter()
-                .any(|global| {
-                    // Go `RequestVerificationWithUser` asks the handle
-                    // alone: no extension's access check.
-                    scoped_privilege(registry, &definer.0, &definer.1, &[], None, &roles, database, table, global)
-                })
-        },
-    )
+    Arc::new(move |db, table, column, privilege, user| {
+        account.registry.request_verification_with_user(db, table, column, privilege, user)
+    })
 }

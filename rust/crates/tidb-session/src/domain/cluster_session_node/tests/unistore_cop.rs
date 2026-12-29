@@ -187,6 +187,7 @@ mod plan_answers;
 mod plan_costs;
 mod plan_enumeration;
 mod planner_core_tests;
+mod privileges_test;
 mod query_answers;
 mod select_answers;
 mod server_answers;
@@ -6558,12 +6559,7 @@ fn accelerate_user_creation_update_loads_users_as_they_log_in_like_go() {
     let (stack, users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(307)).unwrap();
     let select = |user: &str| {
-        users.accounts().has_matching_global_or_schema_priv(
-            user,
-            "%",
-            "test",
-            tidb_privilege::PrivilegeTypeExt::mask(tidb_mysql::SelectPriv),
-        )
+        users.accounts().has_table_priv(user, "%", "test", "", tidb_mysql::SelectPriv)
     };
     // 1. check the default variable value
     assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_accelerate_user_creation_update")), [["0"]]);

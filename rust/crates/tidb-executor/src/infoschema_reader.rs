@@ -26,6 +26,7 @@
 //! virtual table does not imply that its live provider is implemented; remaining
 //! provider gaps are tracked in the structural parity register.
 
+use std::sync::Arc;
 use std::borrow::Cow;
 use std::collections::HashMap;
 
@@ -77,27 +78,7 @@ const ANY_PRIV: PrivMask = PrivMask::Any;
 /// missing privilege manager is the signature of an internal statement).
 #[derive(Clone, Default)]
 pub struct SchemaVisibility {
-    context: Option<VisibilityContext>,
-}
-
-#[derive(Clone)]
-struct VisibilityContext {
-    registry: tidb_privilege::PrivilegeRegistry,
-    user: String,
-    host: String,
-    active_roles: Vec<tidb_privilege::Account>,
-}
-
-impl VisibilityContext {
-    fn has_restricted_tables_admin(&self) -> bool {
-        self.registry.has_dynamic_priv_with_roles(
-            &self.user,
-            &self.host,
-            &self.active_roles,
-            "RESTRICTED_TABLES_ADMIN",
-            false,
-        )
-    }
+    account: Option<Arc<tidb_privilege::StatementAccount>>,
 }
 
 /// Which of Go's two masks a retriever filters with.
@@ -120,22 +101,11 @@ impl SchemaVisibility {
         Self::default()
     }
 
-    /// The filter for one authenticated session.
+    /// The filter for the account a statement runs as; a session without one
+    /// sees everything.
     #[must_use]
-    pub fn for_session(
-        registry: tidb_privilege::PrivilegeRegistry,
-        user: &str,
-        host: &str,
-        active_roles: &[tidb_privilege::Account],
-    ) -> Self {
-        Self {
-            context: Some(VisibilityContext {
-                registry,
-                user: user.to_owned(),
-                host: host.to_owned(),
-                active_roles: active_roles.to_vec(),
-            }),
-        }
+    pub fn for_session(account: Option<Arc<tidb_privilege::StatementAccount>>) -> Self {
+        Self { account }
     }
 
     /// Whether SEM hides the cluster's addresses from the session: it is on,
@@ -143,7 +113,9 @@ impl SchemaVisibility {
     /// `RESTRICTED_TABLES_ADMIN`.
     pub(crate) fn sem_hides_addresses(&self) -> bool {
         tidb_sem_compat::is_enabled()
-            && !self.context.as_ref().is_some_and(VisibilityContext::has_restricted_tables_admin)
+            && !self.account.as_ref().is_some_and(|account| {
+                account.privileges().request_dynamic_verification(&account.roles, "RESTRICTED_TABLES_ADMIN", false)
+            })
     }
 
     /// Go `RequestVerification(activeRoles, database, table, "", mask)`.
@@ -165,7 +137,7 @@ impl SchemaVisibility {
     /// the session holds on the table, joined lower-case as `PrivToString`
     /// prints them. A session with no privilege checker sees all four.
     fn column_privileges(&self, database: &str, table: &str) -> String {
-        if self.context.is_none() {
+        if self.account.is_none() {
             return PRIVILEGES.to_owned();
         }
         [
@@ -182,29 +154,15 @@ impl SchemaVisibility {
     }
 
     fn allows_bits(&self, database: &str, table: &str, mask: u64) -> bool {
-        let Some(context) = &self.context else {
-            return true;
-        };
-        let has_restricted_tables_admin = context.has_restricted_tables_admin();
-        if let Some(verdict) = tidb_privilege::verification::sem_verdict_mask(
-            database,
-            table,
-            mask,
-            has_restricted_tables_admin,
-        ) {
-            return verdict;
-        }
-        if let Some(verdict) = tidb_privilege::verification::mem_db_verdict_mask(database, mask) {
-            return verdict;
-        }
-        context.registry.has_priv_mask_with_roles(
-            &context.user,
-            &context.host,
-            &context.active_roles,
-            database,
-            table,
-            mask,
-        )
+        self.account.as_ref().is_none_or(|account| {
+            account.privileges().request_verification(
+                &account.roles,
+                database,
+                table,
+                "",
+                tidb_mysql::PrivilegeType(mask),
+            )
+        })
     }
 }
 

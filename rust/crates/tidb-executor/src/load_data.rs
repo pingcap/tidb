@@ -32,7 +32,6 @@ use tidb_hack::raw_bytes::bytes_to_str;
 use tidb_lightning_mydump::{parse_compression_on_file_extension, to_storage_compress_type, CsvError, Parser};
 use tidb_log::{Field, Value};
 use tidb_objstore::objectio::Reader;
-use tidb_privilege::PrivilegeTypeExt;
 
 use crate::driver::MLogTables;
 use crate::insert_common::{resolve_insert_target, InsertTargetLayout, InsertValues};
@@ -713,10 +712,7 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
             required.push(tidb_mysql::DeletePriv);
         }
         for privilege in required {
-            let granted =
-                tidb_privilege::verification::mem_db_verdict_mask(schema, privilege.bit())
-                    .unwrap_or_else(|| self.has_scoped_privilege(schema, table, privilege));
-            if !granted {
+            if !self.has_scoped_privilege(schema, table, privilege) {
                 return Err(DriverError::from(
                     tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
                         &[

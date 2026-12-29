@@ -459,7 +459,8 @@ fn decode_user_table_row(row: &SystemRow<'_>) -> Result<LoadedUser, SystemTableE
         Some(value) => return Err(wrong(format!("user_attributes is not JSON: {value:?}"))),
     };
     let password_locking =
-        crate::account_policy::PasswordLocking::from_attributes(user_attributes.as_deref()).map_err(wrong)?;
+        crate::account_policy::PasswordLocking::parse_json(user_attributes.as_deref())
+            .map_err(|error| wrong(error.to_string()))?;
     let password_last_changed = match row.datum("password_last_changed")? {
         Some(tidb_datatype::Datum::Time(value)) => Some(*value),
         None => None,

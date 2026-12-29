@@ -31,9 +31,33 @@ pub struct PasswordLocking {
     pub auto_locked_last_changed: i64,
 }
 
+/// Why [`PasswordLocking::parse_json`] refuses a stored policy.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ParseJsonError {
+    /// Go `*time.ParseError`: its text holds the stored value.
+    Time(String),
+    /// Any other malformed attribute.
+    Malformed(String),
+}
+
+impl std::fmt::Display for ParseJsonError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Time(text) | Self::Malformed(text)) = self;
+        formatter.write_str(text)
+    }
+}
+
+impl From<String> for ParseJsonError {
+    fn from(text: String) -> Self {
+        Self::Malformed(text)
+    }
+}
+
 impl PasswordLocking {
-    /// Go enables tracking only when both options are nonzero.
-    pub const fn tracking_enabled(&self) -> bool {
+    /// Go `autoLockEnabled`: MySQL requires both FAILED_LOGIN_ATTEMPTS and
+    /// PASSWORD_LOCK_TIME to be nonzero for failed-login tracking and
+    /// temporary account locking.
+    pub const fn auto_lock_enabled(&self) -> bool {
         self.failed_login_attempts != 0 && self.password_lock_time_days != 0
     }
 
@@ -46,8 +70,9 @@ impl PasswordLocking {
         }
     }
 
-    /// Decode Go-authored JSON, preserving the epoch instead of starting a new lock.
-    pub fn from_attributes(attributes: Option<&str>) -> Result<Option<Self>, String> {
+    /// Go `PasswordLocking.ParseJSON`, of `mysql.user`'s `User_attributes`:
+    /// `None` when they hold no `Password_locking`.
+    pub fn parse_json(attributes: Option<&str>) -> Result<Option<Self>, ParseJsonError> {
         let Some(attributes) = attributes else {
             return Ok(None);
         };
@@ -67,7 +92,10 @@ impl PasswordLocking {
         };
         let epoch = match locking.get("auto_locked_last_changed") {
             None => 0,
-            Some(value) => parse_unix_date(value.as_str().ok_or("lock epoch is not a string")?)?,
+            Some(value) => {
+                let text = value.as_str().ok_or_else(|| "lock epoch is not a string".to_owned())?;
+                parse_unix_date(text).map_err(ParseJsonError::Time)?
+            }
         };
         Ok(Some(Self {
             failed_login_attempts: integer("failed_login_attempts")?.clamp(0, i16::MAX as i64),
@@ -163,7 +191,7 @@ mod tests {
     #[test]
     fn stored_policy_clamps_options_without_resetting_count_or_epoch() {
         let json = r#"{"Password_locking":{"failed_login_attempts":99999,"password_lock_time_days":-9,"failed_login_count":4,"auto_account_locked":"Y","auto_locked_last_changed":"Sat Feb  3 04:05:06 UTC 2001"},"metadata":{"comment":"keep"}}"#;
-        let locking = PasswordLocking::from_attributes(Some(json))
+        let locking = PasswordLocking::parse_json(Some(json))
             .unwrap()
             .unwrap();
         assert_eq!(locking.failed_login_attempts, 32767);
@@ -179,9 +207,9 @@ mod tests {
 
     #[test]
     fn absent_state_is_zero_and_unknown_zone_uses_go_zero_offset() {
-        assert_eq!(PasswordLocking::from_attributes(None).unwrap(), None);
-        assert_eq!(PasswordLocking::from_attributes(Some("{}")).unwrap(), None);
-        let policy = PasswordLocking::from_attributes(Some(
+        assert_eq!(PasswordLocking::parse_json(None).unwrap(), None);
+        assert_eq!(PasswordLocking::parse_json(Some("{}")).unwrap(), None);
+        let policy = PasswordLocking::parse_json(Some(
             r#"{"Password_locking":{"failed_login_attempts":3,"password_lock_time_days":7}}"#,
         ))
         .unwrap()
@@ -210,7 +238,7 @@ mod tests {
 
     #[test]
     fn malformed_lock_epoch_fails_instead_of_disabling_policy() {
-        assert!(PasswordLocking::from_attributes(Some(
+        assert!(PasswordLocking::parse_json(Some(
             r#"{"Password_locking":{"auto_locked_last_changed":"broken"}}"#
         ))
         .is_err());
