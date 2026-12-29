@@ -2852,6 +2852,9 @@ func TestMaskingPolicyRestrictOnDuplicateAssignment(t *testing.T) {
 		"insert into t_od values (1, 'n', 'n') on duplicate key update c = upper(c)",
 		"insert into t_od values (1, 'n', 'n') on duplicate key update c2 = 'k', c = concat(c, values(c))",
 		"insert into t_od set id = 1, c = 'n' on duplicate key update c2 = c",
+		"insert into t_od values (1, 'n', 'n') as new on duplicate key update c2 = t_od.c",
+		"insert into t_od values (1, 'n', 'n') as new on duplicate key update c2 = concat(new.c, t_od.c)",
+		"insert into t_od values (1, 'n', 'n') as new(x, y, z) on duplicate key update c2 = c",
 		"insert into t_od(id, c2) select id, v from t_od_src on duplicate key update c2 = t_od.c",
 		"insert into t_od(id, c2) select id, v from t_od_src on duplicate key update c2 = concat(t_od.c, t_od_src.v)",
 	} {
@@ -2871,6 +2874,8 @@ func TestMaskingPolicyRestrictOnDuplicateAssignment(t *testing.T) {
 		{"insert into t_od values (1, 'n', 'm') on duplicate key update c = c2", testkit.Rows("1 a a")},
 		{"insert into t_od values (1, 'n', 'm') on duplicate key update c = c", original},
 		{"insert into t_od values (1, 'n', 'm') on duplicate key update c2 = concat(c2, values(c))", testkit.Rows("1 secret an")},
+		{"insert into t_od values (1, 'n', 'm') as new on duplicate key update c = new.c, c2 = new.c2", testkit.Rows("1 n m")},
+		{"insert into t_od values (1, 'n', 'm') as new(x, y, z) on duplicate key update c2 = concat(c2, y)", testkit.Rows("1 secret an")},
 		{"insert into t_od(id, c2) select id, v from t_od_src on duplicate key update c2 = t_od_src.v", testkit.Rows("1 secret from_src")},
 		{"insert into t_od values (2, 'n', 'm') on duplicate key update c2 = 'k'", testkit.Rows("1 secret a", "2 n m")},
 	} {

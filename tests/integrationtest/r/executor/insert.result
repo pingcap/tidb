@@ -2509,3 +2509,210 @@ v
 DROP VIEW v_65832;
 DROP TABLE t_65832_0, t_65832_1;
 SET sql_mode = @old_sql_mode_65832;
+drop table if exists t_alias, t_alias_gen, t_alias_ai, t_alias_src;
+create table t_alias (a int primary key, b int, c int default 7);
+insert into t_alias values (1, 1, 1);
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = new.b + 10, c = new.c;
+select * from t_alias;
+a	b	c
+1	15	6
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update b = new.y, c = y + z;
+select * from t_alias;
+a	b	c
+1	5	11
+insert into t_alias set a = 1, b = 8 as new on duplicate key update b = new.b;
+select * from t_alias;
+a	b	c
+1	8	11
+insert into t_alias set a = 1, b = 9 as new(m, n) on duplicate key update b = n;
+select * from t_alias;
+a	b	c
+1	9	11
+insert into t_alias (b, a) values (5, 1) as new(p, q) on duplicate key update b = p * 10 + q;
+select * from t_alias;
+a	b	c
+1	51	11
+insert into t_alias values (1, 2, 3), (2, 20, 30), (1, 4, 5) as new on duplicate key update b = t_alias.b + new.b, c = new.c;
+select * from t_alias;
+a	b	c
+1	57	5
+2	20	30
+insert ignore into t_alias values (1, null, 6) as new on duplicate key update b = coalesce(new.b, t_alias.b), c = values(c) + new.c;
+select * from t_alias;
+a	b	c
+1	57	12
+2	20	30
+insert into t_alias values (1, 5, default) as NEW on duplicate key update b = new.C;
+select * from t_alias;
+a	b	c
+1	7	12
+2	20	30
+insert into executor__insert.t_alias values (1, 70, 6) as new on duplicate key update executor__insert.t_alias.b = new.b;
+select * from t_alias;
+a	b	c
+1	70	12
+2	20	30
+insert into t_alias values (3, 30, 30) as new;
+insert into t_alias values (4, 40, 40) as new(x, y, z);
+select * from t_alias;
+a	b	c
+1	70	12
+2	20	30
+3	30	30
+4	40	40
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update b = b + 1, c = default;
+select * from t_alias;
+a	b	c
+1	71	7
+2	20	30
+3	30	30
+4	40	40
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = default(t_alias.c), c = default;
+select * from t_alias;
+a	b	c
+1	7	7
+2	20	30
+3	30	30
+4	40	40
+insert into t_alias (a, b) values (1, 5) as new on duplicate key update b = c + 1;
+select * from t_alias;
+a	b	c
+1	8	7
+2	20	30
+3	30	30
+4	40	40
+insert into t_alias values (1, 5, 6) as new(b, a, c) on duplicate key update b = new.a, c = new.b;
+select * from t_alias;
+a	b	c
+1	5	1
+2	20	30
+3	30	30
+4	40	40
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = b + 1;
+Error 1052 (23000): Column 'b' in field list is ambiguous
+insert into t_alias values (1, 5, 6) as new(b, a, c) on duplicate key update b = a;
+Error 1052 (23000): Column 'a' in field list is ambiguous
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update b = new.b;
+Error 1054 (42S22): Unknown column 'new.b' in 'field list'
+insert into t_alias (a, b) values (1, 5) as new on duplicate key update b = new.c;
+Error 1054 (42S22): Unknown column 'new.c' in 'field list'
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = executor__insert.new.b;
+Error 1054 (42S22): Unknown column 'executor__insert.new.b' in 'field list'
+insert into t_alias values (1, 5, 6) as new on duplicate key update new.b = 9;
+Error 1054 (42S22): Unknown column 'new.b' in 'field list'
+insert into t_alias values (1, 5, 6) as new(x, y, z) on duplicate key update y = 9;
+Error 1054 (42S22): Unknown column 'y' in 'field list'
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = values(new.b);
+Error 1054 (42S22): Unknown column 'new.b' in 'field list'
+insert into t_alias values (1, new.b, 6) as new on duplicate key update b = 1;
+Error 1054 (42S22): Unknown column 'new.b' in 'field list'
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = default(new.c);
+Error 1364 (HY000): Field 'c' doesn't have a default value
+insert into t_alias values (5, 5, 6) as t_alias;
+Error 1066 (42000): Not unique table/alias: 't_alias'
+insert into t_alias values (1, 5, 6) as t_alias on duplicate key update b = 1;
+Error 1066 (42000): Not unique table/alias: 't_alias'
+insert into t_alias values (5, 5, 6) as new(x, X, z);
+Error 1060 (42S21): Duplicate column name 'X'
+insert into t_alias values (5, 5, 6) as new(x, y);
+Error 1353 (HY000): In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+insert into t_alias (a, b) values (1, 5) as new(x, y, z) on duplicate key update b = 1;
+Error 1353 (HY000): In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+insert into t_alias values (5, 5) as new(x, y, z);
+Error 1136 (21S01): Column count doesn't match value count at row 1
+select * from t_alias;
+a	b	c
+1	5	1
+2	20	30
+3	30	30
+4	40	40
+insert into t_alias values (1, 5, 6) as new on duplicate key update b = (select max(new.a) from t_alias as new);
+select * from t_alias;
+a	b	c
+1	4	1
+2	20	30
+3	30	30
+4	40	40
+create table t_alias_gen (a int primary key, b int, d int as (b + 1));
+insert into t_alias_gen (a, b) values (1, 1);
+insert into t_alias_gen values (1, 5, default) as new on duplicate key update b = new.d;
+select * from t_alias_gen;
+a	b	d
+1	6	7
+insert into t_alias_gen (a, b) values (1, 5) as new on duplicate key update b = new.d;
+Error 1054 (42S22): Unknown column 'new.d' in 'field list'
+create table t_alias_ai (id int primary key auto_increment, k int unique, v int);
+insert into t_alias_ai values (1, 1, 1);
+insert into t_alias_ai values (10, 1, 5) as new on duplicate key update v = new.id + new.v;
+select * from t_alias_ai;
+id	k	v
+1	1	15
+prepare s from 'insert into t_alias values (?, ?, ?) as new on duplicate key update b = new.b + ?, c = default';
+set @a = 1, @b = 40, @c = 1, @d = 2;
+execute s using @a, @b, @c, @d;
+select * from t_alias where a = 1;
+a	b	c
+1	42	7
+set @b = 50;
+execute s using @a, @b, @c, @d;
+select @@last_plan_from_cache;
+@@last_plan_from_cache
+1
+select * from t_alias where a = 1;
+a	b	c
+1	52	7
+deallocate prepare s;
+set @@tidb_enable_on_duplicate_expression_reuse = 1;
+insert into t_alias values (1, 2, 3), (2, 4, 5) as new on duplicate key update b = greatest(new.b + 1, new.c + 1) + abs(new.b + 1) + abs(new.c + 1), c = greatest(new.b + 1, new.c + 1) + abs(new.b + 1) + abs(new.c + 1) + t_alias.b;
+select * from t_alias where a < 3;
+a	b	c
+1	11	22
+2	17	34
+set @@tidb_enable_on_duplicate_expression_reuse = default;
+create table t_alias_src (a int, b int, c int);
+insert into t_alias_src values (1, 100, 200);
+insert into t_alias select a, b, c from t_alias_src on duplicate key update b = t_alias_src.b, c = default;
+select * from t_alias where a = 1;
+a	b	c
+1	100	7
+create table t_alias_coll (id int primary key, s varchar(10) collate utf8mb4_bin, x varchar(10), y int, z int);
+insert into t_alias_coll values (1, 'a', '', 9, 9);
+insert into t_alias_coll values (1, 'a', '', 0, 0) as new on duplicate key update x = new.s collate utf8mb4_general_ci, y = (t_alias_coll.s = 'A'), z = (new.s = 'A');
+select * from t_alias_coll;
+id	s	x	y	z
+1	a	a	0	0
+insert into t_alias_coll values (1, 'a', '', 0, 0) on duplicate key update x = values(s) collate utf8mb4_general_ci, y = (t_alias_coll.s = 'A') + 2, z = (values(s) = 'A') + 2;
+select * from t_alias_coll;
+id	s	x	y	z
+1	a	a	2	2
+create table t_alias_rowid (a int unique, b int);
+create table t_alias_hidden (a int unique, b int, index i((b + 1)));
+set @@tidb_opt_write_row_id = 1;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (5, 1, 1) as new;
+insert into t_alias_rowid (_tidb_rowid, a, b) values (6, 1, 2) as new on duplicate key update b = new.b;
+select _tidb_rowid, a, b from t_alias_rowid;
+_tidb_rowid	a	b
+5	1	2
+insert into t_alias_rowid (_tidb_rowid, a, b) values (7, 1, 3) as new(x, y, z) on duplicate key update b = y * 10 + z;
+select _tidb_rowid, a, b from t_alias_rowid;
+_tidb_rowid	a	b
+5	1	13
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) on duplicate key update b = values(_tidb_rowid);
+Error 1054 (42S22): Unknown column '_tidb_rowid' in 'field list'
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new on duplicate key update b = new._tidb_rowid;
+Error 1054 (42S22): Unknown column 'new._tidb_rowid' in 'field list'
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new(x, y, z) on duplicate key update b = x;
+Error 1054 (42S22): Unknown column 'x' in 'field list'
+insert into t_alias_rowid (_tidb_rowid, a, b) values (8, 1, 4) as new(y, z) on duplicate key update b = z;
+Error 1353 (HY000): In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+insert into t_alias_hidden (a, b) values (1, 1);
+insert into t_alias_hidden (a, b, _tidb_rowid) values (1, 2, 9) as new on duplicate key update b = new.b;
+select a, b from t_alias_hidden;
+a	b
+1	2
+insert into t_alias_hidden (a, b, _tidb_rowid) values (1, 2, 9) as new on duplicate key update b = new._tidb_rowid;
+Error 1054 (42S22): Unknown column 'new._tidb_rowid' in 'field list'
+admin check table t_alias_rowid;
+admin check table t_alias_hidden;
+set @@tidb_opt_write_row_id = default;
+drop table t_alias, t_alias_gen, t_alias_ai, t_alias_src, t_alias_coll, t_alias_rowid, t_alias_hidden;

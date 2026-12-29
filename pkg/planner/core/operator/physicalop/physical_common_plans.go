@@ -520,7 +520,9 @@ func (p *Insert) ResolveOnDuplicate(onDup []*ast.Assignment, tblInfo *model.Tabl
 		}
 		defaultExpr := ExtractDefaultExpr(assign.Expr)
 		if defaultExpr != nil {
-			defaultExpr.Name = assign.Column
+			// Qualify the name, because a row alias or the select fields can have a column of the same name.
+			name := p.TableColNames[idx]
+			defaultExpr.Name = &ast.ColumnName{Schema: name.DBName, Table: name.TblName, Name: name.ColName}
 		}
 
 		onDupColSet[column.Name.L] = struct{}{}

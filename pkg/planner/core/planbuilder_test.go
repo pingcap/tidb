@@ -434,6 +434,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 			parseExpr(firstExprSQL),
 			mockTablePlan,
 			insertPlan,
+			nil,
 			onDupMemo,
 		)
 		require.NoError(t, err)
@@ -442,6 +443,7 @@ func TestInsertOnDuplicateUpdateReusesCommonSubExpressions(t *testing.T) {
 			parseExpr(secondExprSQL),
 			mockTablePlan,
 			insertPlan,
+			nil,
 			onDupMemo,
 		)
 		require.NoError(t, err)
