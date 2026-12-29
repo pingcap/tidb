@@ -686,7 +686,7 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		{"latest owner insert supersedes old delete", tablecodec.TempIndexKeyTypeBackfill, false, tablecodec.TempIndexKeyTypeMerge, h1},
 		{"owner pre-reorg delete is covered by backfill", tablecodec.TempIndexKeyTypeDelete, true, tablecodec.TempIndexKeyTypeMerge, h1},
 		{"owner merging delete precedes normal reinsert", tablecodec.TempIndexKeyTypeMerge, true, tablecodec.TempIndexKeyTypeMerge, h1},
-		{"owner rollback delete hides running normal key", tablecodec.TempIndexKeyTypeDelete, true, tablecodec.TempIndexKeyTypeBackfill, nil},
+		{"owner backfill delete hides running normal key", tablecodec.TempIndexKeyTypeBackfill, true, tablecodec.TempIndexKeyTypeBackfill, nil},
 		{"live normal owner has no temporary history", tablecodec.TempIndexKeyTypeNone, false, tablecodec.TempIndexKeyTypeMerge, h1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -719,6 +719,39 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		})
 	}
 
+	t.Run("delete-only reinsert followed by backfill", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback()) }()
+		require.NoError(t, deleteOnlyIdx.Delete(ctx, txn, value, h1))
+		require.NoError(t, deleteOnlyIdx.Delete(ctx, txn, value, h2))
+		// DeleteOnly skips the reinsert of h1, but backfill sees it.
+		rowKey := tablecodec.EncodeRecordKey(tablecodec.GenTableRecordPrefix(tblInfo.ID), h1)
+		require.NoError(t, txn.GetMemBuffer().Set(rowKey, []byte{1}))
+		_, err = inapplicableIdx.Create(ctx, txn, value, h1, nil)
+		require.NoError(t, err)
+		dupHandle, err := runningIdx.Create(ctx, txn, value, kv.IntHandle(3), nil)
+		require.ErrorIs(t, err, kv.ErrKeyExists)
+		require.Equal(t, h1, dupHandle)
+	})
+
+	t.Run("pending insert behind another handle's delete", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		defer func() { require.NoError(t, txn.Rollback()) }()
+		_, err = runningIdx.Create(ctx, txn, value, h2, nil)
+		require.NoError(t, err)
+		require.NoError(t, runningIdx.Delete(ctx, txn, value, h1))
+		dupHandle, err := runningIdx.Create(ctx, txn, value, kv.IntHandle(3), nil)
+		require.ErrorIs(t, err, kv.ErrKeyExists)
+		require.Equal(t, h2, dupHandle)
+		require.NoError(t, runningIdx.Delete(ctx, txn, value, h2))
+		_, err = runningIdx.Create(ctx, txn, value, kv.IntHandle(3), nil)
+		require.NoError(t, err)
+	})
+
 	t.Run("rollback delete-only marker frees the old value for a running reader", func(t *testing.T) {
 		store := testkit.CreateMockStore(t)
 		txn, err := store.Begin()
@@ -728,7 +761,11 @@ func TestUniqueIndexMergeDeleteMarkerSameHandle(t *testing.T) {
 		require.NoError(t, err)
 		// A rollback writer writes only a temporary delete marker for the old value.
 		// The normal key can still point to the updated row.
-		require.NoError(t, deleteOnlyIdx.Delete(ctx, txn, value, h1))
+		rollbackInfo := deleteOnlyInfo.Clone()
+		rollbackInfo.BackfillRollback = true
+		rollbackIdx, err := tables.NewIndex(tblInfo.ID, tblInfo, rollbackInfo)
+		require.NoError(t, err)
+		require.NoError(t, rollbackIdx.Delete(ctx, txn, value, h1))
 		dupHandle, err := runningIdx.Create(ctx, txn, value, h2, nil)
 		require.NoError(t, err)
 		require.Nil(t, dupHandle)

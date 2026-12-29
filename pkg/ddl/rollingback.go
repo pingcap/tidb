@@ -80,6 +80,9 @@ func convertAddIdxJob2RollbackJob(
 				col.DelFlag(mysql.PreventNullInsertFlag)
 			}
 		}
+		// Older Running readers must distinguish rollback deletes from deletes
+		// already covered by the backfill snapshot.
+		indexInfo.BackfillRollback = indexInfo.State == model.StateWriteReorganization && indexInfo.BackfillState == model.BackfillStateRunning
 		indexInfo.State = model.StateDeleteOnly
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,

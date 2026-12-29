@@ -707,7 +707,9 @@ func GenTempIdxKeyByState(indexInfo *model.IndexInfo, indexKey kv.Key) (key, tem
 			tablecodec.IndexKey2TempIndexKey(indexKey)
 			// Transactions in DeleteOnly/WriteOnly commit before the backfill snapshot,
 			// so their temp index writes must not be replayed on merge.
-			if indexInfo.State == model.StateDeleteOnly || indexInfo.State == model.StateWriteOnly {
+			// Rollback returns to DeleteOnly after the snapshot, so keep writing
+			// backfill deletes for readers still in WriteReorganization.
+			if (indexInfo.State == model.StateDeleteOnly || indexInfo.State == model.StateWriteOnly) && !indexInfo.BackfillRollback {
 				return nil, indexKey, tablecodec.TempIndexKeyTypeDelete
 			}
 			return nil, indexKey, tablecodec.TempIndexKeyTypeBackfill
@@ -804,47 +806,47 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		return nil, tempRawVal, err
 	}
 	curElem := tempVal.Current()
-	normalKeyIsCurrent := curElem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
-		(curElem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
-	if curElem.Delete || normalKeyIsCurrent {
-		originHandle, err := fetchOriginDuplicatedHandle(ctx, tempKey, txn)
-		if err != nil || originHandle == nil {
-			return nil, tempRawVal, err
-		}
-		if !curElem.Delete {
+	if !curElem.Delete {
+		if normalIndexCovers(curElem, readerTempKeyVer) {
 			// Temporary INSERTs can survive merge, while Inapplicable writers change only the normal key.
-			return originHandle, tempRawVal, nil
+			dupHandle, err = fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+		} else {
+			dupHandle, err = tablecodec.DecodeHandleInIndexValue(curElem.Value)
 		}
-		if originHandle.Equal(curElem.Handle) {
-			if normalKeyIsCurrent {
-				// Merge-state deletes remove the normal key. A double-writing
-				// reader can also trust pre-reorg deletes because a rollback from
-				// Running never advances to ReadyToMerge or Merging.
-				return originHandle, tempRawVal, nil
-			}
-			// Running deletes, including rollback d markers, can leave a stale normal key.
-			return nil, tempRawVal, nil
-		}
-		// A newer delete for another handle does not supersede this owner's history.
-		// Its row may still exist after moving to a different indexed value.
-		for i := len(tempVal) - 2; i >= 0; i-- {
-			elem := tempVal[i]
-			handle := elem.Handle
+		return dupHandle, tempRawVal, err
+	}
+
+	// A delete only supersedes operations on the same handle. Check for a
+	// surviving insert even if backfill hasn't written the normal key yet.
+	if len(tempVal) > 1 {
+		for _, elem := range tempVal {
 			if !elem.Delete {
-				handle, err = tablecodec.DecodeHandleInIndexValue(elem.Value)
+				elem.Handle, err = tablecodec.DecodeHandleInIndexValue(elem.Value)
 				if err != nil {
 					return nil, tempRawVal, err
 				}
 			}
-			if !originHandle.Equal(handle) {
-				continue
-			}
-			if elem.Delete && elem.KeyVer != tablecodec.TempIndexKeyTypeMerge &&
-				(elem.KeyVer != tablecodec.TempIndexKeyTypeDelete || readerTempKeyVer != tablecodec.TempIndexKeyTypeMerge) {
-				return nil, tempRawVal, nil
-			}
-			break
 		}
+		tempVal = tempVal.FilterOverwritten()
+		for i := len(tempVal) - 2; i >= 0; i-- {
+			elem := tempVal[i]
+			if !elem.Delete && !normalIndexCovers(elem, readerTempKeyVer) {
+				return elem.Handle, tempRawVal, nil
+			}
+		}
+	}
+
+	originHandle, err := fetchOriginDuplicatedHandle(ctx, tempKey, txn)
+	if err != nil || originHandle == nil {
+		return nil, tempRawVal, err
+	}
+	for _, elem := range tempVal {
+		if elem.Delete && originHandle.Equal(elem.Handle) && !normalIndexCovers(elem, readerTempKeyVer) {
+			// The row may still exist after moving to a different indexed value.
+			return nil, tempRawVal, nil
+		}
+	}
+	if !originHandle.Equal(curElem.Handle) {
 		// A different-handle delete can also leave a stale normal key for a missing row.
 		tableID := tablecodec.DecodeTableID(tempKey)
 		recPrefix := tablecodec.GenTableRecordPrefix(tableID)
@@ -853,12 +855,17 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 		if err != nil || rowVal == nil {
 			return nil, tempRawVal, err
 		}
-		// The row exists. This is the duplicated key.
-		return originHandle, tempRawVal, nil
 	}
-	// The value in temp index is not the delete marker.
-	h, err := tablecodec.DecodeHandleInIndexValue(curElem.Value)
-	return h, tempRawVal, err
+	return originHandle, tempRawVal, nil
+}
+
+// Double writes update the normal key directly. Backfill covers pre-reorg
+// deletes, but a pre-reorg insert can still be waiting to be backfilled.
+func normalIndexCovers(elem *tablecodec.TempIndexValueElem, readerTempKeyVer byte) bool {
+	return elem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
+		(elem.KeyVer == tablecodec.TempIndexKeyTypeDelete &&
+			(readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge ||
+				(elem.Delete && readerTempKeyVer == tablecodec.TempIndexKeyTypeBackfill)))
 }
 
 func fetchOriginDuplicatedHandle(ctx context.Context, tempKey kv.Key, txn kv.Transaction) (kv.Handle, error) {
