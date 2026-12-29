@@ -537,7 +537,8 @@ impl EvaluatorProgram {
     pub fn new(exprs: Vec<Expression>, avoid_column_evaluator: bool) -> Self {
         let mut calculated = Vec::with_capacity(exprs.len());
         let mut calculated_outputs = Vec::with_capacity(exprs.len());
-        let mut column_mapping = HashMap::<usize, Vec<usize>>::new();
+        let mut column_mapping =
+            HashMap::<usize, Vec<usize>>::with_capacity(if avoid_column_evaluator { 0 } else { exprs.len() });
 
         for (output_index, expression) in exprs.into_iter().enumerate() {
             if !avoid_column_evaluator {

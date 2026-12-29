@@ -147,7 +147,9 @@ pub trait PdClient: Send + Sync + 'static {
                     break;
                 }
             };
-            let mut grouped = vec![key.into()];
+            let expected = if groups.is_empty() { keys.size_hint().0 } else { 0 };
+            let mut grouped = Vec::with_capacity(1 + expected);
+            grouped.push(key.into());
             while let Some(key) = keys.next_if(|key| region.contains(key.as_ref())) {
                 grouped.push(key.into());
             }
