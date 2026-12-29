@@ -1336,16 +1336,17 @@ func TestLoadParquetFileWithoutData(t *testing.T) {
 			s := newTestMydumpLoaderSuite(t)
 			s.touch(t, "db-schema-create.sql")
 			s.touch(t, "db.tbl-schema.sql")
-			noData := func(numRows int) (any, []int16) {
-				return []int64{}, make([]int16, numRows)
-			}
 			columns := []testutils.ParquetColumn{{
-				Name:      "id",
+				// The long name makes this file the largest one of the table.
+				Name:      strings.Repeat("a", 1000),
 				Type:      parquet.Types.Int64,
 				Converted: schema.ConvertedTypes.None,
-				Gen:       noData,
+				Gen: func(numRows int) (any, []int16) {
+					return []int64{}, make([]int16, numRows)
+				},
 			}}
 			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.1.parquet", columns, tc.rows))
+			columns[0].Name = "id"
 			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.3.parquet", columns, tc.rows))
 
 			ctx := metric.WithMetric(context.Background(), metric.NewMetrics(promutil.NewDefaultFactory()))
@@ -1357,7 +1358,7 @@ func TestLoadParquetFileWithoutData(t *testing.T) {
 			require.Equal(t, fileMeta.FileSize, fileMeta.RealSize)
 			require.Zero(t, fileMeta.Rows)
 
-			// Another file of the table has data, so it must be sampled instead.
+			// Smaller files of the table have data, so the largest of them must be sampled.
 			columns[0].Gen = func(numRows int) (any, []int16) {
 				defLevels := make([]int16, numRows)
 				for i := range defLevels {
@@ -1365,30 +1366,18 @@ func TestLoadParquetFileWithoutData(t *testing.T) {
 				}
 				return make([]int64, numRows), defLevels
 			}
-			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.2.parquet", columns, 100000))
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.2.parquet", columns, 1))
+			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.3.parquet", columns, 100000))
 			mdl, err = md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
 			require.NoError(t, err)
 			dataFiles := mdl.GetDatabases()[0].Tables[0].DataFiles
 			require.Len(t, dataFiles, 3)
-			require.InDelta(t, 100000, dataFiles[1].FileMeta.Rows, 1)
-			_, rowSize, err := parquetfile.SampleStatisticsFromParquet(ctx, "db.tbl.2.parquet", mdl.GetStore())
+			require.Greater(t, dataFiles[0].FileMeta.FileSize, dataFiles[2].FileMeta.FileSize)
+			require.Greater(t, dataFiles[2].FileMeta.FileSize, dataFiles[1].FileMeta.FileSize)
+			require.InDelta(t, 100000, dataFiles[2].FileMeta.Rows, 1)
+			_, rowSize, err := parquetfile.SampleStatisticsFromParquet(ctx, "db.tbl.3.parquet", mdl.GetStore())
 			require.NoError(t, err)
-			require.InDelta(t, 100000*rowSize, dataFiles[1].FileMeta.RealSize, 1)
-
-			// If the largest file has no data, all files of the table keep the file size.
-			// The long column name makes the file larger than the one with data.
-			columns[0].Name = strings.Repeat("a", 1000)
-			columns[0].Gen = noData
-			require.NoError(t, testutils.WriteParquetFile(s.sourceDir, "db.tbl.1.parquet", columns, tc.rows))
-			mdl, err = md.NewLoader(ctx, md.NewLoaderCfg(s.cfg))
-			require.NoError(t, err)
-			dataFiles = mdl.GetDatabases()[0].Tables[0].DataFiles
-			require.Len(t, dataFiles, 3)
-			require.Greater(t, dataFiles[0].FileMeta.FileSize, dataFiles[1].FileMeta.FileSize)
-			for _, file := range dataFiles {
-				require.Equal(t, file.FileMeta.FileSize, file.FileMeta.RealSize)
-				require.Zero(t, file.FileMeta.Rows)
-			}
+			require.InDelta(t, 100000*rowSize, dataFiles[2].FileMeta.RealSize, 1)
 		})
 	}
 }
