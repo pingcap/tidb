@@ -371,12 +371,6 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
-	// deferSubquery1242 holds back 1242 from subquery pre-evaluation during
-	// ON DUPLICATE KEY UPDATE rewriting until normal name resolution finishes,
-	// so static resolution errors are not masked by the deferred 1242.
-	deferSubquery1242         bool
-	deferredSubquery1242Error error
-
 	// definerViewStack tracks enclosing SQL SECURITY DEFINER view bodies being
 	// built. Subqueries pre-evaluated inside them are checked against the view
 	// definer and enclosing caller privileges before running, so preprocessing
@@ -4654,18 +4648,7 @@ func (b *PlanBuilder) buildInsert(ctx context.Context, insert *ast.InsertStmt) (
 		insertPlan.OnDuplicateExpressionReuseEnabled = true
 	}
 	onDupColSet, err := insertPlan.ResolveOnDuplicate(insert.OnDuplicate, tableInfo, func(node ast.ExprNode) (expression.Expression, error) {
-		prevDefer, prevErr := b.deferSubquery1242, b.deferredSubquery1242Error
-		b.deferSubquery1242, b.deferredSubquery1242Error = true, nil
-		defer func() {
-			b.deferSubquery1242, b.deferredSubquery1242Error = prevDefer, prevErr
-		}()
-		expr, err := b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
-		if err == nil && b.deferredSubquery1242Error != nil {
-			// Keep Expr nil for a lazy 1242 assignment, matching the contract
-			// in ResolveOnDuplicate/ResolveIndices.
-			return nil, b.deferredSubquery1242Error
-		}
-		return expr, err
+		return b.rewriteInsertOnDuplicateUpdate(ctx, node, mockTablePlan, insertPlan, onDupMemo)
 	})
 	if err != nil {
 		return nil, err
