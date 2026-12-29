@@ -198,7 +198,8 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt:
+	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt, *ast.PlanReplayerStmt,
+		*ast.LockStatsStmt, *ast.UnlockStatsStmt, *ast.FlushStmt, *ast.RefreshStatsStmt:
 		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
 		privVisitInfo = vs
 	default:
@@ -213,6 +214,9 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 }
 
 func needCheckTmpTablePriv(ctx context.Context, is infoschema.InfoSchema, v visitInfo) bool {
+	if v.ignoreLocalTempTable {
+		return true
+	}
 	if v.db != "" && v.table != "" {
 		// Other statements on local temporary tables except `CREATE` do not check any privileges.
 		tb, err := is.TableByName(ctx, pmodel.NewCIStr(v.db), pmodel.NewCIStr(v.table))

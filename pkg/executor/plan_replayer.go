@@ -30,6 +30,10 @@ import (
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+<<<<<<< HEAD
+=======
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/sessiontxn"
 	"github.com/pingcap/tidb/pkg/statistics/handle/util"
@@ -368,26 +372,31 @@ func loadBindings(ctx sessionctx.Context, f *zip.File, isSession bool) error {
 	return nil
 }
 
-func loadVariables(ctx sessionctx.Context, z *zip.Reader) error {
+func loadVariables(ctx sessionctx.Context, z *zip.Reader) (deniedVars []string, err error) {
+	// Do not change a variable that SET rejects for this user.
+	canSet := func(sysVar *variable.SysVar) bool {
+		return !infoschema.SysVarHiddenForSem(ctx, sysVar.Name) &&
+			checkSetSysVarPrivilege(ctx, sysVar.Name, sysVar, false) == nil
+	}
 	var unLoadVars []string
 	for _, zipFile := range z.File {
 		if strings.Compare(zipFile.Name, domain.PlanReplayerVariablesFile) == 0 {
 			v, err := zipFile.Open()
 			if err != nil {
-				return errors.AddStack(err)
+				return nil, errors.AddStack(err)
 			}
 			//nolint: errcheck,all_revive,revive
 			defer v.Close()
-			unLoadVars, err = config.LoadConfigForPlanReplayerLoad(ctx, v)
+			unLoadVars, deniedVars, err = config.LoadConfigForPlanReplayerLoad(ctx, v, canSet)
 			if err != nil {
-				return errors.AddStack(err)
+				return nil, errors.AddStack(err)
 			}
 		}
 	}
 	if len(unLoadVars) > 0 {
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.NewNoStackErrorf("variables set failed:%s", strings.Join(unLoadVars, ",")))
 	}
-	return nil
+	return deniedVars, nil
 }
 
 // createSchemaAndItems creates schema and tables or views
@@ -440,6 +449,7 @@ func loadStats(ctx sessionctx.Context, f *zip.File) error {
 		return errors.AddStack(err)
 	}
 	if err := json.Unmarshal(buf.Bytes(), jsonTbl); err != nil {
+<<<<<<< HEAD
 		return errors.AddStack(err)
 	}
 	do := domain.GetDomain(ctx)
@@ -448,6 +458,12 @@ func loadStats(ctx sessionctx.Context, f *zip.File) error {
 		return errors.New("plan replayer: handle is nil")
 	}
 	return h.LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
+=======
+		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to unmarshal stats JSON for file %s", f.Name), err))
+		return nil
+	}
+	return loadStatsFromJSONTable(ctx, jsonTbl)
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 }
 
 // Update updates the data of the corresponding table.
@@ -458,12 +474,56 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 		return errors.AddStack(err)
 	}
 
+	// Check the privileges on all tables before the load changes anything.
+	// Otherwise, a denied load leaves a partly restored environment.
+	var statsFiles []*zip.File
+	for _, zipFile := range z.File {
+		path := strings.Split(zipFile.Name, "/")
+		if len(path) == 2 && strings.Compare(path[0], "stats") == 0 && zipFile.Mode().IsRegular() {
+			if err := checkStatsFilePrivilege(e.Ctx, zipFile); err != nil {
+				return err
+			}
+			statsFiles = append(statsFiles, zipFile)
+		}
+	}
+
+	var warnings []error
+	defer func() {
+		// Each SQL below resets the warnings, so append them at the end.
+		for _, warning := range warnings {
+			e.Ctx.GetSessionVars().StmtCtx.AppendWarning(warning)
+		}
+	}()
+
 	// load variable
-	err = loadVariables(e.Ctx, z)
+	deniedVars, err := loadVariables(e.Ctx, z)
 	if err != nil {
 		return err
 	}
+<<<<<<< HEAD
 
+=======
+	if len(deniedVars) > 0 {
+		warnings = append(warnings, errors.NewNoStackErrorf(
+			"plan replayer: skipped the variables %s, which the user has no privilege to set",
+			strings.Join(deniedVars, ", "),
+		))
+	}
+	// The dump has no statistics if the user had no privilege to read them.
+	if len(statsFiles) > 0 {
+		// Explicitly disable auto-analyze after restore so imported stats stay stable.
+		// Users can re-enable it manually when they no longer need a frozen replay env.
+		err = disableAutoAnalyzeForPlanReplayerLoad(e.Ctx)
+		if err != nil {
+			return err
+		}
+		// Notify users that PLAN REPLAYER LOAD disables auto-analyze to keep restored stats stable, also after an error.
+		warnings = append(warnings, errors.NewNoStackErrorf(
+			"`PLAN REPLAYER LOAD` sets @@global.%s=OFF to keep restored statistics stable; re-enable it manually if needed",
+			vardef.TiDBEnableAutoAnalyze,
+		))
+	}
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	// build schema and table first
 	err = e.createTable(z)
 	if err != nil {
@@ -488,13 +548,10 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 	}
 
 	// load stats
-	for _, zipFile := range z.File {
-		path := strings.Split(zipFile.Name, "/")
-		if len(path) == 2 && strings.Compare(path[0], "stats") == 0 && zipFile.Mode().IsRegular() {
-			err = loadStats(e.Ctx, zipFile)
-			if err != nil {
-				return err
-			}
+	for _, zipFile := range statsFiles {
+		err = loadStats(e.Ctx, zipFile)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -503,6 +560,10 @@ func (e *PlanReplayerLoadInfo) Update(data []byte) error {
 		logutil.BgLogger().Warn("load bindings failed", zap.Error(err))
 		e.Ctx.GetSessionVars().StmtCtx.AppendWarning(fmt.Errorf("load bindings failed, err:%v", err))
 	}
+<<<<<<< HEAD
+=======
+
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	return nil
 }
 
@@ -530,4 +591,23 @@ func (e *PlanReplayerLoadInfo) createTable(z *zip.Reader) error {
 		}
 	}
 	return nil
+}
+
+// checkStatsFilePrivilege checks the privileges on the table of a stats file, but does not load the file.
+func checkStatsFilePrivilege(ctx sessionctx.Context, f *zip.File) error {
+	r, err := f.Open()
+	if err != nil {
+		return errors.AddStack(err)
+	}
+	//nolint: errcheck
+	defer r.Close()
+	var tbl struct {
+		DatabaseName string `json:"database_name"`
+		TableName    string `json:"table_name"`
+	}
+	if err := json.NewDecoder(r).Decode(&tbl); err != nil || tbl.TableName == "" {
+		// loadStats handles invalid and null files.
+		return nil
+	}
+	return checkLoadStatsPrivilege(ctx, tbl.DatabaseName, tbl.TableName)
 }

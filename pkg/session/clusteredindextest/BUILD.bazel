@@ -14,8 +14,16 @@ go_test(
     deps = [
         "//pkg/config",
         "//pkg/kv",
+<<<<<<< HEAD:pkg/session/clusteredindextest/BUILD.bazel
         "//pkg/session",
         "//pkg/sessionctx/variable",
+=======
+        "//pkg/meta/autoid",
+        "//pkg/objstore/storeapi",
+        "//pkg/parser/auth",
+        "//pkg/planner/extstore",
+        "//pkg/sessionctx/vardef",
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479)):pkg/executor/test/planreplayer/BUILD.bazel
         "//pkg/testkit",
         "//pkg/testkit/testmain",
         "//pkg/testkit/testsetup",

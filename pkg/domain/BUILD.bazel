@@ -58,6 +58,11 @@ go_library(
         "//pkg/parser/mysql",
         "//pkg/parser/terror",
         "//pkg/planner/core/metrics",
+<<<<<<< HEAD
+=======
+        "//pkg/planner/extstore",
+        "//pkg/privilege",
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
         "//pkg/privilege/privileges",
         "//pkg/resourcegroup/runaway",
         "//pkg/sessionctx",

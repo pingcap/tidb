@@ -31,12 +31,15 @@ var ignoredSystemVariablesForPlanReplayerLoad = map[string]struct{}{
 }
 
 // LoadConfigForPlanReplayerLoad loads system variables from a toml reader. it is only for plan replayer and test.
-func LoadConfigForPlanReplayerLoad(ctx sessionctx.Context, v io.ReadCloser) (unLoadVars []string, err error) {
+// It skips the session variables that canSet rejects and returns them in deniedVars.
+func LoadConfigForPlanReplayerLoad(
+	ctx sessionctx.Context, v io.ReadCloser, canSet func(*variable.SysVar) bool,
+) (unLoadVars, deniedVars []string, err error) {
 	varMap := make(map[string]string)
 
 	_, err = toml.NewDecoder(v).Decode(&varMap)
 	if err != nil {
-		return nil, errors.AddStack(err)
+		return nil, nil, errors.AddStack(err)
 	}
 	unLoadVars = make([]string, 0)
 	vars := ctx.GetSessionVars()
@@ -51,7 +54,15 @@ func LoadConfigForPlanReplayerLoad(ctx sessionctx.Context, v io.ReadCloser) (unL
 			logutil.BgLogger().Warn(fmt.Sprintf("skip set variable %s:%s", name, value), zap.Error(err))
 			continue
 		}
+<<<<<<< HEAD
 		sVal, err := sysVar.Validate(vars, value, variable.ScopeSession)
+=======
+		if sysVar.HasSessionScope() && !canSet(sysVar) {
+			deniedVars = append(deniedVars, name)
+			continue
+		}
+		sVal, err := sysVar.Validate(vars, value, vardef.ScopeSession)
+>>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 		if err != nil {
 			unLoadVars = append(unLoadVars, name)
 			logutil.BgLogger().Warn(fmt.Sprintf("skip variable %s:%s", name, value), zap.Error(err))
@@ -64,5 +75,5 @@ func LoadConfigForPlanReplayerLoad(ctx sessionctx.Context, v io.ReadCloser) (unL
 			continue
 		}
 	}
-	return unLoadVars, nil
+	return unLoadVars, deniedVars, nil
 }
