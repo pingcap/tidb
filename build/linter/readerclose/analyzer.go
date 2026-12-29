@@ -1051,7 +1051,7 @@ func useInvalidatedByStoreOrder(store, use ssa.Instruction, isOverwrite func(ssa
 				return true
 			}
 		}
-		for i := 0; i < useIdx; i++ {
+		for i := range useIdx {
 			if isOverwrite(store.Block().Instrs[i]) {
 				return true
 			}
