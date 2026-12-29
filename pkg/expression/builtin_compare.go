@@ -747,12 +747,12 @@ func doTimeConversionForGL(cmpAsDate bool, ctx EvalContext, strVal string) (stri
 	var err error
 	tc := typeCtx(ctx)
 	if cmpAsDate {
-		t, err = types.ParseDate(tc, strVal)
+		t, err = types.ParseTimeWithString(tc, types.HackedStr(strVal), mysql.TypeDate, types.MinFsp)
 		if err == nil {
 			t, err = t.Convert(tc, mysql.TypeDate)
 		}
 	} else {
-		t, err = types.ParseDatetime(tc, strVal)
+		t, err = types.ParseTimeWithString(tc, types.HackedStr(strVal), mysql.TypeDatetime, types.GetFsp(strVal))
 		if err == nil {
 			t, err = t.Convert(tc, mysql.TypeDatetime)
 		}
