@@ -101,34 +101,15 @@ impl MppTask {
                 crate::ExchangeType::PassThrough
             }
         };
-        let mut sender_base = crate::BasePhysicalPlan::new(
-            allocator,
-            "ExchangeSender",
-            child.query_block_offset(),
-        );
-        sender_base.base.set_stats_shared(child.stats_shared().cloned());
-        sender_base.base.set_schema_shared(child.schema_shared().cloned());
-        sender_base.set_children(vec![child]);
-        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(crate::PhysicalExchangeSender {
-            base: sender_base,
-            exchange_type,
+        let sender = crate::PhysicalExchangeSender {
             hash_cols: required.mpp_partition_cols.clone(),
             compression_mode: session.map_or(tidb_vardef::modes::ExchangeCompressionMode::NONE, |session| session.mpp_exchange_compression_mode()),
-            target_tasks: Vec::new(),
-            tasks: Vec::new(),
-        }));
-        let mut receiver_base = crate::BasePhysicalPlan::new(
-            allocator,
-            "ExchangeReceiver",
-            sender.query_block_offset(),
-        );
-        receiver_base.base.set_stats_shared(sender.stats_shared().cloned());
-        receiver_base.base.set_schema_shared(sender.schema_shared().cloned());
-        receiver_base.set_children(vec![sender]);
-        let receiver = PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(crate::PhysicalExchangeReceiver {
-            base: receiver_base,
-            tasks: Vec::new(),
-        }));
+            ..crate::PhysicalExchangeSender::init(allocator, child, exchange_type)
+        };
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(sender));
+        let receiver = PhysicalPlan::ExchangeReceiver(crate::PlanBox::new(
+            crate::PhysicalExchangeReceiver::init(allocator, sender),
+        ));
         let mut enforced = MppTask::new_with_hash_cols(
             receiver,
             required.mpp_partition_tp,

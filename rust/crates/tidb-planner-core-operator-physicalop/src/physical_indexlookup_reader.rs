@@ -21,7 +21,7 @@ use tidb_planner_util::path::IndexLookUpPushDownByType;
 
 use crate::enforce::MppWarningSink;
 use crate::physical_indexlookup::build_push_down_index_look_up_plan;
-use crate::task::{CopTask, RootTask};
+use crate::task::CopTask;
 use crate::{
     flatten_list_push_down_plan, flatten_tree_push_down_plan, BasePhysicalPlan, PhysPlanPartInfo,
     PhysicalPlan, PhysicalProjection, PlanBox, PushedDownLimit,
@@ -167,7 +167,7 @@ pub(crate) fn build_index_look_up_task(
     allocator: &PlanIdAllocator,
     mut t: CopTask,
     session: Option<&dyn MppWarningSink>,
-) -> Result<RootTask, PlanError> {
+) -> Result<PhysicalPlan, PlanError> {
     let offset = t.table_plan.as_ref().map_or(0, PhysicalPlan::query_block_offset);
     let agg_pushed_down =
         matches!(t.table_plan, Some(PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)));
@@ -190,11 +190,5 @@ pub(crate) fn build_index_look_up_task(
             .ok_or_else(|| PlanError::internal("NeedExtraProj requires the cop task's OriginSchema"))?;
         plan = PhysicalPlan::Projection(PlanBox::new(PhysicalProjection::of_columns(plan, schema, allocator)));
     }
-    let mut new_task = RootTask::default();
-    new_task.set_plan(plan);
-    new_task.index_join_info = t.index_join_info.take();
-    if t.warnings.warning_count() > 0 {
-        new_task.warnings.copy_of(&t.warnings);
-    }
-    Ok(new_task)
+    Ok(plan)
 }
