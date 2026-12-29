@@ -329,7 +329,13 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 		return err
 	}
 
-<<<<<<< HEAD
+	for pair := range pairs {
+		if !pair.IsView && !hasPrivilege(sctx, pair.DBName, pair.TableName, mysql.SelectPriv) {
+			delete(pairs, pair)
+			skipped = append(skipped, fmt.Sprintf("skipped the statistics of `%s`.`%s`, which require the SELECT privilege", pair.DBName, pair.TableName))
+		}
+	}
+
 	// For continuous capture task, we dump stats in storage only if EnableHistoricalStatsForCapture is disabled.
 	// For manual plan replayer dump command or capture, we directly dump stats in storage
 	if task.IsCapture && task.IsContinuesCapture {
@@ -358,17 +364,6 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 		if len(fallbackMsg) > 0 {
 			errMsgs = append(errMsgs, fallbackMsg)
 		}
-=======
-	// Dump stats
-	for pair := range pairs {
-		if !pair.IsView && !hasPrivilege(sctx, pair.DBName, pair.TableName, mysql.SelectPriv) {
-			delete(pairs, pair)
-			skipped = append(skipped, fmt.Sprintf("skipped the statistics of `%s`.`%s`, which require the SELECT privilege", pair.DBName, pair.TableName))
-		}
-	}
-	if err = dumpStats(zw, pairs, do); err != nil {
-		return err
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 	}
 
 	if err = dumpStatsMemStatus(zw, pairs, do); err != nil {

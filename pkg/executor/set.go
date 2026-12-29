@@ -264,24 +264,6 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	return nil
 }
 
-<<<<<<< HEAD
-=======
-func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
-	u, err := objstore.ParseRawURL(uri)
-	if err != nil || !objstore.UsesCredentialsFile(u) {
-		// Leave malformed URIs to the normal storage validator.
-		return nil
-	}
-	if semv1.IsEnabled() {
-		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("SET GLOBAL tidb_cloud_storage_uri with credentials-file")
-	}
-	pm := privilege.GetPrivilegeManager(e.Ctx())
-	if pm != nil && !pm.RequestVerification(e.Ctx().GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
-		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
-	}
-	return nil
-}
-
 // checkSetSysVarPrivilege checks the privileges that the system variable itself requires.
 func checkSetSysVarPrivilege(sctx sessionctx.Context, name string, sysVar *variable.SysVar, isGlobal bool) error {
 	activeRoles := sctx.GetSessionVars().ActiveRoles
@@ -315,7 +297,6 @@ func checkSetSysVarPrivilege(sctx sessionctx.Context, name string, sysVar *varia
 	return nil
 }
 
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 func redactSysVarValue(name, value string) string {
 	switch strings.ToLower(name) {
 	case vardef.TiDBCloudStorageURI:

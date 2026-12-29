@@ -640,21 +640,7 @@ func loadStats(ctx sessionctx.Context, f *zip.File) error {
 		ctx.GetSessionVars().StmtCtx.AppendWarning(errors.Join(fmt.Errorf("fail to unmarshal stats JSON for file %s", f.Name), err))
 		return nil
 	}
-<<<<<<< HEAD
-	// Keep plan replayer consistent with LOAD STATS: a dumped stats file can be
-	// null when the source table has no stats, and loading it should be a no-op.
-	if jsonTbl.TableName == "" && jsonTbl.Version == 0 {
-		return nil
-	}
-	do := domain.GetDomain(ctx)
-	h := do.StatsHandle()
-	if h == nil {
-		return errors.New("plan replayer: handle is nil")
-	}
-	return h.LoadStatsFromJSON(context.Background(), ctx.GetInfoSchema().(infoschema.InfoSchema), jsonTbl, 0)
-=======
 	return loadStatsFromJSONTable(ctx, jsonTbl)
->>>>>>> 02f6d830ae2 (planner, executor, domain: check privileges for optimizer and statistics statements (#75479))
 }
 
 // Update updates the data of the corresponding table.
