@@ -3866,14 +3866,8 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 			return nil, err
 		}
 		b.ctx.GetSessionVars().StmtCtx.AppendNote(err)
-<<<<<<< HEAD
-=======
-	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
-	case *ast.RepairAffinityTableGroupStmt:
-		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
 	case *ast.DropStatsStmt:
 		b.requireInsertAndSelectPriv(raw.Tables)
->>>>>>> accfa46567a (planner: check privileges for DROP STATS (#75390))
 	}
 	return p, nil
 }
