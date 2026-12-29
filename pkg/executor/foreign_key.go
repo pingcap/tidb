@@ -831,7 +831,8 @@ func (fkc *FKCascadeExec) buildFKCascadePlan(ctx context.Context) (base.Plan, er
 	}
 	sctx := fkc.b.sctx
 	nodeW := resolve.NewNodeW(stmtNode)
-	err := plannercore.Preprocess(ctx, sctx, nodeW)
+	// The child table is always a normal table, even if there is a local temporary table with the same name.
+	err := plannercore.Preprocess(ctx, sctx, nodeW, plannercore.IgnoreLocalTemporaryTables)
 	if err != nil {
 		return nil, err
 	}

@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/property"
 	"github.com/pingcap/tidb/pkg/privilege"
 	"github.com/pingcap/tidb/pkg/table"
+	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/dbutil"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
@@ -163,12 +164,28 @@ func (f *FKCascade) MemoryUsage() (sum int64) {
 	return
 }
 
+// ignoreFKOnTable returns true if modifying the table never triggers a foreign key.
+// Foreign keys are defined between normal tables and refer to each other by name. A local
+// temporary table with the same name as one of them is a different table.
+func ignoreFKOnTable(tblInfo *model.TableInfo) bool {
+	return tblInfo.TempTableType == model.TempTableLocal
+}
+
+// fkTableByName finds the parent or child table of a foreign key. The local temporary tables
+// are ignored because they are never a part of a foreign key.
+func fkTableByName(is infoschema.InfoSchema, schema, tbl ast.CIStr) (table.Table, error) {
+	return temptable.DetachLocalTemporaryTableInfoSchema(is).TableByName(context.Background(), schema, tbl)
+}
+
 // BuildOnInsertFKTriggers builds the foreign key triggers for insert statement.
 func (p *Insert) BuildOnInsertFKTriggers(ctx base.PlanContext, is infoschema.InfoSchema, dbName string) error {
 	if !ctx.GetSessionVars().ForeignKeyChecks {
 		return nil
 	}
 	tblInfo := p.Table.Meta()
+	if ignoreFKOnTable(tblInfo) {
+		return nil
+	}
 	fkChecks := make([]*FKCheck, 0, len(tblInfo.ForeignKeys))
 	fkCascades := make([]*FKCascade, 0, len(tblInfo.ForeignKeys))
 	updateCols := p.buildOnDuplicateUpdateColumns()
@@ -252,6 +269,9 @@ func (updt *Update) BuildOnUpdateFKTriggers(ctx base.PlanContext, is infoschema.
 	fkCascades := make(map[int64][]*FKCascade)
 	for tid, tbl := range tblID2table {
 		tblInfo := tbl.Meta()
+		if ignoreFKOnTable(tblInfo) {
+			continue
+		}
 		dbInfo, exist := infoschema.SchemaByTable(is, tblInfo)
 		if !exist {
 			// Normally, it should never happen. Just check here to avoid panic here.
@@ -295,6 +315,9 @@ func (del *Delete) BuildOnDeleteFKTriggers(ctx base.PlanContext, is infoschema.I
 	fkCascades := make(map[int64][]*FKCascade)
 	for tid, tbl := range tblID2table {
 		tblInfo := tbl.Meta()
+		if ignoreFKOnTable(tblInfo) {
+			continue
+		}
 		dbInfo, exist := infoschema.SchemaByTable(is, tblInfo)
 		if !exist {
 			return infoschema.ErrDatabaseNotExists
@@ -424,7 +447,7 @@ func buildOnDeleteOrUpdateFKTrigger(
 	referredFK *model.ReferredFKInfo,
 	tp FKCascadeType,
 ) (*FKCheck, *FKCascade, error) {
-	childTable, err := is.TableByName(context.Background(), referredFK.ChildSchema, referredFK.ChildTable)
+	childTable, err := fkTableByName(is, referredFK.ChildSchema, referredFK.ChildTable)
 	if err != nil {
 		return nil, nil, nil
 	}
@@ -499,7 +522,7 @@ func isMapContainAnyCols(colsMap map[string]struct{}, cols ...ast.CIStr) bool {
 }
 
 func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSchema, fk *model.FKInfo, failedErr error) (*FKCheck, error) {
-	referTable, err := is.TableByName(context.Background(), fk.RefSchema, fk.RefTable)
+	referTable, err := fkTableByName(is, fk.RefSchema, fk.RefTable)
 	if err != nil {
 		return nil, nil
 	}

@@ -397,6 +397,9 @@ type PlanBuilder struct {
 	// caller, instead of upgrading tables to the latest domain schema through MDL.
 	useInfoSchemaAsIs bool
 
+	// ignoreLocalTemporaryTables makes the table names always refer to normal tables.
+	ignoreLocalTemporaryTables bool
+
 	// nonViableFTSMatch is set during build when the expression rewriter
 	// encounters a predicate-context MATCH...AGAINST whose native form
 	// (FTSMysqlMatchAgainst) cannot be executed — the matched columns lack a
@@ -620,6 +623,15 @@ type planBuilderOptUseProvidedInfoSchemaAsIs struct{}
 // Apply implements the interface PlanBuilderOpt.
 func (planBuilderOptUseProvidedInfoSchemaAsIs) Apply(builder *PlanBuilder) {
 	builder.useInfoSchemaAsIs = true
+}
+
+// PlanBuilderOptIgnoreLocalTemporaryTables means the table names in the statement never refer
+// to local temporary tables.
+type PlanBuilderOptIgnoreLocalTemporaryTables struct{}
+
+// Apply implements the interface PlanBuilderOpt.
+func (PlanBuilderOptIgnoreLocalTemporaryTables) Apply(builder *PlanBuilder) {
+	builder.ignoreLocalTemporaryTables = true
 }
 
 // NewPlanBuilder creates a new PlanBuilder.

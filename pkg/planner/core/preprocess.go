@@ -91,6 +91,12 @@ func useProvidedInfoSchemaAsIs(p *preprocessor) {
 	p.useInfoSchemaAsIs = true
 }
 
+// IgnoreLocalTemporaryTables is a PreprocessOpt that indicates the table names never refer to
+// local temporary tables.
+func IgnoreLocalTemporaryTables(p *preprocessor) {
+	p.ignoreLocalTemporaryTables = true
+}
+
 func forMViewSchemaInference(proc *preprocessor) {
 	useProvidedInfoSchemaAsIs(proc)
 	proc.flag |= inMViewSchemaInference
@@ -278,6 +284,8 @@ type preprocessor struct {
 	// useInfoSchemaAsIs keeps table resolution on the infoschema selected by the
 	// caller, instead of upgrading table metadata to the latest domain schema.
 	useInfoSchemaAsIs bool
+	// ignoreLocalTemporaryTables makes the table names always refer to normal tables.
+	ignoreLocalTemporaryTables bool
 	// readOnlyDefaultDB preserves PREPARE's binding for multi-delete targets.
 	readOnlyDefaultDB string
 }
@@ -999,7 +1007,7 @@ func (p *preprocessor) tableByName(tn *ast.TableName) (table.Table, error) {
 	is := p.ensureInfoSchema()
 
 	// for 'SHOW CREATE VIEW/SEQUENCE ...' statement, ignore local temporary tables.
-	if p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence || p.showTp == ast.ShowCreateMaterializedView || p.showTp == ast.ShowCreateMaterializedViewLog || p.showTp == ast.ShowMaterializedViewRemainLogs || p.showTp == ast.ShowMaterializedViewLogWaitPurge) {
+	if p.ignoreLocalTemporaryTables || p.stmtTp == TypeShow && (p.showTp == ast.ShowCreateView || p.showTp == ast.ShowCreateSequence || p.showTp == ast.ShowCreateMaterializedView || p.showTp == ast.ShowCreateMaterializedViewLog || p.showTp == ast.ShowMaterializedViewRemainLogs || p.showTp == ast.ShowMaterializedViewLogWaitPurge) {
 		is = temptable.DetachLocalTemporaryTableInfoSchema(is)
 	}
 
