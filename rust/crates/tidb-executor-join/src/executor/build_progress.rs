@@ -14,17 +14,16 @@
 
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
 use std::time::Duration;
 use tidb_expr::column::Column;
 use tidb_exprctx::NoColumns;
-use tidb_goruntime::proc;
+use tidb_goruntime::{chan, proc};
 
 const STACK: usize = 2 * 1024 * 1024;
 
 enum Input {
-    Probe(mpsc::Receiver<()>),
-    Build(mpsc::Sender<()>, mpsc::Receiver<()>, Arc<AtomicBool>),
+    Probe(chan::Receiver<()>),
+    Build(chan::Sender<()>, chan::Receiver<()>, Arc<AtomicBool>),
 }
 
 struct Child {
@@ -41,8 +40,8 @@ impl Executor for Child {
         req.reset();
         match &self.input {
             Input::Probe(started) => {
-                // Both children now run on goroutine threads. Report the
-                // error only once the build is waiting for the commit.
+                // Both children run on the scheduler. Park this goroutine
+                // until the build is ready, leaving its worker free.
                 started.recv_timeout(Duration::from_secs(3)).expect("the build started");
                 Err(ExecError::internal("probe failed"))
             }
@@ -82,8 +81,8 @@ fn build_progress_on_probe_error() {
         let key = FieldType::new(FieldTypeCode::LongLong);
         let meta =
             |id| ExecutorMeta::new(Schema::new(vec![Column::new(id, key.clone())]), id, 32, 32);
-        let (started, ready) = mpsc::channel();
-        let (tx, rx) = mpsc::channel();
+        let (started, ready) = chan::bounded(1);
+        let (tx, rx) = chan::bounded(1);
         let released = Arc::new(AtomicBool::new(false));
         let plan = HashJoinV2Plan {
             concurrency: 2,
@@ -119,8 +118,8 @@ fn build_progress_on_probe_error() {
         join.open().unwrap();
         let mut output = join.new_chunk();
         let error = join.next(&mut output).unwrap_err();
-        // Only this session runs on the local scheduler. Its Close must
-        // let a commit on the same worker run while waiting for the build.
+        // Close must let a commit on the same worker run while waiting
+        // for the build, even when its children share that worker.
         let commit = proc::spawn_local(STACK, move || tx.send(()).is_ok()).unwrap();
         join.close().unwrap();
         assert!(commit.join().unwrap());
