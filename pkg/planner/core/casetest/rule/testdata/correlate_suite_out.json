@@ -411,14 +411,14 @@
         "Plan": [
           "Limit 10.00 root  offset:0, count:10",
           "└─IndexJoin 10.00 root  inner join, inner:StreamAgg, outer key:test.t1.a, inner key:test.t2.a, equal cond:eq(test.t1.a, test.t2.a)",
-          "  ├─Projection(Build) 10.00 root  test.t1.a, test.t1.b",
-          "  │ └─IndexLookUp 10.00 root  ",
-          "  │   ├─IndexFullScan(Build) 10.00 cop[tikv] table:t1, index:a(a) keep order:true, stats:pseudo",
-          "  │   └─TableRowIDScan(Probe) 10.00 cop[tikv] table:t1 keep order:false, stats:pseudo",
-          "  └─StreamAgg(Probe) 10.00 root  group by:test.t2.a, funcs:firstrow(test.t2.a)->test.t2.a",
-          "    └─IndexReader 10.00 root  index:Selection",
-          "      └─Selection 10.00 cop[tikv]  not(isnull(test.t2.a))",
-          "        └─IndexRangeScan 10.01 cop[tikv] table:t2, index:a(a) range: decided by [eq(test.t2.a, test.t1.a)], keep order:true, stats:pseudo"
+          "  ├─Projection(Build) 10.05 root  test.t1.a, test.t1.b",
+          "  │ └─IndexLookUp 10.05 root  ",
+          "  │   ├─IndexFullScan(Build) 10.05 cop[tikv] table:t1, index:a(a) keep order:true, stats:pseudo",
+          "  │   └─TableRowIDScan(Probe) 10.05 cop[tikv] table:t1 keep order:false, stats:pseudo",
+          "  └─StreamAgg(Probe) 10.05 root  group by:test.t2.a, funcs:firstrow(test.t2.a)->test.t2.a",
+          "    └─IndexReader 10.05 root  index:Selection",
+          "      └─Selection 10.05 cop[tikv]  not(isnull(test.t2.a))",
+          "        └─IndexRangeScan 10.07 cop[tikv] table:t2, index:a(a) range: decided by [eq(test.t2.a, test.t1.a)], keep order:true, stats:pseudo"
         ],
         "Result": [
           "1 1",

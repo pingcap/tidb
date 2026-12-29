@@ -292,6 +292,55 @@ func constructIndexHashJoinStatic(
 // underlying index/pk range. When the inner side is built bottom-up, it returns the indexJoinInfo, which contains the
 // runtime information this physical index join needs. That's why we introduce the second function completePhysicalIndexJoin,
 // which fills physicalIndexJoin with all runtime information it lacks in the static enumeration phase.
+// baseColNDV returns the NDV of col in its table before any filter is applied, or 0 when unknown.
+func baseColNDV(lp base.LogicalPlan, col *expression.Column) float64 {
+	if ds, ok := lp.(*logicalop.DataSource); ok {
+		if ds.TableStats != nil && ds.Schema().Contains(col) {
+			return ds.TableStats.ColNDVs[col.UniqueID]
+		}
+		return 0
+	}
+	for _, ch := range lp.Children() {
+		if ch.Schema().Contains(col) {
+			return baseColNDV(ch, col)
+		}
+	}
+	return 0
+}
+
+// orderedJoinRowsForLimit returns the join row count used to decide how many ordered outer rows
+// are read to satisfy a limit above an index join.
+//
+// The join estimate assumes the side with fewer distinct keys is contained in the other side, so
+// when both sides are filtered it can report that every outer row finds a match. A plan that
+// stops early depends on that match rate: if it is lower, the outer side is read much further
+// than planned. When the sides are filtered independently, an outer row matches with probability
+// innerKeyNDV / unfilteredKeyNDV. That is usually too low, because the filters of the two sides
+// are often related, so the geometric mean of the two estimates is used. The join's own row
+// count is not changed.
+func orderedJoinRowsForLimit(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, outerIdx int,
+	outerKeys, innerKeys []*expression.Column, outerStats *property.StatsInfo) float64 {
+	est := p.StatsInfo().RowCount
+	if prop.IsSortItemEmpty() || prop.ExpectedCnt >= est || len(outerKeys) != 1 ||
+		(p.JoinType != base.InnerJoin && p.JoinType != base.SemiJoin) {
+		return est
+	}
+	innerStats := p.Children()[1-outerIdx].StatsInfo()
+	innerNDV := innerStats.ColNDVs[innerKeys[0].UniqueID]
+	domain := max(baseColNDV(p.Children()[outerIdx], outerKeys[0]), baseColNDV(p.Children()[1-outerIdx], innerKeys[0]))
+	if domain <= 0 || innerNDV <= 0 {
+		return est
+	}
+	independent := outerStats.RowCount * min(1, innerNDV/domain)
+	if p.JoinType == base.InnerJoin {
+		independent *= max(1, innerStats.RowCount/innerNDV)
+	}
+	if independent >= est {
+		return est
+	}
+	return math.Sqrt(est * independent)
+}
+
 func constructIndexJoinStatic(
 	p *logicalop.LogicalJoin,
 	prop *property.PhysicalProperty,
@@ -312,7 +361,7 @@ func constructIndexJoinStatic(
 	}
 	chReqProps := make([]*property.PhysicalProperty, 2)
 	chReqProps[outerIdx] = &property.PhysicalProperty{TaskTp: property.RootTaskType,
-		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, p.StatsInfo().RowCount),
+		ExpectedCnt:       physicalop.CalcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, !prop.IsSortItemEmpty(), outerStats.RowCount, orderedJoinRowsForLimit(p, prop, outerIdx, outerJoinKeys, innerJoinKeys, outerStats)),
 		SortItems:         prop.SortItems,
 		CTEProducerStatus: prop.CTEProducerStatus,
 		NoCopPushDown:     prop.NoCopPushDown,
