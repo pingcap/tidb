@@ -898,6 +898,12 @@ pub fn analyze_exec_next<S: StoreClient>(
             killer,
         );
     }
+    if tidb_intest::in_test() {
+        while tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockStuckAnalyze").is_some() {
+            tidb_goruntime::proc::yield_now();
+        }
+    }
+
     // Update analyze options to mysql.analyze_options for auto analyze.
     if let Err(error) = save_analyze_options(stats_pool, vars, &plan.options_map) {
         report.exec_warnings.push((1105, error.message));

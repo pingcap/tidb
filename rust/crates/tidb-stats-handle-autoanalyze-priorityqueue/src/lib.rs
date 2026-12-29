@@ -900,6 +900,11 @@ impl RunningAnalysisJob {
         self.job.table_id()
     }
 
+    /// Go `HasNewlyAddedIndex`.
+    pub fn has_newly_added_index(&self) -> bool {
+        self.job.has_newly_added_index()
+    }
+
     /// Go `ValidateAndPrepare`, including its failure-hook side effect.
     pub fn validate_and_prepare(&mut self) -> ValidationResult {
         let Some(queue) = self.queue.upgrade() else {

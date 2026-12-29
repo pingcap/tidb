@@ -79,7 +79,7 @@ idle	tidb-datatype::align_frac	13	the live code has it inside its caller
 idle	tidb-datatype::get_collator_by_id	7	the live code has it inside its caller
 idle	tidb-datatype::hash_key_size	4	the live code has it inside its caller
 idle	tidb-datatype::parse_date_format	9	the live code has it inside its caller
-idle	tidb-datatype::to_bin	9	the live code has it inside its caller
+idle	tidb-datatype::to_bin	5	the live code has it inside its caller
 idle	tidb-datatype::vec_compare_ii	6	the live code has it inside its caller
 idle	tidb-datatype::vec_compare_iu	6	the live code has it inside its caller
 idle	tidb-datatype::vec_compare_ui	6	the live code has it inside its caller
@@ -106,11 +106,7 @@ idle	tidb-errctx::with_err_group_levels	6	the live code has it inside its caller
 idle	tidb-execdetails::merge_exec_details	11	the live code has it inside its caller
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v1	21	the live code has it inside its caller
 idle	tidb-executor-join::append_build_row_to_cached_build_rows_v_2	19	the live code has it inside its caller
-idle	tidb-executor-join::clear_all_segments_in_row_table	5	the live code has it inside its caller
-idle	tidb-executor-join::clear_segments_in_row_table	5	the live code has it inside its caller
 idle	tidb-executor-join::get_next_row_address	8	the live code has it inside its caller
-idle	tidb-executor-join::reset_hash_table_context_for_restore	9	the live code has it inside its caller
-idle	tidb-executor-join::reset_probe_status	5	the live code has it inside its caller
 idle	tidb-executor-join::set_next_row_address	5	the live code has it inside its caller
 idle	tidb-executor-sortexec::greater_row	4	the live code has it inside its caller
 idle	tidb-executor::get_mem_rows_iter	15	the live code has it inside its caller
@@ -272,7 +268,6 @@ idle	tidb-variable::collect_allow_func_name_4_expression_index	4	the live code h
 list	tidb-datatype::parse_interval_value tidb-model::TIME_UNIT_TYPES	20	a list of units and a rule per unit
 list	tidb-executor::column_kind tidb-infoschema::SLOW_QUERY_COLUMNS	97	the column's type rule and the table's columns
 list	tidb-expr::FUNCTION_CLASSES tidb-expr::funcs	315	the class table and the list SHOW BUILTINS prints
-list	tidb-expr::date_arithmetic_return_type tidb-model::TIME_UNIT_TYPES	20	a list of units and a rule per unit
 list	tidb-infoschema::DDL_JOBS_COLUMNS tidb-planner::build_show_ddl_jobs_fields	12	Go has both
 list	tidb-lexer::KEYWORDS_RESERVED tidb-lexer::RESERVED_KEYWORDS	233	the second is a test's own list
 list	tidb-model::TIME_UNIT_TYPES tidb-planner::date_add_call	20	a list of units and a rule per unit
@@ -282,7 +277,6 @@ name	all_of	2	different functions that share a name
 name	append_float	2	read: same name, different job
 name	apply_predicate_simplification	2	one calls the other and turns its error or session into this layer's type
 name	apply_predicate_simplification_for_join	2	one calls the other and turns its error or session into this layer's type
-name	bad_number	2	each crate wraps Go's ErrBadNumber in its own error type
 name	bind_metrics_vars	2	read: same name, different job
 name	bootstrap_session	2	different functions that share a name
 name	build_create_view	2	one calls the other and turns its error or session into this layer's type
@@ -538,7 +532,6 @@ near	tidb-dxf-scheduler::on_paused tidb-dxf-scheduler::schedule_task	53	read: al
 near	tidb-execdetails::merge_exec_details tidb-execdetails::merge_owned_commit_details	57	read: alike in text, different rules
 near	tidb-execdetails::record_cop_stats tidb-execdetails::record_one_cop_task	121	read: alike in text, different rules
 near	tidb-executor-aggfuncs::mem_delta tidb-executor-aggfuncs::value_bytes	90	read: alike in text, different rules
-near	tidb-executor-join::build_spill_bytes tidb-executor-join::probe_spill_bytes	55	read: alike in text, different rules
 near	tidb-executor-join::done tidb-executor-join::next_chunk	52	one receives a chunk, the other sends it back
 near	tidb-executor-sortexec::close tidb-executor-sortexec::open	65	read: alike in text, different rules
 near	tidb-executor-sortexec::run_cop_segment tidb-executor-sortexec::run_one_segment	162	read: alike in text, different rules
@@ -547,7 +540,6 @@ near	tidb-executor::check_rows tidb-executor::do_check	77	read: alike in text, d
 near	tidb-executor::get_data_from_session_variables tidb-executor::set_data_for_variables_info	83	read: alike in text, different rules
 near	tidb-executor::open tidb-executor::open_self	55	read: alike in text, different rules
 near	tidb-executor::remove_record tidb-executor::update_record	81	read: alike in text, different rules
-near	tidb-expr::cast_arg_as_string_type tidb-expr::wrap_with_cast_as_string	88	read: alike in text, different rules
 near	tidb-expr::cast_as_vector_float32 tidb-expr::vector	54	read: alike in text, different rules
 near	tidb-expr::err_regexp tidb-expr::err_regexp_wrapping_error	47	read: alike in text, different rules
 near	tidb-expr::json_keys tidb-expr::json_length	87	read: alike in text, different rules
@@ -640,7 +632,7 @@ same	tidb-executor-aggfuncs::merge tidb-executor-aggfuncs::merge_distinct	81	two
 same	tidb-executor-aggfuncs::merge@func_avg.rs tidb-executor-aggfuncs::merge@func_sum.rs	127	two aggregates, as Go
 same	tidb-executor-aggfuncs::slide@func_max_min.rs tidb-executor-aggfuncs::slide@func_max_min_count.rs	75	two aggregates, as Go
 same	tidb-executor-aggfuncs::update tidb-executor-aggfuncs::update_distinct	81	two aggregates, as Go
-same	tidb-executor-aggfuncs::update@func_avg.rs tidb-executor-aggfuncs::update@func_sum.rs	140	two aggregates, as Go
+same	tidb-executor-aggfuncs::update@func_avg.rs tidb-executor-aggfuncs::update@func_sum.rs	134	two aggregates, as Go
 same	tidb-executor-aggfuncs::update_partial_result@func_max_min.rs tidb-executor-aggfuncs::update_partial_result@func_max_min_count.rs	60	two aggregates, as Go
 same	tidb-executor-importer::as_int tidb-executor-importer::as_string	45	two types
 same	tidb-executor-importer::open_data_engine tidb-executor-importer::open_index_engine	60	two engines
@@ -696,7 +688,7 @@ text	PURGE MATERIALIZED VIEW LOG	2	read: the same text for different jobs
 text	SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?	2	read: the same text for different jobs
 text	TLS reload requires a running server	2	read: the same text for different jobs
 text	TiFlash compute topology fetcher is not initialized	2	read: the same text for different jobs
-text	Truncated incorrect DECIMAL value	3	read: the same text for different jobs
+text	Truncated incorrect DECIMAL value	3	the vector cast prints Go's struct text, which the catalog's template would cut; the parser's warning masks nothing; the third place matches the text
 text	UPDATE mysql.tidb_mlog_purge_info SET NEXT_PURGE_UNIX_SECONDS = %? WHERE MLOG_ID = %?	2	read: the same text for different jobs
 text	VALUES LESS THAN (	2	read: the same text for different jobs
 text	a JSON array element is missing	2	read: the same text for different jobs
@@ -886,8 +878,7 @@ type	tidb-config::RuV2TiKVConfig tikv-client-rs::Ruv2TiKvConfig	9	read: differen
 type	tidb-config::TiKVClient tikv-client-rs::TiKvClient	31	read: different types with alike fields
 type	tidb-datatype::Datum tidb-planner::PreparedParameterType	18	read: different types with alike fields
 type	tidb-datatype::DatumKind tidb-planner::PreparedParameterType	18	read: different types with alike fields
-type	tidb-datatype::DecimalError tidb-datatype::DecimalParseError	4
-type	tidb-datatype::MyDecimal tidb-datatype::MyDecimalWords	4
+type	tidb-datatype::JsonMyDecimal tidb-datatype::MyDecimal	5	Go's UnmarshalJSON has the same local struct for encoding/json
 type	tidb-datatype::PackedTimeParts tidb-datatype::ParsedTime	7	read: different types with alike fields
 type	tidb-datatype::ScalarStringValue tidb-executor-aggfuncs::MaxMinKind	11	read: different types with alike fields
 type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5	read: different types with alike fields
@@ -1025,14 +1016,11 @@ words	tidb-copr::decode_region tikv-client-rs::decode_region	8	the client is a l
 words	tidb-copr::is_empty tidb-copr::range_issues_field	6	a question and a text
 words	tidb-cteutil::new tidb-executor-join::track_build_side	10	Go writes it twice: setupCTEStorageTracker and BuildHashTableForList
 words	tidb-datatype::convert_to_decimal_target tidb-datatype::to_decimal_with_context	33	Go's ConvertTo and ToDecimal differ
-words	tidb-datatype::decimal_conversion_error tidb-expr::constant_decimal_error	9	different error levels
 words	tidb-datatype::extract_duration_num_with_error tidb-expr::composite_spec	16	different outputs
-words	tidb-datatype::fix_word_cnt_error@codec.rs tidb-datatype::fix_word_cnt_error@mydecimal.rs	4	the two decimal forms (open item in the ExecPlan)
 words	tidb-datatype::from_date_checked tidb-datatype::from_parts	9	checked and unchecked
 words	tidb-datatype::memory_usage tidb-planner-core-operator-physicalop::ci_str_memory_usage	3	two names of two types
 words	tidb-datatype::offset_now tidb-timeutil::zone	10	different values returned
 words	tidb-datatype::parse_time tidb-expr::parse	5	calls the first
-words	tidb-datatype::remove_leading_zeros@codec.rs tidb-datatype::remove_leading_zeros@mydecimal.rs	4	the two decimal forms (open item in the ExecPlan)
 words	tidb-datatype::truncated_wrong_value_error tidb-store-driver-error::catalog_error	7	one error and a table of them
 words	tidb-dbterror::std_err_msg tidb-terror::std_err_msg	8	two error catalogs, as Go
 words	tidb-ddl-build::convert tidb-table::convert_column_value	11	a partition bound's strict conversion and a column value's; other flags and errors
@@ -1057,8 +1045,7 @@ words	tidb-dxf-storage::get_local_time tidb-dxf-testutil::local_time	6	two row t
 words	tidb-dxf-testutil::local_time tidb-meta-masking::get_utc_time	6	two zones
 words	tidb-dxf-testutil::reduce_check_interval_for_test tidb-session::shorten_waits_for_test	8	one overrides intervals and restores them for one test, the other shortens untouched defaults for every mock store
 words	tidb-execdetails::merge_scan_detail tikv-client-rs::merge	14	the client is a library of its own
-words	tidb-executor-aggfuncs::append_final@func_avg.rs tidb-executor-aggfuncs::append_final@func_sum.rs	8	two aggregates, as Go
-words	tidb-executor-aggfuncs::bad_number tidb-executor-join::bad_number	3	two error types
+words	tidb-executor-aggfuncs::append_final@func_avg.rs tidb-executor-aggfuncs::append_final@func_sum.rs	9	two aggregates, as Go
 words	tidb-executor-aggfuncs::decode tidb-executor-aggfuncs::decode_value	22	partial results of different functions
 words	tidb-executor-aggfuncs::encode tidb-executor-aggfuncs::encode_value	22	partial results of different functions
 words	tidb-executor-join::collect_outer_join_candidates_mode tidb-executor-join::mark_build_rows	20	Go's probe loops, one per join type
@@ -1086,6 +1073,7 @@ words	tidb-executor::slow_log_sample_logger tidb-stats-handle-autoanalyze-priori
 words	tidb-executor::unix_nanos tidb-expr::unix_nanos	4	two time types
 words	tidb-executor::unix_nanos tidb-systimemon::unix_nanos	3	two time types
 words	tidb-executor::with_pruned_partitions@index_lookup.rs tidb-executor::with_pruned_partitions@index_reader.rs	15	Go writes the step in buildIndexReader and in buildIndexLookUpReader
+words	tidb-expr::cast_string_as_decimal tidb-session::parse_decimal_param	16	Go's builtinCastStringAsDecimalSig and ExecBinaryParam: they share FromString; each treats its errors differently
 words	tidb-expr::err_regexp tidb-expr::get_function	8	unrelated code of the same shape
 words	tidb-expr::err_regexp_wrapping_error tidb-expr::get_function	8	unrelated code of the same shape
 words	tidb-expr::eval_int tidb-expr::eval_int_constant	6	two inputs
@@ -1116,7 +1104,6 @@ words	tidb-infoschema::handle_col_offsets tidb-planner::delete_read_keeps_non_pu
 words	tidb-kv::encode_tag_with_key tikv-client-rs::encode_element	9	the client is a library of its own
 words	tidb-kv::name@kv_contract.rs tidb-kv::name@store_type.rs	7	different charset tables
 words	tidb-kv::range_entries tikv-client-rs::key_range	7	the client is a library of its own
-words	tidb-kv::release tikv-client-rs::get_token	8	Go has two types too: kv.CoprRequestLimiter's TryAcquire/Release, and client-go util.RateLimit, which waits for a token
 words	tidb-kv::time_until_deadline tidb-store-driver-txn::remaining	5	two clocks
 words	tidb-lightning-duplicate::common_prefix_length tidb-stats::common_prefix_length	5	Go has both
 words	tidb-lightning-metric::histogram_opts tikv-client-rs::histogram_opts	6	the client is a library of its own

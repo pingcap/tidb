@@ -183,6 +183,7 @@ mod predicate_pushdown;
 mod prepared_answers;
 mod prepared_params;
 mod prepared_values;
+mod priorityqueue;
 mod query_results;
 mod primary_keys;
 mod repair_table;
