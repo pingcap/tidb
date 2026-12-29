@@ -62,7 +62,6 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/deploymode"
-	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/executor"
@@ -1379,6 +1378,12 @@ func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, sta
 	}
 	err1 := cc.writeError(ctx, err)
 	terror.Log(err1)
+	if cmdType == mysql.ComResetConnection {
+		cc.addQueryMetrics(cmdType, startTime, err)
+		// Close the connection after sending the error so cc.Close() releases
+		// the retained session's transaction, locks, and other state cleanly.
+		return true
+	}
 	return false
 }
 
@@ -2872,13 +2877,11 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 
 	tidbCtx, err := cc.server.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, cc.dbname, cc.getTLSState(), cc.extensions)
 	if err != nil {
-		cc.cleanupFailedResetContext(ctx, oldCtx)
 		return err
 	}
 	// Keep the old session until both account and database restoration succeed.
 	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
-		cc.cleanupFailedResetContext(ctx, oldCtx)
 		return err
 	}
 
@@ -2887,42 +2890,6 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	cc.moveResourceGroupCounter(oldResourceGroup)
 	oldCtx.CloseForReset()
 	return cc.handleCommonConnectionReset(ctx)
-}
-
-func (cc *clientConn) cleanupFailedResetContext(ctx context.Context, tc *TiDBContext) {
-	// Roll back first so row locks are released and TxnCtx.CouldRetry is false before closing statements.
-	tc.Session.RollbackTxn(ctx)
-	tc.closeStatements()
-	clear(tc.stmts)
-	vars := tc.GetSessionVars()
-	vars.TxnCtx.StartTS = 0
-	vars.TxnCtx.TemporaryTables = nil
-	if tc.Session.HasLockedTables() && config.TableLockEnabled() {
-		lockedTables := tc.Session.GetAllTableLocks()
-		if err := domain.GetDomain(tc.Session).DDLExecutor().UnlockTables(tc.Session, lockedTables); err != nil {
-			logutil.Logger(ctx).Error("release table lock failed during failed connection reset",
-				zap.Uint64("conn", vars.ConnectionID), zap.Error(err))
-			// Retire the connection after sending the reset error so stale table locks are not kept on a reused socket.
-			cc.setStatus(connStatusWaitShutdown)
-		}
-	}
-	tc.Session.ReleaseAllAdvisoryLocks()
-	// Delete entries individually rather than calling WithdrawAllPreparedStmt so a
-	// later Close does not double-decrement PreparedStmtCount.
-	for stmtID := range vars.PreparedStmts {
-		vars.RemovePreparedStmt(stmtID)
-	}
-	clear(vars.PreparedStmtNameToID)
-	if cache := tc.Session.GetSessionPlanCache(); cache != nil && cache.Size() > 0 {
-		cache.DeleteAll()
-	}
-	vars.LocalTemporaryTables = nil
-	vars.TemporaryTableData = nil
-	vars.ActiveRoles = make([]*auth.RoleIdentity, 0)
-	vars.UserVars = variable.NewUserVars()
-	vars.StmtCtx.PrevLastInsertID = 0
-	vars.StmtCtx.LastInsertID = 0
-	vars.StmtCtx.LastInsertIDSet = false
 }
 
 func (cc *clientConn) handleCommonConnectionReset(ctx context.Context) error {
