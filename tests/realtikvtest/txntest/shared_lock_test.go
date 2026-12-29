@@ -15,14 +15,135 @@
 package txntest
 
 import (
+	"bytes"
+	"context"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/pingcap/errors"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/session/txninfo"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/tests/realtikvtest"
 	"github.com/stretchr/testify/require"
+	"github.com/tikv/client-go/v2/tikv"
+	"github.com/tikv/client-go/v2/tikvrpc"
 )
+
+type capturedSharedLockRequest struct {
+	addr        string
+	requestCtx  kvrpcpb.Context
+	startTS     uint64
+	forUpdateTS uint64
+	key         []byte
+}
+
+type captureSharedLockClient struct {
+	tikv.Client
+	targetStartTS uint64
+	targetKey     []byte
+	mu            sync.Mutex
+	captured      *capturedSharedLockRequest
+}
+
+func (c *captureSharedLockClient) SendRequest(ctx context.Context, addr string, req *tikvrpc.Request, timeout time.Duration) (*tikvrpc.Response, error) {
+	if req.Type == tikvrpc.CmdPessimisticLock {
+		lockReq := req.PessimisticLock()
+		if lockReq.GetStartVersion() == c.targetStartTS {
+			for _, mutation := range lockReq.GetMutations() {
+				if mutation.GetOp() == kvrpcpb.Op_SharedPessimisticLock && bytes.Equal(mutation.GetKey(), c.targetKey) {
+					c.mu.Lock()
+					if c.captured == nil {
+						c.captured = &capturedSharedLockRequest{
+							addr: addr, requestCtx: req.Context,
+							startTS: lockReq.GetStartVersion(), forUpdateTS: lockReq.GetForUpdateTs(),
+							key: bytes.Clone(mutation.GetKey()),
+						}
+					}
+					c.mu.Unlock()
+				}
+			}
+		}
+	}
+	return c.Client.SendRequest(ctx, addr, req, timeout)
+}
+
+func (c *captureSharedLockClient) rollbackCapturedSharedLock(ctx context.Context) error {
+	c.mu.Lock()
+	if c.captured == nil {
+		c.mu.Unlock()
+		return errors.New("shared lock request was not captured")
+	}
+	captured := *c.captured
+	captured.key = bytes.Clone(c.captured.key)
+	c.mu.Unlock()
+
+	req := tikvrpc.NewRequest(tikvrpc.CmdPessimisticRollback, &kvrpcpb.PessimisticRollbackRequest{
+		StartVersion: captured.startTS,
+		ForUpdateTs:  captured.forUpdateTS,
+		Keys:         [][]byte{captured.key},
+	}, captured.requestCtx)
+	resp, err := c.Client.SendRequest(ctx, captured.addr, req, 10*time.Second)
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("pessimistic rollback returned a nil response")
+	}
+	regionErr, err := resp.GetRegionError()
+	if err != nil {
+		return err
+	}
+	if regionErr != nil {
+		return errors.Errorf("pessimistic rollback region error: %s", regionErr)
+	}
+	rollbackResp, ok := resp.Resp.(*kvrpcpb.PessimisticRollbackResponse)
+	if !ok {
+		return errors.Errorf("unexpected pessimistic rollback response %T", resp.Resp)
+	}
+	if len(rollbackResp.Errors) != 0 {
+		return errors.Errorf("pessimistic rollback key errors: %v", rollbackResp.Errors)
+	}
+	return nil
+}
+
+func requireTxnLockAcquiring(t *testing.T, waitingTk *testkit.TestKit) {
+	require.Eventuallyf(t, func() bool {
+		info := waitingTk.Session().TxnInfo()
+		return info != nil && info.State == txninfo.TxnLockAcquiring && info.BlockStartTime.Valid
+	}, 10*time.Second, 100*time.Millisecond, "expected session %d to be waiting on lock acquisition", waitingTk.Session().GetSessionVars().ConnectionID)
+}
+
+func requireStorageLockWait(t *testing.T, store kv.Storage, startTS uint64, key []byte) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		entries, err := store.GetLockWaits()
+		if err != nil {
+			return false
+		}
+		for _, entry := range entries {
+			if entry.GetTxn() == startTS && bytes.Equal(entry.GetKey(), key) {
+				return true
+			}
+		}
+		return false
+	}, 10*time.Second, 100*time.Millisecond)
+}
+
+func prepareSharedLockUpgradeTables(tk *testkit.TestKit, fkOptions string) {
+	tk.MustExec("drop table if exists child, parent")
+	tk.MustExec("create table parent (id int primary key, v int)")
+	childTableSQL := "create table child (id int primary key, pid int, foreign key (pid) references parent(id)"
+	if fkOptions != "" {
+		childTableSQL += " " + fkOptions
+	}
+	childTableSQL += ")"
+	tk.MustExec(childTableSQL)
+	tk.MustExec("insert into parent values (1, 0), (2, 0)")
+}
 
 func prepareForeignKeyTables(tk *testkit.TestKit) {
 	tk.MustExec("drop table if exists child, parent")
