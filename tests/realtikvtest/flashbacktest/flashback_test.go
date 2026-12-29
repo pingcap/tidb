@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -60,7 +61,12 @@ func MockGC(tk *testkit.TestKit) (string, string, string, func()) {
 	return timeBeforeDrop, timeAfterDrop, safePointSQL, resetGC
 }
 
+const nextGenFlashbackSkip = "FLASHBACK CLUSTER is not supported in nextgen"
+
 func TestFlashback(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := realtikvtest.CreateMockStoreAndSetup(t)
 
 	tk := testkit.NewTestKit(t, store)
@@ -94,6 +100,9 @@ func TestFlashback(t *testing.T) {
 }
 
 func TestPrepareFlashbackFailed(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -136,6 +145,9 @@ func TestPrepareFlashbackFailed(t *testing.T) {
 }
 
 func TestFlashbackAddDropIndex(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -179,6 +191,9 @@ func TestFlashbackAddDropIndex(t *testing.T) {
 }
 
 func TestFlashbackAddDropModifyColumn(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -227,6 +242,9 @@ func TestFlashbackAddDropModifyColumn(t *testing.T) {
 }
 
 func TestFlashbackBasicRenameDropCreateTable(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -276,6 +294,9 @@ func TestFlashbackBasicRenameDropCreateTable(t *testing.T) {
 }
 
 func TestFlashbackCreateDropTableWithData(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -311,6 +332,9 @@ func TestFlashbackCreateDropTableWithData(t *testing.T) {
 }
 
 func TestFlashbackCreateDropSchema(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -353,6 +377,9 @@ func TestFlashbackCreateDropSchema(t *testing.T) {
 }
 
 func TestFlashbackAutoID(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -393,6 +420,9 @@ func TestFlashbackAutoID(t *testing.T) {
 }
 
 func TestFlashbackSequence(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -431,6 +461,9 @@ func TestFlashbackSequence(t *testing.T) {
 }
 
 func TestFlashbackPartitionTable(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -482,6 +515,9 @@ func TestFlashbackPartitionTable(t *testing.T) {
 }
 
 func TestFlashbackTmpTable(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
@@ -530,6 +566,9 @@ func TestFlashbackTmpTable(t *testing.T) {
 }
 
 func TestFlashbackInProcessErrorMsg(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if *realtikvtest.WithRealTiKV {
 		store := realtikvtest.CreateMockStoreAndSetup(t)
 
