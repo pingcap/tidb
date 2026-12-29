@@ -1089,6 +1089,10 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 		require.True(t, selected.matchedCondIndexes.Has(1))
 		require.Equal(t, 2, selected.coveredCondIndexes.Len())
 		require.Equal(t, paths, ds.PossibleAccessPaths)
+
+		ds.AllConds = ds.PushedDownConds
+		require.NoError(t, resolveFTS(ds))
+		requireExpressionSliceIdentity(t, ds.PushedDownConds, pathA.AccessConds)
 	})
 
 	for _, testCase := range []struct {
@@ -1212,7 +1216,14 @@ func TestResolveFTSWherePredicateIsDataSourceLocal(t *testing.T) {
 			require.Equal(t, expression.FtsScoreModeInherit, clause.ScoreMode)
 		}
 		requireExpressionSliceIdentity(t, ds.PushedDownConds, canonical.AccessConds)
+
+		// Repeating predicate pushdown must reuse the query and its single score column.
+		require.NoError(t, resolveFTS(ds))
+		require.Same(t, info, ds.FTSQueryInfo())
+		requireExpressionSliceIdentity(t, ds.AllConds, canonical.AccessConds)
 		require.Empty(t, canonical.TableFilters)
+		require.Len(t, ds.Columns, 2)
+		require.Equal(t, model.VirtualColFTSScoreID, ds.Columns[1].ID)
 	})
 
 	t.Run("data sources resolve independently", func(t *testing.T) {

@@ -96,6 +96,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}{
 			{"select count(*) from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select * from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeNoScore},
+			{"select id from t1 where " + match + " and fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
 		} {
@@ -151,10 +152,63 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		)
 	)`)
 	testkit.SetTiFlashReplica(t, dom, "test", "t_multi")
-	tk.MustQuery(`explain format='brief' select id from t_multi
-		where (fts_match_word('apple', a) or fts_match_word('boy', b with parser ngram))
-		and (fts_match_word('banana', a) or fts_match_word('girl', b with parser ngram))`).
-		CheckContain("ftsIndex:((apple IN test.t_multi.a OR boy IN test.t_multi.b) AND (banana IN test.t_multi.a OR girl IN test.t_multi.b))")
+	t.Run("boolean predicates on a multi-column index", func(t *testing.T) {
+		tk := testkit.NewTestKitWithSession(t, store, tk.Session())
+		const (
+			a      = "fts_match_word('apple', a with parser standard)"
+			b      = "fts_match_word('berry', b with parser ngram)"
+			c      = "fts_match_word('citrus', a)"
+			d      = "fts_match_word('date', b with parser ngram)"
+			both   = a + " and " + b
+			tenant = "d = 'tenant'"
+		)
+		abbreviate := strings.NewReplacer(
+			"apple IN test.t_multi.a", "A",
+			"berry IN test.t_multi.b", "B",
+			"citrus IN test.t_multi.a", "C",
+			"date IN test.t_multi.b", "D",
+			"filter(tenant IN test.t_multi.d)", "T",
+			"filter(abcd wxyz IN test.t_multi.b)", "LIKE",
+		)
+		const query = "explain format='brief' select id from t_multi where "
+		for _, tc := range []struct{ predicate, tree string }{
+			{"(" + a + " or " + b + ") and (" + c + " or " + d + ")", "((A OR B) AND (C OR D))"},
+			{"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")", "((A OR NOT(B)) AND (C OR NOT(D)))"},
+			{a + " and (" + b + " or " + b + ")", "(A AND B)"},
+			{a + " and " + a + " and " + tenant + " and " + tenant, "(A AND T)"},
+			{a + " and not (" + b + " and " + c + ")", "(A AND (NOT(B) OR NOT(C)))"},
+			{a + " and not (" + b + " or " + c + ")", "(A AND (NOT(B) AND NOT(C)))"},
+			{a + " and not (" + b + " and not " + c + ")", "(A AND (NOT(B) OR C))"},
+			{tenant + " and " + both, "(T AND (A AND B))"},
+			{a + " and (" + b + " or " + tenant + ")", "(A AND (B OR T))"},
+			{"(" + a + " or " + tenant + ") and " + b, "((A OR T) AND B)"},
+		} {
+			plan := tk.MustQuery(query + tc.predicate).String()
+			require.Contains(t, abbreviate.Replace(plan), "ftsIndex:"+tc.tree, tc.predicate)
+		}
+		tk.MustQuery(query + both + " and false").CheckContain("TableDual")
+		tk.MustContainErrMsg(query+"not ("+a+" or "+b+")", "pure-negative")
+
+		// Only A scores. All filters must be applied before limiting the candidates.
+		const rank = " order by " + a + " desc limit 10"
+		for _, tc := range []struct{ clause, tree, restriction string }{
+			{both + " order by " + a + " desc limit 7 offset 3", "top10 (A AND filter(B))", ""},
+			{both + " and " + tenant + rank, "top10 (A AND filter((filter(B) AND T)))", ""},
+			{a + " and (" + b + " or " + c + ")" + rank, "top10 (A AND filter((B OR C)))", ""},
+			{a + " and not (" + b + " or " + tenant + ")" + rank, "(A AND filter(NOT(B)))", `ne(test.t_multi.d, "tenant")`},
+			{both + " and id > 5" + rank, "(A AND filter(B))", "range:(5,+inf]"},
+			{both + " and length(c) > 5" + rank, "(A AND filter(B))", "gt(length(test.t_multi.c), 5)"},
+			{both + " and b like 'abcd%wxyz'" + rank, "(A AND filter((filter(B) AND LIKE)))", `like(test.t_multi.b, "abcd%wxyz"`},
+			{both + " order by " + a + " asc limit 10", "(A AND filter(B))", ""},
+			{both + " order by " + a + " desc, id limit 10", "(A AND filter(B))", ""},
+		} {
+			plan := tk.MustQuery(query + tc.clause).String()
+			require.Contains(t, abbreviate.Replace(plan), "ftsIndex:"+tc.tree+"->_FTS_SCORE", tc.clause)
+			if tc.restriction != "" {
+				require.Contains(t, plan, tc.restriction, tc.clause)
+			}
+		}
+	})
 	// An explicit COLLATE can override the column's bytewise equality.
 	for _, predicate := range []string{
 		"d = 'ABC' collate utf8mb4_general_ci",
