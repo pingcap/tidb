@@ -475,14 +475,14 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 		tk.MustExec("insert into c values (20, 2, 0), (30, 3, 0)")
 
 		var (
-			sawDeleteOnly       atomic.Bool
-			sawDeleteReorg      atomic.Bool
-			insertErrs          []error
-			explainPlan         string
-			deleteNewErr        error
-			updateNewErr        error
-			deleteOldErr        error
-			deleteReorgErr      error
+			sawDeleteOnly  atomic.Bool
+			sawDeleteReorg atomic.Bool
+			insertErrs     []error
+			explainPlan    string
+			deleteNewErr   error
+			updateNewErr   error
+			deleteOldErr   error
+			deleteReorgErr error
 		)
 		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
 			if job.Type != model.ActionDropIndex || job.TableName != "c" {
@@ -710,6 +710,9 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 		var (
 			submittedDropIdx2 atomic.Bool
 			submittedPDDL     atomic.Bool
+			dropIdx2TimedOut  atomic.Bool
+			pDDLTimedOut      atomic.Bool
+			autoTimedOut      atomic.Bool
 			sawCDDLWriteOnly  atomic.Bool
 			sawPDDLDeleteOnly atomic.Bool
 			sawCAutoDelOnly   atomic.Bool
@@ -754,6 +757,7 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 					case err := <-dropIdx2ErrCh:
 						dropIdx2ErrCh <- err
 					case <-time.After(10 * time.Second):
+						dropIdx2TimedOut.Store(true)
 					}
 					checkDropIdx2.Store(false)
 				}
@@ -767,6 +771,7 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 					case err := <-createBadErrCh:
 						createBadErrCh <- err
 					case <-time.After(10 * time.Second):
+						pDDLTimedOut.Store(true)
 					}
 					runAsync(tk3, "alter table c_existing add foreign key (pa) references p_ddl(a)", alterExistingErrCh)
 					select {
@@ -774,6 +779,7 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 					case err := <-alterExistingErrCh:
 						alterExistingErrCh <- err
 					case <-time.After(10 * time.Second):
+						pDDLTimedOut.Store(true)
 					}
 					checkPDDL.Store(false)
 				}
@@ -782,11 +788,13 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 
 		tk.MustExec("alter table c_ddl drop index idx1")
 		require.True(t, sawCDDLWriteOnly.Load())
+		require.False(t, dropIdx2TimedOut.Load())
 		require.False(t, submittedDropIdx2.Load())
 		require.ErrorContains(t, <-dropIdx2ErrCh, "[ddl:1553]")
 
 		tk.MustExec("alter table p_ddl drop index idx_a")
 		require.True(t, sawPDDLDeleteOnly.Load())
+		require.False(t, pDDLTimedOut.Load())
 		require.False(t, submittedPDDL.Load())
 		require.ErrorContains(t, <-createBadErrCh, "[schema:1822]")
 		require.ErrorContains(t, <-alterExistingErrCh, "[schema:1822]")
@@ -815,6 +823,7 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 					case err := <-addFKErrCh:
 						addFKErrCh <- err
 					case <-time.After(10 * time.Second):
+						autoTimedOut.Store(true)
 					}
 				}
 			}
@@ -822,6 +831,7 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 
 		tk.MustExec("alter table c_auto drop index idx_old")
 		require.True(t, sawCAutoDelOnly.Load())
+		require.False(t, autoTimedOut.Load())
 		require.NoError(t, <-addFKErrCh)
 		tk.MustQuery("show index from c_auto").CheckAt([]int{2}, testkit.Rows("PRIMARY", "fk_auto"))
 		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='c_auto'").Check(testkit.Rows("fk_auto"))
