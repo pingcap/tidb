@@ -1332,27 +1332,14 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         Session::gate_noop_clause(self, clause, global)
     }
 
-    fn calculate_as_of_ts_expr(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
-        Session::calculate_as_of_ts_expr(self, expr)
-    }
-
     fn txn_read_ts_is_set(&self) -> bool {
         self.vars.txn_read_ts() != 0
-    }
-
-    fn refuse_begin_as_of_after_txn_read_ts(&mut self, ts: u64) -> Result<(), DriverError> {
-        if let Some(provider) = &self.snapshot_schema_provider {
-            provider(ts, self.current_resource_group(), false)?;
-        }
-        Err(DriverError::unsupported(
-            "start transaction read only as of is forbidden after set transaction read only as of",
-        ))
     }
 
     fn enter_new_txn_with_begin(
         &mut self,
         begin: &tidb_ast::BeginStmt,
-        as_of: Option<u64>,
+        stale_read_ts: u64,
         txn: &mut (dyn TxnManagerOps + 'a),
     ) -> Result<(), DriverError> {
         // Go's `NewTxn` gives the transaction a fresh `TxnCtx`, so the
@@ -1366,19 +1353,11 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         // committed under its own.
         self.txn_temporary_tables = std::sync::Arc::default();
         self.txn_cached_tables = std::sync::Arc::default();
-        let stale_ts = match as_of {
-            Some(ts) => Some(ts),
-            None => match self.vars.use_txn_read_ts() {
-                0 => self.external_read_ts()?,
-                read_ts => Some(read_ts),
-            },
-        };
-        match stale_ts {
-            Some(ts) => self.open_stale_transaction(ts, true, true)?,
-            None => {
-                let mode = self.resolve_begin_txn_mode(begin.mode);
-                self.open_txn_ctx(mode, Some(begin.causal_consistency_only));
-            }
+        if stale_read_ts != 0 {
+            self.open_stale_transaction(stale_read_ts, true, true)?;
+        } else {
+            let mode = self.resolve_begin_txn_mode(begin.mode);
+            self.open_txn_ctx(mode, Some(begin.causal_consistency_only));
         }
         // Go sets `InTxn` only once `ActivateTxn` succeeded
         // (`isolation/base.go:108-114`): a failed activation leaves no
@@ -1458,10 +1437,6 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 
     fn release_savepoint(&mut self, name: &str) -> bool {
         self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release(name))
-    }
-
-    fn append_driver_error(&mut self, level: tidb_context::WarningLevel, error: &DriverError) {
-        Session::append_driver_error(self, level, error);
     }
 }
 

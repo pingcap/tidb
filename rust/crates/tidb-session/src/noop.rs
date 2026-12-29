@@ -43,17 +43,9 @@ impl Session {
     ) -> Result<(), DriverError> {
         match self.vars.noop_funcs_mode(global) {
             NoopFuncsMode::On => Ok(()),
-            NoopFuncsMode::Off => {
-                // go appends the statement error into the warning buffer as
-                // well (driver_tidb.go:376's error door), so SHOW WARNINGS
-                // after the refused statement carries the same 1235 row.
-                let error = DriverError::from(
-                    tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL
-                        .gen_with_stack_by_args(&[(clause).into()]),
-                );
-                self.append_driver_error(WarningLevel::Error, &error);
-                Err(error)
-            }
+            NoopFuncsMode::Off => Err(DriverError::from(
+                tidb_expr::expression_errors::ERR_FUNCTIONS_NOOP_IMPL.gen_with_stack_by_args(&[(clause).into()]),
+            )),
             NoopFuncsMode::Warn => {
                 // Go `StatementContext.AppendWarning(expression.ErrFunctionsNoopImpl...)`.
                 self.append_driver_error(

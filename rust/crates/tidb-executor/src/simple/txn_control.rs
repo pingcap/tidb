@@ -19,7 +19,6 @@
 //! [`TxnControlSession`] reaches.
 
 use tidb_ast::{SessionStmt, Stmt};
-use tidb_context::WarningLevel;
 
 use crate::DriverError;
 
@@ -33,23 +32,10 @@ pub trait TxnControlSession<TxnOps: ?Sized> {
     ///
     /// 1235 when the variable is OFF.
     fn gate_noop_clause(&mut self, clause: &'static str, global: bool) -> Result<(), DriverError>;
-    /// Go `CalculateAsOfTsExpr`.
-    ///
-    /// # Errors
-    ///
-    /// The expression's failure.
-    fn calculate_as_of_ts_expr(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError>;
-    /// Go `SessionVars.TxnReadTS` (`SET TRANSACTION READ ONLY AS OF`) is set:
-    /// its snapshot schema is loaded for `ts` and the BEGIN refused.
-    ///
-    /// # Errors
-    ///
-    /// The refusal, or the schema load's failure.
-    fn refuse_begin_as_of_after_txn_read_ts(&mut self, ts: u64) -> Result<(), DriverError>;
     /// Whether `SET TRANSACTION READ ONLY AS OF` is in force.
     fn txn_read_ts_is_set(&self) -> bool;
     /// Go `sessiontxn.NewTxn` with `EnterNewTxnWithBeginStmt`: the open
-    /// transaction committed, a new one entered (at `as_of` when given).
+    /// transaction committed, a new one entered (at `stale_read_ts` unless 0).
     ///
     /// # Errors
     ///
@@ -57,7 +43,7 @@ pub trait TxnControlSession<TxnOps: ?Sized> {
     fn enter_new_txn_with_begin(
         &mut self,
         begin: &tidb_ast::BeginStmt,
-        as_of: Option<u64>,
+        stale_read_ts: u64,
         txn: &mut TxnOps,
     ) -> Result<(), DriverError>;
     /// Go `executeCommit`: `SetInTxn(false)`; the store commits when the
@@ -91,8 +77,6 @@ pub trait TxnControlSession<TxnOps: ?Sized> {
     fn rollback_to_savepoint(&mut self, name: &str, txn: &mut TxnOps) -> bool;
     /// Go `TransactionContext.ReleaseSavepoint`: whether the savepoint existed.
     fn release_savepoint(&mut self, name: &str) -> bool;
-    /// The statement's error, also in the warning buffer.
-    fn append_driver_error(&mut self, level: WarningLevel, error: &DriverError);
 }
 
 /// Go `SimpleExec`'s transaction statements over a session.
@@ -105,16 +89,23 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// only clears `InTxn`; the store session commits it when the statement
     /// finishes (Go `finishStmt` -> `CommitTxn`).
     ///
+    /// `stale_txn_start_ts` is the plan's (Go `Simple.StaleTxnStartTS`).
+    ///
     /// # Errors
     ///
     /// The statement's failure.
-    fn control_transaction_stmt(&mut self, stmt: &Stmt, txn: &mut TxnOps) -> Result<Option<bool>, DriverError> {
+    fn control_transaction_stmt(
+        &mut self,
+        stmt: &Stmt,
+        stale_txn_start_ts: u64,
+        txn: &mut TxnOps,
+    ) -> Result<Option<bool>, DriverError> {
         let Stmt::Session(session_stmt) = stmt else {
             return Ok(None);
         };
         match &**session_stmt {
             SessionStmt::Begin(begin) => {
-                self.execute_begin(begin, txn)?;
+                self.execute_begin(begin, stale_txn_start_ts, txn)?;
                 Ok(Some(true))
             }
             SessionStmt::Commit(_) => {
@@ -148,31 +139,25 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
     /// # Errors
     ///
     /// The statement's failure.
-    fn execute_begin(&mut self, begin: &tidb_ast::BeginStmt, txn: &mut TxnOps) -> Result<(), DriverError> {
-        // `START TRANSACTION READ ONLY` is a no-op clause -- TiDB does not
-        // actually stop writes -- so it goes through
-        // `tidb_enable_noop_functions`, refusing with 1235 at the OFF
-        // default, BEFORE `NewTxn` commits the open transaction. `AS OF
-        // TIMESTAMP` exempts it, because that spelling names a real
-        // historical read rather than the bare read-only claim.
-        if begin.read_only && begin.as_of.is_none() {
-            self.gate_noop_clause("READ ONLY", false)?;
-        }
-        // `START TRANSACTION READ ONLY AS OF TIMESTAMP <expr>` opens the
-        // transaction AT that timestamp (Go `StalenessTxnContextProvider`):
-        // the expression resolves through `CalculateAsOfTsExpr`'s rules when
-        // the statement is built, before any commit.
-        let as_of = match &begin.as_of {
-            Some(expr) => {
-                let ts = self.calculate_as_of_ts_expr(&expr.clone())?;
-                if self.txn_read_ts_is_set() {
-                    self.refuse_begin_as_of_after_txn_read_ts(ts)?;
-                }
-                Some(ts)
+    fn execute_begin(
+        &mut self,
+        begin: &tidb_ast::BeginStmt,
+        stale_txn_start_ts: u64,
+        txn: &mut TxnOps,
+    ) -> Result<(), DriverError> {
+        if begin.read_only {
+            // `START TRANSACTION READ ONLY` does not stop writes in TiDB, so
+            // `tidb_enable_noop_functions` gates it; `AS OF TIMESTAMP` names a
+            // real historical read.
+            if begin.as_of.is_none() {
+                self.gate_noop_clause("READ ONLY", false)?;
+            } else if self.txn_read_ts_is_set() {
+                return Err(DriverError::unsupported(
+                    "start transaction read only as of is forbidden after set transaction read only as of",
+                ));
             }
-            None => None,
-        };
-        self.enter_new_txn_with_begin(begin, as_of, txn)
+        }
+        self.enter_new_txn_with_begin(begin, stale_txn_start_ts, txn)
     }
 
     /// Go `SimpleExec.executeSavepoint`. The no-op arm is narrower than "no
@@ -206,12 +191,7 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
         if self.rollback_to_savepoint(name, txn) {
             return Ok(());
         }
-        // Go appends the statement error into the warning buffer as well
-        // (driver_tidb.go:376's error door), so SHOW WARNINGS after the
-        // refused ROLLBACK TO carries the same 1305 row.
-        let error = savepoint_not_exists(name);
-        self.append_driver_error(WarningLevel::Error, &error);
-        Err(error)
+        Err(savepoint_not_exists(name))
     }
 
     /// Go `SimpleExec.executeReleaseSavepoint`: drops the named savepoint
@@ -224,9 +204,7 @@ pub trait TxnControlExec<TxnOps: ?Sized>: TxnControlSession<TxnOps> {
         if self.release_savepoint(name) {
             return Ok(());
         }
-        let error = savepoint_not_exists(name);
-        self.append_driver_error(WarningLevel::Error, &error);
-        Err(error)
+        Err(savepoint_not_exists(name))
     }
 }
 

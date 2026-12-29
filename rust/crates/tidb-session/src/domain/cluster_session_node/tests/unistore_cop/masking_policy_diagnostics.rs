@@ -471,6 +471,28 @@ fn masking_policy_diagnostics_compile() {
         diagnostics(&mut root, locking),
         ["Error 1411 (HY000): Incorrect string value: 'secret' for function uuid_to_bin"]
     );
+    // Statements that plan or run another one, and those whose executor
+    // evaluates the subquery: the error is redacted and filed once.
+    let evaluated = "uuid_to_bin((select min(c) from ts))";
+    for statement in [
+        format!("explain explore select 1 from plain where 'x' in ({evaluated}, b)"),
+        format!("explain select 1 from plain where 'x' in ({evaluated}, b)"),
+        format!("set @x = {evaluated}"),
+        format!("set session tidb_opt_agg_push_down = {evaluated}"),
+        format!("start transaction read only as of timestamp {evaluated}"),
+    ] {
+        assert_eq!(
+            diagnostics(&mut reader, &statement),
+            ["Error 1411 (HY000): Incorrect string value: '?' for function uuid_to_bin"],
+            "{statement}"
+        );
+        assert!(text(&mut reader, "show errors").len() <= 1, "{statement}");
+    }
+    run(&mut reader, &format!("plan replayer dump explain select 1 from plain where 'x' in ({evaluated}, b)"));
+    assert_eq!(
+        text(&mut reader, "show warnings"),
+        ["Error 1411 Incorrect string value: '?' for function uuid_to_bin"]
+    );
     // PREPARE plans the statement and EXECUTE plans it again: their errors
     // are redacted as well, in the text and in the binary protocol.
     let prepared = "select 1 from plain where 'x' in (uuid_to_bin((select min(c) from ts)), b, ?)";

@@ -38,11 +38,11 @@ impl Session {
                 SessionStmt::Set(set) => {
                     self.plan_set(set, ctx)?;
                 }
-                SessionStmt::Begin(_) => {
+                SessionStmt::Begin(begin) => {
                     // The markers have no value yet: Go's `ParamMarkerExpr` holds NULL.
                     let markers = vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)];
                     let previous = self.prepared_params.replace(markers.into());
-                    let evaluated = self.prepare_begin_as_of(stmt);
+                    let evaluated = self.build_begin_stmt(begin);
                     self.prepared_params = previous;
                     evaluated?;
                 }

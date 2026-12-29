@@ -1123,6 +1123,7 @@ impl Session {
     ) -> Result<StmtOutput, DriverError> {
         self.begin_text_statement_boundary(&stmt);
         self.execute_parsed_statement(sql, stmt, None, BroughtPlan::None)
+            .map_err(|error| self.redact_exec_error(error))
     }
 
     /// Go `PlanCacheTracker.warnSkipPlanCache` for a prepared execution:
@@ -2611,14 +2612,7 @@ impl Session {
             Ok(Some(_)) => {
                 return Ok(ControlFlow::Break(PendingExecution::Complete(StmtOutput::Affected(0))));
             }
-            // go's SetExecutor routes every failure through `handleErr`,
-            // which appends it to the statement context: after a failed SET
-            // both error_count and warning_count read 1 and SHOW WARNINGS
-            // carries the row (captured: `SET bogus_var=1`).
-            Err(error) => {
-                self.append_driver_error(WarningLevel::Error, &error);
-                return Err(error);
-            }
+            Err(error) => return Err(error),
             Ok(None) => {}
         }
         // SET and transaction control must remain available to unpin or roll back.
@@ -3394,20 +3388,22 @@ impl Session {
         Ok((ts != 0).then_some(ts))
     }
 
-    /// Go `PlanBuilder.buildSimple` of a BEGIN, which PREPARE runs: its
-    /// `AS OF` is evaluated, and a future timestamp is refused.
-    pub(crate) fn prepare_begin_as_of(&mut self, statement: &Stmt) -> Result<(), DriverError> {
-        let Stmt::Session(session) = statement else {
-            return Ok(());
+    /// Go `PlanBuilder.buildSimple` of a BEGIN: its `StaleTxnStartTS`, 0 for
+    /// a transaction that reads the present. A timestamp the store refuses
+    /// fails here, before the open transaction is committed.
+    pub(crate) fn build_begin_stmt(&mut self, begin: &tidb_ast::BeginStmt) -> Result<u64, DriverError> {
+        let ts = if let Some(expr) = &begin.as_of {
+            self.calculate_as_of_ts_expr(expr)?
+        } else if self.vars.txn_read_ts() != 0 {
+            return Ok(self.vars.use_txn_read_ts());
+        } else {
+            match self.external_read_ts()? {
+                Some(ts) => ts,
+                None => return Ok(0),
+            }
         };
-        let tidb_ast::SessionStmt::Begin(begin) = session.as_ref() else {
-            return Ok(());
-        };
-        let Some(expr) = &begin.as_of else {
-            return Ok(());
-        };
-        let ts = self.calculate_as_of_ts_expr(expr)?;
-        self.snapshot_info_schema_at(ts).map(drop)
+        self.snapshot_info_schema_at(ts)?;
+        Ok(ts)
     }
 
     /// Go `staleReadProcessor` as PREPARE's preprocess runs it over a

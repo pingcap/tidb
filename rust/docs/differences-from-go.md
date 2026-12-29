@@ -113,6 +113,10 @@ Rules for performance work:
 - `GREATEST(d, e)` with an impossible date in `d` (stored under `ALLOW_INVALID_DATES`) and
   NULL in `e` fails with 1292: `vecEvalTime` converts the row's left-over value too. Rust
   answers NULL, as Go does with `tidb_enable_vectorized_expression = 0`.
+- The binary `PREPARE` (`COM_STMT_PREPARE`) of a statement that reads a masked
+  column answers the original value in its error: Go `session.PrepareStmt`
+  returns the planner's error without `RedactExecError`, which `ExecuteStmt`
+  applies to the text `PREPARE`. Rust redacts both.
 
 ## Not ported yet
 

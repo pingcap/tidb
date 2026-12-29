@@ -259,8 +259,9 @@ enum CompiledStatement {
     /// Go `core.Simple` for the other statements the session runs itself.
     Simple,
     /// Go `core.Simple` for BEGIN, COMMIT, ROLLBACK and the savepoints
-    /// ([`ClusterServerSession::run_transaction_control`]).
-    TransactionControl,
+    /// ([`ClusterServerSession::run_transaction_control`]), with a BEGIN's
+    /// Go `Simple.StaleTxnStartTS`.
+    TransactionControl { stale_txn_start_ts: u64 },
     /// Go `core.Trace`.
     Trace,
     /// A plan with a result schema.
@@ -815,7 +816,11 @@ impl<'s> ClusterServerSession<'s> {
     /// `ROLLBACK`, `SAVEPOINT`, `RELEASE SAVEPOINT`) over this session's
     /// transaction manager: [`tidb_executor::simple::txn_control::TxnControlExec`] with the
     /// store half through [`StoreTxnOps`].
-    pub fn control_transaction_stmt(&mut self, stmt: &Stmt) -> Result<Option<bool>, MysqlError> {
+    pub fn control_transaction_stmt(
+        &mut self,
+        stmt: &Stmt,
+        stale_txn_start_ts: u64,
+    ) -> Result<Option<bool>, MysqlError> {
         let hooks = self.commit_hooks();
         let node = &mut *self.node;
         let mut ops = StoreTxnOps {
@@ -824,8 +829,13 @@ impl<'s> ClusterServerSession<'s> {
             follower: &mut node.follower,
             hooks,
         };
-        tidb_executor::simple::txn_control::TxnControlExec::control_transaction_stmt(&mut *self.session, stmt, &mut ops)
-            .map_err(MysqlError::from)
+        tidb_executor::simple::txn_control::TxnControlExec::control_transaction_stmt(
+            &mut *self.session,
+            stmt,
+            stale_txn_start_ts,
+            &mut ops,
+        )
+        .map_err(MysqlError::from)
     }
 
     /// Go `sessiontxn.NewTxn` (`pkg/ddl/session.Session.Begin`, `mode`
@@ -877,7 +887,7 @@ impl<'s> ClusterServerSession<'s> {
     /// The transaction half of a `BEGIN`/`COMMIT`/`ROLLBACK`; a failure that
     /// ended the session's transaction leaves no store transaction behind.
     fn end_or_enter_txn(&mut self, stmt: &Stmt) -> Result<(), MysqlError> {
-        if let Err(error) = self.control_transaction_stmt(stmt) {
+        if let Err(error) = self.control_transaction_stmt(stmt, 0) {
             if self.node.txn.explicit().is_some() && !self.session.in_transaction() {
                 self.discard_explicit()?;
             }
@@ -1150,7 +1160,7 @@ impl<'s> ClusterServerSession<'s> {
 
     /// Go `runStmt` of a transaction statement: its `SimpleExec`, and the
     /// commit `finishStmt` makes of what the statement left.
-    fn run_transaction_control(&mut self, stmt: &Stmt) -> Result<WriteOutcome, MysqlError> {
+    fn run_transaction_control(&mut self, stmt: &Stmt, stale_txn_start_ts: u64) -> Result<WriteOutcome, MysqlError> {
         let control = classify_transaction_control_stmt(stmt);
         // Go `ExecStmt.handleNoDelayExecutor` -> `SimpleExec.Next`: the
         // statement's own work. The commit a COMMIT or ROLLBACK leaves to
@@ -1188,7 +1198,7 @@ impl<'s> ClusterServerSession<'s> {
                 &[tidb_log::Field::new("conn", tidb_log::Value::U64(self.session.connection_id()))],
             );
         }
-        if let Err(error) = self.control_transaction_stmt(stmt) {
+        if let Err(error) = self.control_transaction_stmt(stmt, stale_txn_start_ts) {
             // A failed statement that has ended the session's transaction
             // must not leave the store transaction for the next
             // statement's `commit_if_session_left_transaction` to publish.
@@ -2063,7 +2073,7 @@ impl<'s> ClusterServerSession<'s> {
                     CompiledStatement::StoredState(_)
                     | CompiledStatement::Simple
                     | CompiledStatement::AccountSimple
-                    | CompiledStatement::TransactionControl,
+                    | CompiledStatement::TransactionControl { .. },
                     _,
                 )),
                 Some(started),
@@ -2466,7 +2476,14 @@ impl<'s> ClusterServerSession<'s> {
             self.session.check_sandbox_mode(sql).map_err(MysqlError::from)?;
             compile_simple_statement(sql);
             self.session.assert_simple_statement_path();
-            return Ok((CompiledStatement::TransactionControl, None));
+            let stale_txn_start_ts = match stmt {
+                Stmt::Session(control) => match &**control {
+                    tidb_ast::SessionStmt::Begin(begin) => self.build_begin_stmt(begin)?,
+                    _ => 0,
+                },
+                _ => 0,
+            };
+            return Ok((CompiledStatement::TransactionControl { stale_txn_start_ts }, None));
         }
         // Go `buildDDL` builds a CREATE VIEW body, whose non-correlated
         // subqueries `Build` evaluates (`EvalSubqueryFirstRow`), so that one
@@ -2485,6 +2502,18 @@ impl<'s> ClusterServerSession<'s> {
         };
         let kind = self.compiled_statement(stmt, compiled.as_mut())?;
         Ok((kind, compiled.map(Box::new)))
+    }
+
+    /// Go `PlanBuilder.buildSimple` of a BEGIN: a subquery of its `AS OF`
+    /// reads the statement's snapshot, or the open transaction.
+    fn build_begin_stmt(&mut self, begin: &tidb_ast::BeginStmt) -> Result<u64, MysqlError> {
+        if begin.as_of.is_none() {
+            return self.session.build_begin_stmt(begin).map_err(MysqlError::from);
+        }
+        let resource_group = self.session.current_resource_group().to_owned();
+        self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
+            session.build_begin_stmt(begin).map_err(MysqlError::from)
+        })
     }
 
     /// How the node runs `stmt`, by the plan `Compile` built.
@@ -2555,9 +2584,9 @@ impl<'s> ClusterServerSession<'s> {
             CompiledStatement::Write | CompiledStatement::Simple => self.observe_routed_write(sql, stmt, |node| {
                 node.execute_ordinary_write_parsed(sql, stmt, compiled)
             }),
-            CompiledStatement::TransactionControl => {
+            CompiledStatement::TransactionControl { stale_txn_start_ts } => {
                 self.session.begin_routed_statement_warnings();
-                self.observe_routed_write(sql, stmt, |node| node.run_transaction_control(stmt))
+                self.observe_routed_write(sql, stmt, |node| node.run_transaction_control(stmt, stale_txn_start_ts))
             }
             CompiledStatement::Trace | CompiledStatement::Query => {
                 unreachable!("a result-set plan is opened, not run for an outcome")
