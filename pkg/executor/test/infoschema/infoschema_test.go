@@ -612,6 +612,39 @@ func TestColumnTable(t *testing.T) {
 	tk.MustQuery(`select count(*) from information_schema.columns
 				where TABLE_SCHEMA = 'test' and TABLE_NAME in ('tbl1', 'tbl2', 'view1');`).Check(
 		testkit.RowsWithSep("|", "9"))
+	// IS_NULLABLE of a view column follows the view's output type, the same as SHOW COLUMNS.
+	tk.MustExec("create table t_nullable (id int primary key, nn int not null, opt int);")
+	tk.MustExec("create view v_direct as select id, nn, opt from t_nullable;")
+	tk.MustExec("create view v_alias as select id as a, nn as b, opt as c, nn + 1 as d, opt + 1 as e from t_nullable;")
+	tk.MustExec("create view v_nested as select * from v_direct;")
+	tk.MustExec("create view v_outer as select t2.id, t2.nn from t_nullable t1 left join t_nullable t2 on t1.id = t2.opt;")
+	tk.MustQuery(`select TABLE_NAME, COLUMN_NAME, IS_NULLABLE from information_schema.columns
+		where TABLE_SCHEMA = 'test' and TABLE_NAME in ('t_nullable', 'v_direct', 'v_alias', 'v_nested', 'v_outer')
+		order by TABLE_NAME, ORDINAL_POSITION;`).Check(testkit.Rows(
+		"t_nullable id NO",
+		"t_nullable nn NO",
+		"t_nullable opt YES",
+		"v_alias a NO",
+		"v_alias b NO",
+		"v_alias c YES",
+		"v_alias d NO",
+		"v_alias e YES",
+		"v_direct id NO",
+		"v_direct nn NO",
+		"v_direct opt YES",
+		"v_nested id NO",
+		"v_nested nn NO",
+		"v_nested opt YES",
+		"v_outer id YES",
+		"v_outer nn YES"))
+	for _, v := range []string{"v_direct", "v_alias", "v_nested", "v_outer"} {
+		showRows := tk.MustQuery("show columns from " + v).Rows()
+		isRows := tk.MustQuery("select IS_NULLABLE from information_schema.columns where TABLE_SCHEMA = 'test' and TABLE_NAME = '" + v + "' order by ORDINAL_POSITION").Rows()
+		require.Len(t, isRows, len(showRows))
+		for i := range showRows {
+			require.Equal(t, showRows[i][2], isRows[i][0], "%s.%s", v, showRows[i][0])
+		}
+	}
 }
 
 func TestIndexUsageTable(t *testing.T) {
