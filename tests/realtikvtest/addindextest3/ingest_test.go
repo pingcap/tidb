@@ -953,33 +953,35 @@ func TestAddIndexBackfillLostTempIndexValues(t *testing.T) {
 	tk1 := testkit.NewTestKit(t, store)
 	tk1.MustExec("use addindexlit;")
 
+	var beforeScanErr, beforeMergeErr error
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeAddIndexScan", func() {
 		_, err := tk1.Exec("insert into t values (2, 0);")
 		assert.NoError(t, err)
 		_, err = tk1.Exec("delete from t where id = 1;")
 		assert.NoError(t, err)
-		_, err = tk1.Exec("insert into t values (3, 0);")
-		assert.NoError(t, err)
+		// Deleting row 1 must not hide row 2's pending insert for b = 0.
+		_, beforeScanErr = tk1.Exec("insert into t values (3, 0);")
 		_, err = tk1.Exec("delete from t where id = 2;")
+		assert.NoError(t, err)
+		// Reuse the original handle so the backfill scan includes it.
+		_, err = tk1.Exec("insert into t values (1, 0);")
 		assert.NoError(t, err)
 	})
 
 	beforeIngestOnce := sync.Once{}
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/ingest/beforeBackendIngest", func() {
 		beforeIngestOnce.Do(func() {
-			_, err := tk1.Exec("insert into t(id) values (4);")
+			// The insert must preserve the delete so merge can remove the backfilled key for row 1.
+			_, err := tk1.Exec("delete from t where id = 1;")
 			assert.NoError(t, err)
-			_, err = tk1.Exec("delete from t where id = 3;")
+			_, err = tk1.Exec("insert into t(id) values (4);")
 			assert.NoError(t, err)
 		})
 	})
-	var rows [][]any
 	beforeMergeOnce := sync.Once{}
 	testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeBackfillMerge", func() {
 		beforeMergeOnce.Do(func() {
-			rows = tk1.MustQuery("select * from t use index();").Rows()
-			_, err := tk1.Exec("insert into t values (3, 0);")
-			assert.NoError(t, err)
+			_, beforeMergeErr = tk1.Exec("insert into t values (3, 0);")
 		})
 	})
 
@@ -988,10 +990,11 @@ func TestAddIndexBackfillLostTempIndexValues(t *testing.T) {
 		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/skipReorgWorkForTempIndex"))
 	})
 
-	tk.MustGetErrMsg("alter table t add unique index idx(b);", "[kv:1062]Duplicate entry '0' for key 't.idx'")
-	require.Len(t, rows, 1)
-	require.Equal(t, rows[0][0].(string), "4")
-
+	tk.MustExec("alter table t add unique index idx(b);")
+	const duplicateErr = "[kv:1062]Duplicate entry '0' for key 't.idx'"
+	require.EqualError(t, beforeScanErr, duplicateErr)
+	require.EqualError(t, beforeMergeErr, duplicateErr)
+	tk.MustQuery("select * from t force index(idx);").Check(testkit.Rows("4 0"))
 	tk.MustExec("admin check table t;")
 }
 
