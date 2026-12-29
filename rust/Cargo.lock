@@ -10340,6 +10340,7 @@ name = "tidb-ingestor-errdef"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-terror",
 ]
@@ -15025,8 +15026,8 @@ name = "tidb-stacktrace"
 version = "0.0.0"
 dependencies = [
  "backtrace",
- "libc",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -16980,6 +16981,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-stacktrace",

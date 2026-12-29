@@ -26,6 +26,12 @@ fn text(value: &str) -> PreparedValue {
     Str(value.as_bytes().to_vec())
 }
 
+/// go-tpc's amounts have more digits than the columns keep, so storing one
+/// raises a truncation note.
+fn amount() -> PreparedValue {
+    PreparedValue::Double(12.3456)
+}
+
 fn tuples(tuple: &str, count: i64) -> String {
     vec![tuple; count as usize].join(", ")
 }
@@ -89,14 +95,14 @@ fn shapes_cost() {
         ("no stock lock", format!("select s_i_id, s_quantity, s_data, s_dist_01, s_dist_02, s_dist_03, s_dist_04, s_dist_05, s_dist_06, s_dist_07, s_dist_08, s_dist_09, s_dist_10 from stock where (s_w_id, s_i_id) in ({}) for update", tuples("(?, ?)", ITEMS)), Box::new(|i| items(i).flat_map(|item| [Int(1), Int(item)]).collect())),
         ("no stock update", "update stock set s_quantity = ?, s_ytd = s_ytd + ?, s_order_cnt = s_order_cnt + 1, s_remote_cnt = s_remote_cnt + ? where s_i_id = ? and s_w_id = ?".into(), Box::new(|i| vec![Int(i % 90 + 10), Int(5), Int(0), row(i), Int(1)])),
         ("no insert order_line", format!("insert into order_line (ol_o_id, ol_d_id, ol_w_id, ol_number, ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_dist_info) values {}", tuples("(?, ?, ?, ?, ?, ?, ?, ?, ?)", ITEMS)), Box::new(|i| {
-            items(i).enumerate().flat_map(|(n, item)| [next(i), d(i), Int(1), Int(n as i64 + 1), Int(item), Int(1), Int(5), PreparedValue::Double(12.5), text("abcdefghijklmnopqrstuvwx")]).collect()
+            items(i).enumerate().flat_map(|(n, item)| [next(i), d(i), Int(1), Int(n as i64 + 1), Int(item), Int(1), Int(5), amount(), text("abcdefghijklmnopqrstuvwx")]).collect()
         })),
-        ("pay district update", "update district set d_ytd = d_ytd + ? where d_w_id = ? and d_id = ?".into(), Box::new(|i| vec![PreparedValue::Double(12.5), Int(1), d(i)])),
+        ("pay district update", "update district set d_ytd = d_ytd + ? where d_w_id = ? and d_id = ?".into(), Box::new(|i| vec![amount(), Int(1), d(i)])),
         ("pay warehouse", "select w_street_1, w_street_2, w_city, w_state, w_zip, w_name from warehouse where w_id = ?".into(), Box::new(|_| vec![Int(1)])),
         ("pay customers by name", "select c_id from customer where c_w_id = ? and c_d_id = ? and c_last = ? order by c_first".into(), Box::new(|i| vec![Int(1), d(i), text(&format!("last{}", i % 100))])),
         ("pay customer lock", "select c_first, c_middle, c_last, c_street_1, c_street_2, c_city, c_state, c_zip, c_phone, c_credit, c_credit_lim, c_discount, c_balance, c_since from customer where c_w_id = ? and c_d_id = ? and c_id = ? for update".into(), Box::new(|i| vec![Int(1), d(i), row(i)])),
-        ("pay customer update", "update customer set c_balance = c_balance - ?, c_ytd_payment = c_ytd_payment + ?, c_payment_cnt = c_payment_cnt + 1 where c_w_id = ? and c_d_id = ? and c_id = ?".into(), Box::new(|i| vec![PreparedValue::Double(12.5), PreparedValue::Double(12.5), Int(1), d(i), row(i)])),
-        ("pay insert history", "insert into history (h_c_d_id, h_c_w_id, h_c_id, h_d_id, h_w_id, h_date, h_amount, h_data) values (?, ?, ?, ?, ?, ?, ?, ?)".into(), Box::new(|i| vec![d(i), Int(1), row(i), d(i), Int(1), text("2026-12-29 21:00:00"), PreparedValue::Double(12.5), text("w    d")])),
+        ("pay customer update", "update customer set c_balance = c_balance - ?, c_ytd_payment = c_ytd_payment + ?, c_payment_cnt = c_payment_cnt + 1 where c_w_id = ? and c_d_id = ? and c_id = ?".into(), Box::new(|i| vec![amount(), amount(), Int(1), d(i), row(i)])),
+        ("pay insert history", "insert into history (h_c_d_id, h_c_w_id, h_c_id, h_d_id, h_w_id, h_date, h_amount, h_data) values (?, ?, ?, ?, ?, ?, ?, ?)".into(), Box::new(|i| vec![d(i), Int(1), row(i), d(i), Int(1), text("2026-12-29 21:00:00"), amount(), text("w    d")])),
         ("os customers by name", "select c_balance, c_first, c_middle, c_id from customer where c_w_id = ? and c_d_id = ? and c_last = ? order by c_first".into(), Box::new(|i| vec![Int(1), d(i), text(&format!("last{}", i % 100))])),
         ("os last order", "select o_id, o_carrier_id, o_entry_d from orders where o_w_id = ? and o_d_id = ? and o_c_id = ? order by o_id desc limit 1".into(), Box::new(|i| vec![Int(1), d(i), row(i)])),
         ("os order lines", "select ol_i_id, ol_supply_w_id, ol_quantity, ol_amount, ol_delivery_d from order_line where ol_w_id = ? and ol_d_id = ? and ol_o_id = ?".into(), Box::new(|i| vec![Int(1), d(i), row(i)])),

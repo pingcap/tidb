@@ -14,36 +14,48 @@
 
 use std::ffi::c_void;
 use std::fmt;
-use std::ptr;
 
 use backtrace::{BacktraceFmt, PrintFmt};
 
 // pingcap/errors.callers captures at most 32 return addresses.
 const DEPTH: usize = 32;
 
+/// The return addresses of the callers, read along the frame pointers as Go's
+/// `runtime.Callers` does (`.cargo/config.toml` builds every crate with them).
 pub(super) struct Frames {
     addresses: [usize; DEPTH],
     len: usize,
 }
 
 impl Frames {
-    #[inline(never)] // its stack frame is what is measured
+    /// `None` where the stack's bounds are not known.
+    #[inline(never)] // its own frame is the first record
     pub(super) fn capture() -> Option<Self> {
-        // Include an extra slot for this wrapper's own frame.
-        let mut raw = [ptr::null_mut::<c_void>(); DEPTH + 1];
-        // SAFETY: raw is a writable array of DEPTH + 1 pointers. backtrace
-        // writes at most the supplied count and does not retain the pointer.
-        let captured = unsafe { libc::backtrace(raw.as_mut_ptr(), raw.len() as libc::c_int) };
-        let len = usize::try_from(captured).ok()?.saturating_sub(1).min(DEPTH);
-        if len == 0 {
-            return None;
+        let (mut below, high) = tidb_goruntime::proc::stack_bounds()?;
+        let mut frame: usize;
+        // SAFETY: copies the frame pointer register and touches nothing else.
+        unsafe {
+            #[cfg(target_arch = "x86_64")]
+            std::arch::asm!("mov {}, rbp", out(reg) frame, options(nomem, nostack, preserves_flags));
+            #[cfg(target_arch = "aarch64")]
+            std::arch::asm!("mov {}, x29", out(reg) frame, options(nomem, nostack, preserves_flags));
         }
-
-        let mut addresses = [0; DEPTH];
-        for (address, &source) in addresses.iter_mut().zip(&raw[1..1 + len]) {
-            *address = source as usize;
+        const RECORD: usize = size_of::<[usize; 2]>();
+        let mut frames = Self { addresses: [0; DEPTH], len: 0 };
+        // Every record lies above the last one and inside the stack, whatever
+        // a function built without frame pointers left in the register.
+        while frames.len < DEPTH && frame > below && frame <= high - RECORD && frame % align_of::<usize>() == 0 {
+            // SAFETY: an aligned address inside this thread's own live stack,
+            // all of which is mapped.
+            let [caller, address] = unsafe { std::ptr::read_volatile(frame as *const [usize; 2]) };
+            if address == 0 {
+                break;
+            }
+            frames.addresses[frames.len] = address;
+            frames.len += 1;
+            (below, frame) = (frame, caller);
         }
-        Some(Self { addresses, len })
+        (frames.len > 0).then_some(frames)
     }
 
     pub(super) fn fmt(&self, formatter: &mut fmt::Formatter<'_>, format: PrintFmt) -> fmt::Result {
