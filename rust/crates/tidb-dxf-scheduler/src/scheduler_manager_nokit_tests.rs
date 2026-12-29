@@ -722,14 +722,21 @@ fn test_orphan_data_daemon() {
     let original_uri = tidb_vardef::CLOUD_STORAGE_URI.read().unwrap().clone();
     *tidb_vardef::CLOUD_STORAGE_URI.write().unwrap() = "s3://bucket".to_owned();
     let task_mgr = Arc::new(MockTaskManager::default());
+    // Auto-analyze tasks write no global-sort data, so they do not stop the cleanup.
+    let auto_analyze = TaskBase { tp: tidb_dxf::AUTO_ANALYZE, ..TaskBase::default() };
+    task_mgr.expect("GetAllTasks", Ok::<_, tidb_dxf_storage::StorageError>(vec![auto_analyze.clone()]));
+    let checker = crate::orphan_data_daemon::OrphanDataActiveProducerChecker { task_mgr: Some(Arc::clone(&task_mgr) as Arc<dyn crate::TaskManager>) };
+    use tidb_ingestor_globalsort_orphandata::ActiveProducerChecker as _;
+    assert_eq!(checker.has_active_producers(&Context::background()), Ok(false));
+
     let (started_tx, started) = tidb_goruntime::chan::bounded::<()>(1);
     task_mgr.expect(
-        "GetActiveTaskCountsByKeyspace",
+        "GetAllTasks",
         Box::new(move || {
             started_tx.send(()).unwrap();
             // Tasks awaiting normal cleanup must prevent orphan deletion too.
-            Ok(tidb_dxf_storage::ActiveTaskSummary { total: 1, ..Default::default() })
-        }) as Box<dyn FnOnce() -> tidb_dxf_storage::Result<tidb_dxf_storage::ActiveTaskSummary> + Send>,
+            Ok(vec![auto_analyze, TaskBase { tp: tidb_dxf::BACKFILL, ..TaskBase::default() }])
+        }) as Box<dyn FnOnce() -> tidb_dxf_storage::Result<Vec<TaskBase>> + Send>,
     );
     crate::register_daemon(
         "orphan-data-cleaner",

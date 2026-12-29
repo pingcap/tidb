@@ -22,15 +22,18 @@ use crate::daemon::{run_periodic, Daemon, DaemonParam};
 use crate::TaskManager;
 
 /// Go `orphanDataActiveProducerChecker`.
-struct OrphanDataActiveProducerChecker {
-    task_mgr: Option<Arc<dyn TaskManager>>,
+pub(crate) struct OrphanDataActiveProducerChecker {
+    pub(crate) task_mgr: Option<Arc<dyn TaskManager>>,
 }
 
 impl tidb_ingestor_globalsort_orphandata::ActiveProducerChecker for OrphanDataActiveProducerChecker {
     fn has_active_producers(&self, ctx: &Context) -> Result<bool, String> {
         let task_mgr = self.task_mgr.as_ref().ok_or_else(|| "no task manager".to_owned())?;
-        let summary = task_mgr.get_active_task_counts_by_keyspace(ctx).map_err(|err| err.to_string())?;
-        Ok(summary.total > 0)
+        let tasks = task_mgr.get_all_tasks(ctx).map_err(|err| err.to_string())?;
+        // Auto-analyze tasks write no global-sort data, but they run almost
+        // all the time. Any other type counts, so that a new type that writes
+        // such data cannot lose it.
+        Ok(tasks.iter().any(|task| task.tp != tidb_dxf::AUTO_ANALYZE))
     }
 }
 

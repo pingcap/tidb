@@ -62,7 +62,7 @@ use crate::cluster_session::{
 use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
 use crate::ddl_job_history_store;
-use crate::sys_session::{stats_session_error, system_process_trackers};
+use crate::sys_session::{stats_session_error, SysProcesses};
 use crate::util::is_analyze_table_sql;
 
 /// The node's lock-wait reader for `DATA_LOCK_WAITS`.
@@ -776,6 +776,11 @@ pub struct Domain {
         std::sync::OnceLock<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
     /// Go `autoAnalyzeWorker`, installed after stable `Arc` ownership.
     pub auto_analyze_worker: std::sync::OnceLock<AutoAnalyzeWorker>,
+    /// Go `Domain.stopAutoAnalyze`.
+    stop_auto_analyze: std::sync::atomic::AtomicBool,
+    /// The dispatcher of the auto-analyze statements, which Go's stats handle
+    /// creates with `Domain.newAutoAnalyzeDispatcher`.
+    auto_analyze_dispatcher: std::sync::OnceLock<Arc<dyn tidb_stats_handle_autoanalyze_exec::Dispatcher>>,
     /// Go `planReplayerHandle` and the dump-file GC loop.
     plan_replayer: std::sync::OnceLock<plan_replayer_owner::PlanReplayerRuntime>,
     /// Go `Domain.extractTaskHandle`.
@@ -1170,6 +1175,8 @@ impl Domain {
             meta_store: std::sync::OnceLock::new(),
             ddl_job_history_store: std::sync::OnceLock::new(),
             auto_analyze_worker: std::sync::OnceLock::new(),
+            stop_auto_analyze: std::sync::atomic::AtomicBool::new(false),
+            auto_analyze_dispatcher: std::sync::OnceLock::new(),
             plan_replayer: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
@@ -1676,6 +1683,48 @@ impl Domain {
             .set(AutoAnalyzeWorker::start(self, lease));
     }
 
+    /// Go `Domain.StopAutoAnalyze`: the auto-analyze worker launches no new
+    /// jobs.
+    pub fn stop_auto_analyze(&self) {
+        self.stop_auto_analyze.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Go `Domain.AutoAnalyzeStopped`: whether [`Self::stop_auto_analyze`] was
+    /// called. A graceful shutdown calls it before it kills the sys processes,
+    /// so a killed process can see the shutdown.
+    #[must_use]
+    pub fn auto_analyze_stopped(&self) -> bool {
+        self.stop_auto_analyze.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Go `Domain.SetAutoAnalyzeDispatcher`: installs the dispatcher of the
+    /// auto-analyze statements.
+    pub fn set_auto_analyze_dispatcher(&self, dispatcher: Arc<dyn tidb_stats_handle_autoanalyze_exec::Dispatcher>) {
+        let _ = self.auto_analyze_dispatcher.set(dispatcher);
+    }
+
+    /// The dispatcher [`Self::set_auto_analyze_dispatcher`] installed.
+    #[must_use]
+    pub fn auto_analyze_dispatcher(&self) -> Option<&dyn tidb_stats_handle_autoanalyze_exec::Dispatcher> {
+        self.auto_analyze_dispatcher.get().map(|dispatcher| &**dispatcher)
+    }
+
+    /// The process-ID generator Go's domain hands its stats handle
+    /// (`NextConnID` and `ReleaseConnID`): the ID names this node's server ID,
+    /// so `KILL` routes it here.
+    #[must_use]
+    pub fn auto_analyze_proc_id_generator(&self) -> impl tidb_stats_handle_util::AutoAnalyzeProcIdGenerator + 'static {
+        let ids = self.next_conn_id();
+        let released = Arc::clone(&ids);
+        tidb_stats_handle_util::Generator::new(move || ids.next_id(), move |id| released.release(id))
+    }
+
+    /// Go `Domain.SysProcTracker`.
+    #[must_use]
+    pub fn sys_proc_tracker(&self) -> Arc<dyn tidb_sqlexec::Tracker> {
+        Arc::new(SysProcesses(self.processes()))
+    }
+
     /// One tick of Go's auto-analyze loop: runs auto analyze when
     /// `run_auto_analyze` and the window allows it.
     pub fn handle_auto_analyze_tick(
@@ -1694,6 +1743,11 @@ impl Domain {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .close_priority_queue();
             }
+            return;
+        }
+        // A tick during the shutdown must not start another analyze, which
+        // would hold up the exit (Go issue 41318).
+        if self.auto_analyze_stopped() {
             return;
         }
         let Ok(parameters) = self.auto_analyze_refresh_parameters() else {
@@ -3249,6 +3303,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         &self,
         stats_version: i32,
         need_version_rewrite_warning: bool,
+        table_id: i64,
         sql: &str,
         arguments: &[String],
     ) -> bool {
@@ -3256,25 +3311,23 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         tidb_stats_handle_util::call_with_sctx(
             self.session_pool.as_ref(),
             |context| {
-                // Go hands the stats handle `Domain.NextConnID` and
-                // `ReleaseConnID` as its auto-analyze process-ID generator, so
-                // the ID names this node's server ID and `KILL` routes it here.
                 let factory = self.factory().map_err(stats_session_error)?;
-                let ids = factory.next_conn_id();
-                let released = Arc::clone(&ids);
-                let generator = tidb_stats_handle_util::Generator::new(
-                    move || ids.next_id(),
-                    move |id| released.release(id),
-                );
-                let (track, untrack) = system_process_trackers(factory.processes());
+                let generator = factory.auto_analyze_proc_id_generator();
+                let tracker = factory.sys_proc_tracker();
                 let arguments = arguments
                     .iter()
                     .map(|argument| tidb_sqlescape::SqlArg::from(argument.as_str()))
                     .collect::<Vec<_>>();
-                analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
+                analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(
+                    &generator,
+                    &tracker,
+                    factory.auto_analyze_dispatcher(),
+                )
+                .auto_analyze(
                     context,
                     stats_version,
                     need_version_rewrite_warning,
+                    table_id,
                     sql,
                     &arguments,
                 );

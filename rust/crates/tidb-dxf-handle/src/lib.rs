@@ -65,7 +65,8 @@ pub enum HandleError {
     Storage(StorageError),
     /// Go `ctx.Err()`.
     Context(CtxError),
-    /// The error the task stopped with.
+    /// The error the task stopped with. Only this one says that the task has
+    /// stopped (Go returns the task beside the error).
     Task(Arc<dyn std::error::Error + Send + Sync>),
     /// Go's `errors.Errorf` text.
     Other(String),
@@ -212,7 +213,7 @@ pub fn wait_task_done_or_paused_with_result(ctx: &Context, id: i64) -> Result<Ta
         logger.error("task reverted", &[Field::new("error", Value::Str(error))]);
         match &found.error {
             Some(error) => Err(HandleError::Task(Arc::clone(error))),
-            None => Err(HandleError::Other(format!("task stopped with state {}", found.base.state))),
+            None => Err(task_stopped(format!("task stopped with state {}", found.base.state))),
         }
     } else if found.base.state == TASK_STATE_PAUSED {
         logger.info("task paused", &[]);
@@ -220,10 +221,15 @@ pub fn wait_task_done_or_paused_with_result(ctx: &Context, id: i64) -> Result<Ta
     } else if found.base.state == TASK_STATE_FAILED {
         // Go formats a nil error with %v as "<nil>".
         let error = found.error.as_ref().map_or_else(|| "<nil>".to_owned(), ToString::to_string);
-        Err(HandleError::Other(format!("task stopped with state {}, err {error}", found.base.state)))
+        Err(task_stopped(format!("task stopped with state {}, err {error}", found.base.state)))
     } else {
         Ok(found)
     }
+}
+
+/// The error of a task that stopped without one of its own to return.
+fn task_stopped(message: String) -> HandleError {
+    HandleError::Task(Arc::new(std::io::Error::other(message)))
 }
 
 /// Go `WaitTaskDoneByKey`.

@@ -89,7 +89,7 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
     ) -> Result<WriteOutcome, MysqlError> {
         self.run_on_instances(cluster, sql, &FLUSH_STATS_DELTA_LOGS, |node, service| {
-            node.session.run_flush_stats_delta(objects, service)
+            node.session.flush_stats_delta_on_current_instance(objects, &|ids| service.flush_stats_delta(ids))
         })
     }
 
@@ -341,6 +341,20 @@ pub(super) fn stats_statement_service(
         }) as Box<dyn tidb_executor::stats_exec::StatsStatementService>
     })
 }
+
+/// Go `statsHandle.DumpStatsDeltaToKV(true, targetIDs...)`.
+fn dump_stats_delta_to_kv(
+    stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
+    catalog: &super::InfoCache,
+    stats: &super::SharedStats,
+    session_pool: Option<&Arc<tidb_domain_core::sys_session::DomainSysSessionPool>>,
+    target_ids: &[i64],
+) -> Result<(), tidb_driver_error::DriverError> {
+    let pool = tidb_domain_core::sys_session::StatsPool { session_pool };
+    super::Domain::dump_stats_delta_to_kv_parts(stats_usage, catalog, stats, &pool, true, target_ids)
+        .map_err(tidb_driver_error::DriverError::unsupported)
+}
+
 /// The cluster analyzer as the session's [`AnalyzeService`]: owned handles,
 /// because the session runs the statement while the node is borrowed.
 ///
@@ -361,17 +375,7 @@ struct ClusterAnalyzeService {
 
 impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
     fn flush_stats_delta(&self, target_ids: &[i64]) -> Result<(), tidb_driver_error::DriverError> {
-        super::Domain::dump_stats_delta_to_kv_parts(
-            self.stats_usage.as_ref(),
-            self.catalog.as_ref(),
-            self.stats.as_ref(),
-            &tidb_domain_core::sys_session::StatsPool {
-                session_pool: self.session_pool.as_ref(),
-            },
-            true,
-            target_ids,
-        )
-        .map_err(tidb_driver_error::DriverError::unsupported)
+        dump_stats_delta_to_kv(&self.stats_usage, &self.catalog, &self.stats, self.session_pool.as_ref(), target_ids)
     }
 
     fn execute(
@@ -494,17 +498,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
     }
 
     fn flush_stats_delta(&self, target_ids: &[i64]) -> Result<(), tidb_driver_error::DriverError> {
-        super::Domain::dump_stats_delta_to_kv_parts(
-            self.stats_usage.as_ref(),
-            self.catalog.as_ref(),
-            self.stats.as_ref(),
-            &tidb_domain_core::sys_session::StatsPool {
-                session_pool: self.session_pool.as_ref(),
-            },
-            true,
-            target_ids,
-        )
-        .map_err(tidb_driver_error::DriverError::unsupported)
+        dump_stats_delta_to_kv(&self.stats_usage, &self.catalog, &self.stats, self.session_pool.as_ref(), target_ids)
     }
 
     fn init_stats(

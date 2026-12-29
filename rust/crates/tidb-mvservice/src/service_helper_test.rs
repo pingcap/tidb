@@ -1912,9 +1912,17 @@ impl crate::service_helper::MVServiceStatsHandle for RecordingStatsHandle {
     }
 }
 
-/// Go `&recordingSysProcTracker{}`.
-fn recording_sys_proc_tracker() -> crate::service_helper::SysProcTracker {
-    crate::service_helper::SysProcTracker { track: Arc::new(|_, _| Ok(())), untrack: Arc::new(|_| {}) }
+/// Go `recordingSysProcTracker`.
+struct RecordingSysProcTracker;
+
+impl tidb_sqlexec::Tracker for RecordingSysProcTracker {
+    fn track(&self, _: u64, _: Arc<dyn tidb_sqlexec::TrackProc>) -> Result<(), tidb_sqlexec::SqlExecError> {
+        Ok(())
+    }
+
+    fn un_track(&self, _: u64) {}
+
+    fn kill_sys_process(&self, _: u64) {}
 }
 
 /// Go `newServiceHelper(statsHandleGetter, &recordingSysProcTracker{})`.
@@ -1922,7 +1930,7 @@ pub(crate) fn service_helper_with_stats(handle: &Arc<RecordingStatsHandle>) -> S
     let handle: Arc<dyn crate::service_helper::MVServiceStatsHandle> = Arc::clone(handle) as _;
     let mut helper = service_helper();
     helper.stats_handle_getter = Some(Arc::new(move || Some(Arc::clone(&handle))));
-    helper.sys_proc_tracker = Some(recording_sys_proc_tracker());
+    helper.sys_proc_tracker = Some(Arc::new(RecordingSysProcTracker));
     helper
 }
 

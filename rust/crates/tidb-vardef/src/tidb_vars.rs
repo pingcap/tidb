@@ -1399,6 +1399,10 @@ pub const TIDB_MAX_AUTO_ANALYZE_TIME: &str = "tidb_max_auto_analyze_time";
 /// TiDBAutoAnalyzeConcurrency is the concurrency of the auto analyze
 /// Go `TiDBAutoAnalyzeConcurrency`.
 pub const TIDB_AUTO_ANALYZE_CONCURRENCY: &str = "tidb_auto_analyze_concurrency";
+/// TiDBEnableDistTaskAutoAnalyze indicates whether the stats owner runs the auto-analyze
+/// statements as DXF tasks.
+/// Go `TiDBEnableDistTaskAutoAnalyze`.
+pub const TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE: &str = "tidb_enable_dist_task_auto_analyze";
 /// TiDBEnableDistTask indicates whether to enable the distributed execute background tasks(For example DDL, Import etc).
 /// Go `TiDBEnableDistTask`.
 pub const TIDB_ENABLE_DIST_TASK: &str = "tidb_enable_dist_task";

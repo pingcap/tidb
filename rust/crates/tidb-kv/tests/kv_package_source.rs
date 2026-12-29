@@ -957,16 +957,16 @@ fn TestGetInt64() {
 
 #[test]
 fn TestIsUserKS() {
-    assert!(!is_user_keyspace(KernelType::Classic, ""));
-    assert!(is_user_keyspace(KernelType::NextGen, "user"));
-    assert!(!is_user_keyspace(KernelType::NextGen, SYSTEM_KEYSPACE));
+    let next_gen = tidb_config_kerneltype::is_next_gen();
+    assert_eq!(is_user_ks("user"), next_gen);
+    assert!(!is_user_ks(SYSTEM_KEYSPACE));
 }
 
 #[test]
 fn TestIsSystemKS() {
-    assert!(!is_system_keyspace(KernelType::Classic, ""));
-    assert!(!is_system_keyspace(KernelType::NextGen, "user"));
-    assert!(is_system_keyspace(KernelType::NextGen, SYSTEM_KEYSPACE));
+    let next_gen = tidb_config_kerneltype::is_next_gen();
+    assert!(!is_system_ks("user"));
+    assert_eq!(is_system_ks(SYSTEM_KEYSPACE), next_gen);
 }
 
 #[derive(Default)]

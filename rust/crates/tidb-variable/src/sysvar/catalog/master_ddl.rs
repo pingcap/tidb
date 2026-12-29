@@ -14,12 +14,13 @@
 
 //! Go master's storage variables: the endpoints IMPORT INTO and LOAD DATA may
 //! use (c7dce8a94f), and the storage class interval recalculation period and
-//! transition history size (74567244061), and the affinity table group switch
-//! and global ID limit (e25fbf9afd).
+//! transition history size (74567244061), the affinity table group switch
+//! and global ID limit (e25fbf9afd), and the switch that runs auto-analyze as
+//! distributed tasks (178446fa89).
 
 use super::super::{SysVarDef, TypeFlag};
 
-pub(super) static ENTRIES: [SysVarDef; 5] = [
+pub(super) static ENTRIES: [SysVarDef; 6] = [
     SysVarDef {
         name: "tidb_affinity_table_group_max_global_id",
         global_config_name: "",
@@ -75,6 +76,25 @@ pub(super) static ENTRIES: [SysVarDef; 5] = [
         set_global: Some(super::super::process_hooks::set_tidb_enable_affinity_table_group),
         get_session: None,
         get_global: Some(super::super::process_hooks::get_tidb_enable_affinity_table_group),
+        get_state_value: None,
+    },
+    SysVarDef {
+        name: "tidb_enable_dist_task_auto_analyze",
+        global_config_name: "",
+        scope: 1,
+        value: "ON",
+        var_type: TypeFlag::Bool,
+        read_only: false,
+        allow_auto_value: false,
+        min_value: 0,
+        max_value: 0,
+        possible_values: &[],
+        auto_convert_negative_bool: false,
+        validation: None,
+        set_session: None,
+        set_global: Some(super::super::process_hooks::set_tidb_enable_dist_task_auto_analyze),
+        get_session: None,
+        get_global: Some(super::super::process_hooks::get_tidb_enable_dist_task_auto_analyze),
         get_state_value: None,
     },
     SysVarDef {

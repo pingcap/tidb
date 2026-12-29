@@ -675,7 +675,6 @@ impl ClusterStatsSessionState {
             return result;
         }
         self.adopt_request_source(context);
-        let _caller = self.enter_caller(context)?;
         let track_guard = if let Some(track) = option.track_sys_proc.as_ref() {
             let process = self.with_session(|session| {
                 session
@@ -694,6 +693,9 @@ impl ClusterStatsSessionState {
         } else {
             None
         };
+        // After the tracker cleared the kill signal: a context that ended
+        // before stops the statement here.
+        let _caller = self.enter_caller(context)?;
         let result = self.with_session(|session| {
             let execution = SystemSessionExecution {
                 node_connection_id: session.node.connection_id,
@@ -953,6 +955,10 @@ impl Drop for ClusterStatsSessionContext {
 }
 
 impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for ClusterStatsSessionContext {
+    fn dispatching_session(&self) -> Option<&dyn tidb_stats_handle_autoanalyze_exec::DispatchingSession> {
+        Some(self)
+    }
+
     fn partition_prune_mode(&self) -> String {
         <Self as tidb_stats_handle_util::StatsSessionContext>::partition_prune_mode(self)
     }

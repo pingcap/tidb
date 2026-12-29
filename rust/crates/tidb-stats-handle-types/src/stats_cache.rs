@@ -23,3 +23,13 @@ pub trait StatsCache: Send + Sync {
     /// Publishes `tables`, keyed by physical table ID, replacing older ones.
     fn update_stats_cache(&self, tables: Vec<(i64, Arc<Table>)>);
 }
+
+/// Go `types.StatsCacheLoader`: loads stored statistics into the cache.
+pub trait StatsCacheLoader: Send + Sync {
+    /// Go `StatsCacheLoader.Update`: reloads the statistics of the physical
+    /// tables from the storage.
+    ///
+    /// # Errors
+    /// The statistics could not be read.
+    fn update(&self, physical_ids: &[i64]) -> Result<(), Box<dyn std::error::Error + Send + Sync>>;
+}

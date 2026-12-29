@@ -63,6 +63,14 @@ impl QuerySessionFactory for Domain {
     fn expensive_query_handle(&self) -> Option<Arc<tidb_expensivequery::Handle>> {
         Some(Domain::expensive_query_handle(self))
     }
+
+    fn stop_auto_analyze(&self) {
+        Domain::stop_auto_analyze(self);
+    }
+
+    fn kill_sys_processes(&self) {
+        self.processes().kill_sys_processes();
+    }
 }
 
 /// Go `TiDBContext`: the connection's session, as the protocol layer drives it.

@@ -81,6 +81,8 @@ struct Cancellation {
     wakers: Vec<(u64, std::task::Waker)>,
     last_waiter: u64,
     timer: Option<Instant>,
+    /// Go `afterFuncCtx.f`, until it starts or is stopped.
+    after_func: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Inner {
@@ -109,7 +111,7 @@ impl Inner {
     /// Go `cancelCtx.cancel`: a `None` cause is the reason itself; the
     /// descendants get the same reason and cause.
     fn cancel(&self, reason: CtxError, cause: Option<Cause>) {
-        let (children, deadline) = {
+        let (children, deadline, after_func) = {
             let mut state = self
                 .state
                 .lock()
@@ -125,9 +127,12 @@ impl Inner {
             for (_, waker) in state.wakers.drain(..) {
                 waker.wake();
             }
-            (std::mem::take(&mut state.children), state.timer.take())
+            (std::mem::take(&mut state.children), state.timer.take(), state.after_func.take())
         };
         self.detach();
+        if let Some(f) = after_func {
+            tidb_goruntime::goroutine::spawn(f);
+        }
         if let Some(deadline) = deadline {
             timer::remove(deadline, self.id());
         }
@@ -305,7 +310,46 @@ impl CancelCauseFunc {
     }
 }
 
+/// The `stop` function of Go `context.AfterFunc`. Dropping it also stops the
+/// call: the context does not keep it.
+#[must_use]
+pub struct AfterFunc {
+    inner: Arc<Inner>,
+}
+
+impl AfterFunc {
+    /// Go `stop()`: whether it stopped the call, which had not started.
+    pub fn stop(self) -> bool {
+        let f = {
+            let mut state = self.inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.after_func.take()
+        };
+        self.inner.cancel(CtxError::Canceled, None);
+        f.is_some()
+    }
+}
+
 impl Context {
+    /// Go `context.AfterFunc(ctx, f)`: calls `f` on its own goroutine once
+    /// `parent` is done.
+    pub fn after_func(parent: &Context, f: impl FnOnce() + Send + 'static) -> AfterFunc {
+        let (_, inner) = Self::child(parent, None);
+        let done = {
+            let mut state = inner.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if state.err.is_none() {
+                state.after_func = Some(Box::new(f));
+                None
+            } else {
+                Some(f)
+            }
+        };
+        match done {
+            Some(f) => drop(tidb_goruntime::goroutine::spawn(f)),
+            None => inner.arm_timers(),
+        }
+        AfterFunc { inner }
+    }
+
     /// Go `context.Background()`: never done.
     pub fn background() -> Self {
         Self::default()
@@ -533,6 +577,41 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Go `context.AfterFunc`: the end of the parent calls the function once;
+    /// `stop` before that prevents the call and answers true, after it false.
+    #[test]
+    fn after_func_runs_once_the_parent_is_done() {
+        let watched = |parent: &Context| {
+            let (called, calls) = tidb_goruntime::chan::unbounded::<()>();
+            (Context::after_func(parent, move || called.send(()).expect("the test listens")), calls)
+        };
+        let soon = Duration::from_secs(30);
+
+        let (parent, cancel) = Context::with_cancel(&Context::background());
+        let (after, calls) = watched(&parent);
+        assert!(calls.try_recv().is_err());
+        cancel.cancel();
+        calls.recv_timeout(soon).expect("the cancelled parent calls it");
+        assert!(!after.stop());
+        assert!(calls.try_recv().is_err());
+
+        let (parent, cancel) = Context::with_cancel(&Context::background());
+        let (after, calls) = watched(&parent);
+        assert!(after.stop());
+        cancel.cancel();
+        // The closure is dropped uncalled, so the channel is closed.
+        assert!(calls.recv_timeout(soon).is_err());
+
+        // A parent that is done already.
+        let (after, calls) = watched(&parent);
+        calls.recv_timeout(soon).expect("a done parent calls it at once");
+        assert!(!after.stop());
+
+        let (parent, _cancel) = Context::with_timeout(&Context::background(), Duration::from_millis(5));
+        let (_after, calls) = watched(&parent);
+        calls.recv_timeout(soon).expect("the deadline of the parent calls it");
+    }
 
     /// `without_deadline`: no deadline, the cancel-only ancestor's
     /// cancellation, the values kept.

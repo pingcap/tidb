@@ -889,6 +889,12 @@ fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
                 crate::DriverError::Mysql(tidb_terror::MysqlError::from_terror(&error)),
             ))));
         }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2").is_some() {
+            tidb_goruntime::select! {
+                recv(killer.get_kill_event_chan()) -> _ => continue,
+                recv(tidb_goruntime::chan::after(std::time::Duration::from_secs(1000))) -> _ => {}
+            }
+        }
         if task_canceled.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }

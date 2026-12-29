@@ -432,6 +432,41 @@ impl TaskManager {
         first_task(&rows)
     }
 
+    /// Go `GetActiveTasksByKeyPrefix`: the pending and running tasks whose
+    /// keys start with `key_prefix`, in the order of creation.
+    ///
+    /// # Errors
+    /// The session failed.
+    pub fn get_active_tasks_by_key_prefix(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        key_prefix: &str,
+    ) -> Result<Vec<Task>> {
+        // Go `likePrefixEscaper`: the wildcards and the escape character of
+        // LIKE match themselves.
+        let mut pattern = String::with_capacity(key_prefix.len() + 1);
+        for c in key_prefix.chars() {
+            if matches!(c, '\\' | '%' | '_') {
+                pattern.push('\\');
+            }
+            pattern.push(c);
+        }
+        pattern.push('%');
+        let mut args = vec![Arg::Str(pattern)];
+        args.extend(state_args(&[TASK_STATE_PENDING, TASK_STATE_RUNNING]));
+        // Without the hint, the optimizer uses the state index and reads all
+        // active tasks.
+        let rows = self.execute_sql_with_new_session(
+            ctx,
+            &format!(
+                "select {TASK_COLUMNS} from mysql.tidb_global_task t use index(task_key)
+		where task_key like %? and state in (%?, %?) order by create_time, id"
+            ),
+            &sql_args(&args),
+        )?;
+        Ok(rows.iter().map(|row| row2_task(row)).collect())
+    }
+
     /// Go `GetTaskByKeyWithHistory`.
     ///
     /// # Errors

@@ -144,20 +144,22 @@ pub fn stats_session_error(message: impl Into<String>) -> tidb_sqlexec::SqlExecE
     Box::new(std::io::Error::other(message.into()))
 }
 
-/// Go `Domain.SysProcTracker`'s track and untrack hooks over `processes`.
-pub fn system_process_trackers(
-    processes: tidb_sessmgr::ProcessRegistry,
-) -> (tidb_sqlexec::TrackSysProc, tidb_sqlexec::UnTrackSysProc) {
-    let tracking = processes.clone();
-    let track: tidb_sqlexec::TrackSysProc = Arc::new(move |id, process| {
+/// Go `domain.SysProcesses`: the system processes in the process registry.
+pub struct SysProcesses(pub tidb_sessmgr::ProcessRegistry);
+
+impl tidb_sqlexec::Tracker for SysProcesses {
+    fn track(&self, id: u64, process: Arc<dyn tidb_sqlexec::TrackProc>) -> Result<(), tidb_sqlexec::SqlExecError> {
         let process = (&*process as &dyn std::any::Any)
             .downcast_ref::<tidb_sessmgr::SystemProcess>()
             .ok_or_else(|| stats_session_error("invalid system process owner"))?;
-        tracking
-            .track_system_process(id, process.clone())
-            .map_err(stats_session_error)
-    });
-    let untrack: tidb_sqlexec::UnTrackSysProc =
-        Arc::new(move |id| processes.untrack_system_process(id));
-    (track, untrack)
+        self.0.track_system_process(id, process.clone()).map_err(stats_session_error)
+    }
+
+    fn un_track(&self, id: u64) {
+        self.0.untrack_system_process(id);
+    }
+
+    fn kill_sys_process(&self, id: u64) {
+        self.0.kill_sys_process(id);
+    }
 }

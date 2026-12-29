@@ -86,6 +86,7 @@ set_global! {
     set_tidb_enable_check_constraint => |s| tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(on(s), SeqCst);
     set_tidb_ddl_enable_fast_reorg => |s| tidb_vardef::ENABLE_FAST_REORG.store(on(s), SeqCst);
     set_tidb_enable_auto_analyze => |s| tidb_vardef::RUN_AUTO_ANALYZE.store(on(s), SeqCst);
+    set_tidb_enable_dist_task_auto_analyze => |s| tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.store(on(s), SeqCst);
     set_tidb_enable_instance_plan_cache => |s| tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.store(on(s), SeqCst);
     set_tidb_resource_control_strict_mode => |s| {
         let enable = on(s);
@@ -199,6 +200,7 @@ get_global! {
     get_tidb_enable_check_constraint => on_off(tidb_vardef::ENABLE_CHECK_CONSTRAINT.load(SeqCst));
     get_tidb_ddl_enable_fast_reorg => on_off(tidb_vardef::ENABLE_FAST_REORG.load(SeqCst));
     get_tidb_enable_auto_analyze => on_off(tidb_vardef::RUN_AUTO_ANALYZE.load(SeqCst));
+    get_tidb_enable_dist_task_auto_analyze => on_off(tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.load(SeqCst));
     get_tidb_enable_instance_plan_cache => on_off(tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.load(SeqCst));
     get_tidb_resource_control_strict_mode => on_off(tidb_vardef::ENABLE_RESOURCE_CONTROL_STRICT_MODE.load(SeqCst));
     get_tidb_enable_fast_create_table => on_off(tidb_vardef::ENABLE_FAST_CREATE_TABLE.load(SeqCst));

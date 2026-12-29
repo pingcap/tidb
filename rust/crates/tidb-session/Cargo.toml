@@ -23,6 +23,7 @@ tidb-domain-crossks = { path = "../tidb-domain-crossks" }
 tidb-dxf-importinto-taskkey = { path = "../tidb-dxf-importinto-taskkey" }
 tidb-dxf-importinto = { path = "../tidb-dxf-importinto" }
 tidb-dxf = { path = "../tidb-dxf" }
+tidb-dxf-autoanalyze = { path = "../tidb-dxf-autoanalyze" }
 tidb-dxf-handle = { path = "../tidb-dxf-handle" }
 tidb-objstore = { path = "../tidb-objstore" }
 tidb-dxf-importinto-jobhistory = { path = "../tidb-dxf-importinto-jobhistory" }
@@ -217,6 +218,7 @@ tidb-stats-handle-metrics = { path = "../tidb-stats-handle-metrics" }
 tidb-stats-handle-autoanalyze-exec = { path = "../tidb-stats-handle-autoanalyze-exec" }
 tidb-stats-handle-autoanalyze-priorityqueue = { path = "../tidb-stats-handle-autoanalyze-priorityqueue" }
 tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
+tidb-stats-handle-types = { path = "../tidb-stats-handle-types" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
 async-trait.workspace = true
 tidb-sqlexec = { path = "../tidb-sqlexec" }

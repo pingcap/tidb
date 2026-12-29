@@ -403,6 +403,11 @@ pub static GC_MAX_WAIT_TIME: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_GC_MA
 pub static AUTO_ANALYZE_CONCURRENCY: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_AUTO_ANALYZE_CONCURRENCY);
 
+/// Go `vardef.EnableDistTaskAutoAnalyze`, set by
+/// `tidb_enable_dist_task_auto_analyze`.
+pub static ENABLE_DIST_TASK_AUTO_ANALYZE: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE);
+
 /// Go `vardef.EnableResourceControl`. The classic server initializes this
 /// process switch only when its global-variable cache is rebuilt, so the
 /// zero-value is intentionally disabled even though the SQL default is ON.

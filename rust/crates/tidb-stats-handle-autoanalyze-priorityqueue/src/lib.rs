@@ -264,12 +264,13 @@ pub trait AnalysisJobContext {
         partitions: &[String],
     ) -> Result<i64, String>;
 
-    /// Execute one generated statement through Go `exec.AutoAnalyze`'s
-    /// ordinary restricted-session ANALYZE route.
+    /// Go `Runner.AutoAnalyze`: runs one generated statement of table
+    /// `table_id` and reports whether it succeeded.
     fn auto_analyze(
         &self,
         stats_version: i32,
         need_version_rewrite_warning: bool,
+        table_id: i64,
         sql: &str,
         arguments: &[String],
     ) -> bool;
@@ -2163,6 +2164,7 @@ impl NonPartitionedTableAnalysisJob {
             return context.auto_analyze(
                 self.table_stats_version,
                 self.need_version_rewrite_warning,
+                self.table_id,
                 sql,
                 &arguments,
             );
@@ -2174,6 +2176,7 @@ impl NonPartitionedTableAnalysisJob {
         context.auto_analyze(
             self.table_stats_version,
             self.need_version_rewrite_warning,
+            self.table_id,
             sql,
             &arguments,
         )
@@ -2250,6 +2253,7 @@ impl StaticPartitionedTableAnalysisJob {
             return context.auto_analyze(
                 self.table_stats_version,
                 self.need_version_rewrite_warning,
+                self.global_table_id,
                 sql,
                 &arguments,
             );
@@ -2261,6 +2265,7 @@ impl StaticPartitionedTableAnalysisJob {
         context.auto_analyze(
             self.table_stats_version,
             self.need_version_rewrite_warning,
+            self.global_table_id,
             sql,
             &arguments,
         )
@@ -2363,6 +2368,7 @@ impl DynamicPartitionedTableAnalysisJob {
                 if !context.auto_analyze(
                     self.table_stats_version,
                     self.need_version_rewrite_warning,
+                    self.global_table_id,
                     &sql,
                     &arguments,
                 ) {
@@ -2386,6 +2392,7 @@ impl DynamicPartitionedTableAnalysisJob {
             if !context.auto_analyze(
                 self.table_stats_version,
                 self.need_version_rewrite_warning,
+                self.global_table_id,
                 &sql,
                 &arguments,
             ) {
@@ -2610,6 +2617,7 @@ mod tests {
             &self,
             stats_version: i32,
             warning: bool,
+            _table_id: i64,
             sql: &str,
             arguments: &[String],
         ) -> bool {

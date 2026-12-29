@@ -871,6 +871,13 @@ impl BaseScheduler {
         Arc::clone(&self.param.task_mgr)
     }
 
+    /// Go `GetNodesInScope`: the managed nodes in the target scope of the
+    /// task, sorted by host.
+    #[must_use]
+    pub fn get_nodes_in_scope(&self) -> Vec<String> {
+        filter_by_scope(&self.param.node_mgr.get_nodes(), &self.get_task().base.target_scope)
+    }
+
     /// Go `GetLogger`.
     #[must_use]
     pub fn get_logger(&self) -> &tidb_logutil::Logger {

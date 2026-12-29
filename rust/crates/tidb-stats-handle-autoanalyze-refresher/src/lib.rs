@@ -350,6 +350,7 @@ mod tests {
             &self,
             _stats_version: i32,
             _need_version_rewrite_warning: bool,
+            _table_id: i64,
             _sql: &str,
             _arguments: &[String],
         ) -> bool {

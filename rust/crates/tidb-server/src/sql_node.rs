@@ -1145,6 +1145,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         }));
         drop(terminal_sender);
         let workers = dedicated_workers;
+        // Go `cleanup`.
+        self.factory.stop_auto_analyze();
         // Go `cleanup`: a forced starter shutdown waits for no client.
         let drain_client_wait = if tidb_config_deploymode::is_starter()
             && crate::standby_node::get_force_shutdown()
@@ -1161,7 +1163,11 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             self.shutdown.enter_shutdown_mode();
             DrainClients::Busy
         };
-        let drain_result = drain_workers(workers, &active_sockets, clients, drain_client_wait);
+        let kill_sys_processes = || self.factory.kill_sys_processes();
+        let drain_result = drain_workers(workers, &active_sockets, clients, drain_client_wait, &kill_sys_processes);
+        // Kill sys processes such as auto analyze. Otherwise, the server cannot exit until auto analyze is
+        // finished (Go issue 40038).
+        kill_sys_processes();
         combine_node_results(accept_result, drain_result)
     }
 }
@@ -1442,6 +1448,7 @@ fn drain_workers(
     active_sockets: &ActiveSockets,
     clients: DrainClients,
     grace: Duration,
+    kill_sys_processes: &dyn Fn(),
 ) -> Result<(), SqlNodeError> {
     let logger = tidb_logutil::bg_logger();
     logger.info("start drain clients", &[]);
@@ -1476,6 +1483,7 @@ fn drain_workers(
     if active_sockets.len() != 0 {
         active_sockets.shutdown_all();
     }
+    kill_sys_processes();
     let deadline = Instant::now() + CANCEL_CLIENT_WAIT;
     while (workers.iter().any(|worker| !worker.join.is_finished()) || !committed()) && Instant::now() < deadline {
         tidb_goruntime::proc::sleep(ACCEPT_POLL_INTERVAL);
@@ -2029,7 +2037,7 @@ mod tests {
         let (drained, drains) = mpsc::unbounded();
         let draining = Arc::clone(&sockets);
         let drain = std::thread::spawn(move || {
-            drain_workers(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60)).unwrap();
+            drain_workers(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60), &|| {}).unwrap();
             drained.send(()).unwrap();
         });
         assert!(drains.recv_timeout(Duration::from_millis(100)).is_err(), "a commit still runs");

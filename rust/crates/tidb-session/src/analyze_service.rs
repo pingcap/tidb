@@ -22,6 +22,10 @@ impl tidb_executor::analyze::exec::AnalyzeExec for crate::Session {
         crate::Session::broadcast(self, sql)
     }
 
+    fn is_cross_ks(&self) -> bool {
+        crate::Session::is_cross_ks(self)
+    }
+
     fn approximate_table_counts(
         &self,
     ) -> std::sync::Arc<dyn tidb_pdhelper::ApproximateTableCountProvider> {

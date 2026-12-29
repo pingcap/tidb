@@ -26,6 +26,8 @@ pub const TASK_TYPE_EXAMPLE: TaskType = TaskType::from_static("Example");
 pub const IMPORT_INTO: TaskType = TaskType::from_static("ImportInto");
 /// Go `Backfill`: the task type of the add-index backfilling process.
 pub const BACKFILL: TaskType = TaskType::from_static("backfill");
+/// Go `AutoAnalyze`: the task type of a distributed auto-analyze statement.
+pub const AUTO_ANALYZE: TaskType = TaskType::from_static("AutoAnalyze");
 
 /// Go `Type2Int`: converts a task type to an int.
 pub fn type_2_int(t: &TaskType) -> isize {
@@ -35,6 +37,8 @@ pub fn type_2_int(t: &TaskType) -> isize {
         2
     } else if *t == BACKFILL {
         3
+    } else if *t == AUTO_ANALYZE {
+        4
     } else {
         0
     }
@@ -46,6 +50,7 @@ pub fn int_2_type(i: isize) -> TaskType {
         1 => TASK_TYPE_EXAMPLE,
         2 => IMPORT_INTO,
         3 => BACKFILL,
+        4 => AUTO_ANALYZE,
         _ => TaskType::from_static(""),
     }
 }
@@ -61,6 +66,7 @@ mod tests {
             (TASK_TYPE_EXAMPLE, 1),
             (IMPORT_INTO, 2),
             (BACKFILL, 3),
+            (AUTO_ANALYZE, 4),
             (TaskType::from_static(""), 0),
         ];
         for (tp, val) in &cases {

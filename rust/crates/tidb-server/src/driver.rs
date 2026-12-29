@@ -521,6 +521,12 @@ pub trait QuerySessionFactory: Send + Sync + 'static {
     fn expensive_query_handle(&self) -> Option<Arc<tidb_expensivequery::Handle>> {
         None
     }
+
+    /// Go `Domain.StopAutoAnalyze`; nothing without a domain.
+    fn stop_auto_analyze(&self) {}
+
+    /// Go `Server.KillSysProcesses`; nothing without a domain.
+    fn kill_sys_processes(&self) {}
 }
 
 /// Go `shouldInstallConnectionAlive` (`pkg/server/conn.go`): EXECUTE, TRACE

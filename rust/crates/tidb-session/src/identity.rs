@@ -1383,6 +1383,23 @@ impl Session {
         self.process = Some(guard);
     }
 
+    /// Go `session.ForgetLastStatement`: drops what the last statement left
+    /// in the process list, its runaway checker and plan among it. Only an
+    /// idle session may.
+    pub fn forget_last_statement(&self) {
+        *self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        if let Some(guard) = &self.process {
+            guard.forget_last_statement();
+        }
+    }
+
+    /// Go `session.ShowAsRunning`: shows `sql` as the running statement of
+    /// the session until the answer is dropped.
+    #[must_use]
+    pub fn show_as_running(&self, sql: &str) -> Option<process::ShownAsRunning> {
+        self.process.as_ref().map(|guard| guard.show_as_running(sql))
+    }
+
     /// Retains the running statement in the process list until the server has
     /// drained its result set. Go resets `ProcessInfo` to `ComSleep` in the
     /// command-loop defer, after `writeResultSet` returns.

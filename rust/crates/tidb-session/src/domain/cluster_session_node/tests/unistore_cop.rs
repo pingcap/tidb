@@ -48,6 +48,7 @@ mod aggregates;
 mod add_unique_index_duplicates;
 mod alter_table_answers;
 mod analyzetest;
+mod autoanalyze_dispatch;
 mod batch_dml;
 mod chunk_allocator;
 mod column_defaults;
@@ -1176,6 +1177,36 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
     }
 }
 
+/// The domain's tracker, which records that `process_id` came and went.
+struct ObservedTracker {
+    inner: Arc<dyn tidb_sqlexec::Tracker>,
+    process_id: u64,
+    tracked: Arc<AtomicBool>,
+    untracked: Arc<AtomicBool>,
+}
+
+impl tidb_sqlexec::Tracker for ObservedTracker {
+    fn track(&self, id: u64, process: Arc<dyn tidb_sqlexec::TrackProc>) -> Result<(), tidb_sqlexec::SqlExecError> {
+        assert_eq!(id, self.process_id);
+        assert!(
+            !(&*process as &dyn std::any::Any).is::<()>(),
+            "restricted ANALYZE must hand the tracker its live session"
+        );
+        self.tracked.store(true, Ordering::SeqCst);
+        self.inner.track(id, process)
+    }
+
+    fn un_track(&self, id: u64) {
+        assert_eq!(id, self.process_id);
+        self.untracked.store(true, Ordering::SeqCst);
+        self.inner.un_track(id);
+    }
+
+    fn kill_sys_process(&self, id: u64) {
+        self.inner.kill_sys_process(id);
+    }
+}
+
 fn run_tracked_auto_analyze(kill: Option<bool>) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
@@ -1234,32 +1265,22 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
                     Ok(())
                 })
                 .unwrap();
-            let (register, unregister) = tidb_domain_core::sys_session::system_process_trackers(factory.processes());
             let released_by_generator = Arc::clone(&released);
             let generator = tidb_stats_handle_util::Generator::new(
                 move || process_id,
                 move |id| released_by_generator.store(id, Ordering::SeqCst),
             );
-            let tracked_by_callback = Arc::clone(&tracked);
-            let track: tidb_sqlexec::TrackSysProc = Arc::new(move |id, process| {
-                assert_eq!(id, process_id);
-                assert!(
-                    !(&*process as &dyn std::any::Any).is::<()>(),
-                    "restricted ANALYZE must hand the tracker its live session"
-                );
-                tracked_by_callback.store(true, Ordering::SeqCst);
-                register(id, process)
+            let tracker: Arc<dyn tidb_sqlexec::Tracker> = Arc::new(ObservedTracker {
+                inner: factory.sys_proc_tracker(),
+                process_id,
+                tracked: Arc::clone(&tracked),
+                untracked: Arc::clone(&untracked),
             });
-            let untracked_by_callback = Arc::clone(&untracked);
-            let untrack: tidb_sqlexec::UnTrackSysProc = Arc::new(move |id| {
-                assert_eq!(id, process_id);
-                untracked_by_callback.store(true, Ordering::SeqCst);
-                unregister(id);
-            });
-            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
+            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, &tracker, None).auto_analyze(
                 context,
                 2,
                 false,
+                table_id,
                 "analyze table %n.%n",
                 &[
                     tidb_sqlescape::SqlArg::from("test"),

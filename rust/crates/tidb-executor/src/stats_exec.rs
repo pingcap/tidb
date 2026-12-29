@@ -25,15 +25,15 @@ use tidb_stats_handle_storage::json::parse_stats_json;
 use tidb_stats_util::JsonTable;
 use crate::{DriverError, TableCommon};
 
-/// What [`StatsExec::stats_object_tables`] logs of an object that is not there
+/// What [`AnalyzeExec::stats_object_tables`] logs of an object that is not there
 /// or empty.
 pub struct StatsObjectLogs {
-    no_table: &'static str,
-    missing_database: &'static str,
-    missing_table: &'static str,
+    pub(crate) no_table: &'static str,
+    pub(crate) missing_database: &'static str,
+    pub(crate) missing_table: &'static str,
 }
 
-const FLUSHING_STATS_DELTA: StatsObjectLogs = StatsObjectLogs {
+pub(crate) const FLUSHING_STATS_DELTA: StatsObjectLogs = StatsObjectLogs {
     no_table: "No table in the database when flushing stats delta",
     missing_database: "Failed to find database when flushing stats delta",
     missing_table: "Failed to find table when flushing stats delta",
@@ -90,92 +90,6 @@ pub trait StatsStatementService {
 
 /// Go's statistics-statement executors over the session.
 pub trait StatsExec: AnalyzeExec {
-    /// The tables the planned (qualified, deduplicated) `objects` of a
-    /// `FLUSH STATS_DELTA` or `REFRESH STATS` name: a missing database warns
-    /// 1049 and a missing table 1146, each skipped. `None` is `*.*`.
-    fn stats_object_tables(
-        &mut self,
-        objects: &[tidb_ast::StatsObject],
-        logs: &StatsObjectLogs,
-    ) -> Result<Option<Vec<tidb_model::GoShared<tidb_model::TableInfo>>>, DriverError> {
-        use tidb_infoschema::infoschema_errors::{ERR_DATABASE_NOT_EXISTS, ERR_TABLE_NOT_EXISTS};
-        use tidb_log::Field;
-        if matches!(objects, [tidb_ast::StatsObject::Global]) {
-            return Ok(None);
-        }
-        let logger = tidb_stats_handle_logutil::stats_logger();
-        let current_database = self.session_vars().current_db.clone();
-        let mut found = Vec::new();
-        for object in objects {
-            let missing = match object {
-                tidb_ast::StatsObject::Database(database) => {
-                    let tables = {
-                        let is = self.catalog_ignoring_poison();
-                        is.schema_exists(database).then(|| is.schema_table_infos(database))
-                    };
-                    let db = [Field::string("db", database)];
-                    match tables {
-                        Some(tables) => {
-                            let tables = tables.map_err(|error| DriverError::unsupported(error.to_string()))?;
-                            if tables.is_empty() {
-                                logger.info(logs.no_table, &db);
-                            }
-                            found.extend(tables);
-                            continue;
-                        }
-                        None => {
-                            logger.warn(logs.missing_database, &db);
-                            ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[database.as_str().into()])
-                        }
-                    }
-                }
-                tidb_ast::StatsObject::Table { database, table } => {
-                    let database = database.as_deref().unwrap_or(&current_database);
-                    let info = self.catalog_ignoring_poison().table_info_by_name(database, table);
-                    if let Some((_, info)) = info {
-                        found.push(info);
-                        continue;
-                    }
-                    logger.warn(
-                        logs.missing_table,
-                        &[Field::string("db", database), Field::string("table", table)],
-                    );
-                    ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[database.into(), table.into()])
-                }
-                // Go: "No other scopes should be here".
-                tidb_ast::StatsObject::Global => continue,
-            };
-            let missing = tidb_terror::MysqlError::from_terror(&missing);
-            self.append_routed_warning(missing.code, missing.message);
-        }
-        Ok(Some(found))
-    }
-
-    /// Go `flushStatsDeltaOnCurrentInstance`, after publishing this session's
-    /// own pending deltas: each table and its partitions.
-    fn run_flush_stats_delta(
-        &mut self,
-        objects: &[tidb_ast::StatsObject],
-        service: &dyn StatsStatementService,
-    ) -> Result<(), DriverError> {
-        let mut target_ids = Vec::new();
-        if let Some(tables) = self.stats_object_tables(objects, &FLUSHING_STATS_DELTA)? {
-            for table in tables {
-                let table = table.read();
-                target_ids.push(table.id);
-                if let Some(pi) = table.get_partition_info() {
-                    target_ids.extend(pi.read().definitions.map_visible(|definition| definition.id));
-                }
-            }
-            if target_ids.is_empty() {
-                tidb_stats_handle_logutil::stats_logger().info("No valid database or table to flush stats delta", &[]);
-                return Ok(());
-            }
-        }
-        self.publish_table_delta();
-        service.flush_stats_delta(&target_ids)
-    }
-
     /// Go `executeRefreshStatsOnCurrentInstance`: `Handle.InitStats(Lite)`
     /// reloads the named tables; `*.*` reloads every table. When every named
     /// object is missing nothing is reloaded.

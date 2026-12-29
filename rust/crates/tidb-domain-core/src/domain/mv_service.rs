@@ -341,16 +341,16 @@ impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
 }
 
 /// Go `RegisterMVService`'s statistics arguments: `do.StatsHandle()`,
-/// `&do.sysProcesses` and `do.stopAutoAnalyze.Load` (the domain gone).
+/// `&do.sysProcesses` and `do.stopAutoAnalyze.Load` (a domain that is gone
+/// has stopped too).
 fn mv_service_stats_seams(
     domain: &Arc<Domain>,
-) -> (tidb_mvservice::StatsHandleGetter, tidb_mvservice::SysProcTracker, Arc<dyn Fn() -> bool + Send + Sync>) {
+) -> (tidb_mvservice::StatsHandleGetter, Arc<dyn tidb_sqlexec::Tracker>, Arc<dyn Fn() -> bool + Send + Sync>) {
     let handle: Arc<dyn tidb_mvservice::MVServiceStatsHandle> = Arc::new(DomainMvStatsHandle(Arc::downgrade(domain)));
-    let (track, untrack) = crate::sys_session::system_process_trackers(domain.processes());
     let weak = Arc::downgrade(domain);
     (
         Arc::new(move || Some(Arc::clone(&handle))),
-        tidb_mvservice::SysProcTracker { track, untrack },
-        Arc::new(move || weak.strong_count() == 0),
+        Arc::new(crate::sys_session::SysProcesses(domain.processes())),
+        Arc::new(move || weak.upgrade().is_none_or(|domain| domain.auto_analyze_stopped())),
     )
 }

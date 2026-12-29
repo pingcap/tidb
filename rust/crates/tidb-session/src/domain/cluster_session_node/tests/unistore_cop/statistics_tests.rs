@@ -291,6 +291,8 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         &source,
         2,
         false,
+        // Only a dispatcher reads the table's ID, and this domain has none.
+        0,
         "analyze table %n.%n",
         &["test".to_owned(), "auto_kill_live".to_owned()],
     );
