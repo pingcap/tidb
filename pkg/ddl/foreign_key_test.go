@@ -707,133 +707,197 @@ func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
 		tk.MustExec("create table c_existing (id int primary key, pa int, key idx_pa(pa))")
 		tk.MustExec("create table c_auto (id int primary key, pid int, key idx_old(pid))")
 
-		var (
-			submittedDropIdx2 atomic.Bool
-			submittedPDDL     atomic.Bool
-			dropIdx2TimedOut  atomic.Bool
-			pDDLTimedOut      atomic.Bool
-			autoTimedOut      atomic.Bool
-			sawCDDLWriteOnly  atomic.Bool
-			sawPDDLDeleteOnly atomic.Bool
-			sawCAutoDelOnly   atomic.Bool
-			checkDropIdx2     atomic.Bool
-			checkPDDL         atomic.Bool
-		)
-		dropIdx2Submitted := make(chan struct{}, 1)
-		dropIdx2ErrCh := make(chan error, 1)
-		createBadErrCh := make(chan error, 1)
-		alterExistingErrCh := make(chan error, 1)
-		pDDLSubmitted := make(chan struct{}, 2)
-
 		runAsync := func(kit *testkit.TestKit, sql string, errCh chan<- error) {
 			go func() {
 				errCh <- kit.ExecToErr(sql)
 			}()
 		}
 
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
-			if checkDropIdx2.Load() {
+		// Case 1: c_ddl drop index idx2 must be rejected before submission while idx1 is StateWriteOnly.
+		{
+			var (
+				outerOnce         sync.Once
+				submittedDropIdx2 atomic.Bool
+				dropIdx2TimedOut  atomic.Bool
+				sawCDDLWriteOnly  atomic.Bool
+			)
+			outerSubmitted := make(chan struct{})
+			dropIdx2Submitted := make(chan struct{}, 1)
+			dropIdx2ErrCh := make(chan error, 1)
+
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+				isOuter := false
+				outerOnce.Do(func() {
+					isOuter = true
+					close(outerSubmitted)
+				})
+				if isOuter {
+					return
+				}
 				submittedDropIdx2.Store(true)
 				select {
 				case dropIdx2Submitted <- struct{}{}:
 				default:
 				}
-			}
-			if checkPDDL.Load() {
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionDropIndex && job.TableName == "c_ddl" && job.SchemaState == model.StateWriteOnly {
+					if sawCDDLWriteOnly.CompareAndSwap(false, true) {
+						select {
+						case <-outerSubmitted:
+						case <-time.After(10 * time.Second):
+							dropIdx2TimedOut.Store(true)
+							return
+						}
+						runAsync(tk2, "alter table c_ddl drop index idx2", dropIdx2ErrCh)
+						select {
+						case <-dropIdx2Submitted:
+						case err := <-dropIdx2ErrCh:
+							dropIdx2ErrCh <- err
+						case <-time.After(10 * time.Second):
+							dropIdx2TimedOut.Store(true)
+						}
+					}
+				}
+			})
+
+			tk.MustExec("alter table c_ddl drop index idx1")
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+			require.True(t, sawCDDLWriteOnly.Load())
+			require.False(t, dropIdx2TimedOut.Load())
+			require.False(t, submittedDropIdx2.Load())
+			require.ErrorContains(t, <-dropIdx2ErrCh, "[ddl:1553]")
+		}
+
+		// Case 2: CREATE TABLE and ALTER TABLE ADD FOREIGN KEY referencing p_ddl(a) must fail while idx_a is StateDeleteOnly.
+		{
+			var (
+				outerOnce         sync.Once
+				submittedPDDL     atomic.Bool
+				pDDLTimedOut      atomic.Bool
+				sawPDDLDeleteOnly atomic.Bool
+			)
+			outerSubmitted := make(chan struct{})
+			pDDLSubmitted := make(chan struct{}, 2)
+			createBadErrCh := make(chan error, 1)
+			alterExistingErrCh := make(chan error, 1)
+
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+				isOuter := false
+				outerOnce.Do(func() {
+					isOuter = true
+					close(outerSubmitted)
+				})
+				if isOuter {
+					return
+				}
 				submittedPDDL.Store(true)
 				select {
 				case pDDLSubmitted <- struct{}{}:
 				default:
 				}
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type == model.ActionDropIndex && job.TableName == "c_ddl" && job.SchemaState == model.StateWriteOnly {
-				if sawCDDLWriteOnly.CompareAndSwap(false, true) {
-					checkDropIdx2.Store(true)
-					runAsync(tk2, "alter table c_ddl drop index idx2", dropIdx2ErrCh)
-					select {
-					case <-dropIdx2Submitted:
-					case err := <-dropIdx2ErrCh:
-						dropIdx2ErrCh <- err
-					case <-time.After(10 * time.Second):
-						dropIdx2TimedOut.Store(true)
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionDropIndex && job.TableName == "p_ddl" && job.SchemaState == model.StateDeleteOnly {
+					if sawPDDLDeleteOnly.CompareAndSwap(false, true) {
+						select {
+						case <-outerSubmitted:
+						case <-time.After(10 * time.Second):
+							pDDLTimedOut.Store(true)
+							return
+						}
+						runAsync(tk2, "create table c_bad (id int primary key, pa int, foreign key (pa) references p_ddl(a))", createBadErrCh)
+						select {
+						case <-pDDLSubmitted:
+						case err := <-createBadErrCh:
+							createBadErrCh <- err
+						case <-time.After(10 * time.Second):
+							pDDLTimedOut.Store(true)
+							return
+						}
+						runAsync(tk3, "alter table c_existing add foreign key (pa) references p_ddl(a)", alterExistingErrCh)
+						select {
+						case <-pDDLSubmitted:
+						case err := <-alterExistingErrCh:
+							alterExistingErrCh <- err
+						case <-time.After(10 * time.Second):
+							pDDLTimedOut.Store(true)
+						}
 					}
-					checkDropIdx2.Store(false)
 				}
-			}
-			if job.Type == model.ActionDropIndex && job.TableName == "p_ddl" && job.SchemaState == model.StateDeleteOnly {
-				if sawPDDLDeleteOnly.CompareAndSwap(false, true) {
-					checkPDDL.Store(true)
-					runAsync(tk2, "create table c_bad (id int primary key, pa int, foreign key (pa) references p_ddl(a))", createBadErrCh)
-					select {
-					case <-pDDLSubmitted:
-					case err := <-createBadErrCh:
-						createBadErrCh <- err
-					case <-time.After(10 * time.Second):
-						pDDLTimedOut.Store(true)
-					}
-					runAsync(tk3, "alter table c_existing add foreign key (pa) references p_ddl(a)", alterExistingErrCh)
-					select {
-					case <-pDDLSubmitted:
-					case err := <-alterExistingErrCh:
-						alterExistingErrCh <- err
-					case <-time.After(10 * time.Second):
-						pDDLTimedOut.Store(true)
-					}
-					checkPDDL.Store(false)
+			})
+
+			tk.MustExec("alter table p_ddl drop index idx_a")
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+			require.True(t, sawPDDLDeleteOnly.Load())
+			require.False(t, pDDLTimedOut.Load())
+			require.False(t, submittedPDDL.Load())
+			require.ErrorContains(t, <-createBadErrCh, "[schema:1822]")
+			require.ErrorContains(t, <-alterExistingErrCh, "[schema:1822]")
+		}
+
+		// Case 3: ADD FOREIGN KEY on c_auto while idx_old is StateDeleteOnly must auto-create fk_auto and succeed.
+		{
+			var (
+				outerOnce       sync.Once
+				autoSubmitted   atomic.Bool
+				autoTimedOut    atomic.Bool
+				sawCAutoDelOnly atomic.Bool
+			)
+			outerSubmitted := make(chan struct{})
+			submittedAuto := make(chan struct{}, 1)
+			addFKErrCh := make(chan error, 1)
+
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+				isOuter := false
+				outerOnce.Do(func() {
+					isOuter = true
+					close(outerSubmitted)
+				})
+				if isOuter {
+					return
 				}
-			}
-		})
-
-		tk.MustExec("alter table c_ddl drop index idx1")
-		require.True(t, sawCDDLWriteOnly.Load())
-		require.False(t, dropIdx2TimedOut.Load())
-		require.False(t, submittedDropIdx2.Load())
-		require.ErrorContains(t, <-dropIdx2ErrCh, "[ddl:1553]")
-
-		tk.MustExec("alter table p_ddl drop index idx_a")
-		require.True(t, sawPDDLDeleteOnly.Load())
-		require.False(t, pDDLTimedOut.Load())
-		require.False(t, submittedPDDL.Load())
-		require.ErrorContains(t, <-createBadErrCh, "[schema:1822]")
-		require.ErrorContains(t, <-alterExistingErrCh, "[schema:1822]")
-
-		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
-		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
-
-		submittedAuto := make(chan struct{}, 1)
-		addFKErrCh := make(chan error, 1)
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
-			if sawCAutoDelOnly.Load() {
+				autoSubmitted.Store(true)
 				select {
 				case submittedAuto <- struct{}{}:
 				default:
 				}
-			}
-		})
-		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
-			if job.Type == model.ActionDropIndex && job.TableName == "c_auto" && job.SchemaState == model.StateDeleteOnly {
-				if sawCAutoDelOnly.CompareAndSwap(false, true) {
-					go func() {
-						addFKErrCh <- tk2.ExecToErr("alter table c_auto add constraint fk_auto foreign key (pid) references p(id)")
-					}()
-					select {
-					case <-submittedAuto:
-					case err := <-addFKErrCh:
-						addFKErrCh <- err
-					case <-time.After(10 * time.Second):
-						autoTimedOut.Store(true)
+			})
+			testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+				if job.Type == model.ActionDropIndex && job.TableName == "c_auto" && job.SchemaState == model.StateDeleteOnly {
+					if sawCAutoDelOnly.CompareAndSwap(false, true) {
+						select {
+						case <-outerSubmitted:
+						case <-time.After(10 * time.Second):
+							autoTimedOut.Store(true)
+							return
+						}
+						runAsync(tk2, "alter table c_auto add constraint fk_auto foreign key (pid) references p(id)", addFKErrCh)
+						select {
+						case <-submittedAuto:
+						case err := <-addFKErrCh:
+							addFKErrCh <- err
+						case <-time.After(10 * time.Second):
+							autoTimedOut.Store(true)
+						}
 					}
 				}
-			}
-		})
+			})
 
-		tk.MustExec("alter table c_auto drop index idx_old")
-		require.True(t, sawCAutoDelOnly.Load())
-		require.False(t, autoTimedOut.Load())
-		require.NoError(t, <-addFKErrCh)
-		tk.MustQuery("show index from c_auto").CheckAt([]int{2}, testkit.Rows("PRIMARY", "fk_auto"))
-		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='c_auto'").Check(testkit.Rows("fk_auto"))
+			tk.MustExec("alter table c_auto drop index idx_old")
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+			testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+			require.True(t, sawCAutoDelOnly.Load())
+			require.False(t, autoTimedOut.Load())
+			require.True(t, autoSubmitted.Load())
+			require.NoError(t, <-addFKErrCh)
+			tk.MustQuery("show index from c_auto").CheckAt([]int{2}, testkit.Rows("PRIMARY", "fk_auto"))
+			tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='c_auto'").Check(testkit.Rows("fk_auto"))
+		}
 	})
 }
