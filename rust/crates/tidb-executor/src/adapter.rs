@@ -413,18 +413,6 @@ pub fn check_no_delay_snapshot_writes(
     Ok(())
 }
 
-/// Go `handlePessimisticDML`'s step after one execution of the statement.
-#[derive(Debug)]
-pub enum PessimisticStep {
-    /// The statement stands; its keys are locked.
-    Done,
-    /// A lock failed.
-    Failed {
-        /// Go's `lockErr`, for the provider's decision.
-        lock_error: tidb_terror::MysqlError,
-    },
-}
-
 /// What the lock step of a pessimistic statement took.
 #[derive(Default)]
 pub struct LockStepDurations {
@@ -467,8 +455,6 @@ pub trait PessimisticDmlSession {
     fn statement_temporary_tables(&self) -> &tidb_tblctx::temporary_table::TemporaryTables;
     /// Go `TxnCtx` lock-waiting state, published while a lock waits.
     fn publish_lock_waiting(&self, waiting: bool);
-    /// Go `handlePessimisticLockError` / `AddAssertEntranceForLockError`.
-    fn record_lock_error(&mut self, code: u16);
     /// Records what the lock step took: Go `tryLockKeys`'
     /// `a.phaseLockDurations[0] += elapsed` and
     /// `e.RuntimeStats().Record(elapsed, 0)`, then
@@ -485,7 +471,7 @@ pub trait PessimisticDmlSession {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Option<Result<tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome, String>>;
+    ) -> Option<Result<(), tidb_kv::storage::StorageError>>;
 
     /// Go `handlePessimisticDML`'s lock step for the statement that just
     /// ran: `KeysNeedToLock` plus `CollectUnchangedKeysForXLock` in one
@@ -493,16 +479,13 @@ pub trait PessimisticDmlSession {
     ///
     /// # Errors
     ///
-    /// The lock's statement or transaction error.
+    /// Go's `lockErr`.
     fn lock_pessimistic_statement_keys(
         &mut self,
         savepoint: &tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
-    ) -> Result<PessimisticStep, tidb_terror::MysqlError> {
-        let Some(pessimistic) = self.statement_txn_pessimistic() else {
-            return Ok(PessimisticStep::Done);
-        };
-        if !pessimistic {
-            return Ok(PessimisticStep::Done);
+    ) -> Result<(), tidb_terror::MysqlError> {
+        if self.statement_txn_pessimistic() != Some(true) {
+            return Ok(());
         }
         let taken = self.take_statement_selected_locks();
         let mut keys = self.statement_buffer().pessimistic_keys_since(*savepoint);
@@ -535,88 +518,62 @@ pub trait PessimisticDmlSession {
         let wait = self.statement_lock_wait();
         let mut locking = LockStepDurations::default();
         let mut start_lock = std::time::Instant::now();
-        let mut step = self.lock_pessimistic_keys(savepoint, keys, wait, false, &mut locking);
+        let mut locked = self.try_lock_keys(keys, wait, false, &mut locking);
         if shared_lock {
             start_lock = std::time::Instant::now();
         }
-        if matches!(step, Ok(PessimisticStep::Done)) && !shared_keys.is_empty() {
-            step = self.lock_pessimistic_keys(savepoint, shared_keys, wait, true, &mut locking);
+        if locked.is_ok() && !shared_keys.is_empty() {
+            locked = self.try_lock_keys(shared_keys, wait, true, &mut locking);
         }
-        if matches!(step, Ok(PessimisticStep::Done)) {
+        if locked.is_ok() {
             locking.fk_checks = Some(start_lock.elapsed());
         }
         self.record_lock_durations(&locking);
-        step
+        locked
     }
 
-    /// Go `doLockKeys` -> `txn.LockKeys` of `keys` and what
-    /// `handlePessimisticLockError` makes of the outcome.
+    /// Go `handlePessimisticDML`'s `tryLockKeys`, up to
+    /// `handlePessimisticLockError`.
     ///
     /// # Errors
     ///
-    /// The lock's statement or transaction error; the statement's writes go.
-    fn lock_pessimistic_keys(
+    /// Go's `lockErr`.
+    fn try_lock_keys(
         &mut self,
-        savepoint: &tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         keys: Vec<Vec<u8>>,
         wait: tidb_kv::transaction::LockWaitTime,
         shared: bool,
         locking: &mut LockStepDurations,
-    ) -> Result<PessimisticStep, tidb_terror::MysqlError> {
-        use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
-        // Go `tryLockKeys`' `filterTemporaryTableKeys`: a temporary table's
-        // rows are never locked in the store.
+    ) -> Result<(), tidb_terror::MysqlError> {
+        // Go `filterTemporaryTableKeys`: a temporary table's rows are never
+        // locked in the store.
         let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(
             self.statement_temporary_tables(),
             keys.into_iter().map(tidb_kv::Key::from).collect::<Vec<_>>(),
         );
-        if self.statement_txn_pessimistic().is_none() {
-            return Ok(PessimisticStep::Done);
-        }
         // The absence checks the statement's writes deferred ride in the
         // MemDB (`NeedCheckExists`, set with `SetPresumeKeyNotExists`), which
         // client-go `KVTxn.LockKeys` reads per key, a held key included.
         if keys.is_empty() {
-            return Ok(PessimisticStep::Done);
+            return Ok(());
         }
         // Go `extractKeyExistsErr` names a duplicate the lock meets from the
         // transaction's cached table infos, keys of earlier statements too.
         let duplicate_hints = self.statement_buffer().table_info_cache();
-        // Every error exit rolls the STATEMENT back -- Go's `StmtRollback`
-        // runs on any statement error, transport failures included.
         let Some((for_update_ts, kv_context)) = self.lock_ctx_inputs() else {
-            return Ok(PessimisticStep::Done);
+            return Ok(());
         };
         let mut lock_ctx = crate::select_lock::new_lock_ctx(for_update_ts, Some(&kv_context), wait, shared);
         self.publish_lock_waiting(true);
         let start_locking = tidb_goruntime::time::Instant::now();
-        let lock_result = self.lock_txn_keys(&mut lock_ctx, &keys, duplicate_hints);
+        let locked = self.lock_txn_keys(&mut lock_ctx, &keys, duplicate_hints);
         locking.record(start_locking);
         self.publish_lock_waiting(false);
-        let outcome = match lock_result {
-            None => return Ok(PessimisticStep::Done),
-            Some(Ok(outcome)) => outcome,
-            Some(Err(error)) => {
-                self.statement_buffer().restore(*savepoint);
-                return Err(tidb_terror::MysqlError::unknown(error));
-            }
-        };
-        match outcome {
-            LockKeysOutcome::Locked => Ok(PessimisticStep::Done),
-            LockKeysOutcome::RetryStatement { lock_error, .. } => {
-                self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);
-                Ok(PessimisticStep::Failed { lock_error })
-            }
-            // The statement's writes go. After Go's 1205/1213 family the
-            // transaction stays open; one no longer usable reports that
-            // state to later statements and `ROLLBACK` on its own.
-            LockKeysOutcome::StatementError(error) | LockKeysOutcome::TransactionError(error) => {
-                observe_deadlock_detect_duration(&error, start_locking.elapsed());
-                self.record_lock_error(error.code);
-                self.statement_buffer().restore(*savepoint);
-                Ok(PessimisticStep::Failed { lock_error: error })
-            }
-        }
+        locked.unwrap_or(Ok(())).map_err(|error| {
+            let error = error.to_mysql_error();
+            observe_deadlock_detect_duration(&error, start_locking.elapsed());
+            error
+        })
     }
 }
 
@@ -660,8 +617,8 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     ///
     /// The provider's.
     fn provider_stmt_event(&mut self, retry: bool) -> Result<(), tidb_terror::MysqlError>;
-    /// The attempt's fresh lock state: the selected rows and an explicit
-    /// transaction's statement lock failure belong to this attempt only.
+    /// The attempt's fresh lock state: the selected rows belong to this
+    /// attempt only.
     fn begin_execution_attempt(&mut self);
     /// Whether an explicit transaction is open (Go `InTxn()`).
     fn explicit_txn_open(&self) -> bool;
@@ -755,9 +712,8 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
     fn record_statement_retry(&mut self);
     /// Go's `lockErrorAndThenOnStmtRetryCalled` breakpoint.
     fn lock_error_retry_breakpoint(&self);
-    /// The outcome of a lock the run took inside execution (a locking point
-    /// read), which the statement owner consumes.
-    fn take_execution_lock_failure(&self) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure>;
+    /// Go `assertPessimisticLockErr`'s `AddAssertEntranceForLockError`.
+    fn record_lock_error(&mut self, code: u16);
     /// Withdraws the storage error a lock raised: what the client sees is the
     /// lock's outcome.
     fn retract_statement_failure(&mut self, code: u16, message: &str);
@@ -802,6 +758,7 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         savepoint: tidb_store_driver_txn::cluster_storage::BufferCheckpoint,
         is_dml: bool,
     ) -> Result<(), tidb_terror::MysqlError> {
+        self.record_lock_error(lock_error.code);
         self.provider_retry_lock_error(lock_error.clone())?;
         // LOAD DATA LOCAL INFILE reads a one-shot file stream from the
         // client connection; re-running it would send another
@@ -844,7 +801,6 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
         run: &mut impl FnMut(&mut Self::Sctx) -> Result<T, tidb_terror::MysqlError>,
         read_ts: &Self::ReadTs,
     ) -> Result<T, tidb_terror::MysqlError> {
-        use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
         if self.explicit_txn_open() {
             self.set_explicit_txn_statement_options(resource_group)?;
         }
@@ -906,19 +862,14 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                     if let Err(error) = finished {
                         break Err(error);
                     }
-                    match self.lock_pessimistic_statement_keys(&savepoint) {
-                        Ok(PessimisticStep::Done) => {
-                            if let Err(error) = self.provider_pessimistic_stmt_end(true) {
-                                break Err(error);
-                            }
+                    if let Err(lock_error) = self.lock_pessimistic_statement_keys(&savepoint) {
+                        match self.handle_pessimistic_lock_error(lock_error, &mut retries, savepoint, is_dml) {
+                            Ok(()) => continue,
+                            Err(error) => break Err(error),
                         }
-                        Ok(PessimisticStep::Failed { lock_error }) => {
-                            match self.handle_pessimistic_lock_error(lock_error, &mut retries, savepoint, is_dml) {
-                                Ok(()) => continue,
-                                Err(error) => break Err(error),
-                            }
-                        }
-                        Err(error) => break Err(error),
+                    }
+                    if let Err(error) = self.provider_pessimistic_stmt_end(true) {
+                        break Err(error);
                     }
                     // Go `finishStmt`: honor a timeout signal, or a lost
                     // connection, before the commit of a statement that is
@@ -935,45 +886,32 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                     }
                 }
                 Err(error) => {
-                    // A locking point read locked during execution (Go
-                    // `PointGetExecutor.getAndLock`) and the statement failed
-                    // on that lock: act on the lock's outcome as
-                    // `handlePessimisticLockError` does. Inside an explicit
-                    // transaction the transaction keeps the outcome; an
-                    // autocommit statement's lock, taken after its read, left
-                    // it in `lock_failure`.
-                    let failure = self.take_execution_lock_failure();
-                    if failure.is_some() {
-                        // The storage error the lock raised is the statement
-                        // owner's to consume: what the client sees is the lock
-                        // outcome.
+                    if !matches!(
+                        shape,
+                        crate::access_path::StatementReadShape::LockingRead | crate::access_path::StatementReadShape::Write
+                    ) || !self.statement_was_executing()
+                    {
+                        break Err(error);
+                    }
+                    // "It is possible the DML has point get plan that locks
+                    // the key."
+                    if shape == crate::access_path::StatementReadShape::Write {
+                        observe_deadlock_detect_duration(&error, start_time.elapsed());
+                    }
+                    let handled = self.handle_pessimistic_lock_error(error.clone(), &mut retries, savepoint, is_dml);
+                    if handled.as_ref().err() != Some(&error) {
+                        // The session reports what the statement ends with,
+                        // not the error of an attempt.
                         self.retract_statement_failure(error.code, &error.message);
                     }
-                    let error = match failure {
-                        None if !matches!(
-                            shape,
-                            crate::access_path::StatementReadShape::LockingRead | crate::access_path::StatementReadShape::Write
-                        ) || !self.statement_was_executing() =>
-                        {
-                            break Err(error);
-                        }
-                        None => error,
-                        Some(StatementLockFailure::Retry { lock_error }) => {
-                            self.record_lock_error(tidb_errno::errcode::ErrWriteConflict);
-                            lock_error
-                        }
-                        Some(StatementLockFailure::Statement(error) | StatementLockFailure::Transaction(error)) => {
-                            if shape == crate::access_path::StatementReadShape::Write {
-                                observe_deadlock_detect_duration(&error, start_time.elapsed());
-                            }
-                            self.record_lock_error(error.code);
-                            self.rerecord_last_query_error(&error.error_string());
-                            error
-                        }
-                    };
-                    match self.handle_pessimistic_lock_error(error, &mut retries, savepoint, is_dml) {
+                    match handled {
                         Ok(()) => continue,
-                        Err(error) => break Err(error),
+                        Err(failed) => {
+                            if failed != error {
+                                self.rerecord_last_query_error(&failed.error_string());
+                            }
+                            break Err(failed);
+                        }
                     }
                 }
             }

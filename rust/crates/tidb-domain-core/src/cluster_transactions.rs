@@ -45,9 +45,9 @@
 //! `SelectLockExec` takes the same step through
 //! [`ClusterSnapshot::lock_keys`]. A locking point plan (`PointGet.Lock`)
 //! locks in its own `Next` through the same call, before the read under
-//! repeatable read, with the rows' values. Either lock's failure is kept by the
-//! statement's snapshot ([`StatementLockFailure`]) and the statement owner acts
-//! on it as `handlePessimisticLockError` does: a conflict re-runs the statement
+//! repeatable read, with the rows' values. Either lock's error is the
+//! statement's error, and the statement owner acts on it as
+//! `handlePessimisticLockError` does: a conflict re-runs the statement
 //! at the advanced `for_update_ts`. What the plan did not lock is locked by
 //! the owner after the statement, as `handlePessimisticDML` does: the keys it
 //! wrote and the matched rows an UPDATE left unchanged, in one request.
@@ -65,7 +65,7 @@ use std::time::Duration;
 use tidb_store_driver_txn::transaction::StoreClient;
 
 use tidb_store_driver_txn::cluster_table_storage::{
-    LockKeysOutcome, MaxTsSnapshot,
+    MaxTsSnapshot,
     PreparedStatementSnapshot, SessionTransaction, StatementSnapshot,
 };
 use tidb_terror::MysqlError;
@@ -436,14 +436,6 @@ pub trait OpenClusterTransaction: Send {
         Err("only a pessimistic transaction reads at a statement timestamp".to_owned())
     }
 
-    /// The outcome of a lock the running statement took during execution
-    /// (Go `PointGetExecutor.getAndLock`) when the statement failed on it.
-    fn take_statement_lock_failure(
-        &self,
-    ) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure> {
-        None
-    }
-
     /// A read handle at an explicit statement timestamp -- the pessimistic
     /// retry's advanced `for_update_ts`. Only a pessimistic transaction can
     /// serve one.
@@ -463,15 +455,14 @@ pub trait OpenClusterTransaction: Send {
     /// Go `txn.LockKeys(ctx, lockCtx, keys)` of the statement's lock step
     /// (`handlePessimisticDML`, with the lazy INSERT assertions Go carries
     /// from `MemBuffer` into `KVTxn.LockKeys`; a foreign-key check's shared
-    /// keys under `lockCtx.InShareMode`), reporting the session layer's next
-    /// move.
+    /// keys under `lockCtx.InShareMode`).
     fn lock_keys(
         &self,
         _lock_ctx: &mut tidb_kv::LockCtx,
         _keys: &[tidb_kv::Key],
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Result<LockKeysOutcome, String> {
-        Err("only a pessimistic transaction locks statement keys".to_owned())
+    ) -> Result<(), tidb_kv::storage::StorageError> {
+        Err(tidb_kv::storage::StorageError::Backend("only a pessimistic transaction locks statement keys".to_owned()))
     }
 
     /// The transaction's pending timestamp future, which Go's provider
@@ -1121,12 +1112,6 @@ where
             .map_err(|error| error.to_string())
     }
 
-    fn take_statement_lock_failure(
-        &self,
-    ) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure> {
-        SessionTransaction::take_statement_lock_failure(self)
-    }
-
     fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, String> {
         SessionTransaction::snapshot_at(self, read_ts).map_err(|error| error.to_string())
     }
@@ -1144,8 +1129,8 @@ where
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Result<LockKeysOutcome, String> {
-        SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints).map_err(|error| error.to_string())
+    ) -> Result<(), tidb_kv::storage::StorageError> {
+        SessionTransaction::lock_keys(self, lock_ctx, keys, duplicate_hints)
     }
 }
 

@@ -28,9 +28,6 @@ use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 use std::sync::Arc;
 
 use tidb_log::{Field, Value};
-use tidb_store_driver_txn::cluster_table_storage::{
-    LockKeysOutcome, StatementLockFailure,
-};
 use tidb_terror::MysqlError;
 use tidb_executor::access_path::StatementReadShape;
 use tidb_kv::cluster_storage::ClusterSnapshot;
@@ -66,7 +63,6 @@ pub struct StatementScope {
     pub autocommit: bool,
 }
 
-pub use tidb_executor::adapter::PessimisticStep;
 
 /// A read statement's open transaction state, until
 /// [`StatementLifecycle::end_read_statement`].
@@ -1051,10 +1047,6 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         self.session.publish_transaction_lock_waiting(waiting);
     }
 
-    fn record_lock_error(&mut self, code: u16) {
-        self.session.record_pessimistic_lock_error(code);
-    }
-
     fn record_lock_durations(&self, locking: &tidb_executor::adapter::LockStepDurations) {
         if let Some(started) = locking.started {
             self.session.with_executor_phases(|phases| phases.locked(started, locking.elapsed));
@@ -1084,7 +1076,7 @@ impl tidb_executor::adapter::PessimisticDmlSession for StatementLifecycle<'_> {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Option<Result<LockKeysOutcome, String>> {
+    ) -> Option<Result<(), tidb_kv::storage::StorageError>> {
         Some(self.txn.current()?.lock_keys(lock_ctx, keys, duplicate_hints))
     }
 }
@@ -1117,9 +1109,6 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         // Unchanged keys belong to this execution attempt, not an earlier
         // one that failed.
         self.session.take_selected_locks();
-        if let Some(transaction) = self.txn.explicit() {
-            let _ = transaction.take_statement_lock_failure();
-        }
     }
 
     fn explicit_txn_open(&self) -> bool {
@@ -1218,8 +1207,8 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
         tidb_breakpoint::inject(&*self.session, tidb_sessiontxn::failpoint::BREAK_POINT_ON_STMT_RETRY_AFTER_LOCK_ERROR);
     }
 
-    fn take_execution_lock_failure(&self) -> Option<StatementLockFailure> {
-        self.txn.current().and_then(|transaction| transaction.take_statement_lock_failure())
+    fn record_lock_error(&mut self, code: u16) {
+        self.session.record_pessimistic_lock_error(code);
     }
 
     fn retract_statement_failure(&mut self, code: u16, message: &str) {

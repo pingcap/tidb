@@ -310,26 +310,31 @@ fn test_add_batch_job_error() {
     assert_eq!(error.to_string(), "mockAddBatchDDLJobsErr");
 }
 
-/// Go `TestGenGIDAndInsertJobsWithRetry`: a retryable error retries the
-/// whole attempt (`onGenGIDRetry` runs once per retry) until it succeeds.
-#[test]
-fn test_gen_gid_and_insert_jobs_with_retry() {
+fn create_table_spec(name: &str) -> tidb_ddl_jobsubmit::JobSpec {
     use tidb_model::{CreateTableArgs, GoShared, JobArgsValue, TableInfo};
-    let (stack, _users) = cop_backed_stack();
     let mut job = Job::default();
     job.version = tidb_model::JobVersion::V2;
     job.type_ = tidb_model::ActionType::ACTION_CREATE_TABLE;
     job.schema_name = "test".into();
-    job.table_name = "t1".into();
+    job.table_name = name.into();
     job.query = "skip".into();
-    let mut spec = tidb_ddl_jobsubmit::JobSpec {
+    tidb_ddl_jobsubmit::JobSpec {
         job,
         args: JobArgsValue::CreateTable(Some(GoShared::new(CreateTableArgs {
             table_info: tidb_model::GoField::new(Some(GoShared::new(TableInfo::default()))),
             ..Default::default()
         }))),
         id_allocated: false,
-    };
+    }
+}
+
+/// Go `TestGenGIDAndInsertJobsWithRetryOnErr`: a retryable error retries the
+/// whole attempt (`onGenGIDRetry` runs once per retry) until it succeeds,
+/// and each failed attempt cleans up what it registered for its IDs.
+#[test]
+fn test_gen_gid_and_insert_jobs_with_retry_on_err() {
+    let (stack, _users) = cop_backed_stack();
+    let mut spec = create_table_spec("t1");
     let counter = Arc::new(AtomicU64::new(0));
     let seen = Arc::clone(&counter);
     let _retryable =
@@ -339,14 +344,75 @@ fn test_gen_gid_and_insert_jobs_with_retry() {
     });
     let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
     pool.bind(&stack.factory);
+    let mut registered = Vec::new();
+    let cleaned = std::cell::RefCell::new(Vec::new());
     tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
         Arc::new(stack.opener.clone()),
         &pool,
         std::slice::from_mut(&mut spec),
-        |_| Option::<fn()>::None,
+        |specs| {
+            let id = specs[0].job.id;
+            registered.push(id);
+            let cleaned = &cleaned;
+            Some(move || cleaned.borrow_mut().push(id))
+        },
     )
     .unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 3);
+    assert_eq!(registered.len(), 4);
+    assert_eq!(cleaned.borrow()[..], registered[..3]);
+    assert_eq!(spec.job.id, registered[3]);
+}
+
+/// Go `lockGlobalIDKey`: a lost lock of the global ID key is taken again in
+/// the same transaction, with no limit on how often.
+#[test]
+fn a_conflict_on_the_global_id_key_is_not_an_attempt() {
+    const CONFLICTS: u64 = 3;
+    let (stack, _users) = cop_backed_stack();
+    let mut spec = create_table_spec("t1");
+    tidb_kv::MAX_RETRY_CNT.store(1, Ordering::SeqCst);
+    let id_key = tidb_meta::key::next_global_id_kv_key();
+    let conflicts = Arc::new(AtomicU64::new(0));
+    let (opener, seen, key) = (stack.opener.clone(), Arc::clone(&conflicts), id_key.clone());
+    stack.rpc.set_send_hook(Some(Arc::new(move |request| {
+        let Some(lock) = request.as_any().downcast_ref::<tikv_client::proto::kvrpcpb::PessimisticLockRequest>() else {
+            return;
+        };
+        if !lock.mutations.iter().any(|mutation| mutation.key.ends_with(key.as_ref()))
+            || seen.load(Ordering::SeqCst) == CONFLICTS
+        {
+            return;
+        }
+        seen.fetch_add(1, Ordering::SeqCst);
+        // Another node takes an ID after this lock's timestamp was drawn.
+        let other = opener.begin().unwrap();
+        let ctx = tidb_gocontext::Context::background();
+        let value = other.snapshot_get(&key, &ctx).unwrap().value.unwrap();
+        let next = std::str::from_utf8(&value).unwrap().parse::<i64>().unwrap() + 1;
+        let other = tidb_store_driver_txn::cluster_table_storage::SessionTransaction::begin(
+            Arc::new(opener.clone()),
+            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+        )
+        .unwrap();
+        other
+            .commit_with(
+                &tidb_store_driver_txn::cluster_storage::MutationBuffer::new(),
+                vec![tidb_kv::transaction::BufferMutation::set(key.clone(), next.to_string().into_bytes()).unwrap()],
+            )
+            .unwrap();
+    })));
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::default();
+    pool.bind(&stack.factory);
+    let submitted = tidb_ddl::real_tikv_ddl::gen_gid_and_insert_jobs_with_retry(
+        Arc::new(stack.opener.clone()),
+        &pool,
+        std::slice::from_mut(&mut spec),
+        |_| Option::<fn()>::None,
+    );
+    stack.rpc.set_send_hook(None);
+    submitted.unwrap();
+    assert_eq!(conflicts.load(Ordering::SeqCst), CONFLICTS);
     assert!(spec.job.id > 0, "the job took its ID");
 }
 

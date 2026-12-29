@@ -39,7 +39,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 
-use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::{ClusterSnapshot, SnapshotPairs};
 use tidb_store_driver_txn::cluster_storage::MutationBuffer;
@@ -763,16 +762,6 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         self.lazy_snapshot(move |transaction| transaction.deferred_statement_snapshot(locking, source))
     }
 
-    fn take_statement_lock_failure(
-        &self,
-    ) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure> {
-        self.shared
-            .state()
-            .open
-            .as_ref()
-            .and_then(|transaction| transaction.take_statement_lock_failure())
-    }
-
     fn snapshot_at(&self, read_ts: u64) -> Result<Box<dyn ClusterSnapshot>, String> {
         self.lazy_snapshot(move |transaction| transaction.snapshot_at(read_ts))
     }
@@ -790,14 +779,10 @@ impl OpenClusterTransaction for LazyClusterTransaction {
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[tidb_kv::Key],
         duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Result<LockKeysOutcome, String> {
+    ) -> Result<(), StorageError> {
         // Go `LazyTxn.LockKeysFunc`.
         tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/beforeLockKeys");
-        match self.shared.with_open(|transaction| transaction.lock_keys(lock_ctx, keys, duplicate_hints)) {
-            // The activation's own SQL error.
-            Err(StorageError::Sql(error)) => Ok(LockKeysOutcome::TransactionError(error)),
-            locked => locked.map_err(|error| error.to_string()),
-        }
+        self.shared.with_open(|transaction| Ok(transaction.lock_keys(lock_ctx, keys, duplicate_hints)))?
     }
 
     fn txn_future_preparer(&self) -> Option<Arc<dyn TxnFuturePreparer>> {

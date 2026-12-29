@@ -47,7 +47,6 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
     }
 
     // Go `getStmtReadTSFunc = p.getTxnStartTS`.
-    // Go `getStmtForUpdateTSFunc = p.getTxnStartTS`.
     fn get_snapshot_with_stmt_read_ts(
         &mut self,
         cx: &mut dyn TxnContext,
@@ -55,6 +54,7 @@ impl TxnContextProvider for OptimisticTxnContextProvider {
         self.txn.snapshot_for(cx.locking_read()).map_err(MysqlError::unknown)
     }
 
+    // Go `getStmtForUpdateTSFunc = p.getTxnStartTS`.
     fn get_snapshot_with_stmt_for_update_ts(
         &mut self,
         cx: &mut dyn TxnContext,

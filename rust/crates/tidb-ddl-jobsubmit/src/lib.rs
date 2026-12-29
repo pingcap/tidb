@@ -956,56 +956,6 @@ fn fill_args_with_sub_jobs(spec: &mut JobSpec) {
     }
 }
 
-/// Plans the ID-allocation portion of one pinned Go
-/// `GenGIDAndInsertJobsWithRetry` transaction attempt, then runs Go's
-/// `insertDDLJobs2Table` through `execute` (the submitting session's
-/// statements).
-///
-/// The callback runs at the same source boundary as Go: every ID is already
-/// assigned, but no job row has been inserted. Its cleanup runs immediately if
-/// the insert fails; callers pass it to [`finish_insert_attempt`] so a failed
-/// commit performs the same cleanup while a successful commit disarms it.
-pub fn plan_insert_attempt_with<S, F, Cleanup>(
-    snapshot: &mut S,
-    specs: &mut [JobSpec],
-    before_insert_with_assigned_ids: &mut F,
-    execute: &mut dyn FnMut(&str) -> Result<(), tidb_terror::MysqlError>,
-) -> Result<(Vec<BufferMutation>, Option<Cleanup>), JobSubmitError>
-where
-    S: MetaSnapshot,
-    F: FnMut(&[JobSpec]) -> Option<Cleanup>,
-    Cleanup: FnOnce(),
-{
-    let mutations = plan_assign_global_ids(snapshot, specs)?;
-    let cleanup = before_insert_with_assigned_ids(specs);
-    let inserted = insert_ddl_jobs_2_table(execute, specs);
-    if let Err(error) = inserted {
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
-        return Err(error);
-    }
-    Ok((mutations, cleanup))
-}
-
-/// Completes one pinned Go insertion attempt's deferred cleanup contract.
-/// Failed attempts clean up their assigned-ID registrations; successful
-/// attempts retain them for the scheduler/waiter lifecycle.
-pub fn finish_insert_attempt<T, E, Cleanup>(
-    result: Result<T, E>,
-    cleanup: Option<Cleanup>,
-) -> Result<T, E>
-where
-    Cleanup: FnOnce(),
-{
-    if result.is_err() {
-        if let Some(cleanup) = cleanup {
-            cleanup();
-        }
-    }
-    result
-}
-
 /// Go `setJobStateToQueueing`.
 pub fn set_job_state_to_queueing(job: &mut Job) {
     if job.type_ == ActionType::ACTION_MULTI_SCHEMA_CHANGE {

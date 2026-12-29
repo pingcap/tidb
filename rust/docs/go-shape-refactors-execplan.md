@@ -161,10 +161,9 @@ of this plan.
   Step 1b: the executor builds the statement's `LockCtx`
   (`select_lock::new_lock_ctx`) from `GetStmtForUpdateTS()`, and
   `TxnCtx.forUpdateTS` has one home, the session's cell its provider
-  advances. Left: `LockKeysOutcome` against Go's plain `error` of
-  `LockKeys` (its classes are `handlePessimisticLockError`'s to decide), and
-  `StatementKvContext` splits into ctx values (R3-5) and the session vars
-  `newLockCtx` reads.
+  advances; `LockKeys` answers the error itself, whose class
+  `handlePessimisticLockError` decides. Left: `StatementKvContext` splits
+  into ctx values (R3-5) and the session vars `newLockCtx` reads.
 - [ ] R2e `kv.Transaction` / `kv.Storage` with Go's method set in `tidb-kv`
   (B2 puts them there): writes through the MemBuffer's `Set` / `Delete`;
   `Commit(ctx)` takes no mutations. Left: `Storage::begin_read_only`

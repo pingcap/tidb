@@ -120,11 +120,6 @@ fn two_transactions_serialize_on_one_real_pessimistic_lock() {
         tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.equal(Some(&*blocked)),
         "expected a NOWAIT lock failure from real TiKV, got {blocked}"
     );
-    assert_eq!(
-        tidb_store_driver_error::pessimistic_lock_error::lock_error_action(&*blocked),
-        tidb_store_driver_error::pessimistic_lock_error::LockErrorAction::StatementError,
-        "contention must cost the statement, not the transaction"
-    );
     assert!(
         waiter.locked_keys().is_empty(),
         "a refused lock must not be claimed at Prewrite"

@@ -45,8 +45,7 @@ use tidb_meta::transaction::{KvTransaction, Mutator};
 use crate::cluster_ddl::{transit_one_job_step, DdlWrite, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
-use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
-use tidb_ddl_jobsubmit::finish_insert_attempt;
+use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 use tidb_terror::MysqlError;
 use tidb_infoschema_issyncer::real_tikv_catalog::SnapshotMetaSnapshot;
 
@@ -263,6 +262,18 @@ impl fmt::Display for ClusterDdlError {
 }
 
 impl ClusterDdlError {
+    /// Go `kv.IsTxnRetryableError`.
+    fn is_txn_retryable(&self) -> bool {
+        match self {
+            Self::Plan(error) | Self::Backfill(error) => is_txn_retryable_job_error(error),
+            Self::Transaction(error) => tidb_kv::is_txn_retryable_error(Some(&**error)),
+            Self::ConcurrentSchemaChange { error, .. } | Self::Commit(error) | Self::IndexBackfill(error) => {
+                is_txn_retryable_identity(error.identity)
+            }
+            Self::NotCommitted(_) | Self::Undetermined(_) | Self::SchemaSync(_) => false,
+        }
+    }
+
     /// A reorganization step's error, kept as Go keeps the `err` it returns:
     /// a `*terror.Error` cause keeps its identity (`DdlPlanError::from_cause`).
     pub(crate) fn backfill(error: &(dyn std::error::Error + 'static)) -> Self {
@@ -1459,9 +1470,9 @@ fn after_job_step_committed(
     Ok(())
 }
 
-/// Pinned Go `GenGIDAndInsertJobsWithRetry`: lock the global-ID key, assign
-/// every action-owned ID, run the caller's registration callback, encode all
-/// rows, and commit the allocation and inserts atomically.
+/// Go `GenGIDAndInsertJobsWithRetry`: job ID allocation and job insertion are
+/// in the same transaction, so DDL jobs are inserted in ID order. It sets the
+/// table, database and job IDs of the jobs in `specs`.
 pub fn gen_gid_and_insert_jobs_with_retry<S, F, Cleanup>(
     opener: Arc<TikvStorage<S>>,
     sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
@@ -1473,123 +1484,118 @@ where
     F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
     Cleanup: FnOnce(),
 {
-    let mut attempt = 0_u32;
-    loop {
-        let transaction = SessionTransaction::begin_pessimistic(
-            Arc::clone(&opener),
-            ddl_transaction_options(),
-        )?;
-        let buffer = MutationBuffer::new();
-        // Go `genGIDAndCallWithRetry`'s `kv.NewLockCtx`.
-        let mut lock_ctx = tidb_kv::LockCtx::new(
-            transaction.start_ts(),
-            tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
-            std::time::SystemTime::now(),
-        );
-        let lock_outcome =
-            match transaction.lock_keys(&mut lock_ctx, &[tidb_meta::key::next_global_id_kv_key().into()], Default::default()) {
-                Ok(outcome) => outcome,
-                Err(error) => {
-                    let _ = transaction.rollback();
-                    return Err(ClusterDdlError::NotCommitted(error.to_string()));
-                }
-            };
-        match lock_outcome {
-            LockKeysOutcome::Locked => {}
-            // A newer commit beat the lock: Go's `genGIDAndCallWithRetry`
-            // treats the retryable error by starting the attempt over in a
-            // new transaction (the statement's staged state is discarded
-            // with it).
-            LockKeysOutcome::RetryStatement { .. } if attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed) => {
-                let _ = transaction.rollback();
-                tidb_kv::back_off(attempt);
-                attempt += 1;
-                continue;
-            }
-            LockKeysOutcome::RetryStatement { .. } => {
-                let _ = transaction.rollback();
-                return Err(ClusterDdlError::NotCommitted(
-                    "the global id key kept conflicting".to_owned(),
-                ));
-            }
-            LockKeysOutcome::StatementError(error) | LockKeysOutcome::TransactionError(error) => {
-                let _ = transaction.rollback();
-                return Err(ClusterDdlError::NotCommitted(error.message));
-            }
-        };
-        // Go `ddlSe`: the job insert is the submitting session's statement
-        // in this transaction (reading at its for-update timestamp, as Go's
-        // snapshot does).
-        let mut retryable = false;
-        let planned = (|| -> Result<_, ClusterDdlError> {
-            let mut snapshot = SnapshotMetaSnapshot::new(
-                transaction
-                    .snapshot_at_for(transaction.start_ts(), true)
-                    .map_err(|error| ClusterDdlError::backfill_storage(error))?,
-            );
-            // The statement stages into the transaction that holds the lock:
-            // the session's BEGIN binds its buffer to it.
-            transaction.bind_mutation_buffer(&buffer);
-            let ddl_se = sess_pool.open_step_session(transaction.start_ts(), &buffer)
-                .map_err(DdlPlanError::from_mysql_error)?;
-            let mut execute = |sql: &str| {
-                tidb_ddl_build::session_pool::execute(&ddl_se, sql, "insert_job", &[]).map(drop)
-            };
-            // Go `GenGIDAndInsertJobsWithRetry`: metadata allocates IDs;
-            // the session resolves its own table for the SQL insert. Go's
-            // `mockGenGlobalIDFail` fails after `GenGlobalIDs`, before the
-            // jobs take the IDs.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGlobalIDFail").is_some_and(|val| val.bool()) {
-                return Err(tidb_ddl_jobsubmit::JobSubmitError::Other("gofail genGlobalIDs error".to_owned()).into());
-            }
-            let mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(&mut snapshot, specs)?;
-            let cleanup = before_insert_with_assigned_ids(specs);
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGIDRetryableError").is_some() {
-                if let Some(cleanup) = cleanup { cleanup(); }
-                retryable = true;
-                return Err(ClusterDdlError::Transaction(std::sync::Arc::new(tidb_kv::kv_errors::ERR_TXN_RETRYABLE.clone())));
-            }
-            if let Err(error) = tidb_ddl_jobsubmit::insert_ddl_jobs_2_table(&mut execute, specs) {
-                if let Some(cleanup) = cleanup { cleanup(); }
-                return Err(error.into());
-            }
-            Ok((mutations, cleanup))
-        })();
-        let (mutations, cleanup) = match planned {
-            Ok(planned) => planned,
-            // Go `kv.IsTxnRetryableError(resErr)`: back off and run the
-            // attempt again.
-            Err(error) if retryable && attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed) => {
-                let _ = transaction.rollback();
+    let max_retry_cnt = tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed);
+    let mut res = Ok(());
+    for i in 0..max_retry_cnt {
+        res = gen_gid_and_insert_jobs(&opener, sess_pool, specs, &mut before_insert_with_assigned_ids);
+        match &res {
+            Err(error) if error.is_txn_retryable() => {
                 tidb_ddl_logutil::ddl_logger().warn(
                     "insert job meet retryable error",
                     &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
                 );
-                tidb_kv::back_off(attempt);
+                tidb_kv::back_off(i);
                 tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
-                attempt += 1;
-                continue;
             }
+            _ => break,
+        }
+    }
+    res
+}
+
+/// One attempt of [`gen_gid_and_insert_jobs_with_retry`].
+fn gen_gid_and_insert_jobs<S, F, Cleanup>(
+    opener: &Arc<TikvStorage<S>>,
+    sess_pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
+    specs: &mut [tidb_ddl_jobsubmit::JobSpec],
+    before_insert_with_assigned_ids: &mut F,
+) -> Result<(), ClusterDdlError>
+where
+    S: StoreClient,
+    F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
+    Cleanup: FnOnce(),
+{
+    let transaction = SessionTransaction::begin_pessimistic(Arc::clone(opener), ddl_transaction_options())?;
+    let buffer = MutationBuffer::new();
+    let mut cleanup = None;
+    // Go `ddlSe`: the job insert is the submitting session's statement in
+    // this transaction.
+    let planned = (|| -> Result<_, ClusterDdlError> {
+        let for_update_ts = lock_global_id_key(opener.as_ref(), &transaction)?;
+        let mut snapshot = SnapshotMetaSnapshot::new(
+            transaction
+                .snapshot_at_for(for_update_ts, true)
+                .map_err(ClusterDdlError::backfill_storage)?,
+        );
+        // The statement stages into the transaction that holds the lock: the
+        // session's BEGIN binds its buffer to it.
+        transaction.bind_mutation_buffer(&buffer);
+        let ddl_se = sess_pool
+            .open_step_session(transaction.start_ts(), &buffer)
+            .map_err(DdlPlanError::from_mysql_error)?;
+        let mut execute =
+            |sql: &str| tidb_ddl_build::session_pool::execute(&ddl_se, sql, "insert_job", &[]).map(drop);
+        // Metadata allocates IDs; the session resolves its own table for the
+        // SQL insert. Go's `mockGenGlobalIDFail` fails after `GenGlobalIDs`,
+        // before the jobs take the IDs.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGlobalIDFail").is_some_and(|val| val.bool()) {
+            return Err(tidb_ddl_jobsubmit::JobSubmitError::Other("gofail genGlobalIDs error".to_owned()).into());
+        }
+        let mutations = tidb_ddl_jobsubmit::plan_assign_global_ids(&mut snapshot, specs)?;
+        cleanup = before_insert_with_assigned_ids(specs);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/ddl/jobsubmit/mockGenGIDRetryableError").is_some() {
+            return Err(ClusterDdlError::Transaction(Arc::new(tidb_kv::kv_errors::ERR_TXN_RETRYABLE.clone())));
+        }
+        tidb_ddl_jobsubmit::insert_ddl_jobs_2_table(&mut execute, specs)?;
+        Ok(mutations)
+    })();
+    let committed = match planned {
+        Ok(mutations) => transaction
+            .commit_with(&buffer, mutations)
+            .map(drop)
+            .map_err(|error| classify_session_ddl_commit_error(0, error)),
+        Err(error) => {
+            let _ = transaction.rollback();
+            Err(error)
+        }
+    };
+    if committed.is_err() {
+        if let Some(cleanup) = cleanup {
+            cleanup();
+        }
+    }
+    committed
+}
+
+/// Go `lockGlobalIDKey`: locks the global ID key in the meta store and
+/// answers the timestamp it was locked at. "It keeps retrying on write
+/// conflicts because we cannot have a fixed retry count for this error."
+fn lock_global_id_key<S: StoreClient>(
+    store: &dyn Storage,
+    txn: &SessionTransaction<S>,
+) -> Result<u64, ClusterDdlError> {
+    let wait_time = tidb_kv::transaction::LockWaitTime::default().lock_wait_time();
+    let id_key = [tidb_kv::Key::from(tidb_meta::key::next_global_id_kv_key())];
+    let mut for_update_ts = txn.start_ts();
+    let mut iteration = 0_u32;
+    loop {
+        let mut lock_ctx = tidb_kv::LockCtx::new(for_update_ts, wait_time, std::time::SystemTime::now());
+        match txn.lock_keys(&mut lock_ctx, &id_key, Default::default()) {
+            Ok(()) => return Ok(for_update_ts),
             Err(error) => {
-                let _ = transaction.rollback();
-                return Err(error);
-            }
-        };
-        match finish_insert_attempt(transaction.commit_with(&buffer, mutations), cleanup) {
-            Ok(_) => return Ok(()),
-            Err(error) => {
-                let cause = classify_session_ddl_commit_error(0, error);
-                if matches!(cause, ClusterDdlError::ConcurrentSchemaChange { .. })
-                    && attempt + 1 < tidb_kv::MAX_RETRY_CNT.load(std::sync::atomic::Ordering::Relaxed)
-                {
-                    tidb_kv::back_off(attempt);
-                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/jobsubmit/onGenGIDRetry", &mut ());
-                    attempt += 1;
-                    continue;
+                let error = error.to_mysql_error();
+                if error.identity != Some(tidb_kv::kv_errors::ERR_WRITE_CONFLICT.identity()) {
+                    return Err(DdlPlanError::from_mysql_error(error).into());
                 }
-                return Err(cause);
             }
         }
+        // "ErrWriteConflict contains a conflict-commit-ts in most case, but
+        // it cannot be used as forUpdateTs, see comments inside
+        // handleAfterPessimisticLockError."
+        for_update_ts = store.get_oracle().get_timestamp().map_err(ClusterDdlError::backfill_message)?;
+        tidb_kv::back_off(iteration);
+        // Avoid it keep growing and overflow.
+        iteration = iteration.saturating_add(1);
     }
 }
 

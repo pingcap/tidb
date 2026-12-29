@@ -68,80 +68,8 @@ use tidb_kv::Key;
 
 use tidb_terror::MysqlError;
 use tidb_store_driver_error::pessimistic_lock_error::{
-    go_error_to_sql_error, lock_error_action, lock_error_to_sql_error,
-    write_conflict_sql_error, LockErrorAction,
+    go_error_to_sql_error, lock_error_to_sql_error, write_conflict_sql_error,
 };
-
-/// What one statement's lock acquisition came to -- the session layer's
-/// half of Go's `handlePessimisticDML` protocol.
-#[derive(Debug)]
-pub enum LockKeysOutcome {
-    /// Every key is locked at the `LockCtx`'s `ForUpdateTS`; the statement
-    /// stands.
-    Locked,
-    /// The locks are HELD, but a newer committed version beat the statement
-    /// (fair locking's `locked_with_conflict`, or a write conflict during
-    /// acquisition). The statement's effects must be rolled back and the
-    /// statement RE-EXECUTED reading at this advanced `for_update_ts` --
-    /// Go's `handlePessimisticLockError` -> `UpdateForUpdateTS` -> rebuild.
-    RetryStatement {
-        /// Go's `lockErr`: the write conflict (a locked-with-conflict result
-        /// as `generateWriteConflictForLockedWithConflict` renders it) or the
-        /// retryable deadlock. The statement's provider decides whether the
-        /// statement retries (`OnStmtErrorForNextAction`).
-        lock_error: MysqlError,
-    },
-    /// The statement fails with this error and its locks are released; the
-    /// transaction stays open (Go's statement-scoped 1205/1213 family).
-    StatementError(MysqlError),
-    /// The transaction itself is no longer usable.
-    TransactionError(MysqlError),
-}
-
-/// What a lock taken DURING execution (Go `PointGetExecutor.getAndLock`)
-/// left for the statement owner: the executor sees only a storage error, so
-/// the outcome Go's `handlePessimisticLockError` acts on is kept here.
-#[derive(Debug)]
-pub enum StatementLockFailure {
-    /// Re-execute the statement reading at this advanced `for_update_ts`.
-    Retry {
-        /// Go's `lockErr` (see [`LockKeysOutcome::RetryStatement`]).
-        lock_error: MysqlError,
-    },
-    /// The statement fails with this error; the transaction stays open.
-    Statement(MysqlError),
-    /// The transaction itself is no longer usable.
-    Transaction(MysqlError),
-}
-
-/// Where a statement's lock leaves its [`StatementLockFailure`] for the
-/// statement owner, which takes it back after the executor fails.
-pub type StatementLockFailureSlot = Mutex<Option<StatementLockFailure>>;
-
-impl StatementLockFailure {
-    /// The statement owner's next move for a lock outcome, `None` when the
-    /// keys were locked (Go `handlePessimisticLockError`'s input).
-    #[must_use]
-    pub fn from_outcome(outcome: LockKeysOutcome) -> Option<Self> {
-        match outcome {
-            LockKeysOutcome::Locked => None,
-            LockKeysOutcome::RetryStatement { lock_error, .. } => Some(Self::Retry { lock_error }),
-            LockKeysOutcome::StatementError(error) => Some(Self::Statement(error)),
-            LockKeysOutcome::TransactionError(error) => Some(Self::Transaction(error)),
-        }
-    }
-
-    /// Leaves the failure in `slot` and returns the storage error the
-    /// executor fails with; the statement owner consumes that error.
-    pub fn record(self, slot: &StatementLockFailureSlot) -> StorageError {
-        let message = match &self {
-            Self::Retry { lock_error } => lock_error.message.clone(),
-            Self::Statement(error) | Self::Transaction(error) => error.message.clone(),
-        };
-        *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(self);
-        StorageError::Backend(message)
-    }
-}
 
 /// Converts a direct system-table mutation plan into the session transaction
 /// buffer used by the ordinary pessimistic statement path.
@@ -175,54 +103,31 @@ pub fn stage_mutations(
         }
     }))
 }
-/// Go `handlePessimisticDML`'s lock half for one statement's keys: acquire at
-/// the current `for_update_ts` with the session lock-wait timeout, and turn
-/// every outcome into the session layer's next move.
-///
-/// The internal retry is only for a RETRYABLE DEADLOCK, mirroring
-/// `lock_keys`; a write conflict or a
-/// fair-locking grant-with-conflict is NOT retried here, because its remedy
-/// is re-executing the statement at the advanced `for_update_ts`, which only
-/// the session layer can do.
-fn acquire_statement_locks<S: StoreClient>(
+/// Go `txn.LockKeys(ctx, lockCtx, keys)` for a statement: the lock's error is
+/// the statement's, for `handlePessimisticLockError` to act on.
+fn lock_keys<S: StoreClient>(
     transaction: &mut TikvTxn<S>,
     lock_cache: &tidb_kv::pessimistic_lock_cache::PessimisticLockCache,
     lock_ctx: &mut tidb_kv::LockCtx,
     keys: &[Key],
     duplicate_hints: &TableInfoCache,
-) -> LockKeysOutcome {
-    // KVTxn owns held-key filtering, existence checks, rollback of partial
-    // lock attempts, and fair-lock retry state. TiDB only classifies the SQL
-    // result and asks its statement provider for a newer read timestamp.
+) -> Result<(), StorageError> {
     // Go `tikvTxn.extractKeyExistsErr` names a duplicate from the tables the
     // executors cached (`CacheTableInfo`).
     transaction.set_idx_name_cache(duplicate_hints.clone());
     // Go's `LockKeys` runs on the statement's ctx, which carries no deadline
     // of its own: each lock RPC is bounded by the client's request timeout.
-    let result = transaction.lock_keys_in_statement(lock_ctx, keys, &tidb_gocontext::Context::background());
-    match result {
-        Ok(()) => {
-            // Go `PointGetExecutor.lockKeyBase` / `BatchPointGetExec`:
-            // `IterateValuesNotLocked` -> `TxnCtx.SetPessimisticLockCache`.
-            if lock_ctx.return_values {
-                for (key, value) in lock_ctx.take_values_not_locked() {
-                    lock_cache.set_pessimistic_lock_cache(key, value);
-                }
-            }
-            LockKeysOutcome::Locked
-        }
-        Err(error) => {
-            let error: &(dyn std::error::Error + 'static) = error.as_ref();
-            // Go `handlePessimisticLockError`: a write conflict or a
-            // retryable deadlock retries the statement; `ErrKeyExists` and the
-            // lock-wait errors fail it only (StmtRollback).
-            let sql_error = lock_error_to_sql_error(error);
-            match lock_error_action(error) {
-                LockErrorAction::RetryStatement => LockKeysOutcome::RetryStatement { lock_error: sql_error },
-                LockErrorAction::StatementError => LockKeysOutcome::StatementError(sql_error),
-            }
+    transaction
+        .lock_keys_in_statement(lock_ctx, keys, &tidb_gocontext::Context::background())
+        .map_err(|error| StorageError::Sql(lock_error_to_sql_error(error.as_ref())))?;
+    // Go `PointGetExecutor.lockKeyBase` / `BatchPointGetExec`:
+    // `IterateValuesNotLocked` -> `TxnCtx.SetPessimisticLockCache`.
+    if lock_ctx.return_values {
+        for (key, value) in lock_ctx.take_values_not_locked() {
+            lock_cache.set_pessimistic_lock_cache(key, value);
         }
     }
+    Ok(())
 }
 
 /// One statement's read snapshot: a real read-only transaction at one PD
@@ -635,10 +540,6 @@ struct TxnShared<S: StoreClient> {
     /// Go `tikvTxn`; `None` once it ended (Go `LazyTxn.changeToInvalid`). The
     /// commit takes the box out and readers find the transaction gone.
     txn: Mutex<Option<Box<TikvTxn<S>>>>,
-    /// The outcome of a lock a statement handle took during execution,
-    /// shared with every handle of this transaction and taken by the
-    /// statement owner when the statement fails.
-    statement_lock_failure: StatementLockFailureSlot,
     /// Go `TxnCtx`'s pessimistic lock cache, shared with the statement
     /// snapshots that read and fill it.
     pessimistic_lock_cache: Arc<tidb_kv::pessimistic_lock_cache::PessimisticLockCache>,
@@ -652,7 +553,6 @@ impl<S: StoreClient> TxnShared<S> {
     fn new(txn: Option<Box<TikvTxn<S>>>) -> Arc<Self> {
         Arc::new(Self {
             txn: Mutex::new(txn),
-            statement_lock_failure: StatementLockFailureSlot::default(),
             pessimistic_lock_cache: Arc::default(),
             bound_buffer: Mutex::new(None),
         })
@@ -906,19 +806,18 @@ impl<S: StoreClient> SessionTransaction<S> {
     /// Go `txn.LockKeys(ctx, lockCtx, keys)`: the statement's lock step
     /// (`handlePessimisticDML`, `lockCtx` from `newLockCtx`, with the lazy
     /// INSERT assertions the MemDB carries) and the internal callers that
-    /// build their own `kv.NewLockCtx`. The outcome is the session layer's
-    /// next move.
+    /// build their own `kv.NewLockCtx`.
     pub fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
         keys: &[Key],
         duplicate_hints: TableInfoCache,
-    ) -> Result<LockKeysOutcome, StorageError> {
+    ) -> Result<(), StorageError> {
         self.shared
             .with_txn(|transaction| {
-                acquire_statement_locks(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &duplicate_hints)
+                lock_keys(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &duplicate_hints)
             })
-            .ok_or_else(invalid_txn)
+            .ok_or_else(invalid_txn)?
     }
 
     /// The one timestamp every statement of this transaction reads at.
@@ -974,15 +873,6 @@ impl<S: StoreClient> SessionTransaction<S> {
             settings: Default::default(),
             locking: std::sync::atomic::AtomicBool::new(locking),
         }
-    }
-
-    /// Takes the outcome of a lock this transaction's statement took during
-    /// execution and the statement failed on (see [`StatementLockFailure`]).
-    pub fn take_statement_lock_failure(&self) -> Option<StatementLockFailure> {
-        self.shared.statement_lock_failure
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
     }
 
     /// A read handle whose reads happen at `read_ts` instead of `start_ts`:
@@ -1495,9 +1385,7 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
 
     /// Go `txn.LockKeys(ctx, lockCtx, keys)` from the statement's executors:
     /// a locking point read's (`InitReturnValues`) answers its reads from
-    /// the values the locks return. The outcome Go's
-    /// `handlePessimisticLockError` acts on is kept for the statement owner
-    /// (see [`StatementLockFailure`]).
+    /// the values the locks return.
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
@@ -1522,16 +1410,11 @@ impl<S: StoreClient> ClusterSnapshot for SessionSnapshot<S> {
         // key only takes `flagKeyLocked`, so prewrite carries it as an
         // `Op_Lock` mutation and COMMIT conflicts on a row a peer committed
         // after the transaction's start.
-        let outcome = self
-            .shared
+        self.shared
             .with_txn(|transaction| {
-                acquire_statement_locks(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &hints)
+                lock_keys(transaction, &self.shared.pessimistic_lock_cache, lock_ctx, keys, &hints)
             })
-            .ok_or_else(invalid_txn)?;
-        match StatementLockFailure::from_outcome(outcome) {
-            None => Ok(()),
-            Some(failure) => Err(failure.record(&self.shared.statement_lock_failure)),
-        }
+            .ok_or_else(invalid_txn)?
     }
 }
 

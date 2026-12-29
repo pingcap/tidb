@@ -102,11 +102,6 @@ pub(super) struct MockCluster {
     /// client-go's error the next statement lock fails with (Go
     /// `tikvTxn.LockKeys` applies `extractKeyErr` to it).
     pub(super) fail_next_lock: Mutex<Option<tikv_client::Error>>,
-    /// The outcome of a lock the running statement took during execution
-    /// (`SelectLockExec`'s `doLockKeys`) and failed on, for the statement
-    /// owner to take back.
-    pub(super) statement_lock_failure:
-        Mutex<Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure>>,
     /// Read handles still bound. A statement that leaks one leaves this
     /// above zero, which is the lock-left-behind failure in miniature.
     pub(super) live: AtomicUsize,
@@ -147,6 +142,27 @@ pub(super) struct MockCluster {
 }
 
 impl MockCluster {
+    /// `txn.LockKeys`: the failure the test asked for, or the lock.
+    fn lock_keys(&self, lock_ctx: &mut tidb_kv::LockCtx) -> Result<(), StorageError> {
+        use tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error;
+        self.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
+        if let Some(failure) = self.fail_next_lock.lock().unwrap().take() {
+            return Err(StorageError::Sql(lock_error_to_sql_error(
+                &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)),
+            )));
+        }
+        let conflict = self.retry_pessimistic_locks.try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+            remaining.checked_sub(1)
+        });
+        if conflict.is_ok() {
+            return Err(StorageError::Sql(lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[
+                0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(),
+                "".into(), "LockedWithConflict".into(),
+            ]))));
+        }
+        Ok(())
+    }
+
     /// The one-shot region failures a commit is told to report, whichever
     /// transaction commits.
     fn injected_commit_failure(&self) -> Option<MysqlError> {
@@ -330,38 +346,12 @@ impl ClusterSnapshot for MockSnapshot {
         self.start_ts
     }
 
-    /// `SelectLockExec`'s lock inside execution: the same outcomes as the
-    /// transaction's lock entry point, kept for the statement owner as the
-    /// real snapshot keeps them.
     fn lock_keys(
         &self,
         lock_ctx: &mut tidb_kv::LockCtx,
         _keys: &[Key],
     ) -> Result<(), StorageError> {
-        use tidb_store_driver_txn::cluster_table_storage::StatementLockFailure;
-        self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
-        let failure = if let Some(failure) = self.cluster.fail_next_lock.lock().unwrap().take() {
-            StatementLockFailure::Statement(
-                tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
-                    &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)),
-                ),
-            )
-        } else if self
-            .cluster
-            .retry_pessimistic_locks
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            StatementLockFailure::Retry {
-                lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
-            }
-        } else {
-            return Ok(());
-        };
-        *self.cluster.statement_lock_failure.lock().unwrap() = Some(failure);
-        Err(StorageError::Backend("the lock failed".to_owned()))
+        self.cluster.lock_keys(lock_ctx)
     }
 }
 
@@ -728,12 +718,6 @@ impl OpenClusterTransaction for MockSessionTransaction {
         self.pessimistic
     }
 
-    fn take_statement_lock_failure(
-        &self,
-    ) -> Option<tidb_store_driver_txn::cluster_table_storage::StatementLockFailure> {
-        self.cluster.statement_lock_failure.lock().unwrap().take()
-    }
-
     /// The fixture's snapshot takes no locks during execution, so every
     /// statement reads at the timestamp its provider answers,
     /// and its keys are locked by the statement's lock step.
@@ -763,30 +747,10 @@ impl OpenClusterTransaction for MockSessionTransaction {
         lock_ctx: &mut tidb_kv::LockCtx,
         _keys: &[tidb_kv::Key],
         _duplicate_hints: tidb_store_driver_txn::cluster_storage::TableInfoCache,
-    ) -> Result<LockKeysOutcome, String> {
-        self.cluster.lock_waits.lock().unwrap().push(lock_ctx.lock_wait_time());
+    ) -> Result<(), StorageError> {
         if !self.pessimistic {
-            return Err("only a pessimistic transaction locks statement keys".to_owned());
+            return Err(StorageError::Backend("only a pessimistic transaction locks statement keys".to_owned()));
         }
-        if let Some(failure) = self.cluster.fail_next_lock.lock().unwrap().take() {
-            return Ok(LockKeysOutcome::StatementError(
-                tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(
-                    &*tidb_store_driver_txn::txn_error::extract_key_err(Box::new(failure)),
-                ),
-            ));
-        }
-        if self
-            .cluster
-            .retry_pessimistic_locks
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
-        {
-            return Ok(LockKeysOutcome::RetryStatement {
-                lock_error: tidb_store_driver_error::pessimistic_lock_error::lock_error_to_sql_error(&tidb_kv::ERR_WRITE_CONFLICT.fast_gen_by_args(&[0u64.into(), 0u64.into(), 1u64.into(), "<unknown>".into(), "".into(), " primary=<unknown>".into(), "".into(), "LockedWithConflict".into()])),
-            });
-        }
-        Ok(LockKeysOutcome::Locked)
+        self.cluster.lock_keys(lock_ctx)
     }
 }

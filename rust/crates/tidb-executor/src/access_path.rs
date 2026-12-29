@@ -209,9 +209,8 @@ mod statement_read_shape_tests {
         ] {
             assert_eq!(shape(sql), StatementReadShape::LockingRead, "{sql}");
         }
-        for sql in ["SELECT * FROM t", "EXPLAIN SELECT * FROM t FOR UPDATE"] {
-            assert_eq!(shape(sql), StatementReadShape::Unknown, "{sql}");
-        }
+        assert_eq!(shape("EXPLAIN SELECT * FROM t FOR UPDATE"), StatementReadShape::LockingBuild);
+        assert_eq!(shape("SELECT * FROM t"), StatementReadShape::Unknown);
     }
 }
 

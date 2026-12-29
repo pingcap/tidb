@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
-use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
+use tidb_store_driver_txn::cluster_table_storage::SessionTransaction;
 use tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority;
 use tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol;
 
@@ -77,13 +77,9 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
             .expect("a pessimistic transaction begins");
     transaction.start_fair_locking().expect("fair locking starts");
 
-    let outcome = transaction
+    transaction
         .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(1).into()], Default::default())
-        .expect("the first locking statement promotes the lazy pessimistic state");
-    assert!(
-        matches!(outcome, LockKeysOutcome::Locked),
-        "an uncontended key is granted outright: {outcome:?}"
-    );
+        .expect("an uncontended key is granted outright");
     assert!(
         transaction.is_in_fair_locking_mode(),
         "the lock leaves the statement's fair locking on"
@@ -104,10 +100,9 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
     let transaction =
         SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
             .expect("a pessimistic transaction begins");
-    let outcome = transaction
+    transaction
         .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(2).into()], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");
-    assert!(matches!(outcome, LockKeysOutcome::Locked));
     assert!(
         !transaction.is_in_fair_locking_mode(),
         "`@@tidb_pessimistic_txn_fair_locking = OFF` locks in Normal mode"

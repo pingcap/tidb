@@ -66,36 +66,11 @@ impl PessimisticStatementRetry {
     }
 }
 
-/// What the statement does with a lock error (`tikvTxn.LockKeys`' error,
-/// `extractKeyErr` applied): Go `handlePessimisticLockError` and the
-/// provider's `handleAfterPessimisticLockError` retry it for a write conflict
-/// or a retryable deadlock; any other error fails it. Whether the
-/// transaction also rolls back is the session's (`shouldRollbackTxnOnError`),
-/// from the statement's final error.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LockErrorAction {
-    /// Retry the statement under a newer `for_update_ts`.
-    RetryStatement,
-    /// Fail the statement.
-    StatementError,
-}
-
 /// The deadlock along a lock error's chain (Go
 /// `errors.Cause(err).(*tikverr.ErrDeadlock)`).
 #[must_use]
 pub fn lock_error_deadlock<'a>(error: &'a (dyn std::error::Error + 'static)) -> Option<&'a tikv_client::DeadlockError> {
     tikv_client::error::chain(error).find_map(|e| e.downcast_ref::<tikv_client::DeadlockError>())
-}
-
-/// [`LockErrorAction`] of a lock error.
-#[must_use]
-pub fn lock_error_action(error: &(dyn std::error::Error + 'static)) -> LockErrorAction {
-    let retryable_deadlock = lock_error_deadlock(error).is_some_and(|deadlock| deadlock.is_retryable);
-    if retryable_deadlock || tidb_kv::ERR_WRITE_CONFLICT.equal(Some(error)) {
-        LockErrorAction::RetryStatement
-    } else {
-        LockErrorAction::StatementError
-    }
 }
 
 /// The client's error for a lock error: Go `handlePessimisticLockError`
@@ -190,7 +165,7 @@ pub fn backoff_exhausted_to_sql_error(terminal: tikv_client::retry::RetryTermina
 mod tests {
     use super::{
         assertion_failed_sql_error, backoff_exhausted_to_sql_error, go_error_to_sql_error,
-        lock_error_action, lock_error_to_sql_error, write_conflict_sql_error, LockErrorAction,
+        lock_error_to_sql_error, write_conflict_sql_error,
     };
     use tidb_errno::errcode::ErrLockAcquireFailAndNoWaitSet;
     use tidb_errno::errcode::ErrLockDeadlock;
@@ -250,43 +225,22 @@ mod tests {
         converted
     }
 
-    /// Go `handlePessimisticLockError` / `handleAfterPessimisticLockError`:
-    /// a write conflict and a retryable deadlock retry the statement; any
-    /// other error fails it.
+    /// Go `exeerrors.ErrDeadlock`, whose cause tells the provider whether the
+    /// statement may be retried.
     #[test]
-    fn lock_errors_take_gos_action() {
-        use super::{lock_error_action, lock_error_to_sql_error, LockErrorAction};
-        let action = |error: &(dyn std::error::Error + 'static)| lock_error_action(error);
-        let deadlock = |is_retryable| {
-            tikv_client::Error::Deadlock(DeadlockError { deadlock: kvrpcpb::Deadlock::default(), is_retryable })
-        };
-        assert_eq!(action(&deadlock(true)), LockErrorAction::RetryStatement);
-        assert_eq!(action(&deadlock(false)), LockErrorAction::StatementError);
-        assert_eq!(lock_error_to_sql_error(&deadlock(false)).code, ErrLockDeadlock);
-        let conflict = tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack("Write conflict, x [try again later]".to_owned());
-        assert_eq!(action(&conflict), LockErrorAction::RetryStatement);
-        let duplicate = tidb_kv::ERR_KEY_EXISTS.gen_with_stack_by_args(&["1".into(), "t.PRIMARY".into()]);
-        assert_eq!(action(&duplicate), LockErrorAction::StatementError);
-        for statement_scoped in [
-            tidb_kv::tikv_errors::ERR_LOCK_ACQUIRE_FAIL_AND_NO_WAIT_SET.clone(),
-            tidb_kv::tikv_errors::ERR_LOCK_WAIT_TIMEOUT.clone(),
-        ] {
-            assert_eq!(action(&statement_scoped), LockErrorAction::StatementError, "{statement_scoped}");
+    fn a_deadlock_keeps_its_cause() {
+        for is_retryable in [true, false] {
+            let error = lock_error_to_sql_error(&tikv_client::Error::Deadlock(DeadlockError {
+                deadlock: kvrpcpb::Deadlock::default(),
+                is_retryable,
+            }));
+            assert_eq!(error.code, ErrLockDeadlock);
+            assert_eq!(error.cause_of::<DeadlockError>().map(|deadlock| deadlock.is_retryable), Some(is_retryable));
         }
-        let crate::driver_error::ConvertedDriverError::Terror(killed) = crate::driver_error::to_tidb_err(
-            &tikv_client::Error::QueryInterruptedWithSignal(tikv_client::error::QueryInterruptedWithSignalError { signal: 1 }),
-        ) else {
-            panic!("a killer signal converts");
-        };
-        assert_eq!(action(&killed), LockErrorAction::StatementError);
-        // Anything else fails the statement.
-        let region = tidb_kv::tikv_errors::ERR_REGION_UNAVAILABLE.clone();
-        assert_eq!(action(&region), LockErrorAction::StatementError);
     }
 
     /// Go `session.handleAssertionFailure`'s `ErrAssertionFailed`, the
-    /// commit's and the lock path's alike, whatever the direction; on the
-    /// lock path it fails the statement only.
+    /// commit's and the lock path's alike, whatever the direction.
     #[test]
     fn assertion_failure_keeps_its_sql_identity_in_every_direction() {
         for (assertion, direction) in [(0, "None"), (1, "Exist"), (2, "NotExist"), (99, "99")] {
@@ -310,7 +264,6 @@ mod tests {
                 assertion_failed: failed,
             });
             assert_eq!(lock_error_to_sql_error(&lock).message, expected);
-            assert_eq!(lock_error_action(&lock), LockErrorAction::StatementError);
         }
     }
 
@@ -326,7 +279,6 @@ mod tests {
             error.message,
             "Shared lock was lost during lock upgrade; transaction cannot continue, txnStartTS=101, key=6B6579"
         );
-        assert_eq!(lock_error_action(&lost), LockErrorAction::StatementError);
 
         let region = go_error_to_sql_error(&tikv_client::Error::StringError("epoch not match".to_owned()));
         assert_eq!(region.code, 1105);

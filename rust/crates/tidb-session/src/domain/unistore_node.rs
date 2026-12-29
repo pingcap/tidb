@@ -172,20 +172,17 @@ mod transaction_buffer_tests {
         )
         .unwrap();
         let key = b"locked".to_vec();
-        assert!(matches!(
-            transaction
-                .lock_keys(
-                    &mut tidb_kv::LockCtx::new(
-                        transaction.start_ts(),
-                        tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
-                        std::time::SystemTime::now(),
-                    ),
-                    &[key.clone().into()],
-                    Default::default(),
-                )
-                .unwrap(),
-            tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome::Locked
-        ));
+        transaction
+            .lock_keys(
+                &mut tidb_kv::LockCtx::new(
+                    transaction.start_ts(),
+                    tidb_kv::transaction::LockWaitTime::default().lock_wait_time(),
+                    std::time::SystemTime::now(),
+                ),
+                &[key.clone().into()],
+                Default::default(),
+            )
+            .unwrap();
         transaction
             .commit_with(
                 &MutationBuffer::new(),

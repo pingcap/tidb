@@ -223,8 +223,6 @@ pub use binding_maintenance::init_binding_handle;
 use tidb_ddl::worker as ddl;
 use crate::statement_lifecycle::{ReadStatement, StatementLifecycle};
 use crate::txn_manager::{CommitHooks, CommitTxnRegions, TxnManager};
-#[cfg(test)]
-use tidb_store_driver_txn::cluster_table_storage::LockKeysOutcome;
 mod node_services;
 pub use node_services::{node_services, NodeServices};
 mod non_transactional_dml;

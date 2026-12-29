@@ -34,7 +34,6 @@ use tidb_ddl::ClusterDdl as _;
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_ddl::cluster_ddl::DdlJobSchemaState;
-use tidb_ddl_jobsubmit::finish_insert_attempt;
 use tidb_ddl_systable::{Manager, SystemTableManager, SystemTableManagerError};
 use tidb_ddl_build::table_info_build::build_table_info_from_ast;
 use tidb_meta::{key, value};
@@ -2542,68 +2541,6 @@ fn check_job_submission_precedes_every_schema_transition() {
         .expect("meta history job decodes");
     assert_eq!(meta_history.id, job_id);
     assert_eq!(meta_history.state, JobState::SYNCED);
-}
-
-#[test]
-fn failed_job_insert_attempt_cleans_up_assigned_id_registration_before_retry() {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    let mut store = bootstrapped();
-    let create = plan(&mut store, "CREATE TABLE retry_cleanup (a INT)", 2_100);
-    apply(&mut store, &create);
-    let parsed =
-        tidb_parser::parse("ALTER TABLE retry_cleanup ADD CONSTRAINT c_positive CHECK (a > 0)")
-            .expect("CHECK DDL parses");
-    let context = tidb_sessionctx::StmtContext::for_query().with_enable_check_constraint(true);
-    let statement = Ddl::of(&parsed, "u6", &context);
-    let mut spec = submit_job(&mut store, &statement, 2_101, false)
-        .expect("Go submission preflight succeeds")
-        .expect("ADD CHECK creates a job spec");
-
-    let assigned_ids = Rc::new(RefCell::new(Vec::new()));
-    let cleanup_ids = Rc::new(RefCell::new(Vec::new()));
-    let mut before_insert_with_assigned_ids = {
-        let assigned_ids = Rc::clone(&assigned_ids);
-        let cleanup_ids = Rc::clone(&cleanup_ids);
-        move |specs: &[tidb_ddl_jobsubmit::JobSpec]| {
-            assert_eq!(specs.len(), 1);
-            let id = specs[0].job.id;
-            assert_ne!(id, 0);
-            assigned_ids.borrow_mut().push(id);
-            let cleanup_ids = Rc::clone(&cleanup_ids);
-            Some(move || cleanup_ids.borrow_mut().push(id))
-        }
-    };
-
-    let session = recorded(&mut store);
-    let (_, cleanup) = tidb_ddl_jobsubmit::plan_insert_attempt_with(
-        &mut store,
-        std::slice::from_mut(&mut spec),
-        &mut before_insert_with_assigned_ids,
-        &mut |sql: &str| session.query(sql).map(drop).map_err(|error| tidb_terror::MysqlError::unknown(error.to_string())),
-    )
-    .expect("the first insertion attempt plans");
-    assert_eq!(
-        finish_insert_attempt::<(), _, _>(Err("retryable"), cleanup),
-        Err("retryable")
-    );
-
-    let session = recorded(&mut store);
-    let (_, cleanup) = tidb_ddl_jobsubmit::plan_insert_attempt_with(
-        &mut store,
-        std::slice::from_mut(&mut spec),
-        &mut before_insert_with_assigned_ids,
-        &mut |sql: &str| session.query(sql).map(drop).map_err(|error| tidb_terror::MysqlError::unknown(error.to_string())),
-    )
-    .expect("the retry insertion attempt plans");
-    finish_insert_attempt::<_, &str, _>(Ok(()), cleanup).expect("the retry commits");
-
-    let assigned_ids = assigned_ids.borrow();
-    let cleanup_ids = cleanup_ids.borrow();
-    assert_eq!(assigned_ids.len(), 2);
-    assert_eq!(cleanup_ids.as_slice(), &assigned_ids[..1]);
-    assert_eq!(assigned_ids[1], spec.job.id);
 }
 
 #[test]
