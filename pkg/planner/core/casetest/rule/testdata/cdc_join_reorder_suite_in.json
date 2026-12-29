@@ -308,8 +308,8 @@
       // Group 5: makeBushyTree dead end
       // =============================================
       // Fragments have no connecting edge and cartesian fallback is blocked:
-      // makeJoinWithDetector returns (nil, nil), makeBushyTree propagates nil instead of error.
-      "SELECT /*+ set_var(tidb_opt_cartesian_join_order_threshold=0) */ t1.a FROM (SELECT 1 AS a FROM t1, t2) v0, t2 LEFT JOIN t1 ON t2.a = t1.a"
+      // The nine rows in v0 each produce NULL, 1 and 2 from the left join (#69986).
+      "SELECT /*+ set_var(tidb_opt_cartesian_join_order_threshold=0) */ t1.a FROM (SELECT 1 AS a FROM t1, t2) v0, t2 LEFT JOIN t1 ON t2.a = t1.a ORDER BY t1.a"
     ]
   }
 ]
