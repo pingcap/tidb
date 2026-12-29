@@ -910,7 +910,11 @@ func (c *mockPartitionRangeClient) RemoveForcePartitionRange(ctx context.Context
 }
 
 func TestForceTableSplitRange(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	synctest.Test(t, testForceTableSplitRange)
+}
+
+func testForceTableSplitRange(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	stores := []*metapb.Store{
 		{Id: 1, StatusAddress: "tikv-1"},
@@ -928,8 +932,7 @@ func TestForceTableSplitRange(t *testing.T) {
 	}
 	addCalls, removeCalls := make(chan call, len(stores)), make(chan call, len(stores))
 	var createdStores []uint64
-	var removeCount atomic.Int32
-	removalsStarted := make(chan struct{})
+	releaseAdds, releaseRemovals := make(chan struct{}), make(chan struct{})
 	local := &Ingestor{importClientFactory: &mockImportClientFactory{
 		// Store 4 simulates a client creation failure.
 		stores: []*metapb.Store{stores[0], stores[1], stores[2], stores[4], stores[5]},
@@ -942,26 +945,29 @@ func TestForceTableSplitRange(t *testing.T) {
 			return &mockPartitionRangeClient{
 				add: func(ctx context.Context, req *sst.AddPartitionRangeRequest) error {
 					addCalls <- call{store.Id, ctx, req.Range, req.TtlSeconds}
+					<-releaseAdds
 					return rpcErr
 				},
 				remove: func(ctx context.Context, req *sst.RemovePartitionRangeRequest) error {
 					removeCalls <- call{store.Id, ctx, req.Range, 0}
-					if removeCount.Add(1) == 2 {
-						close(removalsStarted)
-					}
-					select {
-					case <-removalsStarted:
-					case <-ctx.Done():
-						return ctx.Err()
-					}
+					<-releaseRemovals
 					return rpcErr
 				},
 			}
 		},
 	}}
 	wantRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
-	// Zero concurrency must fall back to one and still attempt both stores.
-	lease := startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency, wantRange, stores)
+	// With zero concurrency only one add may start until we release it.
+	var lease *partitionRangeLease
+	go func() {
+		lease = startPartitionRangeLease(ctx, local.importClientFactory, &local.WorkerConcurrency, wantRange, stores)
+	}()
+	synctest.Wait()
+	startedAdds := len(addCalls)
+	close(releaseAdds)
+	synctest.Wait()
+	require.Equal(t, 1, startedAdds)
+	require.NotNil(t, lease)
 	require.Equal(t, []uint64{1, 5}, createdStores)
 	require.Len(t, addCalls, 2)
 	addContexts := make([]context.Context, 0, 2)
@@ -975,9 +981,14 @@ func TestForceTableSplitRange(t *testing.T) {
 		addedStores = append(addedStores, call.storeID)
 	}
 	require.ElementsMatch(t, []uint64{1, 5}, addedStores)
-	// Removal must reload concurrency: both calls meet at the barrier above.
+	// Removal must reload concurrency so both calls can start together.
 	local.WorkerConcurrency.Store(2)
-	lease.close(ctx)
+	go lease.close(ctx)
+	synctest.Wait()
+	startedRemovals := len(removeCalls)
+	close(releaseRemovals)
+	synctest.Wait()
+	require.Equal(t, 2, startedRemovals)
 	require.NoError(t, ctx.Err())
 	for _, addCtx := range addContexts {
 		require.ErrorIs(t, addCtx.Err(), context.Canceled)
@@ -1019,9 +1030,26 @@ func TestPartitionRangeLeaseRenewal(t *testing.T) {
 				return nil
 			},
 		}
+		// With one worker, the second store waits behind the in-flight renewal.
+		var secondAdds, secondRemovals int
+		second := &mockPartitionRangeClient{
+			add: func(context.Context, *sst.AddPartitionRangeRequest) error {
+				secondAdds++
+				return nil
+			},
+			remove: func(context.Context, *sst.RemovePartitionRangeRequest) error {
+				secondRemovals++
+				return nil
+			},
+		}
 		factory := &mockImportClientFactory{
-			stores:         []*metapb.Store{{Id: 1, StatusAddress: "tikv-1"}},
-			createClientFn: func(*metapb.Store) sst.ImportSSTClient { return client },
+			stores: []*metapb.Store{{Id: 1, StatusAddress: "tikv-1"}, {Id: 2, StatusAddress: "tikv-2"}},
+			createClientFn: func(store *metapb.Store) sst.ImportSSTClient {
+				if store.Id == 1 {
+					return client
+				}
+				return second
+			},
 		}
 		keyRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
 		lease := startPartitionRangeLease(ctx, factory, atomic2.NewInt32(1), keyRange, factory.stores)
@@ -1041,6 +1069,8 @@ func TestPartitionRangeLeaseRenewal(t *testing.T) {
 		require.Equal(t, uint64(3600), adds[1].TtlSeconds)
 		require.False(t, removedWhileRenewing)
 		require.True(t, removed)
+		require.Equal(t, 1, secondAdds, "a queued renewal must not start after cancellation")
+		require.Equal(t, 1, secondRemovals)
 	})
 }
 

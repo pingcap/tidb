@@ -44,7 +44,7 @@ type partitionRangeLease struct {
 	keyRange    *sst.Range
 	concurrency *atomic.Int32
 	cancel      context.CancelFunc
-	done        chan struct{}
+	renewal     util.WaitGroupWrapper
 }
 
 // startPartitionRangeLease installs the range before starting renewal.
@@ -56,7 +56,6 @@ func startPartitionRangeLease(ctx context.Context, factory importClientFactory,
 		keyRange:    keyRange,
 		concurrency: concurrency,
 		cancel:      cancel,
-		done:        make(chan struct{}),
 	}
 	for _, store := range stores {
 		if store.StatusAddress == "" || engine.IsTiFlash(store) {
@@ -70,12 +69,11 @@ func startPartitionRangeLease(ctx context.Context, factory importClientFactory,
 		lease.targets = append(lease.targets, partitionRangeTarget{client: client, address: store.StatusAddress})
 	}
 	lease.setEnabled(subctx, true)
-	go lease.renew(subctx)
+	lease.renewal.RunWithLog(func() { lease.renew(subctx) })
 	return lease
 }
 
 func (l *partitionRangeLease) renew(ctx context.Context) {
-	defer close(l.done)
 	ticker := time.NewTicker(time.Duration(partitionRangeTTLSeconds) * time.Second / 5)
 	defer ticker.Stop()
 	for {
@@ -91,7 +89,7 @@ func (l *partitionRangeLease) renew(ctx context.Context) {
 // close joins renewal before removing the range using the caller's context.
 func (l *partitionRangeLease) close(ctx context.Context) {
 	l.cancel()
-	<-l.done
+	l.renewal.Wait()
 	l.setEnabled(ctx, false)
 }
 
@@ -104,17 +102,24 @@ func (l *partitionRangeLease) setEnabled(ctx context.Context, enabled bool) {
 	)
 	addReq := &sst.AddPartitionRangeRequest{Range: l.keyRange, TtlSeconds: partitionRangeTTLSeconds}
 	removeReq := &sst.RemovePartitionRangeRequest{Range: l.keyRange}
-	eg, _ := util.NewErrorGroupWithRecoverWithCtx(ctx)
+	eg := util.NewErrorGroupWithRecover()
 	eg.SetLimit(max(1, int(l.concurrency.Load())))
 	for _, target := range l.targets {
+		if enabled && ctx.Err() != nil {
+			break
+		}
 		eg.Go(func() error {
 			var err error
-			if !enabled {
-				failpoint.InjectCall("RemovePartitionRangeRequest")
-				_, err = target.client.RemoveForcePartitionRange(ctx, removeReq)
-			} else {
+			if enabled {
+				// The lease can be canceled while eg.Go waits for a worker slot.
+				if ctx.Err() != nil {
+					return nil
+				}
 				failpoint.InjectCall("AddPartitionRangeForTable")
 				_, err = target.client.AddForcePartitionRange(ctx, addReq)
+			} else {
+				failpoint.InjectCall("RemovePartitionRangeRequest")
+				_, err = target.client.RemoveForcePartitionRange(ctx, removeReq)
 			}
 			mu.Lock()
 			defer mu.Unlock()
