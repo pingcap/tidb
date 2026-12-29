@@ -2892,7 +2892,7 @@ func TestDeriveTablePathStatsKeepsMaxCount(t *testing.T) {
 	}
 	testKit.MustExec("insert into t values " + strings.Join(values, ","))
 	testKit.MustExec("analyze table t with 4 buckets, 0 topn")
-	require.NoError(t, dom.StatsHandle().Update(context.Background(), dom.InfoSchema()))
+	require.NoError(t, dom.StatsHandle().Cache().Update(context.Background(), dom.InfoSchema()))
 
 	// Both ends fall strictly inside a bucket, so their shares are interpolated.
 	tablePath := deriveTablePathForTest(t, testKit, "select * from t where a between 150 and 850")
