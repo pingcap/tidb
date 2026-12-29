@@ -243,6 +243,54 @@ func TestDeleteFile(t *testing.T) {
 	require.Equal(t, false, ret)
 }
 
+func TestLocalCopyFrom(t *testing.T) {
+	ctx := context.Background()
+	src, err := NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	dst, err := NewLocalStorage(t.TempDir())
+	require.NoError(t, err)
+	data := []byte("sst content")
+	require.NoError(t, src.WriteFile(ctx, "a/1.sst", data))
+	srcInfo, err := os.Stat(filepath.Join(src.Base(), "a", "1.sst"))
+	require.NoError(t, err)
+
+	// Within one file system the file is hard linked.
+	require.NoError(t, dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: "b/linked.sst"}))
+	linkedInfo, err := os.Stat(filepath.Join(dst.Base(), "b", "linked.sst"))
+	require.NoError(t, err)
+	require.True(t, os.SameFile(srcInfo, linkedInfo))
+
+	// Across file systems the hard link fails with EXDEV and the file is copied.
+	failpointName := "github.com/pingcap/tidb/pkg/objstore/local_link_cross_device"
+	require.NoError(t, failpoint.Enable(failpointName, "return(true)"))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(failpointName))
+	})
+	require.NoError(t, dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: "c/copied.sst"}))
+	copied, err := dst.ReadFile(ctx, "c/copied.sst")
+	require.NoError(t, err)
+	require.Equal(t, data, copied)
+	copiedInfo, err := os.Stat(filepath.Join(dst.Base(), "c", "copied.sst"))
+	require.NoError(t, err)
+	require.False(t, os.SameFile(srcInfo, copiedInfo))
+	entries, err := os.ReadDir(filepath.Join(dst.Base(), "c"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// Like the hard link, the copy does not overwrite an existing file.
+	require.NoError(t, src.WriteFile(ctx, "a/2.sst", []byte("other content")))
+	err = dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/2.sst", To: "c/copied.sst"})
+	require.ErrorIs(t, err, os.ErrExist)
+	err = dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/missing.sst", To: "c/missing.sst"})
+	require.ErrorIs(t, err, os.ErrNotExist)
+	copied, err = dst.ReadFile(ctx, "c/copied.sst")
+	require.NoError(t, err)
+	require.Equal(t, data, copied)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "c"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+}
+
 func TestWalkDirWithSoftLinkFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		// skip the test on windows. typically windows users don't have symlink permission.

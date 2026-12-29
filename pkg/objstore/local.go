@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -367,7 +368,57 @@ func (l *LocalStorage) CopyFrom(ctx context.Context, e storeapi.Storage, spec st
 	if err := mkdirAll(filepath.Dir(to)); err != nil {
 		return errors.Trace(err)
 	}
+	err := linkFile(from, to)
+	if linkErr, ok := err.(*os.LinkError); ok && linkErr.Err == syscall.EXDEV {
+		// A hard link cannot cross file systems, copy the content instead.
+		return copyFile(from, to)
+	}
+	return err
+}
+
+func linkFile(from, to string) error {
+	failpoint.Inject("local_link_cross_device", func() {
+		failpoint.Return(&os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EXDEV})
+	})
 	return os.Link(from, to)
+}
+
+// copyFile copies the content of `from` to `to`. Like os.Link, it fails if `to` exists.
+// The content is written to a temporary file first, so `to` never holds a partial copy.
+func copyFile(from, to string) (err error) {
+	if _, err = os.Lstat(to); err == nil {
+		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EEXIST}
+	} else if !os.IsNotExist(err) {
+		return errors.Trace(err)
+	}
+	src, err := os.Open(from)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer src.Close()
+
+	tmpPath := to + ".tmp." + uuid.NewString()
+	dst, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, localFilePerm)
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer func() {
+		if err != nil {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err = io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return errors.Trace(err)
+	}
+	if err = dst.Sync(); err != nil {
+		_ = dst.Close()
+		return errors.Trace(err)
+	}
+	if err = dst.Close(); err != nil {
+		return errors.Trace(err)
+	}
+	return errors.Trace(os.Rename(tmpPath, to))
 }
 
 func pathExists(_path string) (bool, error) {
