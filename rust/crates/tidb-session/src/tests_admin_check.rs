@@ -1159,21 +1159,32 @@ fn assert_inconsistent(session: &mut Session, sql: &str, handle: i64) {
     assert!(message.contains(&format!("handle: {handle}, ")), "{sql}: {message}");
 }
 
-/// Runs `sql` with `check` over the DAG of each request it sends, and
-/// whether it scans the index, as Go's `CheckSelectRequestHook` does over each
-/// `kv.Request` (one region, without paging). The hook sees every request of
-/// the store: those of the background sessions read system tables only.
+/// Runs `sql` with `check` over the DAG of each request it sends to `table`,
+/// and whether it scans the index, as Go's `CheckSelectRequestHook` does over
+/// each `kv.Request` (one region, without paging). The hook sees every request
+/// of the store, those of the background sessions included.
 fn run_with_dags(
     session: &mut Session,
+    table: &str,
     sql: &str,
     check: impl Fn(&tidb_proto::tipb::DagRequest, bool) + Send + Sync + 'static,
 ) -> Result<(), (u16, String)> {
+    let table_ids = session
+        .with_committed_catalog_mut(|catalog| {
+            let Some(tidb_infoschema::TableEntry::Kv(tbl)) = catalog.table_in("test", table) else {
+                panic!("{table} is not stored as bytes");
+            };
+            let mut ids = tbl.read_meta().physical_table_ids();
+            ids.push(tbl.table_id());
+            Ok(ids)
+        })
+        .unwrap();
     session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
         if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() {
             let dag: tidb_proto::tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
             let index = dag.executors[0].idx_scan.as_ref();
             let table = index.map(|scan| scan.table_id()).or_else(|| Some(dag.executors[0].tbl_scan.as_ref()?.table_id()));
-            if table.is_some_and(|table| !tidb_metadef::is_reserved_id(table)) {
+            if table.is_some_and(|table| table_ids.contains(&table)) {
                 check(&dag, index.is_some());
             }
         }
@@ -1231,7 +1242,7 @@ fn test_fast_admin_check_mv_hash_pushdown() {
         }
         let counts = Arc::new([const { AtomicU32::new(0) }; 4]);
         let seen = Arc::clone(&counts);
-        let answer = run_with_dags(&mut session, "admin check index t m", move |dag, is_index| {
+        let answer = run_with_dags(&mut session, "t", "admin check index t m", move |dag, is_index| {
             let [scans, filtered] = [usize::from(is_index), 2 + usize::from(is_index)].map(|at| &seen[at]);
             let round = scans.fetch_add(1, SeqCst) + 1;
             let last = dag.executors.last().unwrap();
@@ -1247,7 +1258,8 @@ fn test_fast_admin_check_mv_hash_pushdown() {
             if round == 1 {
                 return;
             }
-            assert_eq!(projection.last().expect("a projection").sig(), ScalarFuncSig::Crc32, "{mode} {round}");
+            let bucket = projection.last().unwrap_or_else(|| panic!("{mode} {round}: no projection in {dag:?}"));
+            assert_eq!(bucket.sig(), ScalarFuncSig::Crc32, "{mode} {round}");
             assert_eq!(dag.output_offsets.len(), projection.len());
             if round > 2 {
                 let conditions = &dag.executors[1].selection.as_ref().expect("a selection").conditions;
@@ -1296,10 +1308,12 @@ fn test_fast_admin_check_mv_hash_pushdown() {
         "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed",
         "return(true)",
     );
-    for sql in ["admin check index p m", "admin check index g m", "admin check table mv_set"] {
+    for (table, sql) in
+        [("p", "admin check index p m"), ("g", "admin check index g m"), ("mv_set", "admin check table mv_set")]
+    {
         let indexes = Arc::new(AtomicU32::new(0));
         let seen = Arc::clone(&indexes);
-        run_with_dags(&mut session, sql, move |dag, is_index| {
+        run_with_dags(&mut session, table, sql, move |dag, is_index| {
             assert_eq!(dag.executors.len(), 1, "expected a scan without projection");
             seen.fetch_add(u32::from(is_index), SeqCst);
         })
