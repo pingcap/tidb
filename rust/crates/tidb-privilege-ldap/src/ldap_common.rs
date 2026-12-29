@@ -53,7 +53,7 @@ struct ConnectConfig {
 /// Go `ngaut/pools.ResourcePool` with no idle timeout: `capacity` slots,
 /// each empty until a `Get` fills it through the factory; `Put(nil)`
 /// empties a slot again.
-struct ResourcePool {
+pub(crate) struct ResourcePool {
     config: ConnectConfig,
     slots: Mutex<VecDeque<Option<Conn>>>,
     available: Condvar,
@@ -90,7 +90,7 @@ impl ResourcePool {
     }
 
     /// Go `ResourcePool.Put`.
-    fn put(&self, conn: Option<Conn>) {
+    pub(crate) fn put(&self, conn: Option<Conn>) {
         self.slots
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -183,15 +183,19 @@ impl LdapAuthState {
         }
     }
 
+    /// Go `ldapAuthImpl.ldapConnectionPool`.
+    pub(crate) fn ldap_connection_pool(&self) -> Result<Arc<ResourcePool>, String> {
+        self.ldap_connection_pool
+            .clone()
+            .ok_or_else(|| "the LDAP connection pool is not initialized".to_owned())
+    }
+
     /// Go `getConnection`: a pooled connection, bound back to the root DN.
     /// The bind clears the previous user's binding and detects a
     /// connection the server closed; a failed one is dropped and another
     /// taken, ten times at most.
     pub(crate) fn get_connection(&self) -> Result<Conn, String> {
-        let pool = self
-            .ldap_connection_pool
-            .clone()
-            .ok_or("the LDAP connection pool is not initialized")?;
+        let pool = self.ldap_connection_pool()?;
         let mut retry_count = 0;
         loop {
             let mut conn = pool.get().map_err(|error| error.to_string())?;

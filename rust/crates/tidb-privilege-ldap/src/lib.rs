@@ -25,6 +25,7 @@
 use tidb_jemalloc as _;
 
 mod consts;
+mod dn;
 mod ldap_common;
 pub mod ldap_conn;
 mod sasl;

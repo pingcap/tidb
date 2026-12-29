@@ -116,6 +116,8 @@ pub(crate) mod ber {
 
     pub(crate) const CLASS_APPLICATION: u8 = 0x40;
     pub(crate) const CLASS_CONTEXT: u8 = 0x80;
+    /// The bits of an identifier octet that hold the tag number.
+    pub(crate) const TAG_MASK: u8 = 0x1f;
     pub(crate) const CONSTRUCTED: u8 = 0x20;
     pub(crate) const TAG_INTEGER: u8 = 0x02;
     pub(crate) const TAG_OCTET_STRING: u8 = 0x04;
@@ -503,6 +505,35 @@ impl Conn {
             stream: Stream::Tls(Box::new(stream)),
             message_id: this.message_id,
         })
+    }
+
+    /// Go `Conn.WhoAmI(nil)`, the "Who am I?" extended operation of RFC 4532:
+    /// Go `WhoAmIResult.AuthzID`, the identity the server knows this
+    /// connection by, empty when the response has none.
+    pub fn who_am_i(&mut self) -> Result<Vec<u8>, Error> {
+        let id = self.next_message_id();
+        let request = ber::constructed(
+            ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_REQUEST,
+            &[ber::string(ber::CLASS_CONTEXT, b"1.3.6.1.4.1.4203.1.11.3")],
+        );
+        self.send(id, request)?;
+        let op = self.receive(id)?;
+        if op.tag != ber::CLASS_APPLICATION | ber::CONSTRUCTED | APPLICATION_EXTENDED_RESPONSE {
+            return Err(Error::new(
+                ERROR_UNEXPECTED_RESPONSE,
+                format!("Unexpected Response: {}", op.tag & ber::TAG_MASK),
+            ));
+        }
+        let (code, message, rest) = Self::ldap_result(&op)?;
+        if code != LDAP_RESULT_SUCCESS {
+            return Err(Error::new(code, message));
+        }
+        // `responseValue [11] OCTET STRING OPTIONAL`.
+        Ok(rest
+            .into_iter()
+            .rfind(|packet| packet.tag == ber::CLASS_CONTEXT | 11)
+            .map(|packet| packet.content)
+            .unwrap_or_default())
     }
 
     /// Go `Conn.SimpleBind(&SimpleBindRequest{Username, Password})`, whose

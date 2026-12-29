@@ -13268,6 +13268,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-go-net",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
