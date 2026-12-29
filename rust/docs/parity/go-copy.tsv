@@ -112,12 +112,7 @@ idle	tidb-ddl-ingest::consume_with_tag	5
 idle	tidb-ddl-ingest::current_usage_with_tag	9
 idle	tidb-ddl-ingest::release_with_tag	4
 idle	tidb-ddl-notifier::pub_scheme_change_to_store	17
-idle	tidb-ddl::add_unsynced	7
 idle	tidb-ddl::get_2_jobs_from_table	5
-idle	tidb-ddl::is_unsynced	7
-idle	tidb-ddl::maybe_already_run_once	7
-idle	tidb-ddl::remove_unsynced	7
-idle	tidb-ddl::set_already_run_once	10
 idle	tidb-disjointset::find_val	6
 idle	tidb-disjointset::grow_new_int_set	6
 idle	tidb-distsql::set_partition_key_ranges	4
@@ -293,9 +288,6 @@ idle	tidb-structure::h_get_len	8
 idle	tidb-structure::iterate_hash_with_bounded_key	17
 idle	tidb-structure::lindex	17
 idle	tidb-table-router::fetch_extend_column	21
-idle	tidb-table::get_add_record_opt	8
-idle	tidb-table::get_add_record_opt_keep_record_id	8
-idle	tidb-table::get_create_idx_opt	6
 idle	tidb-table::with_backfill_source	4
 idle	tidb-tablecodec::decode_index_kv_ex	20
 idle	tidb-tablecodec::decode_temp_index_value	11
@@ -336,7 +328,6 @@ name	all_of	2
 name	append_float	2
 name	apply_predicate_simplification	2
 name	apply_predicate_simplification_for_join	2
-name	as_string	2
 name	auto_id_schema	2
 name	bad_number	2	each crate wraps Go's ErrBadNumber in its own error type
 name	bind_metrics_vars	2
@@ -740,9 +731,6 @@ near	tidb-session::setup_extract_handle tidb-session::start_plan_replayer_handle
 near	tidb-sli::small_txn_write_duration tidb-sli::txn_write_throughput	53
 near	tidb-stats-handle-storage::loaded_columns tidb-stats-handle-storage::loaded_indexes	84
 near	tidb-stats::set_col tidb-stats::set_idx	45
-near	tidb-stmtsummary::as_f64 tidb-stmtsummary::as_i64	60
-near	tidb-stmtsummary::as_f64 tidb-stmtsummary::as_u64	60
-near	tidb-stmtsummary::as_i64 tidb-stmtsummary::as_u64	61
 near	tidb-store-driver-txn::batch_get tidb-store-driver-txn::batch_get_committed	58
 near	tidb-store-driver-txn::first tidb-store-driver-txn::snapshot_first	58
 near	tidb-store-driver-txn::presume_not_exists_keys tidb-store-driver-txn::take_presume_not_exists	63
@@ -1044,7 +1032,6 @@ text	txn-local-latches.capacity can not be 0	2
 text	unknown resource group mode	2
 text	unknown resource group runaway action	2
 text	unknown resource group runaway switch group name	2
-text	unpacked_bytes_received_tiflash_cross_zone	2
 text	unsupported [security]spilled-file-encryption-method	2
 text	unsupported keyspace identity: codec V2 only supports the numeric keyspace ID	2
 text	validate_password globals require a session	2
@@ -1467,7 +1454,6 @@ words	tidb-sessionctx::write_conversion_flags tidb-tblctx::write_conversion_flag
 words	tidb-sessiontxn::on_stmt_error_for_next_action@lib.rs tidb-sessiontxn::on_stmt_error_for_next_action@serializable.rs	3
 words	tidb-sessiontxn::plan_advisor@lib.rs tidb-sessiontxn::plan_advisor@optimistic.rs	4
 words	tidb-sessiontxn::plan_advisor@lib.rs tidb-sessiontxn::plan_advisor@repeatable_read.rs	4
-words	tidb-stmtsummary::apply_record_field tidb-stmtsummary::serialize_entries	262
 words	tidb-stmtsummary::column_factory tidb-stmtsummary::column_value_factory	278
 words	tidb-stmtsummary::timestamp_datum@column.rs tidb-stmtsummary::timestamp_datum@evicted.rs	7
 words	tidb-stmtsummary::timestamp_datum@evicted.rs tidb-stmtsummary::timestamp_datum@reader.rs	7
@@ -1477,7 +1463,6 @@ words	tidb-store-driver-txn::read tidb-store-driver-txn::run_kv_txn	4
 words	tidb-store-driver-txn::scan tidb-store-driver-txn::scan_committed	17
 words	tidb-store-driver-txn::update_current tikv-client-rs::update_current	13
 words	tidb-sys-linux::go_arch tidb-sysutil::goarch	13
-words	tidb-table::add_partition_copy tidb-table::primary_duplicate_hint	9
 words	tidb-table::decode tidb-table::decode_record	30
 words	tidb-timer-tablestore::wall_clock_go_time tidb-ttl-ttlworker::mysql_time_to_go	8
 words	tidb-unistore-cophandler::region_contains_key tidb-unistore-tikv::region_contains_key	4

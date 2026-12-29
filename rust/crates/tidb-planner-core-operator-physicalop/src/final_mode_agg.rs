@@ -567,7 +567,7 @@ pub struct AggInfoRef<'a> {
     pub schema: &'a Schema,
 }
 
-/// [`build_final_mode_aggregation`] over borrowed parts.
+/// Go `BuildFinalModeAggregation` over borrowed parts.
 pub fn build_final_mode_aggregation_of(
     ctx: &impl Columns,
     alloc: &ColumnIdAllocator,

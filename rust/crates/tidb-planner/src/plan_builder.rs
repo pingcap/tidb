@@ -5685,7 +5685,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         result
     }
 
-    /// [`Self::build_select`] past its `WITH` prologue: the FROM / WHERE /
+    /// Go `buildSelect` past its `WITH` prologue: the FROM / WHERE /
     /// GROUP BY / SELECT / HAVING / ORDER BY / LIMIT spine itself.
     fn build_select_body(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
         // `:4392` the recursive-CTE guard for the window stage, which Go makes

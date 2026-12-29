@@ -155,7 +155,7 @@ pub enum FieldTypeValue<'a> {
     Unsupported,
 }
 
-/// Mechanically mirrors `pkg/types.DefaultTypeForValue` metadata decisions.
+/// Go `DefaultTypeForValue`'s metadata decisions.
 pub fn default_field_type_for_value(
     value: FieldTypeValue<'_>,
     charset: &str,

@@ -74,8 +74,6 @@ pkg/ddl	rollingback.go	Info	run the cancelling DDL job
 pkg/ddl	sanity_check.go	Error	decode job's delete range count failed
 pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
-pkg/ddl	schema_version.go	Warn	get current version failed
-pkg/ddl	schema_version.go	Warn	get global version failed
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
 pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed
 pkg/ddl	storage_class_transition.go	Warn	get session for storage class transition poll failed

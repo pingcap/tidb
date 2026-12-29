@@ -1636,7 +1636,7 @@ pub trait MviewRefreshExec: MvSession {
         outcome
     }
 
-    /// Go master `refreshCompleteInPlace` once the refresh holds the view's lock.
+    /// Go `executeRefreshMaterializedView` once the refresh holds the view's lock.
     #[allow(clippy::too_many_arguments)]
     fn refresh_complete_in_place_locked(
         &mut self,

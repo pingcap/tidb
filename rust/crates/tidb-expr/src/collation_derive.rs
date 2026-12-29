@@ -546,7 +546,7 @@ pub fn derive_collation_with_connection(
     derive_collation_with_arg_tps(func_name, args, ret_type, &arg_tps, connection)
 }
 
-/// Go `deriveCollation(ctx, funcName, args, retType, argTps...)`.
+/// Go `deriveCollation` with its `argTps`.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn derive_collation_with_arg_tps(
     func_name: &str,
