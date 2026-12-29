@@ -723,11 +723,31 @@ func (fkc *FKCascadeExec) onDeleteRow(sc *stmtctx.StatementContext, row []types.
 	return nil
 }
 
+// isEnumSetValueChanged checks whether both datums are ENUM or both are SET, and their numeric values differ.
+// ENUM and SET keys are encoded by their numeric values, but Datum.Compare only compares their names, and two
+// different values can have the same name, e.g. the empty set and a set of the empty string member.
+func isEnumSetValueChanged(oldVal, newVal *types.Datum) bool {
+	if oldVal.Kind() != newVal.Kind() {
+		return false
+	}
+	switch oldVal.Kind() {
+	case types.KindMysqlEnum:
+		return oldVal.GetMysqlEnum().Value != newVal.GetMysqlEnum().Value
+	case types.KindMysqlSet:
+		return oldVal.GetMysqlSet().Value != newVal.GetMysqlSet().Value
+	default:
+		return false
+	}
+}
+
 func isSameFKValues(sc *stmtctx.StatementContext, oldVals, newVals []types.Datum) (bool, error) {
 	if len(oldVals) != len(newVals) {
 		return false, nil
 	}
 	for i := range oldVals {
+		if isEnumSetValueChanged(&oldVals[i], &newVals[i]) {
+			return false, nil
+		}
 		// Use binary collator so byte-distinct values that compare equal under the
 		// column collation (e.g. 'a' -> 'A' under CI collation, or 'a' -> 'a ' under
 		// PAD SPACE collation) still trigger ON UPDATE SET NULL / CASCADE, matching MySQL.
@@ -786,6 +806,9 @@ func (fkc *FKCascadeExec) buildExecutor(ctx context.Context) (exec.Executor, err
 	}
 	fkc.plan.CascadePlans = append(fkc.plan.CascadePlans, p)
 	e := fkc.b.build(p)
+	if updateExec, ok := e.(*UpdateExec); ok {
+		updateExec.isFKCascade = true
+	}
 	return e, fkc.b.err
 }
 
@@ -899,11 +922,9 @@ func GenCascadeSetNullAST(schema, table, idx ast.CIStr, cols []*model.ColumnInfo
 func GenCascadeUpdateAST(schema, table, idx ast.CIStr, cols []*model.ColumnInfo, couple *UpdatedValuesCouple) *ast.UpdateStmt {
 	list := make([]*ast.Assignment, 0, len(cols))
 	for i, col := range cols {
-		v := &driver.ValueExpr{Datum: couple.NewValues[i]}
-		v.Type = col.FieldType
 		assignment := &ast.Assignment{
 			Column: &ast.ColumnName{Name: col.Name},
-			Expr:   v,
+			Expr:   genCascadeNewValueAST(col, couple.NewValues[i]),
 		}
 		list = append(list, assignment)
 	}
@@ -913,6 +934,27 @@ func GenCascadeUpdateAST(schema, table, idx ast.CIStr, cols []*model.ColumnInfo,
 		List:      list,
 	}
 	return updateStmt
+}
+
+// genCascadeNewValueAST generates the new value assigned to the child column. Casting an ENUM or SET datum to the
+// column type looks the value up by name, which is ambiguous when different values have the same name. So assign the
+// numeric value instead if it has the same name in the child column.
+func genCascadeNewValueAST(col *model.ColumnInfo, val types.Datum) ast.ExprNode {
+	switch val.Kind() {
+	case types.KindMysqlEnum:
+		e := val.GetMysqlEnum()
+		if childVal, err := types.ParseEnumValue(col.GetElems(), e.Value); err == nil && childVal.Name == e.Name {
+			return ast.NewValueExpr(e.Value, "", "")
+		}
+	case types.KindMysqlSet:
+		s := val.GetMysqlSet()
+		if childVal, err := types.ParseSetValue(col.GetElems(), s.Value); err == nil && childVal.Name == s.Name {
+			return ast.NewValueExpr(s.Value, "", "")
+		}
+	}
+	v := &driver.ValueExpr{Datum: val}
+	v.Type = col.FieldType
+	return v
 }
 
 func genTableRefsAST(schema, table, idx ast.CIStr) *ast.TableRefsClause {

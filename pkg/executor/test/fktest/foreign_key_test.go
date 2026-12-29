@@ -2840,6 +2840,45 @@ func TestForeignKeyOnUpdateUnchangedKey(t *testing.T) {
 	tk.MustQuery("select * from fk_chain_3").Check(testkit.Rows("100 1"))
 	tk.MustExec("commit")
 	tk.MustQuery("select * from fk_chain_3").Check(testkit.Rows("100 1"))
+
+	// Case 10: SET and ENUM values with the same name but different numeric values are different keys.
+	tk.MustExec("set @@sql_mode = ''")
+	for _, tp := range []string{"set('', 'a')", "enum('', 'a')"} {
+		tk.MustExec("drop table if exists fk_name_sn, fk_name_cas, fk_name_p")
+		tk.MustExec("create table fk_name_p (id int primary key, k " + tp + " not null, unique key uk(k))")
+		tk.MustExec("create table fk_name_sn (id int primary key, pk " + tp + ", " +
+			"foreign key (pk) references fk_name_p(k) on update set null)")
+		tk.MustExec("create table fk_name_cas (id int primary key, pk " + tp + ", " +
+			"foreign key (pk) references fk_name_p(k) on update cascade)")
+		tk.MustExec("insert into fk_name_p values (1, 0)")
+		tk.MustExec("insert into fk_name_sn values (10, 0)")
+		tk.MustExec("insert into fk_name_cas values (10, 0)")
+
+		tk.MustExec("update fk_name_p set id = 2, k = 1")
+		tk.MustQuery("select id, k + 0 from fk_name_p").Check(testkit.Rows("2 1"))
+		tk.MustQuery("select id, pk + 0 from fk_name_sn").Check(testkit.Rows("10 <nil>"))
+		tk.MustQuery("select id, pk + 0 from fk_name_cas").Check(testkit.Rows("10 1"))
+
+		tk.MustExec("update fk_name_p set id = 3, k = 0")
+		tk.MustQuery("select id, k + 0 from fk_name_p").Check(testkit.Rows("3 0"))
+		tk.MustQuery("select id, pk + 0 from fk_name_cas").Check(testkit.Rows("10 0"))
+		tk.MustExec("admin check table fk_name_cas")
+	}
+
+	// Several keys updated by one statement, and every cascade has a nested cascade.
+	tk.MustExec("create table fk_nest_1 (id int primary key, k set('', 'a') not null, unique key uk(k))")
+	tk.MustExec("create table fk_nest_2 (id int primary key, k set('', 'a'), unique key uk(k), " +
+		"foreign key (k) references fk_nest_1(k) on update cascade)")
+	tk.MustExec("create table fk_nest_3 (id int primary key, k set('', 'a'), " +
+		"foreign key (k) references fk_nest_2(k) on update cascade)")
+	for _, tbl := range []string{"fk_nest_1", "fk_nest_2", "fk_nest_3"} {
+		tk.MustExec("insert into " + tbl + " values (1, 0), (2, 2)")
+	}
+	tk.MustExec("update fk_nest_1 set id = id + 10, k = k + 1")
+	tk.MustQuery("select id, k + 0 from fk_nest_1 order by id").Check(testkit.Rows("11 1", "12 3"))
+	tk.MustQuery("select id, k + 0 from fk_nest_2 order by id").Check(testkit.Rows("1 1", "2 3"))
+	tk.MustQuery("select id, k + 0 from fk_nest_3 order by id").Check(testkit.Rows("1 1", "2 3"))
+	tk.MustExec("set @@sql_mode = default")
 }
 
 func TestForeignKeyOnUpdateCurrentTimestamp(t *testing.T) {
