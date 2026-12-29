@@ -113,6 +113,7 @@ import (
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage"
 	"github.com/pingcap/tidb/pkg/statistics/handle/usage/indexusage"
 	kvstore "github.com/pingcap/tidb/pkg/store"
+	"github.com/pingcap/tidb/pkg/store/copr"
 	storeerr "github.com/pingcap/tidb/pkg/store/driver/error"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/table"
@@ -5286,6 +5287,10 @@ func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator val
 	if err != nil {
 		return nil, err
 	}
+	svrInfoSyncer, err := dom.GetKSServerInfoSyncer(targetKS)
+	if err != nil {
+		return nil, err
+	}
 	// TODO: use the schema validator of the target keyspace when we implement
 	// the info schema syncer for cross keyspace access.
 	s, err := createSessionWithOpt(store, nil, validator, infoCache, nil)
@@ -5293,6 +5298,13 @@ func createCrossKSSession(currKSStore kv.Storage, targetKS string, validator val
 		return nil, err
 	}
 	s.sessionVars.GlobalVarsAccessor = globalVars
+	client, ok := s.client.(*copr.CopClient)
+	if !ok {
+		return nil, errors.Errorf("unexpected client type %T of a cross keyspace session", s.client)
+	}
+	// Before ANALYZE reads a table, it asks the TiDB servers to flush their stats deltas of the table.
+	// Only the servers of the target keyspace have them, but the default is the servers of this process's keyspace.
+	client.SetTiDBServersGetter(svrInfoSyncer.GetAllServerInfo)
 	return s, nil
 }
 
