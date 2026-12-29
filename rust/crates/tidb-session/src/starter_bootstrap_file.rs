@@ -422,7 +422,7 @@ fn mark_privilege_reset_complete(
 /// Go `getStoreStarterBootstrapVersion`.
 pub fn get_store_starter_bootstrap_version(store: &dyn Storage) -> Result<i64, String> {
     let mut version = 0;
-    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |t| {
+    crate::bootstrap::mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, false, |t| {
         version = t.get_starter_bootstrap_version()?;
         Ok(())
     })
@@ -432,7 +432,7 @@ pub fn get_store_starter_bootstrap_version(store: &dyn Storage) -> Result<i64, S
 
 /// Go `finishStarterBootstrap`.
 pub fn finish_starter_bootstrap(store: &dyn Storage, version: i64) -> Result<(), String> {
-    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+    crate::bootstrap::mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
         t.finish_starter_bootstrap(version)
     })
     .map_err(|error| format!("finish starter bootstrap in store: {error}"))

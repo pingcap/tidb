@@ -251,7 +251,7 @@ fn global_queue() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
 fn test_glue_get_version() {
     struct NoNode;
     impl BrieNode for NoNode {
-        fn storage(&self) -> Result<Arc<dyn tidb_br::glue::Storage>, String> {
+        fn storage(&self) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, String> {
             Err("none".into())
         }
         fn domain(&self) -> Result<Arc<dyn tidb_br::glue::Domain>, String> {

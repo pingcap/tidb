@@ -140,6 +140,7 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
     fn set_global_sys_var(&mut self, name: &str, value: &str) -> Result<(), Self::Error> {
         self.0
             .exec_restricted_sql_with(
+                &[],
                 &format!("SET @@global.{name} = %?"),
                 &[tidb_sqlescape::SqlArg::String(value.as_bytes())],
             )

@@ -1094,6 +1094,7 @@ words	tidb-infoschema-issyncer::count_get_latest tidb-infoschema::get_latest	3	m
 words	tidb-infoschema-perfschema::tables tidb-infoschema::tables	15	different table lists
 words	tidb-infoschema::handle_col_offsets tidb-planner::delete_read_keeps_non_public_column	11	different rules over the same columns
 words	tidb-kv::encode_tag_with_key tikv-client-rs::encode_element	9	the client is a library of its own
+words	tidb-kv::get_store tidb-unistore-tikv::get_store	4	Go has pd.Client.GetStore in the PD client and MockPD.GetStore in the mock cluster
 words	tidb-kv::name@kv_contract.rs tidb-kv::name@store_type.rs	7	different charset tables
 words	tidb-kv::range_entries tikv-client-rs::key_range	7	the client is a library of its own
 words	tidb-kv::time_until_deadline tidb-store-driver-txn::remaining	5	two clocks

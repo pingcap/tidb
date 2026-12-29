@@ -1613,6 +1613,7 @@ pub(crate) fn prepare_executor_job<S: StoreClient>(
         }
         sess_pool
             .exec_restricted_sql_with(
+                &[],
                 "replace into mysql.table_cache_meta values (%?, 'NONE', 0, 0)",
                 &[tidb_sqlescape::SqlArg::Signed(table_id)],
             )

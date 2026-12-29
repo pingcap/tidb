@@ -116,8 +116,8 @@ impl Storage for TestStore {
     fn get_keyspace(&self) -> &str {
         &self.keyspace
     }
-    fn keyspace_id(&self) -> u32 {
-        0
+    fn get_codec(&self) -> tikv_client::request::Keyspace {
+        tikv_client::request::Keyspace::Enable { keyspace_id: 0 }
     }
     fn get_pd_client(&self) -> Option<&dyn PdClient> {
         self.pd.as_deref().map(|pd| pd as &dyn PdClient)

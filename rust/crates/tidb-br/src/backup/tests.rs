@@ -23,7 +23,7 @@ use super::store::{
     split_backup_req_ranges, BackupClient, BackupRetryPolicy, BackupSender, ResponseAndStore,
 };
 use crate::errors::Result;
-use crate::glue::Storage;
+use tidb_kv::kv_storage::Storage;
 use crate::rtree::{KeyRange, ProgressRange, ProgressRangeTree, RangeTree};
 use crate::test_util::MockPdClient;
 use crate::utils::error_handling::ErrorContext;

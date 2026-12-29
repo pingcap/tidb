@@ -57,7 +57,7 @@ pub trait UpgradeSession {
 
 /// Go `kv.RunInNewTxn` with a meta mutator over the transaction, as the
 /// bootstrap and the upgrade run it.
-pub(crate) fn run_in_new_txn(
+pub(crate) fn mutate_meta_in_new_txn(
     store: &dyn Storage,
     source_type: &str,
     retryable: bool,
@@ -80,7 +80,7 @@ pub fn init_legacy_ecdsa_session_token(store: &dyn Storage, bootstrap: bool) -> 
         return Ok(());
     }
     let mut disabled = false;
-    run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
+    mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |mutator| {
         if bootstrap {
             disabled = true;
             return mutator.set_legacy_ecdsa_session_token_disabled();

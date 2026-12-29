@@ -25,9 +25,6 @@
 
 use std::sync::Arc;
 
-use tidb_copr::cop_paging::CopRuntimeConfig;
-use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
-use tidb_kv::driver::tikv_store::TikvStore;
 #[cfg(test)]
 use tidb_unistore_tikv::kv_handler::KvHandler;
 #[cfg(test)]
@@ -45,44 +42,6 @@ use tidb_pd_client::ClusterSecurity;
 
 use tidb_terror::MysqlError;
 
-
-/// The transport an in-process session reads through: Go's coprocessor over
-/// the node's client-rust store, whose region cache and sender reach the
-/// embedded store through unistore's PD and RPC clients.
-pub type InProcessReadTransport =
-    tidb_copr::cop_paging::NativeCopTransport<TikvStore<tidb_unistore::mock::StorePdClient>>;
-
-/// The read-session factory over the embedded store, mirror of
-/// `ProductionReadSessionFactory`: cloneable handles only, no lifecycle
-/// ownership, no second worker per session.
-pub struct InProcessReadSessionFactory {
-    tikv_store: Arc<TikvStore<tidb_unistore::mock::StorePdClient>>,
-    /// Go `KVStore`'s coprocessor cache (`copr.NewCopClient` builds it from
-    /// `tikv-client.copr-cache` for a mock store too).
-    copr_cache: Option<tidb_copr::copr_cache::CoprCache>,
-}
-
-impl RealTiKvSessionTransportFactory for InProcessReadSessionFactory {
-    type Transport = InProcessReadTransport;
-
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            Arc::clone(&self.tikv_store),
-            CopRuntimeConfig {
-                default_timeout: IN_PROCESS_TIMEOUT,
-                shared_cache: self.copr_cache.clone(),
-                ..CopRuntimeConfig::default()
-            },
-        ))
-    }
-
-    fn send_batch(
-        &self,
-        request: &tidb_kv::TransportRequest,
-    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
-    }
-}
 
 #[cfg(test)]
 mod transaction_buffer_tests {
@@ -564,10 +523,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
     // rebases through. Its requests name the Nullspace keyspace.
     let auto_id_service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc> =
         tidb_autoid_service::Service::mock_for_test(Arc::new(opener.clone()), u32::MAX);
-    let copr_cache = tidb_copr::copr_cache::CoprCache::from_config(
-        &tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache,
-    )
-    .map_err(|error| engine(MysqlError::unknown(error.to_string())))?;
     let options = crate::domain::new_domain::DomainOptions {
         config,
         users,
@@ -578,10 +533,6 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
         unprefixed_etcd: None,
         auto_id_service,
         region_store,
-        kv_client: Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(InProcessReadSessionFactory {
-            tikv_store: Arc::clone(&tikv_store),
-            copr_cache,
-        }))),
         discovery: Arc::new(tidb_domain::cluster_discovery::EmbeddedStoreDiscovery::new((*tikv_store).clone())),
         resource_group_provider: Arc::new(
             tidb_unistore::embedded_resource_groups::EmbeddedResourceGroupProvider::default(),

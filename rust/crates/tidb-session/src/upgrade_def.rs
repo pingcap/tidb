@@ -1184,7 +1184,7 @@ pub(crate) fn upgrade_to_ver99_after(s: &mut dyn UpgradeSession) -> UpgradeResul
         vardef::TIDB_ENABLE_MDL
     );
     must_execute(s, &sql, &[])?;
-    crate::bootstrap::run_in_new_txn(s.get_store(), tidb_kv::INTERNAL_TXN_DDL, true, |t| t.set_metadata_lock(true))
+    crate::bootstrap::mutate_meta_in_new_txn(s.get_store(), tidb_kv::INTERNAL_TXN_DDL, true, |t| t.set_metadata_lock(true))
 }
 
 fn upgrade_to_ver100(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1471,7 +1471,7 @@ fn upgrade_to_ver177(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 /// Go `writeDDLTableVersion` writes mDDLTableVersion into mysql.tidb.
 pub(crate) fn write_ddl_table_version(s: &mut dyn UpgradeSession) -> UpgradeResult {
     let mut ddl_table_version = 0;
-    crate::bootstrap::run_in_new_txn(s.get_store(), tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+    crate::bootstrap::mutate_meta_in_new_txn(s.get_store(), tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
         ddl_table_version = t.get_ddl_table_version()?.0;
         Ok(())
     })?;

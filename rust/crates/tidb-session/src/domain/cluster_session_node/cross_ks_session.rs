@@ -18,8 +18,6 @@ pub struct CrossKsSessionResources {
     pub schema_validator: Arc<SchemaValidator>,
     /// Go `schemaCoordinator`'s related-table tracking.
     pub schema_pins: Arc<tidb_ddl::schema_sync::SchemaPinRegistry>,
-    /// Go `store.GetClient`.
-    pub kv_client: Option<Arc<dyn tidb_kv::Client>>,
     /// Go `store.GetMPPClient`.
     pub mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
     /// Go `Domain.GetKSGlobalVarAccessor`: the target keyspace's global
@@ -64,8 +62,8 @@ pub(crate) fn create_cross_ks_session_over(
     let slot = Arc::new(SwappableSnapshot::new());
     let handle: Arc<dyn ClusterSnapshot> = slot.clone();
     let mut storage = ClusterTableStorage::new(buffer.clone(), handle);
-    if let Some(client) = &target.kv_client {
-        storage = storage.with_client(client.clone());
+    if let Some(client) = target.store.get_client() {
+        storage = storage.with_client(client);
     }
     if let Some(client) = &target.mpp_client {
         storage = storage.with_mpp_client(client.clone());

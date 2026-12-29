@@ -281,7 +281,6 @@ fn domain_options<'a>(
             .map_err(engine_error)?,
         ),
         region_store,
-        kv_client: Arc::new(tidb_copr::cop_client::CopClient::new(authority.transport_factory())),
         discovery: Arc::new(
             tidb_domain::cluster_discovery::PdClusterDiscovery::new(
                 store.clone(),

@@ -470,7 +470,7 @@ impl Session {
 
 impl NodeConn {
     /// Go `session.GetStore().GetCodec().GetKeyspaceID`.
-    pub(crate) fn keyspace_id(&self) -> u32 { self.transactions.store().keyspace_id() }
+    pub(crate) fn keyspace_id(&self) -> u32 { self.transactions.store().get_codec().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID) }
     /// Go `session.GetLatestInfoSchema`.
     pub(crate) fn latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {self.catalog.get_latest()}
     /// Go `domain.GetDomain(sctx)`.

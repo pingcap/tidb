@@ -53,7 +53,7 @@ pub fn get_start_mode(ver: i64) -> StartMode {
 /// `finishBootstrap` writes.
 pub fn must_get_store_bootstrap_version(store: &dyn Storage) -> Result<i64, String> {
     let mut ver = 0;
-    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+    crate::bootstrap::mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
         ver = t.get_bootstrap_version()?;
         Ok(())
     })
@@ -63,7 +63,7 @@ pub fn must_get_store_bootstrap_version(store: &dyn Storage) -> Result<i64, Stri
 
 /// Go `finishBootstrap`.
 pub fn finish_bootstrap(store: &dyn Storage) -> UpgradeResult {
-    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
+    crate::bootstrap::mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |t| {
         t.finish_bootstrap(CURRENT_BOOTSTRAP_VERSION)
     })
     .map_err(|error| format!("finish bootstrap failed: {error}"))
@@ -114,7 +114,7 @@ pub fn apply_mdl_init_policy(stored: Option<bool>, policy: MdlInitPolicy) -> (bo
 /// was absent.
 pub fn init_mdl_variable(store: &dyn Storage, policy: MdlInitPolicy) -> Result<bool, String> {
     let (mut enable, mut is_null) = (false, false);
-    crate::bootstrap::run_in_new_txn(store, tidb_kv::INTERNAL_TXN_DDL, true, |t| {
+    crate::bootstrap::mutate_meta_in_new_txn(store, tidb_kv::INTERNAL_TXN_DDL, true, |t| {
         let stored = if policy == MdlInitPolicy::ForceEnable { None } else { t.get_metadata_lock()? };
         let write;
         (enable, is_null, write) = apply_mdl_init_policy(stored, policy);

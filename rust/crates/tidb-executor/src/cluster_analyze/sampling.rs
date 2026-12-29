@@ -426,7 +426,6 @@ pub(crate) fn analyze_table<S>(
     snapshot: u64,
     selected_columns: Option<&std::collections::HashSet<i64>>,
     concurrency: u64,
-    timeout: std::time::Duration,
     killer: &tidb_sqlkiller::SqlKiller,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
@@ -476,7 +475,6 @@ where
                 statement,
                 snapshot,
                 concurrency,
-                timeout,
                 cancellation.clone(),
                 resource_group,
                 ndv_jobs,
@@ -493,7 +491,6 @@ where
             options,
             concurrency,
             statement.store_batch_size,
-            timeout,
             cancellation.clone(),
             resource_group,
             progress,
@@ -534,7 +531,6 @@ fn handle_ndv_for_special_indexes<S>(
     statement: &super::AnalyzeStatement,
     snapshot: u64,
     concurrency: u64,
-    timeout: std::time::Duration,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
     ndv_jobs: Option<(&dyn crate::real_tikv_analyze::AnalyzeJobLifecycle, &crate::real_tikv_analyze::AnalyzeJobSpec)>,
@@ -620,7 +616,6 @@ where
                         concurrency,
                         snapshot,
                         analyze_snapshot: statement.analyze_snapshot,
-                        timeout,
                         cancellation: cancellation.clone(),
                         resource_group,
                         in_restricted_sql: statement.auto_analyze,
@@ -737,7 +732,6 @@ pub(super) fn collect_regions<S>(
     options: &AnalyzeOptions,
     concurrency: u64,
     store_batch_size: i64,
-    timeout: std::time::Duration,
     cancellation: std::sync::Arc<tidb_kv::CancelHandle>,
     resource_group: &str,
     progress: &(dyn Fn(i64) + Sync),
@@ -754,7 +748,7 @@ where
     let error = |e: String| AnalyzeError::unsupported(e);
     let policy = SamplePolicy::new_row_sample_collector(options.num_samples as usize, request.sample_rate)
         .ok_or_else(|| error("invalid ANALYZE sample policy".to_owned()))?;
-    let transport = native_transport(opener, timeout).map_err(error)?;
+    let transport = opener.copr_store().transport();
     let (read_ts, isolation) = read_policy(snapshot_enabled, snapshot);
     let mut builder = tidb_distsql::RequestBuilder::new();
     builder
@@ -1109,28 +1103,6 @@ mod tests {
         malformed.fm_sketch.pop();
         assert!(schema.project_collector(&plan, malformed).is_err());
     }
-}
-
-/// Go's ANALYZE sends its sampling and index requests through the store's
-/// coprocessor client (`copr.CopClient` over the `KVStore`): here the node's
-/// client-rust store, which the opener carries.
-pub(crate) fn native_transport<S: tidb_store_driver_txn::transaction::StoreClient>(
-    opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
-    timeout: std::time::Duration,
-) -> Result<
-    tidb_copr::cop_paging::NativeCopTransport<dyn tidb_copr::cop_store::NativeCopStore>,
-    String,
-> {
-    let store = opener
-        .cop_store()
-        .ok_or_else(|| "ANALYZE needs the node's store".to_owned())?;
-    Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-        std::sync::Arc::clone(store),
-        tidb_copr::cop_paging::CopRuntimeConfig {
-            default_timeout: timeout,
-            ..Default::default()
-        },
-    ))
 }
 
 /// Go `defer e.memTracker.Release(...)` / `Detach()`: an ANALYZE job's

@@ -94,8 +94,8 @@ impl<S: Storage> Storage for InjectedStore<S> {
         self.storage.get_cluster_id()
     }
 
-    fn keyspace_id(&self) -> u32 {
-        self.storage.keyspace_id()
+    fn get_codec(&self) -> tikv_client::request::Keyspace {
+        self.storage.get_codec()
     }
 
     fn get_keyspace(&self) -> &str {
@@ -104,6 +104,10 @@ impl<S: Storage> Storage for InjectedStore<S> {
 
     fn get_pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
         self.storage.get_pd_client()
+    }
+
+    fn get_client(&self) -> Option<Arc<dyn crate::Client>> {
+        self.storage.get_client()
     }
 
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {

@@ -62,7 +62,7 @@ impl Glue for ProgressGlue {
     fn create_session(&self) -> tidb_br::errors::Result<Box<dyn tidb_br::glue::Session>> {
         unimplemented!()
     }
-    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_br::glue::Storage>> {
+    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_kv::kv_storage::Storage>> {
         unimplemented!()
     }
     fn owns_storage(&self) -> bool {

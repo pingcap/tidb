@@ -804,15 +804,13 @@ fn gc_delete_range_job_ids(
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     ts: u64,
 ) -> Result<BTreeSet<i64>, DdlPlanError> {
-    let ctx = tikv_client::util::with_internal_source_type(
-        &tikv_client::trace::TraceContext::new(),
-        tidb_kv::INTERNAL_TXN_DDL,
-    );
-    let opts = [tidb_sqlexec::exec_option_with_snapshot(ts)];
-    let (rows, _) = pool
-        .restricted_sql_executor()
-        .exec_restricted_sql(&ctx, &opts, "select distinct job_id from mysql.gc_delete_range", &[])
-        .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&*error)))?;
+    let rows = pool
+        .exec_restricted_sql_with(
+            &[tidb_sqlexec::exec_option_with_snapshot(ts)],
+            "select distinct job_id from mysql.gc_delete_range",
+            &[],
+        )
+        .map_err(DdlPlanError::from_mysql_error)?;
     Ok(rows
         .iter()
         .map(|row| row.first().map_or(0, tidb_datatype::Datum::get_int64))

@@ -22,7 +22,7 @@ use crate::upgrade_run::{finish_bootstrap, get_start_mode, must_get_store_bootst
 /// Go `RevertVersionAndVariables`' `m.FinishBootstrap(ver)`: the version in
 /// meta.
 fn set_store_bootstrap_version(stack: &UnistoreClusterStack, ver: i64) {
-    crate::bootstrap::run_in_new_txn(&stack.opener, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |m| m.finish_bootstrap(ver))
+    crate::bootstrap::mutate_meta_in_new_txn(&stack.opener, tidb_kv::INTERNAL_TXN_BOOTSTRAP, true, |m| m.finish_bootstrap(ver))
         .unwrap();
 }
 

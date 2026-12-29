@@ -234,6 +234,7 @@ pub fn estimate_table_row_size<S: tikv_client::PdClient>(
     let estimate = || -> Result<i64, String> {
         let rows = exec
             .exec_restricted_sql_with(
+                &[],
                 "select AVG_ROW_LENGTH from information_schema.tables where TIDB_TABLE_ID = %?",
                 &[tidb_sqlescape::SqlArg::Signed(table_id)],
             )

@@ -94,7 +94,7 @@ impl<S: StoreClient> Drop for InitializationGuard<S> {
 
 impl<S: StoreClient + Send + 'static> SessionManager<S> {
     /// Go `Manager.createSessionManager`: the caller opens the target store,
-    /// supplies its scoped etcd handle and its store-owned KV/MPP clients.
+    /// supplies its scoped etcd handle and its MPP client.
     /// `instance_vars` are the variables of this instance, which answer what
     /// a session reads from it and not from the target keyspace.
     pub fn create_session_manager(
@@ -103,7 +103,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         etcd: Option<Arc<tidb_pd_client::EtcdClient>>,
         info: tidb_domain_serverinfo::serverinfo::ServerInfo,
         schema_lease: Duration,
-        kv_client: Option<Arc<dyn tidb_kv::Client>>,
         mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
         instance_vars: tidb_domain::global_sysvars::GlobalSysvars,
     ) -> Result<Arc<Self>, String> {
@@ -193,7 +192,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             None,
         );
         let pins = Arc::new(tidb_ddl::schema_sync::SchemaPinRegistry::default());
-        let kv_client = Some(kv_client.unwrap_or_else(|| store_kv_client(opener.store().clone())));
         let mpp_client = Some(mpp_client.unwrap_or_else(|| {
             let cache = catalog.clone();
             Arc::new(tidb_copr::mpp_client::MPPClient::new(
@@ -212,7 +210,6 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             info_cache: catalog.clone(),
             schema_validator: validator.clone(),
             schema_pins: pins.clone(),
-            kv_client,
             mpp_client,
             global_vars: Arc::new(tidb_domain_crossks::GlobalVarCache::new(
                 ctx,
@@ -427,37 +424,6 @@ impl<S: StoreClient> Drop for SessionManager<S> {
     }
 }
 
-/// Go `store.GetClient`: the coprocessor client of a store that is not this
-/// node's own.
-pub fn store_kv_client<S: StoreClient>(store: tidb_kv::driver::tikv_store::TikvStore<S>) -> Arc<dyn tidb_kv::Client> {
-    Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(TargetReadSessionFactory { store: Arc::new(store) })))
-}
-
-/// Go `store.GetClient`: coprocessor requests use the target's own store.
-struct TargetReadSessionFactory<S: StoreClient> {
-    store: Arc<tidb_kv::driver::tikv_store::TikvStore<S>>,
-}
-impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
-    for TargetReadSessionFactory<S>
-{
-    type Transport =
-        tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
-    /// Go `store.GetClient` for the target keyspace.
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            self.store.clone(),
-            tidb_copr::cop_paging::CopRuntimeConfig::default(),
-        ))
-    }
-    /// Go `store.GetClient().Send` for batched target coprocessor requests.
-    fn send_batch(
-        &self,
-        request: &tidb_kv::TransportRequest,
-    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.store, request)
-    }
-}
-
 /// Go `getOrCreateStore`: SYSTEM is retained outside individual runtimes.
 struct StoreFactory {
     config: tidb_domain_core::node_config::NodeConfig,
@@ -538,7 +504,6 @@ impl StoreFactory {
             client.map(Arc::new),
             info,
             self.config.schema_lease,
-            None,
             None,
             self.instance_vars.clone(),
         )

@@ -3376,6 +3376,7 @@ mod schema_sync_tests {
                 // The bootstrap stored every GLOBAL variable's row; updating
                 // it in place takes no `_tidb_rowid` from this pool's allocator.
                 match limit_pool.exec_restricted_sql_with(
+                    &[],
                     "UPDATE HIGH_PRIORITY mysql.global_variables SET variable_value = %? WHERE variable_name = %?",
                     &[
                         tidb_sqlescape::SqlArg::String(limit.as_bytes()),

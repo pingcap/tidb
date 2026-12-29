@@ -42,10 +42,8 @@ pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
     /// Resource group every transaction and direct MaxTS snapshot opened
     /// through this capability attaches to its TiKV request contexts.
     resource_group_name: Option<Arc<str>>,
-    /// The same store as the coprocessor reads through it (Go's copr over
-    /// the `KVStore`), for the reads this opener's users issue themselves --
-    /// ANALYZE's sampling.
-    cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore>,
+    /// Go `tikvStore.coprStore`.
+    copr_store: Arc<tidb_copr::store::Store<S>>,
 }
 
 impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
@@ -55,16 +53,16 @@ impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
             timeout: self.timeout,
             protocol: self.protocol,
             resource_group_name: self.resource_group_name.clone(),
-            cop_store: Arc::clone(&self.cop_store),
+            copr_store: Arc::clone(&self.copr_store),
         }
     }
 }
 
 impl<S: tikv_client::PdClient> TikvStorage<S> {
-    /// The node's store for coprocessor reads.
+    /// Go `tikvStore.coprStore`: the store's coprocessor side.
     #[must_use]
-    pub fn cop_store(&self) -> Option<&Arc<dyn tidb_copr::cop_store::NativeCopStore>> {
-        Some(&self.cop_store)
+    pub fn copr_store(&self) -> &Arc<tidb_copr::store::Store<S>> {
+        &self.copr_store
     }
 
     /// The node's client-rust store (Go `tikvStore`'s `*tikv.KVStore`).
@@ -106,13 +104,14 @@ where
         // before any transaction of this store tags a request.
         tidb_tablecodec::init();
         let store = Arc::new(store);
-        let cop_store: Arc<dyn tidb_copr::cop_store::NativeCopStore> = Arc::clone(&store) as _;
+        let copr_cache = tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache;
+        let copr_store = Arc::new(tidb_copr::store::Store::new(Arc::clone(&store), &copr_cache)?);
         Ok(Self {
             store,
             timeout,
             protocol: CommitProtocol::two_phase_only(),
             resource_group_name: None,
-            cop_store,
+            copr_store,
         })
     }
 
@@ -385,7 +384,7 @@ where
     }
 
     fn keyspace_id(&self) -> u32 {
-        tidb_kv::kv_storage::Storage::keyspace_id(self)
+        self.store.store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
     }
 }
 
@@ -409,10 +408,6 @@ where
 
     fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client> {
         self.store.pd_http_client()
-    }
-
-    fn keyspace(&self) -> tikv_client::request::Keyspace {
-        self.store.store().keyspace()
     }
 
     fn get_gc_state(&self) -> Result<tidb_kv::driver::tikv_store::GcState, String> {
@@ -441,8 +436,8 @@ where
         self.store.cluster_id()
     }
 
-    fn keyspace_id(&self) -> u32 {
-        self.store.store().keyspace().context_keyspace_id().unwrap_or(u32::MAX)
+    fn get_codec(&self) -> tikv_client::request::Keyspace {
+        self.store.store().keyspace()
     }
 
     fn get_keyspace(&self) -> &str {
@@ -451,6 +446,10 @@ where
 
     fn get_pd_client(&self) -> Option<&dyn tidb_kv::pd_client::PdClient> {
         Some(&*self.store)
+    }
+
+    fn get_client(&self) -> Option<Arc<dyn tidb_kv::Client>> {
+        Some(self.copr_store.get_client())
     }
 
     fn as_helper_storage(&self) -> Option<&dyn tidb_kv::kv_storage::HelperStorage> {

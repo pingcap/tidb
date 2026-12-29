@@ -60,8 +60,6 @@ pub struct DomainOptions<'a, S: StoreClient> {
     pub auto_id_service: Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>,
     /// Go `kv.SplittableStore` and the region cache.
     pub region_store: Arc<dyn tidb_kv::region_map::RegionStore>,
-    /// Go `store.GetClient()`.
-    pub kv_client: Arc<dyn tidb_kv::Client>,
     /// Go's `CLUSTER_INFO` retrievers of the store's servers.
     pub discovery: Arc<dyn tidb_domain::cluster_topology::ClusterDiscovery>,
     /// The resource manager behind Go `store.GetPDClient()`.
@@ -454,7 +452,7 @@ where
     )
     .with_global_config_syncer(global_config_keeper.syncer())
     .with_mpp_client(mpp_client)
-    .with_kv_client(Arc::clone(&options.kv_client))
+    .with_kv_client(options.opener.copr_store().get_client())
     .with_region_store(Arc::clone(&options.region_store))
     .with_server_info(Arc::clone(&server_info))
     .with_connection_ids(tidb_domain_core::connection_ids::new_connection_id_allocator(

@@ -51,7 +51,6 @@ fn test_manager() {
         ),
         schema_validator: validator,
         schema_pins: pins.clone(),
-        kv_client: target.factory.kv_client.clone(),
         mpp_client: target.factory.mpp_client.clone(),
         global_vars: Arc::new(tidb_domain_crossks::GlobalVarCache::new(
             tidb_gocontext::Context::background(),
@@ -178,7 +177,6 @@ fn test_manager() {
         None,
         info,
         Duration::from_secs(1),
-        target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
@@ -248,7 +246,6 @@ fn read_global_variables_of_target_keyspace() {
         None,
         target.factory.server_info.as_ref().unwrap().get_local_server_info(),
         Duration::from_secs(1),
-        target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
         instance.clone(),
     )
@@ -348,7 +345,6 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
             .unwrap()
             .get_local_server_info(),
         Duration::from_secs(1),
-        target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
@@ -476,7 +472,6 @@ fn test_domain_acquire_ks_runtime_handle() {
                     None,
                     info.clone(),
                     Duration::from_secs(1),
-                    target.factory().kv_client.clone(),
                     target.factory().mpp_client.clone(),
                     tidb_domain::global_sysvars::GlobalSysvars::new(),
                 )
@@ -552,7 +547,6 @@ fn test_domain_acquire_ks_runtime_handle() {
         .factory()
         .install_cross_ks_factory(Arc::new({
             let opener = serving.transaction_opener();
-            let kv = serving.factory().kv_client.clone();
             let mpp = serving.factory().mpp_client.clone();
             let mut info = target
                 .factory()
@@ -569,7 +563,6 @@ fn test_domain_acquire_ks_runtime_handle() {
                     None,
                     info.clone(),
                     Duration::from_secs(1),
-                    kv.clone(),
                     mpp.clone(),
                     tidb_domain::global_sysvars::GlobalSysvars::new(),
                 )
@@ -675,7 +668,6 @@ fn test_manager_etcd() {
         Some(client.clone()),
         info,
         Duration::from_millis(500),
-        target.factory().kv_client.clone(),
         target.factory().mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
@@ -887,7 +879,6 @@ fn test_manager_etcd() {
         Some(client.clone()),
         info,
         Duration::from_millis(500),
-        None,
         None,
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     );

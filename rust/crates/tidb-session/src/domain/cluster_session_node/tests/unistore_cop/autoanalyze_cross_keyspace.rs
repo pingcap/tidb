@@ -77,7 +77,6 @@ fn test_analyze_user_table_on_service_node() {
         None,
         sys_dom.server_info.as_ref().expect("the node's info").get_local_server_info(),
         Duration::from_secs(1),
-        user_dom.kv_client.clone(),
         user_dom.mpp_client.clone(),
         tidb_domain::global_sysvars::GlobalSysvars::new(),
     )

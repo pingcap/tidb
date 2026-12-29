@@ -297,7 +297,7 @@ pub fn check_foreign_key_constrain(
         params.push(SqlArg::String(cols[i].lowercase().as_bytes()));
     }
     sql.push_str(") limit 1");
-    let rows = pool.exec_restricted_sql_with(&sql, &params)?;
+    let rows = pool.exec_restricted_sql_with(&[], &sql, &params)?;
     if !rows.is_empty() {
         return Err(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_NO_REFERENCED_ROW2

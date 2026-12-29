@@ -17,51 +17,10 @@
 //! opener every session shares. Statements reach it only through the shared
 //! planner and executor (`tidb-executor::cluster_storage` / `remote_scan`).
 
-use tidb_copr::cop_client::RealTiKvSessionTransportFactory;
 use std::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
-use tidb_copr::cop_paging::CopRuntimeConfig;
-use tidb_copr::copr_cache::CoprCache;
 use tidb_kv::driver::tikv_store::TikvStore;
-
-/// The production node's coprocessor transport: Go's `pkg/store/copr` over
-/// the node's client-rust store.
-pub type ProductionReadTransport = tidb_copr::cop_paging::NativeCopTransport<TikvStore>;
-
-/// Opens worker-local coprocessor transports over process-owned capabilities.
-///
-/// This value contains no worker join authority: the process authority owns
-/// the node's client-rust store, whose region cache, store clients and
-/// background work every coprocessor read shares.
-pub struct ProductionReadSessionFactory {
-    tikv_store: Arc<TikvStore>,
-    default_timeout: Duration,
-    copr_cache: Option<CoprCache>,
-}
-
-impl RealTiKvSessionTransportFactory for ProductionReadSessionFactory {
-    type Transport = ProductionReadTransport;
-
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            Arc::clone(&self.tikv_store),
-            CopRuntimeConfig {
-                default_timeout: self.default_timeout,
-                shared_cache: self.copr_cache.clone(),
-                ..CopRuntimeConfig::default()
-            },
-        ))
-    }
-
-    fn send_batch(
-        &self,
-        request: &tidb_kv::TransportRequest,
-    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.tikv_store, request)
-    }
-}
 
 /// Write capability re-exported so the server never depends on `tidb-kv`
 /// directly; the dependency direction stays server -> exec -> txnkv.
@@ -90,9 +49,7 @@ impl std::error::Error for ProcessAuthorityError {}
 
 /// The unique process authority over the node's store.
 pub struct ProductionReadProcessAuthority {
-    factory: Option<Arc<ProductionReadSessionFactory>>,
     transaction_opener: Option<TikvStorage>,
-    copr_cache: Option<CoprCache>,
     tikv_store: TikvStore,
 }
 
@@ -143,13 +100,6 @@ impl ProductionReadProcessAuthority {
     where
         F: FnOnce(&TikvStorage) -> Result<(), String>,
     {
-        let copr_cache = CoprCache::from_config(&tidb_config::tikvcfg::get_global_config().tikv_client.copr_cache)
-            .map_err(|error| ProcessAuthorityError::Transport(error.to_string()))?;
-        let factory = ProductionReadSessionFactory {
-            tikv_store: Arc::new(tikv_store.clone()),
-            default_timeout: timeout,
-            copr_cache: copr_cache.clone(),
-        };
         // Go's `tikvStore.Begin` over the node's one `KVStore`: transactions
         // share its region cache, sender, lock resolver and txn safe point.
         let transaction_opener =
@@ -160,9 +110,7 @@ impl ProductionReadProcessAuthority {
                 .with_commit_protocol(tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol());
         startup(&transaction_opener).map_err(ProcessAuthorityError::Startup)?;
         Ok(Self {
-            factory: Some(Arc::new(factory)),
             transaction_opener: Some(transaction_opener),
-            copr_cache,
             tikv_store,
         })
     }
@@ -172,20 +120,6 @@ impl ProductionReadProcessAuthority {
     #[must_use]
     pub fn tikv_store(&self) -> &TikvStore {
         &self.tikv_store
-    }
-
-    /// The process-owned capability that opens worker-local transports.
-    ///
-    /// This is what a coprocessor-backed scan source needs and all it needs:
-    /// it opens no PD client, no region cache and no runtime of its own (see
-    /// [`RealTiKvSessionTransportFactory`]).
-    #[must_use]
-    pub fn transport_factory(&self) -> Arc<ProductionReadSessionFactory> {
-        Arc::clone(
-            self.factory
-                .as_ref()
-                .expect("production process authority is closed"),
-        )
     }
 
     /// Cloneable write capability over the same store; it reconnects
@@ -200,11 +134,9 @@ impl ProductionReadProcessAuthority {
 
     /// Closes the store (Go `tikvStore.Close`).
     pub fn shutdown(&mut self) -> Result<(), ReadProcessShutdownError> {
-        if let Some(cache) = self.copr_cache.take() {
-            cache.close();
+        if let Some(store) = self.transaction_opener.take() {
+            store.copr_store().close();
         }
-        drop(self.factory.take());
-        drop(self.transaction_opener.take());
         // Go `mppStoreProber.Stop`: its probes send through the store.
         tidb_copr::mpp_probe::global_mpp_failed_store_prober().stop();
         self.tikv_store

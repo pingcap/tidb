@@ -809,6 +809,7 @@ fn get_table_estimated_count(
     });
     let rows = if dropping.is_empty() {
         sess_pool.exec_restricted_sql_with(
+            &[],
             "select table_rows from information_schema.tables where tidb_table_id=%?",
             &[tidb_sqlescape::SqlArg::Signed(table.id)],
         )
@@ -816,6 +817,7 @@ fn get_table_estimated_count(
         // Go passes the IDs as one quoted string, which matches the first
         // partition only, and reads the DECIMAL sum as an integer.
         sess_pool.exec_restricted_sql_with(
+            &[],
             &format!(
                 "select cast(sum(table_rows) as signed) from information_schema.partitions where tidb_partition_id in ({})",
                 dropping.join(",")
@@ -1745,6 +1747,7 @@ mod tests {
 
         fn exec_restricted_sql_with(
             &self,
+            _: &[tidb_sqlexec::OptionFuncAlias],
             _: &str,
             _: &[tidb_sqlescape::SqlArg<'_>],
         ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {

@@ -268,7 +268,7 @@ impl GcBarrierDaemon {
             return Err("GC barrier requires a storage with PD".to_owned());
         };
         let ks_id = if keyspace_name.is_empty() || keyspace_name == store.get_keyspace() {
-            store.keyspace_id()
+            store.get_codec().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID)
         } else {
             let cached = self.ks_ids.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(keyspace_name).copied();
             match cached {

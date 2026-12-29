@@ -143,16 +143,13 @@ pub trait Transaction: Send {
 
 /// Go `helper.Storage` (`pkg/store/helper`): a TiKV-compatible store, with
 /// the calls Go makes through its PD and TiKV clients.
-pub trait HelperStorage: crate::tiflash_client::TiFlashClient {
+pub trait HelperStorage: Storage + crate::tiflash_client::TiFlashClient {
     /// Go `GetLockResolver().Resolving()`: the locks the store's
     /// transactions are resolving now.
     fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock>;
 
     /// Go `GetPDHTTPClient`; `None` for a store without a PD server.
     fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client>;
-
-    /// The keyspace Go's `GetCodec` encodes keys and ranges in.
-    fn keyspace(&self) -> tikv_client::request::Keyspace;
 
     /// Go `GetPDClient().GetGCStatesClient(keyspaceID).GetGCState`.
     fn get_gc_state(&self) -> Result<crate::driver::tikv_store::GcState, String>;
@@ -225,9 +222,9 @@ pub trait Storage: Send + Sync {
         0
     }
 
-    /// Go `GetCodec().GetKeyspaceID()`: `tikv.NullspaceID` for API V1.
-    fn keyspace_id(&self) -> u32 {
-        u32::MAX
+    /// Go `GetCodec`: how the store's keys and ranges are encoded.
+    fn get_codec(&self) -> tikv_client::request::Keyspace {
+        tikv_client::request::Keyspace::Disable
     }
 
     /// Go `GetKeyspace`: the name of the store's keyspace.
@@ -238,6 +235,11 @@ pub trait Storage: Send + Sync {
     /// Go `store.(kv.StorageWithPD).GetPDClient()`: `None` for a store
     /// without a PD server.
     fn get_pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
+        None
+    }
+
+    /// Go `GetClient`: `None` for a store without a coprocessor.
+    fn get_client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
         None
     }
 
@@ -289,8 +291,8 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
         (**self).get_cluster_id()
     }
 
-    fn keyspace_id(&self) -> u32 {
-        (**self).keyspace_id()
+    fn get_codec(&self) -> tikv_client::request::Keyspace {
+        (**self).get_codec()
     }
 
     fn get_keyspace(&self) -> &str {
@@ -299,6 +301,10 @@ impl<T: Storage + ?Sized> Storage for std::sync::Arc<T> {
 
     fn get_pd_client(&self) -> Option<&dyn crate::pd_client::PdClient> {
         (**self).get_pd_client()
+    }
+
+    fn get_client(&self) -> Option<std::sync::Arc<dyn crate::Client>> {
+        (**self).get_client()
     }
 
     fn as_helper_storage(&self) -> Option<&dyn HelperStorage> {

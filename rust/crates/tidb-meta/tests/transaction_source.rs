@@ -2228,16 +2228,26 @@ impl tidb_kv::tiflash_client::TiFlashClient for RecordedMvcc {
     }
 }
 
+impl tidb_kv::kv_storage::Storage for RecordedMvcc {
+    fn begin(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+
+    fn begin_read_only(&self) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+
+    fn begin_read_only_at(&self, _: u64) -> std::result::Result<Box<dyn tidb_kv::kv_storage::Transaction>, tidb_kv::Error> {
+        unreachable!()
+    }
+}
+
 impl tidb_kv::kv_storage::HelperStorage for RecordedMvcc {
     fn resolving(&self) -> Vec<tikv_client::transaction::ResolvingLock> {
         unreachable!()
     }
 
     fn get_pd_http_client(&self) -> Option<tikv_client::pd_http::Client> {
-        unreachable!()
-    }
-
-    fn keyspace(&self) -> tikv_client::request::Keyspace {
         unreachable!()
     }
 

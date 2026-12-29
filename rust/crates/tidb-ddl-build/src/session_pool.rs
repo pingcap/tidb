@@ -191,11 +191,11 @@ pub trait DdlSessionPool: Send + Sync {
         &self,
         sql: &str,
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
-        self.exec_restricted_sql_with(sql, &[])
+        self.exec_restricted_sql_with(&[], sql, &[])
     }
 
     /// [`Self::exec_restricted_sql`] over Go's `%n` / `%?` template and its
-    /// arguments: `ExecRestrictedSQL(ctx, nil, sql, params...)`, which escapes
+    /// arguments: `ExecRestrictedSQL(ctx, opts, sql, params...)`, which escapes
     /// them as `sqlescape.EscapeSQL` does.
     ///
     /// # Errors
@@ -203,6 +203,7 @@ pub trait DdlSessionPool: Send + Sync {
     /// The escaping's error, or the statement's.
     fn exec_restricted_sql_with(
         &self,
+        opts: &[tidb_sqlexec::OptionFuncAlias],
         sql: &str,
         args: &[tidb_sqlescape::SqlArg<'_>],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_terror::MysqlError> {
@@ -211,7 +212,7 @@ pub trait DdlSessionPool: Send + Sync {
             tidb_kv::INTERNAL_TXN_DDL,
         );
         self.restricted_sql_executor()
-            .exec_restricted_sql(&ctx, &[], sql, args)
+            .exec_restricted_sql(&ctx, opts, sql, args)
             .map(|(rows, _)| rows)
             .map_err(|error| tidb_terror::MysqlError::of_cause(&*error))
     }
@@ -229,7 +230,7 @@ pub trait DdlSessionPool: Send + Sync {
         sql.push(')');
         let args = names.iter().map(|name| tidb_sqlescape::SqlArg::String(name.as_bytes())).collect::<Vec<_>>();
         Ok(self
-            .exec_restricted_sql_with(&sql, &args)?
+            .exec_restricted_sql_with(&[], &sql, &args)?
             .into_iter()
             .map(|row| {
                 let text = |datum: Option<&tidb_datatype::Datum>| {

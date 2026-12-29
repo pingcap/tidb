@@ -34,14 +34,6 @@ impl TikvImportStore {
         self.storage.store()
     }
 
-    /// Go `store.GetClient()`: the store's coprocessor client.
-    fn kv_client(&self) -> Result<Arc<dyn tidb_kv::Client>, String> {
-        if !self.other_keyspace {
-            return self.domain.kv_client.clone().ok_or_else(|| "this instance has no coprocessor client".to_owned());
-        }
-        Ok(tidb_session::domain::cross_ks::store_kv_client(self.store().clone()))
-    }
-
     /// Go `store.NewEtcdCli(store)`: a client under the store's keyspace
     /// namespace.
     fn etcd_client(&self) -> Result<Option<Arc<EtcdClient>>, String> {
@@ -187,7 +179,7 @@ impl tidb_dxf_importinto::ImportStore for TikvImportStore {
         backoff_weight: i32,
     ) -> Result<tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager, String> {
         Ok(tidb_ingestor_ingestctrl::checksum::TiKVChecksumManager::for_import_into(
-            self.kv_client()?,
+            self.storage.copr_store().get_client(),
             Arc::new(self.store().clone()),
             task_id,
             dist_sql_scan_concurrency,

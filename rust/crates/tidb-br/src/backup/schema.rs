@@ -29,7 +29,8 @@ use crate::checkpoint::backup::BackupRunner;
 use crate::checkpoint::ChecksumItem;
 use crate::checksum::ExecutorBuilder;
 use crate::errors::{self, Result, ERR_BACKUP_CHECKSUM_MISMATCH};
-use crate::glue::{Domain, Progress, Storage};
+use crate::glue::{Domain, Progress};
+use tidb_kv::kv_storage::Storage;
 use crate::metautil::{AppendOp, ChecksumStats, MetaItem, MetaWriter, StatsWriter};
 use crate::utils::misc::{is_sys_db, temporary_db_name, LABEL_RULE_BATCH_SIZE};
 
@@ -302,7 +303,8 @@ impl SchemaInfo {
             .set_explicit_request_source_type(EXPLICIT_TYPE_BR)
             .set_concurrency(concurrency)
             .build()?;
-        let resp = exe.execute(ctx, store.get_client().as_ref(), || {})?;
+        let client = store.get_client().ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?;
+        let resp = exe.execute(ctx, client.as_ref(), || {})?;
         self.crc64xor = resp.checksum.unwrap_or_default();
         self.total_kvs = resp.total_kvs.unwrap_or_default();
         self.total_bytes = resp.total_bytes.unwrap_or_default();
@@ -410,7 +412,7 @@ impl SchemaInfo {
         domain: Option<&dyn Domain>,
     ) -> Result<(bool, HashMap<String, bool>)> {
         let table = self.table_info.as_ref().expect("a table schema");
-        let codec = StoreCodec(store);
+        let codec = store.get_codec();
         let db_name = self.db_info.name.lowercase();
         let table_name = table.name.lowercase();
         let rule_id = tidb_ddl_label::new_rule_id(&codec, db_name, table_name, "");
@@ -443,22 +445,5 @@ impl SchemaInfo {
             }
         }
         Ok((table_allowed, partitions))
-    }
-}
-
-/// The store's codec, as label rule IDs read it.
-struct StoreCodec<'a>(&'a dyn Storage);
-
-impl tidb_ddl_label::LabelCodec for StoreCodec<'_> {
-    fn has_keyspace_meta(&self) -> bool {
-        !self.0.keyspace_prefix().is_empty()
-    }
-
-    fn keyspace_id(&self) -> u32 {
-        self.0.keyspace_id()
-    }
-
-    fn encode_region_range(&self, start: &[u8], end: &[u8]) -> (Vec<u8>, Vec<u8>) {
-        self.0.encode_range(start, end)
     }
 }

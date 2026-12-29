@@ -19,43 +19,26 @@
 
 use tidb_datatype::DatumRow as _;
 use std::sync::Arc;
-use std::time::Duration;
 
 use tidb_br::errors::{errorf, Result};
 use tidb_domain_core::domain::Domain;
-use tidb_store_driver_txn::transaction::{TikvStorage, TikvTxn};
-use tidb_kv::driver::tikv_store::TikvStore;
-
-/// Each snapshot read's deadline.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
+use tidb_store_driver_txn::transaction::TikvStorage;
 
 /// The BRIE node over this server's TiKV store.
 pub(crate) struct TikvBrieNode {
-    storage: Arc<BrStorage>,
+    storage: Arc<TikvStorage>,
     domain: Arc<Domain>,
 }
 
 impl TikvBrieNode {
-    pub(crate) fn new(
-        store: TikvStore,
-        opener: TikvStorage,
-        client: Arc<dyn tidb_kv::Client>,
-        domain: Arc<Domain>,
-    ) -> Self {
-        Self {
-            storage: Arc::new(BrStorage {
-                store,
-                opener: Arc::new(opener),
-                client,
-            }),
-            domain,
-        }
+    pub(crate) fn new(storage: TikvStorage, domain: Arc<Domain>) -> Self {
+        Self { storage: Arc::new(storage), domain }
     }
 }
 
 impl tidb_executor::brie::BrieNode for TikvBrieNode {
-    fn storage(&self) -> std::result::Result<Arc<dyn tidb_br::glue::Storage>, String> {
-        Ok(Arc::clone(&self.storage) as Arc<dyn tidb_br::glue::Storage>)
+    fn storage(&self) -> std::result::Result<Arc<dyn tidb_kv::kv_storage::Storage>, String> {
+        Ok(Arc::clone(&self.storage) as Arc<dyn tidb_kv::kv_storage::Storage>)
     }
 
     fn domain(&self) -> std::result::Result<Arc<dyn tidb_br::glue::Domain>, String> {
@@ -64,113 +47,6 @@ impl tidb_executor::brie::BrieNode for TikvBrieNode {
 
     fn create_session(&self) -> std::result::Result<Box<dyn tidb_br::glue::Session>, String> {
         Ok(Box::new(BrSession::new(&self.domain)?))
-    }
-}
-
-/// Go `kv.Storage` / `tikv.Storage` of this node.
-struct BrStorage {
-    store: TikvStore,
-    opener: Arc<TikvStorage>,
-    client: Arc<dyn tidb_kv::Client>,
-}
-
-/// Go `GetSnapshot(kv.NewVersion(ts))`: a read-only transaction at `ts`.
-struct BrSnapshot(Option<Box<TikvTxn<tikv_client::PdRpcClient>>>);
-
-impl BrSnapshot {
-    fn txn(&mut self) -> &mut TikvTxn<tikv_client::PdRpcClient> {
-        self.0.as_mut().expect("the snapshot is open until dropped")
-    }
-}
-
-impl Drop for BrSnapshot {
-    fn drop(&mut self) {
-        if let Some(txn) = self.0.take() {
-            let _ = txn.rollback();
-        }
-    }
-}
-
-impl tidb_br::glue::KvSnapshot for BrSnapshot {
-    fn get(&mut self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
-        self.txn()
-            .snapshot_get(key, &call)
-            .map(|r| r.value)
-            .map_err(|e| errorf(e.to_string()))
-    }
-
-    fn scan(
-        &mut self,
-        start: &[u8],
-        end: &[u8],
-        limit: Option<usize>,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), READ_TIMEOUT).0;
-        self.txn()
-            .snapshot_scan(start, end, limit, &call)
-            .map_err(|e| errorf(e.to_string()))
-    }
-}
-
-/// A snapshot that could not be opened: every read answers the error.
-struct FailedSnapshot(String);
-
-impl tidb_br::glue::KvSnapshot for FailedSnapshot {
-    fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>> {
-        Err(errorf(self.0.clone()))
-    }
-
-    fn scan(&mut self, _: &[u8], _: &[u8], _: Option<usize>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        Err(errorf(self.0.clone()))
-    }
-}
-
-impl tidb_br::glue::Storage for BrStorage {
-    fn tikv(&self) -> &TikvStore {
-        &self.store
-    }
-
-    fn get_snapshot(&self, ts: u64) -> Box<dyn tidb_br::glue::KvSnapshot> {
-        match self.opener.begin_read_only_at(ts) {
-            Ok(txn) => Box::new(BrSnapshot(Some(txn))),
-            Err(e) => Box::new(FailedSnapshot(e.to_string())),
-        }
-    }
-
-    fn current_version(&self) -> Result<u64> {
-        self.store.get_timestamp_async().wait().map_err(errorf)
-    }
-
-    fn get_client(&self) -> Arc<dyn tidb_kv::Client> {
-        Arc::clone(&self.client)
-    }
-
-    fn keyspace_id(&self) -> u32 {
-        match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id } => keyspace_id,
-            _ => tidb_br::gc::NULLSPACE_ID,
-        }
-    }
-
-    /// Go `codecV2.GetKeyspace`: `'x'` and the 3-byte keyspace ID.
-    fn keyspace_prefix(&self) -> Vec<u8> {
-        match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { keyspace_id: id } => {
-                vec![b'x', (id >> 16) as u8, (id >> 8) as u8, id as u8]
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    /// Go `GetCodec().GetAPIVersion()`: V2 with a keyspace, else V1.
-    fn api_version(&self) -> i32 {
-        match self.store.store().keyspace() {
-            tikv_client::request::Keyspace::Enable { .. } => {
-                tidb_proto::kvrpcpb::ApiVersion::V2 as i32
-            }
-            _ => tidb_proto::kvrpcpb::ApiVersion::V1 as i32,
-        }
     }
 }
 

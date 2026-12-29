@@ -193,7 +193,7 @@ pub struct NativeCopTransport<S: ?Sized> {
 }
 
 impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
-    /// A transport over `store` with `config`'s timeout, cache and paging
+    /// A transport over `store` with `config`'s cache and paging
     /// policy.
     #[must_use]
     pub fn new(store: Arc<S>, config: CopRuntimeConfig) -> Self {
@@ -283,7 +283,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopTransport<S> {
         let keep_order = metadata.keep_order;
         // Go `CoprReqTimeout`; a task carrying `tikvClientReadTimeout` waits
         // that instead (`handleTaskOnce`).
-        let timeout = self.config.default_timeout;
+        let timeout = Duration::from_nanos(
+            tidb_config::config_tree::config::get_global_config().tikv_client.copr_req_timeout.max(0) as u64,
+        );
         let mut snapshot_locks = SnapshotLockSet::default();
         if !metadata.is_staleness {
             // A read passes over its own transaction's locks.

@@ -88,9 +88,7 @@ fn install_brie_node(
     authority: &tidb_store_driver::real_tikv_read::ProductionReadProcessAuthority,
 ) {
     tidb_executor::brie::set_brie_node(Some(Arc::new(crate::brie_node::TikvBrieNode::new(
-        authority.tikv_store().clone(),
         authority.transaction_opener(),
-        Arc::new(tidb_copr::cop_client::CopClient::new(authority.transport_factory())),
         Arc::clone(&stack.factory),
     ))));
 }

@@ -160,9 +160,7 @@ impl NodeDdlSessionPool {
             catalog, privileges, globals.clone(), Arc::clone(&stats), row_ids,
             crate::domain::cluster_session_node::open_pool_session,
         ).with_schema_validator(schema_validator)
-        .with_kv_client(Arc::new(tidb_copr::cop_client::CopClient::new(Arc::new(
-            StoreReadSessionFactory { store: Arc::new(opener.store().clone()), timeout },
-        )))).shared();
+        .with_kv_client(opener.copr_store().get_client()).shared();
         tidb_domain_core::cluster_sysvar_seam::bind_sys_session_pool(&globals, &domain.advanced_sys_session_pool());
         crate::domain::cluster_session_node::NodeServices::new(Arc::new(
             tidb_executor::cluster_analyze_seam::RealClusterAnalyze::new(
@@ -239,31 +237,6 @@ impl Drop for StoreDomain {
         if let Some(owner) = self.domain.ddl.owner_manager() {
             owner.campaign_cancel();
         }
-    }
-}
-
-/// Go `kv.Storage.GetClient`: the same store serves the pool's SQL scans.
-struct StoreReadSessionFactory<S: tidb_store_driver_txn::transaction::StoreClient> {
-    store: Arc<tidb_kv::driver::tikv_store::TikvStore<S>>,
-    timeout: std::time::Duration,
-}
-
-impl<S: tidb_store_driver_txn::transaction::StoreClient>
-    tidb_copr::cop_client::RealTiKvSessionTransportFactory for StoreReadSessionFactory<S>
-{
-    type Transport = tidb_copr::cop_paging::NativeCopTransport<tidb_kv::driver::tikv_store::TikvStore<S>>;
-
-    fn open_session_transport(&self) -> Result<Self::Transport, String> {
-        Ok(tidb_copr::cop_paging::NativeCopTransport::new(
-            Arc::clone(&self.store), tidb_copr::cop_paging::CopRuntimeConfig {
-                default_timeout: self.timeout,
-                ..Default::default()
-            },
-        ))
-    }
-
-    fn send_batch(&self, request: &tidb_kv::TransportRequest) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        tidb_copr::batch_coprocessor::send_batch(&self.store, request)
     }
 }
 
@@ -897,7 +870,7 @@ mod keyspace_tests {
         let domain = crate::domain::mock_store::MockStoreDomain::create().unwrap();
         let inner = domain.domain().transactions.clone();
         let step = StepTransactions { inner: inner.clone(), start_ts: 1, binding: None };
-        assert_eq!(step.store().keyspace_id(), 16777214);
+        assert_eq!(step.store().get_codec().context_keyspace_id(), Some(16777214));
         assert!(Arc::ptr_eq(&step.kv_storage(), &inner.kv_storage()));
     }
 }

@@ -20,8 +20,8 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::query_transport::{send_request, QueryOperation, QueryTransport};
-use tidb_kv::TransportRequest;
+use crate::query_transport::{send_request, QueryOperation};
+use crate::store::Store;
 use tidb_kv::RequestTypeSupportedChecker;
 
 /// Go `CopNextMaxBackoff`, in milliseconds: a task's backoff budget, shared
@@ -50,61 +50,25 @@ pub(crate) fn cancelled_error(vars: Option<&tikv_client::Variables>) -> tidb_kv:
     }
 }
 
-/// Builds one worker-local query transport from process-owned shared handles.
-///
-/// An implementation may retain the unique process lifecycle owners together
-/// with their cloneable request/cache handles, but it must give a session only
-/// the handles. In particular, opening a session must not connect another PD
-/// client, create a region cache, start a maintenance worker, or start a tonic
-/// runtime. The returned transport deliberately has no `Send` bound because
-/// the fixed server worker creates and consumes it on one thread.
-///
-/// The production implementation reads through the node's client-rust store
-/// (`NativeCopTransport` over `TikvStore`).
-pub trait RealTiKvSessionTransportFactory: Send + Sync {
-    /// Worker-local transport type created for one admitted connection.
-    type Transport: QueryTransport;
+/// Go `copr.CopClient`.
+pub struct CopClient<S: tikv_client::PdClient> {
+    store: Arc<Store<S>>,
+}
 
-    /// Creates query-local state over the already-running process authority.
-    fn open_session_transport(&self) -> Result<Self::Transport, String>;
-
-    /// Go `CopClient.sendBatch` over the factory's store.
-    ///
-    /// # Errors
-    /// Go's `copErrorResponse`; a factory without a TiFlash-capable store
-    /// refuses.
-    fn send_batch(
-        &self,
-        _request: &TransportRequest,
-    ) -> Result<Box<dyn tidb_kv::Response + Send>, String> {
-        Err("batch coprocessor is not supported by this store".to_owned())
+impl<S: tikv_client::PdClient> CopClient<S> {
+    /// The client of `store` (Go `Store.GetClient`).
+    pub(crate) fn new(store: Arc<Store<S>>) -> Self {
+        Self { store }
     }
 }
 
-/// Go `copr.CopClient` over the node's transport factory.
-pub struct CopClient<F> {
-    factory: Arc<F>,
-}
-
-impl<F> CopClient<F> {
-    /// The client over an already-running transport factory.
-    #[must_use]
-    pub fn new(factory: Arc<F>) -> Self {
-        Self { factory }
-    }
-}
-
-impl<F> fmt::Debug for CopClient<F> {
+impl<S: tikv_client::PdClient> fmt::Debug for CopClient<S> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_struct("CopClient").finish_non_exhaustive()
     }
 }
 
-impl<F> tidb_kv::Client for CopClient<F>
-where
-    F: RealTiKvSessionTransportFactory + 'static,
-    <F::Transport as QueryTransport>::Response: Send + 'static,
-{
+impl<S: tikv_client::PdClient + 'static> tidb_kv::Client for CopClient<S> {
     fn send(&self, request: &tidb_kv::TransportRequest) -> Box<dyn tidb_kv::Response + Send> {
         // Go `Send` answers every failure as a response (`copErrorResponse`).
         (|| -> Result<Box<dyn tidb_kv::Response + Send>, String> {
@@ -122,9 +86,9 @@ where
             let bound = request
                 .bind(tidb_kv::TransportBinding::new())
                 .map_err(|error| format!("{error:?}"))?;
-            return self.factory.send_batch(&bound);
+            return crate::batch_coprocessor::send_batch(self.store.kv_store(), &bound);
         }
-        let mut transport = self.factory.open_session_transport()?;
+        let mut transport = self.store.transport();
         let response = send_request(&mut transport, request, operation, None, None)
             .map_err(|error| error.to_string())?;
         Ok(Box::new(response))

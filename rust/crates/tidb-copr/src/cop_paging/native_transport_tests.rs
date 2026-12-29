@@ -665,7 +665,10 @@ fn test_store_batch_cop_rpc_timeout() {
         worker.handle(task).unwrap();
         store.sent(|sent| sent.timeout)[0]
     };
-    let per_task = CopRuntimeConfig::default().default_timeout;
+    let per_task = Duration::from_secs(90);
+    tidb_config::config_tree::config::update_global(|config| {
+        config.tikv_client.copr_req_timeout = per_task.as_nanos() as i64;
+    });
     // TiKV runs a serial store batch under the top task's deadline.
     assert_eq!(timeout_for(true, 0), per_task * 4);
     assert_eq!(timeout_for(true, 500), Duration::from_secs(2));

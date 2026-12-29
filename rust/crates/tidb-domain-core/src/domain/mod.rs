@@ -98,7 +98,7 @@ impl tidb_kv::tiflash_client::TiFlashClient for ClusterTiFlashClient {
     }
 
     fn keyspace_id(&self) -> u32 {
-        self.0.keyspace_id()
+        self.0.get_codec().context_keyspace_id().unwrap_or(tikv_client::tikv::NULLSPACE_ID)
     }
 }
 
@@ -347,7 +347,7 @@ impl ClusterApproximateTableCountProvider {
         else {
             return (0.0, false);
         };
-        let stats = tidb_pdhelper::load_record_region_stats(ctx, &pd_cli, store.keyspace(), tid);
+        let stats = tidb_pdhelper::load_record_region_stats(ctx, &pd_cli, store.get_codec(), tid);
         match tidb_kv::driver::tikv_store::block_on_store_runtime(stats).and_then(|stats| stats) {
             // If this table is not small, we directly use the count from PD,
             // since for a small table, it's possible that it's data is in the

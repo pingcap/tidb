@@ -447,7 +447,7 @@ pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupCon
         "",
         Some(cfg.config.cipher_info.clone()),
     ));
-    let api_version = mgr.get_storage().api_version();
+    let api_version = mgr.get_storage().get_codec().api_version() as i32;
     metawriter.update(|m: &mut BackupMeta| {
         m.start_version = req.start_version;
         m.end_version = req.end_version;

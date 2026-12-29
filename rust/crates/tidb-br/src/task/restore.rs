@@ -791,7 +791,7 @@ fn check_mandatory_cluster_requirements(
 
 /// Go `getMaxReplica`: PD's `max-replicas`.
 fn get_max_replica(ctx: &Context, mgr: &Mgr) -> Result<u64> {
-    let rt = Arc::clone(mgr.get_storage().tikv().runtime());
+    let rt = Arc::clone(mgr.get_store().runtime());
     let mut resp = HashMap::new();
     crate::utils::retry::with_retry(
         ctx,
@@ -818,7 +818,7 @@ fn get_max_replica(ctx: &Context, mgr: &Mgr) -> Result<u64> {
 
 /// Go `getStores`.
 fn get_stores(ctx: &Context, mgr: &Mgr) -> Result<tikv_client::pd_http::StoresInfo> {
-    let rt = Arc::clone(mgr.get_storage().tikv().runtime());
+    let rt = Arc::clone(mgr.get_store().runtime());
     let mut stores = None;
     crate::utils::retry::with_retry(
         ctx,
@@ -1325,18 +1325,18 @@ pub fn check_ddl_job_by_rules(jobs: &[Job], rules: &[fn(&Job) -> bool]) -> Resul
 /// Go `encodeCompactAndCheckKey`: the table prefixes of the preallocated
 /// range in the store's key space.
 fn encode_compact_and_check_key(
-    storage: &dyn crate::glue::Storage,
+    storage: &dyn tidb_kv::kv_storage::Storage,
     pre_alloced: [i64; 2],
 ) -> (Vec<u8>, Vec<u8>) {
     let start = tidb_tablecodec::table_key::encode_table_prefix(pre_alloced[0]);
     let end = tidb_tablecodec::table_key::encode_table_prefix(pre_alloced[1]);
-    storage.encode_range(&start, &end)
+    storage.get_codec().encode_range(&start, &end)
 }
 
 /// Go `rewriteKeyRanges`: the region range of the preallocated IDs, for
 /// pausing the schedulers there.
 fn rewrite_key_ranges(
-    storage: &dyn crate::glue::Storage,
+    storage: &dyn tidb_kv::kv_storage::Storage,
     pre_alloced: [i64; 2],
 ) -> Vec<(Vec<u8>, Vec<u8>)> {
     if pre_alloced == [0, 0] {
@@ -1813,7 +1813,7 @@ pub fn run_snapshot_restore(
         gc: None,
         restore_db_config: None,
     };
-    let runtime = Arc::clone(mgr.get_storage().tikv().runtime());
+    let runtime = Arc::clone(mgr.get_store().runtime());
     cleanup.client = Some(SnapClient::new(
         Arc::clone(mgr.get_pd_client()),
         Some(mgr.pd_controller.get_pd_http_client().clone()),
@@ -1838,8 +1838,7 @@ pub fn run_snapshot_restore(
         s.clone(),
         cfg.config.cipher_info.clone(),
     );
-    let api_version = tidb_proto::kvrpcpb::ApiVersion::try_from(mgr.get_storage().api_version())
-        .unwrap_or_default();
+    let api_version = mgr.get_storage().get_codec().api_version();
     client.load_schema_if_needed_and_init_client(
         ctx,
         backup_meta.clone(),
@@ -2148,7 +2147,7 @@ pub fn run_snapshot_restore(
         }
         Some(any_file_key) => {
             let old_keyspace = decode_keyspace(&any_file_key, backup_meta.api_version);
-            let new_keyspace = mgr.get_storage().keyspace_prefix();
+            let new_keyspace = mgr.get_storage().get_codec().encode_key(&[]);
             // API V2 data needs the keyspace rewrite mode.
             if (!old_keyspace.is_empty() || !new_keyspace.is_empty())
                 && client.get_rewrite_mode() == crate::restore::snap_client::RewriteMode::Legacy
@@ -2217,7 +2216,7 @@ pub fn run_snapshot_restore(
         checksum_concurrency: cfg.config.checksum_concurrency,
         stats_concurrency: cfg.stats_concurrency,
         restore_ts,
-        kv_client: mgr.get_storage().get_client(),
+        kv_client: mgr.get_storage().get_client().ok_or_else(|| errors::new(&errors::ERR_KV_NOT_TIKV))?,
         ext_storage: s,
         glue: g,
     };

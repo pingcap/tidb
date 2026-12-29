@@ -644,7 +644,7 @@ pub trait BrieNode: Send + Sync {
     ///
     /// # Errors
     /// The store cannot be reached.
-    fn storage(&self) -> Result<Arc<dyn tidb_br::glue::Storage>, String>;
+    fn storage(&self) -> Result<Arc<dyn tidb_kv::kv_storage::Storage>, String>;
     /// The node's domain.
     ///
     /// # Errors
@@ -692,7 +692,7 @@ impl tidb_br::glue::Glue for TidbGlue {
         self.node.create_session().map_err(glue_err)
     }
 
-    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_br::glue::Storage>> {
+    fn open(&self) -> tidb_br::errors::Result<Arc<dyn tidb_kv::kv_storage::Storage>> {
         self.node.storage().map_err(glue_err)
     }
 

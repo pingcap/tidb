@@ -660,7 +660,7 @@ pub fn check_exchange_partition_record_validation(
 ) -> Result<(), tidb_terror::MysqlError> {
     let verify = |sql: &str, params: &[CheckParam]| {
         let args: Vec<_> = params.iter().map(CheckParam::arg).collect();
-        if pool.exec_restricted_sql_with(sql, &args)?.is_empty() {
+        if pool.exec_restricted_sql_with(&[], sql, &args)?.is_empty() {
             Ok(())
         } else {
             Err(tidb_terror::MysqlError::from_terror(

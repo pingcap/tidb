@@ -3592,7 +3592,7 @@ pub fn has_null_value(
         params.push(SqlArg::String(column.as_bytes()));
     }
     sql.push_str(" limit 1");
-    Ok(!pool.exec_restricted_sql_with(&sql, &params)?.is_empty())
+    Ok(!pool.exec_restricted_sql_with(&[], &sql, &params)?.is_empty())
 }
 
 /// Go `checkModifyColumnData`: a restricted query for the first stored value
