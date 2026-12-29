@@ -49,6 +49,280 @@ func runJoinReorderTestData(t *testing.T, tk *testkit.TestKit, name, cascades st
 	}
 }
 
+func TestAdvancedJoinReorderThroughProjection(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t1 (a decimal(20,4), b int)")
+	tk.MustExec("create table t2 (a int, b int)")
+	tk.MustExec("create table t3 (a int, b int)")
+	tk.MustExec("set tidb_opt_enable_advanced_join_reorder=on")
+	newGreedyTestKit := func(t *testing.T) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_opt_enable_advanced_join_reorder=on, tidb_opt_join_reorder_threshold=0")
+		return tk
+	}
+	query := "select * from t3, t2, t1 where t3.a=t1.a and t2.b=t1.b"
+	hinted := "select /*+ leading(t1,t2,t3) */ * from t3, t2, t1 where t3.a=t1.a and t2.b=t1.b"
+	for _, threshold := range []string{"0", "10"} {
+		t.Run("threshold="+threshold, func(t *testing.T) {
+			tk := newGreedyTestKit(t)
+			tk.MustExec("set tidb_opt_join_reorder_threshold=" + threshold)
+			tk.MustExec("set tidb_opt_join_reorder_through_proj=off")
+			tk.MustQuery("explain format='brief' " + query).CheckContain("CARTESIAN")
+			tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+			tk.MustQuery("explain format='brief' " + query).CheckNotContain("CARTESIAN")
+			if threshold == "0" {
+				tk.MustQuery("explain format='brief' " + hinted).CheckNotContain("CARTESIAN")
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+			}
+		})
+	}
+	tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+	tk.MustExec("insert into t1 values (1,10),(2,20),(2,20),(3.5,30),(null,40),(4,null)")
+	tk.MustExec("insert into t2 values (100,10),(200,20),(300,30),(400,40),(500,null)")
+	tk.MustExec("insert into t3 values (1,1000),(2,2000),(3,3000),(null,4000),(4,5000)")
+	for _, threshold := range []string{"0", "10"} {
+		tk.MustExec("set tidb_opt_join_reorder_threshold=" + threshold)
+		tk.MustQuery(query).Sort().Check(testkit.Rows("1 1000 100 10 1.0000 10", "2 2000 200 20 2.0000 20", "2 2000 200 20 2.0000 20"))
+	}
+
+	tk.MustExec("create table u1(a int)")
+	tk.MustExec("create table u2(a int, b int)")
+	tk.MustExec("create table u3(a int)")
+	tk.MustExec("insert into u1 values (1),(2)")
+	tk.MustExec("insert into u2 values (1,5),(3,null)")
+	tk.MustExec("insert into u3 values (0),(1),(3),(5)")
+	tk.MustExec("set tidb_enable_outer_join_reorder=on")
+	for _, threshold := range []string{"0", "10"} {
+		tk.MustExec("set tidb_opt_join_reorder_threshold=" + threshold)
+		for _, through := range []string{"off", "on"} {
+			tk.MustExec("set tidb_opt_join_reorder_through_proj=" + through)
+			// Derived outputs and residual predicates must use the original definitions.
+			tk.MustQuery("select d.k,d.v,t1.a from (select t3.a+0 k,t2.b+0 v from t3,t2) d " +
+				"join t1 on d.k=t1.a and d.v=t1.b where d.k+d.v>10").Sort().Check(
+				testkit.Rows("1 10 1.0000", "2 20 2.0000", "2 20 2.0000"))
+			// A derived value computed on the nullable side must itself become NULL.
+			tk.MustQuery("select x.a,d.k from u1 x left join " +
+				"(select u2.a,ifnull(u2.b,0) k from u2 join u3 on u2.a=u3.a) d on x.a=d.a").Sort().Check(
+				testkit.Rows("1 5", "2 <nil>"))
+			tk.MustQuery("select x.a,d.k from " +
+				"(select u2.a,ifnull(u2.b,0) k from u2 join u3 on u2.a=u3.a) d right join u1 x on x.a=d.a").Sort().Check(
+				testkit.Rows("1 5", "2 <nil>"))
+			// An expression above a nullable input must observe the manufactured NULL.
+			tk.MustQuery("select d.a,d.k,z.a from " +
+				"(select x.a,ifnull(y.b,0) k from u1 x left join u2 y on x.a=y.a) d " +
+				"join u3 z on d.k=z.a").Sort().Check(testkit.Rows("1 5 5", "2 0 0"))
+			// The preserved side keeps its computed key even when no row matches.
+			tk.MustQuery("select d.k,z.a from " +
+				"(select x.a+1 k from u1 x join u2 y on x.a=y.a) d " +
+				"left join u3 z on d.k=z.a").Check(testkit.Rows("2 <nil>"))
+		}
+	}
+	// Referencing a derived table by alias in LEADING must preserve its boundary.
+	tk.MustExec("set tidb_opt_join_reorder_threshold=0")
+	tk.MustQuery("select /*+ leading(t1,d) */ d.k,d.v,t1.a from " +
+		"(select t3.a+0 k,t2.b+0 v from t3,t2) d join t1 on d.k=t1.a and d.v=t1.b").Sort().Check(
+		testkit.Rows("1 10 1.0000", "2 20 2.0000", "2 20 2.0000"))
+	tk.MustQuery("show warnings").Check(testkit.Rows())
+
+	t.Run("preserve join hints", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		for _, name := range []string{"a", "b", "c", "d"} {
+			tk.MustExec("create table " + name + " (x int not null, y int not null, key(x))")
+		}
+		for _, tc := range []struct{ name, query string }{
+			{"shadowed table alias", "select /*+ leading(x,y) */ * " +
+				"from (select x.x from a x limit 2) q, b bb, c x, d y " +
+				"where q.x+1=x.x and x.x=y.x and bb.x=q.x"},
+			{"shadowed derived alias", "select /*+ leading(x,y) */ * " +
+				"from (select x.x from (select x from a limit 2) x join b on x.x=b.x) q, " +
+				"b bb, (select x from c limit 2) x, d y " +
+				"where q.x+1=x.x and x.x=y.x and bb.x=q.x"},
+			{"independent leading hints", "select /*+ leading(x,y) */ * " +
+				"from (select /*+ leading(z,b) */ z.x from a z join b on z.x=b.x) q, " +
+				"b bb, c x, d y where q.x+1=x.x and x.x=y.x and bb.x=q.x"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tk := newGreedyTestKit(t)
+				tk.MustExec("set tidb_opt_join_reorder_through_proj=off, tidb_opt_cartesian_join_order_threshold=0")
+				sql := "explain format='plan_tree' " + tc.query
+				// Keep the original LEADING subtrees, including c and d in the outer query block.
+				before := tk.MustQuery(sql)
+				before.CheckNotContain("CARTESIAN")
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+				tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+				require.Equal(t, before.String(), tk.MustQuery(sql).String())
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+			})
+		}
+
+		t.Run("index join inner projection", func(t *testing.T) {
+			tk := newGreedyTestKit(t)
+			tk.MustExec("set tidb_opt_join_reorder_through_proj=on, tidb_opt_advanced_join_hint=on")
+			for _, multi := range []string{"off", "on"} {
+				tk.MustExec("set tidb_enable_inl_join_inner_multi_pattern=" + multi)
+				// Fix the order so only the placement of a.y+1 affects the index join.
+				plan := tk.MustQuery("explain format='brief' select /*+ leading(b,a) inl_join(a) */ * " +
+					"from a,b,c where a.x=b.x and a.y+1=c.x and b.y=2")
+				plan.CheckContain("IndexJoin")
+				plan.CheckContain("inner key:test.a.x")
+				if multi == "on" {
+					plan.CheckContain("inner:Projection")
+				}
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+			}
+		})
+	})
+
+	t.Run("single input expressions", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("create table expr_a(x bigint, y int)")
+		tk.MustExec("create table expr_b(id int)")
+		tk.MustExec("create table expr_c(k bigint, bid int)")
+		tk.MustExec("insert into expr_a values (1,1),(2,2),(null,1)")
+		tk.MustExec("insert into expr_b values (1),(2)")
+		tk.MustExec("insert into expr_c values (2,1),(3,2),(4,2)")
+		for _, threshold := range []string{"0", "10"} {
+			tk.MustExec("set tidb_opt_join_reorder_threshold=" + threshold)
+			for _, tc := range []struct {
+				key  string
+				want string
+			}{
+				{"a.x+1", "2 2 3"},
+				{"a.x+a.y", "2 2 4"},
+			} {
+				query := "select a.x,b.id,c.k from expr_a a,expr_b b,expr_c c where " + tc.key + "=c.k and b.id=c.bid"
+				tk.MustExec("set tidb_opt_join_reorder_through_proj=off")
+				tk.MustQuery("explain format='brief' " + query).CheckContain("CARTESIAN")
+				tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+				tk.MustQuery("explain format='brief' " + query).CheckNotContain("CARTESIAN")
+				tk.MustQuery(query).Sort().Check(testkit.Rows("1 1 2", tc.want))
+			}
+			if threshold == "0" {
+				tk.MustQuery("explain format='brief' select /*+ leading(c,a,b) */ a.x,b.id,c.k " +
+					"from expr_a a,expr_b b,expr_c c where a.x+1=c.k and b.id=c.bid").CheckNotContain("CARTESIAN")
+				tk.MustQuery("show warnings").Check(testkit.Rows())
+			}
+			// An expression spanning two inputs cannot be computed on either leaf.
+			tk.MustQuery("select a.x,b.id,c.k from expr_a a,expr_b b,expr_c c where a.x+b.id=c.k and b.id=c.bid").
+				Sort().Check(testkit.Rows("1 1 2", "1 2 3", "2 2 4"))
+		}
+	})
+
+	t.Run("enum numeric join key", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("create table enum_a(id int, e enum('abc'), u int)")
+		tk.MustExec("create table enum_b(id int)")
+		tk.MustExec("create table enum_c(i int)")
+		tk.MustExec("insert into enum_a values (1,'abc',1)")
+		tk.MustExec("insert into enum_b values (1)")
+		tk.MustExec("insert into enum_c values (1)")
+		for _, version := range []string{"legacy", "optimized"} {
+			for _, join := range []string{"join", "left join"} {
+				t.Run(version+"/"+join, func(t *testing.T) {
+					tk := newGreedyTestKit(t)
+					tk.MustExec("set tidb_hash_join_version=" + version)
+					tk.MustExec("set tidb_remove_orderby_in_subquery=on, tidb_enable_outer_join_reorder=on, tidb_opt_join_reorder_through_proj=on")
+					// Sorting on a hidden column gives d.e a new ID. Its join key uses
+					// the ENUM ordinal, while the output must still use the label.
+					tk.MustQuery("select d.e,d.v,c.i from " +
+						"(select a.e,b.id+1 v from enum_a a join enum_b b on a.id=b.id order by a.u) d " +
+						join + " enum_c c on d.e=c.i").Check(testkit.Rows("abc 2 1"))
+				})
+			}
+		}
+	})
+
+	t.Run("preserve derived expression semantics", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("set tidb_enable_outer_join_reorder=on, tidb_opt_join_reorder_through_proj=on, tidb_opt_cartesian_join_order_threshold=0")
+		tk.MustExec("create table keys_a(id int, e enum('7'))")
+		tk.MustExec("create table keys_b(id int)")
+		tk.MustExec("create table keys_c(i double)")
+		tk.MustExec("insert into keys_a values (1,'7')")
+		tk.MustExec("insert into keys_b values (1),(3)")
+		tk.MustExec("insert into keys_c values (1),(2),(7)")
+		for _, threshold := range []string{"0", "10"} {
+			tk.MustExec("set tidb_opt_join_reorder_threshold=" + threshold)
+			// CAST must consume the string produced by IF, not the ENUM ordinal.
+			tk.MustQuery("select c.i from (select cast(d.k as double) j from " +
+				"(select if(a.id,a.e,'8') k,b.id v from keys_a a join keys_b b on a.id=b.id) d " +
+				"join keys_b e on e.id=d.v) x left join keys_c c on x.j=c.i").Check(testkit.Rows("7"))
+		}
+	})
+
+	t.Run("outer join needs cartesian input", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("set tidb_enable_outer_join_reorder=on, tidb_opt_join_reorder_through_proj=on, tidb_opt_cartesian_join_order_threshold=0, tidb_opt_join_reorder_threshold=10")
+		tk.MustExec("create table dp_a(i bigint not null)")
+		tk.MustExec("create table dp_b(i bigint not null)")
+		tk.MustExec("create table dp_c(i bigint not null,j bigint not null,z int not null unique)")
+		tk.MustExec("insert into dp_a values(1)")
+		tk.MustExec("insert into dp_b values(2)")
+		tk.MustExec("insert into dp_c values(2,3,7)")
+		tk.MustQuery("select d.k,d.v,c.i from (select a.i+1 k,b.i+1 v from dp_a a,dp_b b) d " +
+			"left join dp_c c on d.k=c.i and d.v=c.j and c.z=7").Check(testkit.Rows("2 3 2"))
+	})
+
+	t.Run("repeated derived columns stay bounded", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("create table repeated_keys(id bigint primary key, a bigint not null)")
+		tk.MustExec("insert into repeated_keys values (1,1)")
+		sql := "select id,a from repeated_keys"
+		for range 10 {
+			sql = "select d.id,d.a+d.a a from (" + sql + ") d join repeated_keys b on d.id=b.id"
+		}
+		tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+		plan := tk.MustQuery("explain format='brief' " + sql).Rows()
+		// Fully expanding all ten levels would evaluate 1023 additions per row.
+		additions := 0
+		for _, row := range plan {
+			additions += strings.Count(row[len(row)-1].(string), "plus(")
+		}
+		require.Equal(t, 10, additions)
+		tk.MustQuery(sql).Check(testkit.Rows("1 1024"))
+	})
+
+	t.Run("evaluate advisory lock expression once", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("create table lock_names(a int not null, n varchar(32) not null)")
+		tk.MustExec("create table lock_keys(a int not null)")
+		tk.MustExec("insert into lock_names values (1,'join_reorder_lock')")
+		tk.MustExec("insert into lock_keys values (1)")
+		for _, through := range []string{"off", "on"} {
+			tk.MustExec("set tidb_opt_join_reorder_through_proj=" + through)
+			tk.MustQuery("select get_lock('join_reorder_lock',0)").Check(testkit.Rows("1"))
+			tk.MustQuery("select d.k from (select ifnull(release_lock(n.n),0) k " +
+				"from lock_names n join lock_keys x on n.a=x.a) d join lock_keys y on d.k=y.a").Check(testkit.Rows("1"))
+		}
+	})
+
+	t.Run("leading alias across query blocks", func(t *testing.T) {
+		tk := newGreedyTestKit(t)
+		tk.MustExec("create table leading_keys(a int not null)")
+		tk.MustExec("insert into leading_keys values (1),(2)")
+		tk.MustExec("set tidb_opt_join_reorder_through_proj=on")
+		// An unqualified x in LEADING belongs to the outer query block.
+		tk.MustQuery("explain format='brief' select /*+ leading(x,y) */ d.k,x.a,y.a from " +
+			"(select x.a+1 k from leading_keys x join leading_keys b on x.a=b.a) d " +
+			"join leading_keys x on d.k=x.a join leading_keys y on x.a=y.a").CheckNotContain("CARTESIAN")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustQuery("explain format='brief' select * from " +
+			"(select /*+ leading(a,b) */ a.a+1 k from leading_keys a join leading_keys b on a.a=b.a) d " +
+			"join (select /*+ leading(c,e) */ c.a+1 k from leading_keys c join leading_keys e on c.a=e.a) f on d.k=f.k")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		for _, through := range []string{"off", "on"} {
+			tk.MustExec("set tidb_opt_join_reorder_through_proj=" + through)
+			tk.MustQuery("select /*+ leading(x,d) */ x.a,d.k from leading_keys x join " +
+				"(select z.a+1 k from (select a from leading_keys limit 10) e " +
+				"join leading_keys z on e.a=z.a) d on x.a=d.k").Check(testkit.Rows("2 2"))
+			tk.MustQuery("show warnings").Check(testkit.Rows())
+		}
+	})
+}
+
 func TestJoinReorderProjectionRand(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)

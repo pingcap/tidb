@@ -71,6 +71,10 @@ type joinGroup struct {
 	// selConds holds filter conditions collected from Selection operators
 	// that were looked through during extractJoinGroup.
 	selConds map[int][]expression.Expression
+
+	// keyProjections are indexed by vertex position, which stays stable when
+	// recursive optimization replaces a leaf. Only search uses these projections.
+	keyProjections map[int]*logicalop.LogicalProjection
 }
 
 func (g *joinGroup) merge(other *joinGroup) {
@@ -270,6 +274,9 @@ func optimizeRecursive(p base.LogicalPlan) (base.LogicalPlan, error) {
 	}
 
 	// Multiple vertexes, starts to reorder.
+	if p.SCtx().GetSessionVars().TiDBOptJoinReorderThroughProj {
+		joinGroup.expandKeyProjections()
+	}
 	vertexMap := make(map[int]base.LogicalPlan, len(joinGroup.vertexes))
 	for i, v := range joinGroup.vertexes {
 		// Make sure the vertexes are all optimized.
@@ -277,7 +284,17 @@ func optimizeRecursive(p base.LogicalPlan) (base.LogicalPlan, error) {
 		if joinGroup.vertexes[i], err = optimizeRecursive(v); err != nil {
 			return nil, err
 		}
-		vertexMap[oldID] = joinGroup.vertexes[i]
+		input := joinGroup.vertexes[i]
+		vertexMap[oldID] = input
+		if proj := joinGroup.keyProjections[i]; proj != nil {
+			proj.SetChildren(input)
+			input = proj
+		}
+		// Method hints refer to the input as seen by join enumeration.
+		if methodHint, ok := joinGroup.vertexHints[oldID]; ok && oldID != input.ID() {
+			delete(joinGroup.vertexHints, oldID)
+			joinGroup.vertexHints[input.ID()] = methodHint
+		}
 	}
 	if len(vertexMap) > 0 {
 		joinGroup.root = replaceJoinGroupVertexes(joinGroup.root, vertexMap)
