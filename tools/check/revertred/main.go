@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"go/ast"
 	"go/build"
-	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io"
@@ -47,6 +46,7 @@ const (
 	verdictSkip           verdictKind = "SKIP"
 	verdictError          verdictKind = "ERROR"
 	pkgOutcomePass        string      = "PASS"
+	pkgOutcomePartialPass string      = "PARTIAL_PASS"
 	pkgOutcomeRed         string      = "RED"
 	pkgOutcomeCompileErr  string      = "COMPILE_COUPLED"
 	pkgOutcomeSetupFail   string      = "SETUP_FAIL"
@@ -80,6 +80,7 @@ type pkgBaseResult struct {
 	FailedTests  []string
 	RanTests     []string
 	PassedTests  []string
+	SkippedTests []string
 	CompileLines []string
 	TailOutput   string
 	Duration     time.Duration
@@ -320,6 +321,9 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		case pkgOutcomePass:
 			fmt.Fprintf(stdout, "  [BASE] ./%s (%s) -> PASS on base (%s) <-- did not fail!\n",
 				pkg, strings.Join(r.PassedTests, ","), dur.Round(100*time.Millisecond))
+		case pkgOutcomePartialPass:
+			fmt.Fprintf(stdout, "  [BASE] ./%s -> PARTIAL_PASS on base (%s): passed=%v skipped=%v\n",
+				pkg, dur.Round(100*time.Millisecond), r.PassedTests, r.SkippedTests)
 		case pkgOutcomeRed:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> RED as expected (%s): failed=%v\n",
 				pkg, dur.Round(100*time.Millisecond), r.FailedTests)
@@ -616,39 +620,28 @@ func buildTagSet(userTags string) map[string]bool {
 	return tags
 }
 
-func fileMatchesBuildConstraints(src []byte, activeTags map[string]bool) bool {
-	var goBuildExpr constraint.Expr
-	var plusBuildExprs []constraint.Expr
-
-	for _, line := range strings.Split(string(src), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "package ") {
-			break
-		}
-		if constraint.IsGoBuild(trimmed) {
-			if expr, err := constraint.Parse(trimmed); err == nil {
-				goBuildExpr = expr
-			}
-		} else if constraint.IsPlusBuild(trimmed) {
-			if expr, err := constraint.Parse(trimmed); err == nil {
-				plusBuildExprs = append(plusBuildExprs, expr)
-			}
+func matchBuildFile(filePath string, src []byte, tags map[string]bool) bool {
+	buildTags := make([]string, 0, len(tags))
+	for t, enabled := range tags {
+		if enabled {
+			buildTags = append(buildTags, t)
 		}
 	}
-
-	evalTags := func(tags map[string]bool) bool {
-		eval := func(tag string) bool { return tags[tag] }
-		if goBuildExpr != nil {
-			return goBuildExpr.Eval(eval)
-		}
-		for _, expr := range plusBuildExprs {
-			if !expr.Eval(eval) {
-				return false
-			}
-		}
-		return true
+	ctx := build.Default
+	ctx.GOOS = runtime.GOOS
+	ctx.GOARCH = runtime.GOARCH
+	ctx.BuildTags = buildTags
+	ctx.OpenFile = func(string) (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(src)), nil
 	}
+	matched, err := ctx.MatchFile(filepath.Dir(filePath), filepath.Base(filePath))
+	if err != nil {
+		return false
+	}
+	return matched
+}
 
+func fileMatchesBuildConstraints(filePath string, src []byte, activeTags map[string]bool) bool {
 	// Always exclude files that require the realtikv tag, even if --tags includes realtikv,
 	// while still matching files constrained by !realtikv.
 	if activeTags["realtikv"] {
@@ -658,11 +651,26 @@ func fileMatchesBuildConstraints(src []byte, activeTags map[string]bool) bool {
 				withoutRealTiKV[k] = v
 			}
 		}
-		if !evalTags(withoutRealTiKV) {
+		if !matchBuildFile(filePath, src, withoutRealTiKV) {
 			return false
 		}
 	}
-	return evalTags(activeTags)
+	return matchBuildFile(filePath, src, activeTags)
+}
+
+func exprHasCall(expr ast.Expr) bool {
+	found := false
+	ast.Inspect(expr, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		if _, ok := n.(*ast.CallExpr); ok {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
 }
 
 func literalMatchesFailpoint(val, testPkg string, fp failpointRef) bool {
@@ -744,7 +752,7 @@ func filterTestsReferencingNewFailpoints(
 		}
 		fullPath := filepath.Join(pkgDir, entry.Name())
 		src, readErr := os.ReadFile(fullPath)
-		if readErr != nil || !fileMatchesBuildConstraints(src, activeTags) {
+		if readErr != nil || !fileMatchesBuildConstraints(fullPath, src, activeTags) {
 			continue
 		}
 		f, parseErr := parser.ParseFile(fset, fullPath, src, 0)
@@ -766,20 +774,39 @@ func filterTestsReferencingNewFailpoints(
 				if d.Tok != token.CONST && d.Tok != token.VAR {
 					continue
 				}
+				var prevConstValues []ast.Expr
 				for _, spec := range d.Specs {
 					vs, ok := spec.(*ast.ValueSpec)
 					if !ok {
 						continue
+					}
+					vals := vs.Values
+					if d.Tok == token.CONST {
+						if len(vals) > 0 {
+							prevConstValues = vals
+						} else {
+							vals = prevConstValues
+						}
 					}
 					for i, name := range vs.Names {
 						sym := name.Name
 						if sym == "_" {
 							sym = initSym
 						}
-						if i < len(vs.Values) {
-							scanNode(sym, vs.Values[i])
-						} else if len(vs.Values) == 1 {
-							scanNode(sym, vs.Values[0])
+						var val ast.Expr
+						if i < len(vals) {
+							val = vals[i]
+						} else if len(vals) == 1 {
+							val = vals[0]
+						}
+						if val == nil {
+							continue
+						}
+						scanNode(sym, val)
+						// Named package-level var initializers containing calls execute during
+						// package initialization even if no test reads the variable.
+						if d.Tok == token.VAR && sym != initSym && exprHasCall(val) {
+							scanNode(initSym, val)
 						}
 					}
 				}
@@ -837,7 +864,7 @@ func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map
 	if err != nil {
 		return nil, false, err
 	}
-	if !fileMatchesBuildConstraints(src, activeTags) {
+	if !fileMatchesBuildConstraints(filePath, src, activeTags) {
 		return nil, true, nil
 	}
 	fset := token.NewFileSet()
@@ -1074,6 +1101,18 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 			res.Outcome = pkgOutcomeNoTestsRan
 			return res
 		}
+		var skippedOrMissing []string
+		for _, t := range selectedTests {
+			if !passedSet[t] {
+				skippedOrMissing = append(skippedOrMissing, t)
+			}
+		}
+		if len(skippedOrMissing) > 0 {
+			sort.Strings(skippedOrMissing)
+			res.SkippedTests = skippedOrMissing
+			res.Outcome = pkgOutcomePartialPass
+			return res
+		}
 		res.Outcome = pkgOutcomePass
 		return res
 	}
@@ -1125,6 +1164,7 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints, skippedNewFPTests [
 	var compilePkgs []string
 	var setupFailPkgs []string
 	var passedPkgs []string
+	var partialDetails []string
 	noTestsOnly := len(results) > 0
 
 	for _, r := range results {
@@ -1140,6 +1180,8 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints, skippedNewFPTests [
 			setupFailPkgs = append(setupFailPkgs, r.Pkg)
 		case pkgOutcomePass:
 			passedPkgs = append(passedPkgs, r.Pkg)
+		case pkgOutcomePartialPass:
+			partialDetails = append(partialDetails, fmt.Sprintf("%s(passed=%v,skipped=%v)", r.Pkg, r.PassedTests, r.SkippedTests))
 		}
 	}
 
@@ -1164,11 +1206,18 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints, skippedNewFPTests [
 			Detail: "selected tests did not execute under active build constraints",
 		}
 	}
-	if len(passedPkgs) > 0 && len(compilePkgs) == 0 && len(setupFailPkgs) == 0 && len(passedPkgs) == countNonNoTests(results) {
+	if len(passedPkgs) > 0 && len(partialDetails) == 0 && len(compilePkgs) == 0 && len(setupFailPkgs) == 0 && len(passedPkgs) == countNonNoTests(results) {
 		return verdict{
 			Kind:   verdictFail,
 			Reason: "FAKE-GREEN",
 			Detail: "all executed changed tests still passed after reverting production files to base",
+		}
+	}
+	if len(partialDetails) > 0 && len(compilePkgs) == 0 && len(setupFailPkgs) == 0 {
+		return verdict{
+			Kind:   verdictSkip,
+			Reason: "PARTIAL-EXECUTION",
+			Detail: "some selected tests were skipped/unexecuted on base: " + strings.Join(partialDetails, "; "),
 		}
 	}
 	if len(compilePkgs) > 0 {

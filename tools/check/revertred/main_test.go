@@ -206,34 +206,76 @@ func TestDetectNewFailpoints(t *testing.T) {
 	}
 
 	// Per-test dependency filtering must skip tests referencing a new failpoint
-	// via helpers/constants while keeping independent sibling tests eligible,
-	// even if an unused helper in the package contains the literal.
+	// via helpers/constants (including implicitly repeated const expressions) while
+	// keeping independent sibling tests eligible, even if an unused helper or an
+	// excluded platform file's init() contains the literal.
 	dir := t.TempDir()
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
+	excludedPlatformPath := filepath.Join(dir, "platform_"+otherOS+"_test.go")
+	excludedPlatformSrc := `package ddl
+
+func init() { _ = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint" }
+`
+	if err := os.WriteFile(excludedPlatformPath, []byte(excludedPlatformSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	helperPath := filepath.Join(dir, "helper_test.go")
 	helperSrc := `package ddl
 
 import "testing"
 
-const fpName = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint"
+const (
+	fpName = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint"
+	fpInherited
+)
 
 func enableHelper() string { return fpName }
 func unusedHelper() string { return "github.com/pingcap/tidb/pkg/ddl/newInjectCall" }
 
 func TestUsesHelper(t *testing.T) { _ = enableHelper() }
+func TestUsesInheritedConst(t *testing.T) { _ = fpInherited }
 func TestIndependent(t *testing.T) {}
 `
 	if err := os.WriteFile(helperPath, []byte(helperSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	remaining, skipped := filterTestsReferencingNewFailpoints(
-		dir, "pkg/ddl", []string{"TestUsesHelper", "TestIndependent"}, got, buildTagSet("intest"),
+		dir, "pkg/ddl", []string{"TestUsesHelper", "TestUsesInheritedConst", "TestIndependent"}, got, buildTagSet("intest"),
 	)
 	if !reflect.DeepEqual(remaining, []string{"TestIndependent"}) {
 		t.Fatalf("remaining = %v, want [TestIndependent]", remaining)
 	}
-	wantSkipped := map[string][]string{"TestUsesHelper": {"pkg/ddl/newInjectPoint"}}
+	wantSkipped := map[string][]string{
+		"TestUsesHelper":         {"pkg/ddl/newInjectPoint"},
+		"TestUsesInheritedConst": {"pkg/ddl/newInjectPoint"},
+	}
 	if !reflect.DeepEqual(skipped, wantSkipped) {
 		t.Fatalf("skipped = %v, want %v", skipped, wantSkipped)
+	}
+
+	// Executable named package-level var initializer (var reg = enableHelper()) must
+	// count as package-wide init dependency, whereas inert unused vars do not.
+	varInitDir := t.TempDir()
+	varInitSrc := `package ddl
+
+import "testing"
+
+var reg = enableFP()
+
+func enableFP() string { return "github.com/pingcap/tidb/pkg/ddl/newInjectPoint" }
+func TestReliesOnVarInit(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(varInitDir, "varinit_test.go"), []byte(varInitSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remVar, skipVar := filterTestsReferencingNewFailpoints(
+		varInitDir, "pkg/ddl", []string{"TestReliesOnVarInit"}, got, buildTagSet("intest"),
+	)
+	if len(remVar) != 0 || !reflect.DeepEqual(skipVar, map[string][]string{"TestReliesOnVarInit": {"pkg/ddl/newInjectPoint"}}) {
+		t.Fatalf("var init filter = (rem=%v, skip=%v), want empty rem and skipped TestReliesOnVarInit", remVar, skipVar)
 	}
 }
 
@@ -334,7 +376,7 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		t.Fatalf("expected SETUP_FAIL for teardown panic after test passed, got %+v", teardownRes)
 	}
 
-	// 10. PassedTests must exclude skipped sibling tests in the same package.
+	// 10. Partial execution (TestA passes, selected TestB skips) must be PARTIAL_PASS / SKIP(PARTIAL-EXECUTION), NOT FAKE-GREEN.
 	mixedPassSkipJSON := strings.Join([]string{
 		`{"Action":"run","Package":"example/p","Test":"TestA"}`,
 		`{"Action":"pass","Package":"example/p","Test":"TestA"}`,
@@ -343,8 +385,11 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"pass","Package":"example/p"}`,
 	}, "\n")
 	mixedPassSkip := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 0, mixedPassSkipJSON, time.Second)
-	if mixedPassSkip.Outcome != pkgOutcomePass || !reflect.DeepEqual(mixedPassSkip.PassedTests, []string{"TestA"}) {
-		t.Fatalf("expected PassedTests=[TestA] excluding skipped TestB, got %+v", mixedPassSkip)
+	if mixedPassSkip.Outcome != pkgOutcomePartialPass || !reflect.DeepEqual(mixedPassSkip.PassedTests, []string{"TestA"}) || !reflect.DeepEqual(mixedPassSkip.SkippedTests, []string{"TestB"}) {
+		t.Fatalf("expected PARTIAL_PASS with PassedTests=[TestA] SkippedTests=[TestB], got %+v", mixedPassSkip)
+	}
+	if v := evaluateVerdict([]pkgBaseResult{mixedPassSkip}, nil, nil); v.Kind != verdictSkip || v.Reason != "PARTIAL-EXECUTION" || !strings.Contains(v.Detail, "TestB") {
+		t.Fatalf("expected SKIP(PARTIAL-EXECUTION) mentioning TestB, got %+v", v)
 	}
 
 	// 11. Panic attributed to already-completed TestA must NOT mark unfinished TestB as RED.
