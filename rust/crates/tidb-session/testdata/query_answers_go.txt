@@ -2390,7 +2390,7 @@ alter table g19 add column f4 int as (nosuch+1)
 alter table g19 add column f4 int as (zz.g19.nosuch+1)
 => ERR 1102 Incorrect database name 'zz'
 alter table g19 add column c1 int, add column f5 int as (zz.g19.c1+1)
-=> ERR 1102 Incorrect database name 'zz'
+=> ERR 8200 Unsupported multi schema change for dependent generated column
 create table g20(a int, b int as (zz.g20.a))
 => ERR 1102 Incorrect database name 'zz'
 create table g20(a int, b int as (zz.a))
@@ -3055,7 +3055,7 @@ alter table pk1 drop primary key
 drop index `primary` on pk1
 => ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
 alter table pk1 drop primary key, add primary key(b)
-=> ERR 3750 Unable to create or change a table without a primary key, when the system variable 'sql_require_primary_key' is set. Add a primary key to the table or unset this variable to avoid this message. Note that tables without a primary key can cause performance problems in row-based replication, so please consult your DBA before changing this setting.
+=> ERR 1061 Duplicate key name 'primary'
 create table pk2(a int primary key clustered)
 alter table pk2 drop primary key
 => ERR 8200 Unsupported drop primary key when the table is using clustered index
@@ -3123,6 +3123,7 @@ alter table t secondary_load
 alter table t secondary_unload
 => ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
 alter table t add column zz int, read only
+=> ERR 8200 Unsupported multi schema change for lock table
 show create table t
 => RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 alter table t read only

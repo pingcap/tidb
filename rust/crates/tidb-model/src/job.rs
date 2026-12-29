@@ -335,15 +335,6 @@ pub struct TraceInfo {
     pub connection_id: u64,
 }
 
-/// Go `AddForeignKeyInfo` (runtime-only; no JSON fields in its owner).
-#[derive(Clone, Debug, Default)]
-pub struct AddForeignKeyInfo {
-    /// Foreign-key constraint name.
-    pub name: tidb_ast::CiString,
-    /// Referencing column names.
-    pub columns: GoSharedSlice<tidb_ast::CiString>,
-}
-
 /// Go `MultiSchemaInfo`.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MultiSchemaInfo {
@@ -360,37 +351,6 @@ pub struct MultiSchemaInfo {
     /// Runtime flag suppressing schema-version generation for a sub-job.
     #[serde(skip)]
     pub skip_version: bool,
-    /// Runtime set of columns being added.
-    #[serde(skip)]
-    pub add_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of columns being dropped.
-    #[serde(skip)]
-    pub drop_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of columns being modified.
-    #[serde(skip)]
-    pub modify_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// In-progress schema objects locked by the multi-schema change (Go's
-    /// non-serialized `MultiSchemaInfo.InvolvingSchemaInfo`).
-    #[serde(skip)]
-    pub involving_schema_info: GoSharedSlice<InvolvingSchemaInfo>,
-    /// Runtime set of indexes being added.
-    #[serde(skip)]
-    pub add_indexes: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of indexes being dropped.
-    #[serde(skip)]
-    pub drop_indexes: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of indexes being altered.
-    #[serde(skip)]
-    pub alter_indexes: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime foreign keys being added.
-    #[serde(skip)]
-    pub add_foreign_keys: GoSharedSlice<AddForeignKeyInfo>,
-    /// Runtime columns referenced by positional clauses.
-    #[serde(skip)]
-    pub relative_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime target columns for positional clauses.
-    #[serde(skip)]
-    pub position_columns: GoSharedSlice<tidb_ast::CiString>,
 }
 
 impl Default for MultiSchemaInfo {
@@ -400,16 +360,6 @@ impl Default for MultiSchemaInfo {
             revertible: true,
             seq: 0,
             skip_version: false,
-            add_columns: GoSharedSlice::default(),
-            drop_columns: GoSharedSlice::default(),
-            modify_columns: GoSharedSlice::default(),
-            involving_schema_info: GoSharedSlice::default(),
-            add_indexes: GoSharedSlice::default(),
-            drop_indexes: GoSharedSlice::default(),
-            alter_indexes: GoSharedSlice::default(),
-            add_foreign_keys: GoSharedSlice::default(),
-            relative_columns: GoSharedSlice::default(),
-            position_columns: GoSharedSlice::default(),
         }
     }
 }

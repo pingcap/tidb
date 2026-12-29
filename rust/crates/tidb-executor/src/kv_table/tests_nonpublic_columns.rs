@@ -135,6 +135,22 @@ fn writes_carry_nonpublic_columns_like_go() {
     assert_eq!(row.get(&4), Some(&Datum::Int(3)));
 }
 
+/// Go `TestMultiSchemaChangeDependencyDML`'s "sparse writable columns": a
+/// written value stays at its column's metadata offset past a delete-only
+/// column, and an explicit `_tidb_rowid` behind the public columns is none.
+#[test]
+fn a_write_row_keeps_metadata_offsets_across_a_gap() {
+    let table = table_with(tidb_model::SchemaState::DELETE_ONLY);
+    let ctx = crate::StmtContext::for_dml(false, false, false);
+    let row = [Datum::Int(2), Datum::Int(3), Datum::Int(99)];
+    let flags = tidb_exprctx::Columns::type_flags(&ctx);
+    let zone = tidb_exprctx::Columns::time_zone(&ctx);
+    assert_eq!(
+        table.insert_write_row(&row, &ctx, Some(&ctx), flags, &zone).unwrap().unwrap(),
+        [Datum::Int(2), Datum::Int(3), Datum::Null, Datum::Int(3)]
+    );
+}
+
 /// Go `mlogTable` (`pkg/table/tables/mview_log.go`): the MV log rows a base
 /// table's writes append, as Go master writes them for the same statement
 /// shapes (captured: INSERT logs `I,1`; a tracked UPDATE `U,-1` then `U,1`;

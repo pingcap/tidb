@@ -5465,8 +5465,7 @@ fn backfill_failure(error: tidb_table::tables::KvTableError) -> MysqlError {
 
 
 /// The table an ADD INDEX backfill writes through: the indexes being added
-/// as public ones and, outside a column rewrite, a MODIFY COLUMN's changing
-/// columns as ordinary ones.
+/// as public ones.
 fn reorg_table(
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
 ) -> Result<tidb_table::tables::TableCommon, MysqlError> {
@@ -5476,19 +5475,6 @@ fn reorg_table(
         if reorg.index_ids.contains(&index.id) {
             index.state = tidb_model::SchemaState::PUBLIC;
             index.backfill_state = tidb_model::BackfillState::INAPPLICABLE;
-        }
-    }
-    // A MODIFY COLUMN's changing indexes are backfilled from its changing
-    // column, which the row rewrite filled: the backfill reads it as an
-    // ordinary column.
-    if reorg.column.is_none() {
-        for column in info.columns.iter_deref() {
-            let mut column = column.write();
-            if column.change_state_info.is_some()
-                && column.state != tidb_model::SchemaState::PUBLIC
-            {
-                column.state = tidb_model::SchemaState::PUBLIC;
-            }
         }
     }
     Ok(cluster_table(&info, &AutoIdSource::Unavailable)?

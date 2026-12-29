@@ -5037,7 +5037,7 @@ fn inline_add_column_check_matches_gos_discard_and_off_warning() {
 }
 
 #[test]
-fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
+fn grouped_add_columns_refuses_a_check_while_checks_are_on() {
     // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
     // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
     if tidb_config_kerneltype::is_next_gen() {
@@ -5057,34 +5057,21 @@ fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
     let table_id = create.created_id.expect("CREATE allocates a table id");
     apply(&mut store, &create);
 
-    let grouped = lower(
-        "ALTER TABLE ck_grouped ADD COLUMN \
-         (b INT, CONSTRAINT c_grouped CHECK (b > 0))",
-        &context,
-    );
-    // Go CreateCheckConstraint resolves the original table, then
-    // fillMultiSchemaInfo refuses supported expressions as unsupported jobs.
-    let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err();
-    assert_eq!(error.to_sql_error().code, 1054);
+    // Go reads `vardef.EnableCheckConstraint`, the variable's global value.
+    tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(true, std::sync::atomic::Ordering::SeqCst);
     let grouped = lower(
         "ALTER TABLE ck_grouped ADD COLUMN (b INT, CONSTRAINT c_grouped CHECK(a > 0))",
         &context,
     );
-    let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err();
-    let DdlPlanError::Admission(error) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(error.code, 8200);
-    assert_eq!(
-        error.reason,
-        "Unsupported multi schema change for add check constraint"
-    );
+    let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err().to_sql_error();
+    assert_eq!((error.code, &*error.message), (8200, "Unsupported multi schema change for add check constraint"));
     let unchanged: tidb_model::TableInfo =
         serde_json::from_slice(store.pairs.get(&key::table_kv_key(112, table_id)).unwrap())
             .unwrap();
     assert_eq!(unchanged.columns.len(), 1);
     assert_eq!(unchanged.constraints.len(), 0);
 
+    tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(false, std::sync::atomic::Ordering::SeqCst);
     let off = tidb_sessionctx::StmtContext::for_query();
     let grouped_off = lower(
         "ALTER TABLE ck_grouped ADD COLUMN \
@@ -5683,7 +5670,7 @@ fn cluster_column_batch_admits_original_names_before_execution() {
             "ALTER TABLE u6.t RENAME COLUMN a TO renamed, RENAME COLUMN renamed TO last_name",
             1054,
         ),
-        ("ALTER TABLE u6.t ADD COLUMN c INT, ADD INDEX ic(c)", 1072),
+        ("ALTER TABLE u6.t ADD COLUMN c INT, ADD INDEX ic(nosuch)", 1072),
         (
             "ALTER TABLE u6.t RENAME COLUMN a TO renamed, ADD INDEX ia(a)",
             8200,

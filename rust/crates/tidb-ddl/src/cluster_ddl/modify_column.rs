@@ -151,7 +151,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         )?;
         add_ddl_analyze_vars(&mut job, self.context);
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
-        let result = self.do_ddl_job2(job, JobArgsValue::ModifyColumn(Some(GoShared::new(args))));
+        let result = self.submit_or_collect(job, JobArgsValue::ModifyColumn(Some(GoShared::new(args))));
         self.ignore_job_error(
             result,
             if_exists,
@@ -172,7 +172,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
             (job, renamed)
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::ModifyColumn(Some(GoShared::new(tidb_model::ModifyColumnArgs {
                 column: Some(GoShared::new(renamed)),
@@ -1088,7 +1088,7 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
 }
 
 /// Go `ErrColumnNotExists` (1054).
-fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
+pub(super) fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
     DdlPlanError::from(
         tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
             .gen_with_stack_by_args(&[(column.to_owned()).into(), (table.to_owned()).into()]),
@@ -1816,6 +1816,19 @@ fn adjust_table_info_after_modify_column(
     let mut new = new.clone_like_go();
     new.offset = old_offset;
     new.state = old_state;
+    // An earlier sub-job may have published or dropped an index since
+    // submission; a concurrent ADD PRIMARY KEY may have made the column NOT
+    // NULL.
+    {
+        let old_flags = old.read().get_flag();
+        let mut key_flags =
+            u64::from(FieldTypeFlags::PRI_KEY | FieldTypeFlags::UNIQUE_KEY | FieldTypeFlags::MULTIPLE_KEY);
+        if old_flags & u64::from(FieldTypeFlags::PRI_KEY) != 0 {
+            key_flags |= u64::from(FieldTypeFlags::NOT_NULL);
+        }
+        let flags = new.get_flag() & !key_flags | old_flags & key_flags;
+        new.set_flag(flags);
+    }
     preserve_origin_default_value(&mut new, &old.read())?;
     let table_name = info.name.original().to_owned();
     if let tidb_ast::ColumnPosition::After(anchor) = position {

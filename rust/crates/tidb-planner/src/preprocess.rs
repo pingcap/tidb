@@ -1875,7 +1875,7 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
         DdlStmt::AlterDatabase { name, .. } => name.as_deref().map_or(Ok(()), check_database_name),
         DdlStmt::CreateTable(create) => check_create_table(create, strict),
         DdlStmt::CreateView(create) => {
-            check_table_name(path_name(&create.name))?;
+            check_table_name(tidb_ast::path_name(&create.name))?;
             for column in &create.columns {
                 if is_incorrect_identifier_name(column) {
                     return Err(MysqlError::from_terror(
@@ -1892,31 +1892,31 @@ pub fn check_ddl_grammar(stmt: &Stmt, strict: bool) -> Result<(), MysqlError> {
         }
         DdlStmt::DropTable(drop) => {
             for path in &drop.names {
-                check_table_name(path_name(path))?;
+                check_table_name(tidb_ast::path_name(path))?;
             }
             Ok(())
         }
         DdlStmt::DropSequence(drop) => {
             for path in &drop.names {
-                check_table_name(path_name(path))?;
+                check_table_name(tidb_ast::path_name(path))?;
             }
             Ok(())
         }
         DdlStmt::DropView { names, .. } => {
             for path in names {
-                check_table_name(path_name(path))?;
+                check_table_name(tidb_ast::path_name(path))?;
             }
             Ok(())
         }
         DdlStmt::RenameTable(rename) => {
             for (from, to) in &rename.pairs {
-                check_table_name(path_name(from))?;
-                check_table_name(path_name(to))?;
+                check_table_name(tidb_ast::path_name(from))?;
+                check_table_name(tidb_ast::path_name(to))?;
             }
             Ok(())
         }
         DdlStmt::CreateIndex(create) => {
-            check_table_name(path_name(&create.table))?;
+            check_table_name(tidb_ast::path_name(&create.table))?;
             if create.name.is_empty() {
                 return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_WRONG_NAME_FOR_INDEX
@@ -1951,8 +1951,8 @@ pub fn check_repair_table_grammar(
     if repair_table_list_empty {
         return Err(repair_table_fail("repair list is empty"));
     }
-    check_table_name(path_name(&stmt.table))?;
-    check_table_name(path_name(&stmt.create.name))
+    check_table_name(tidb_ast::path_name(&stmt.table))?;
+    check_table_name(tidb_ast::path_name(&stmt.create.name))
 }
 
 /// Go `preprocessor.handleRepairName`: the table an `ADMIN REPAIR TABLE`
@@ -2007,11 +2007,6 @@ pub fn check_not_in_repair(table_lower_name: &str, in_repair: bool) -> Result<()
 /// space.
 fn is_incorrect_identifier_name(name: &str) -> bool {
     name.is_empty() || name.ends_with(' ')
-}
-
-/// The last segment of a written object path: the object's own name.
-fn path_name(path: &[tidb_ast::Name]) -> &str {
-    path.last().map_or("", |part| part.as_str())
 }
 
 fn check_database_name(name: &str) -> Result<(), MysqlError> {
@@ -2087,7 +2082,7 @@ fn check_create_table_grammar(create: &CreateTableStmt, strict: bool) -> Result<
             }
         }
     }
-    check_table_name(path_name(&create.name))?;
+    check_table_name(tidb_ast::path_name(&create.name))?;
     let mut primary_keys = 0;
     for column in &create.columns {
         if let Err(error) = check_column(column) {
@@ -2245,10 +2240,10 @@ pub fn check_unsupported_table_options(options: &[TableOption]) -> Result<(), My
 
 /// Go `checkAlterTableGrammar`.
 fn check_alter_table(alter: &tidb_ast::AlterTableStmt) -> Result<(), MysqlError> {
-    check_table_name(path_name(&alter.name))?;
+    check_table_name(tidb_ast::path_name(&alter.name))?;
     for action in &alter.actions {
         if let AlterTableAction::RenameTable { new_name } = action {
-            check_table_name(path_name(new_name))?;
+            check_table_name(tidb_ast::path_name(new_name))?;
         }
         let new_columns: &[ColumnDef] = match action {
             AlterTableAction::AddColumn { column, .. }
@@ -2735,7 +2730,7 @@ fn check_auto_increment(create: &CreateTableStmt) -> Result<(), MysqlError> {
 /// Go `checkContainDotColumn`: a column written `db.t.c` must name the
 /// table being created.
 fn check_contain_dot_column(create: &CreateTableStmt) -> Result<(), MysqlError> {
-    let table = path_name(&create.name);
+    let table = tidb_ast::path_name(&create.name);
     let schema = match create.name.as_slice() {
         [schema, _] => schema.as_str(),
         _ => "",

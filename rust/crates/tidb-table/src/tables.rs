@@ -1807,6 +1807,21 @@ impl TableCommon {
         )
     }
 
+    /// Go `makeupDecodeColMap`: a decoder over the writable columns, for a
+    /// backfill, whose index may be over a column the same job is adding.
+    pub fn row_decoder_writable(&self, context: &RowDecodeContext) -> Result<RowDecoder, KvTableError> {
+        let all_writable = self.writable_offsets.len() == self.columns.len();
+        RowDecoder::for_table_read(
+            Arc::clone(&self.columns),
+            self.pk_handle_offset(),
+            self.common_handle_offsets().to_vec(),
+            self.common_handle_prefix_lengths().to_vec(),
+            (!all_writable).then_some(&self.writable_offsets[..]),
+            self.use_new_collation(),
+            context.clone(),
+        )
+    }
+
     /// A decoder over the whole schema that recomputes the generated columns
     /// from the decoded row.
     pub fn row_decoder_recomputed(&self, context: &RowDecodeContext) -> Result<RowDecoder, KvTableError> {

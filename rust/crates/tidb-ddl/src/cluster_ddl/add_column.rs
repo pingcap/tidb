@@ -43,7 +43,9 @@ impl<E: ExecutorStore> Executor<'_, E> {
         );
         let (job, added) = {
             let stored = table.read();
-            check_add_column_too_many_columns(public_column_count(&stored) + 1)?;
+            if self.bctx.is_none() {
+                check_add_column_too_many_columns(public_column_count(&stored) + 1)?;
+            }
             let Some(mut added) = check_and_create_new_column(
                 &stored,
                 ident,
@@ -57,7 +59,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 return Ok(());
             };
             // Go `CheckAfterPositionExists`.
-            super::column::locate_offset_to_move(stored.columns.len(), position, &stored)?;
+            super::column::locate_offset_to_move(stored.columns.len(), position, self.validation_table(&stored))?;
             let bdr_role = self
                 .snapshot()?
                 .get(&key::bdr_role_kv_key())
@@ -80,11 +82,13 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             (job, added)
         };
-        self.do_ddl_job2(
+        let position =
+            self.resolve_pre_rename_position(tidb_ast::JobColumnPosition::from_statement(position));
+        self.submit_or_collect(
             job,
             JobArgsValue::TableColumn(Some(GoShared::new(tidb_model::TableColumnArgs {
                 col: Some(GoShared::new(added)),
-                pos: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(position))),
+                pos: Some(GoShared::new(position)),
                 ignore_existence_err: if_not_exists,
                 ..tidb_model::TableColumnArgs::default()
             }))),

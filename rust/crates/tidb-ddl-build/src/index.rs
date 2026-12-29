@@ -586,13 +586,7 @@ pub fn build_index_columns(
             }
             mv_index = true;
         }
-        let mut index_col_len = ip.length;
-        if index_col_len != UNSPECIFIED_LENGTH
-            && code.is_type_char()
-            && index_col_len == col.field_type.flen()
-        {
-            index_col_len = UNSPECIFIED_LENGTH;
-        }
+        let mut index_col_len = normalize_index_column_length(col, ip.length);
         sum_length += get_index_column_length(col, index_col_len, columnar_index_type)?;
 
         if !ctx.is_some_and(tidb_metabuild::Context::suppress_too_long_index_err)
@@ -1296,9 +1290,25 @@ pub fn columnar_index_type_of(tp: IndexType) -> Refusal<ColumnarIndexType> {
 /// none is a VIRTUAL generated column -- a hidden one is an expression index
 /// (3756), any other is 3106.
 pub fn check_pk_on_generated_column(tbl_info: &TableInfo, index_part_specifications: &[IndexPart]) -> Refusal<()> {
-    for part in index_part_specifications {
+    check_pk_columns(tbl_info, index_part_specifications, false)
+}
+
+/// Go `checkPKColumns`: with `allow_adding`, a key part may name a column an
+/// earlier ADD COLUMN sub-job stopped at write reorganization, until the
+/// multi-schema change publishes all of its sub-jobs together.
+pub fn check_pk_columns(tbl_info: &TableInfo, parts: &[IndexPart], allow_adding: bool) -> Refusal<()> {
+    use tidb_model::SchemaState;
+    for part in parts {
         let name = IndexPartSpecification::from(part).column;
-        let Some(column) = tbl_info.find_public_column_by_name(&name.go_to_lower()) else {
+        let column = tidb_model::column::find_column_info(&tbl_info.columns, &name.go_to_lower()).filter(|column| {
+            let column = column.read();
+            column.state == SchemaState::PUBLIC
+                || (allow_adding
+                    && column.state == SchemaState::WRITE_REORGANIZATION
+                    && column.change_state_info.is_none()
+                    && !column.hidden)
+        });
+        let Some(column) = column else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_dbterror::ERR_KEY_COLUMN_DOES_NOT_EXITS.gen_with_stack_by_args(&[name.into()]),
             ));
@@ -1314,6 +1324,16 @@ pub fn check_pk_on_generated_column(tbl_info: &TableInfo, index_part_specificati
         }
     }
     Ok(())
+}
+
+/// Go `normalizeIndexColumnLength`: a prefix as long as its CHAR column is no
+/// prefix.
+#[must_use]
+pub fn normalize_index_column_length(col: &ColumnInfo, length: i64) -> i64 {
+    if col.field_type.code().is_type_char() && length == col.field_type.flen() {
+        return UNSPECIFIED_LENGTH;
+    }
+    length
 }
 
 /// Go `isFullTextStringColumnType` (dcce6845eaa): a string type, binary

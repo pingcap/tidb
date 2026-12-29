@@ -23,6 +23,7 @@
 use super::add_index::{action_step, AddIndexReorg, ReorgOutcome, ReorgStageRequest};
 use super::table::{finish_table_job, job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
+use super::multi_schema_change_planner::{MultiSchemaBuildCtx, MultiSchemaPlanner};
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 use crate::executor::ExecutorStore;
@@ -30,8 +31,8 @@ use tidb_model::Ident;
 
 impl<E: ExecutorStore> Executor<'_, E> {
     /// Go `executor.CreateForeignKey`: the `createIndex` job when no index
-    /// covers the key's columns, which makes even a single specification a
-    /// multi-schema change, then the key's own.
+    /// covers the key's columns, then the key's own. A standalone key and its
+    /// supporting index must commit together, as one multi-schema change.
     pub(super) fn create_foreign_key(
         &mut self,
         ident: &Ident,
@@ -49,8 +50,10 @@ impl<E: ExecutorStore> Executor<'_, E> {
             self.context,
         )?;
         let fk = created.fk;
+        let standalone = self.bctx.is_none();
         if created.needs_index {
-            self.multi_schema_info.get_or_insert_with(Vec::new);
+            self.bctx
+                .get_or_insert_with(|| MultiSchemaBuildCtx::new(MultiSchemaPlanner::new(stored.clone())));
             // Go `createIndex(ctx, ti, IndexKeyTypeNone, fkInfo.Name, ...)`, one
             // key part per key column without a prefix.
             self.create_index(&tidb_ast::CreateIndexStmt {
@@ -83,13 +86,17 @@ impl<E: ExecutorStore> Executor<'_, E> {
             },
         ]);
         let fk_check = self.context.foreign_key_checks();
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::AddForeignKey(Some(GoShared::new(tidb_model::AddForeignKeyArgs {
                 fk_info: Some(GoShared::new(fk)),
                 fk_check,
             }))),
-        )
+        )?;
+        if standalone {
+            self.submit_multi_schema_change(ident)?;
+        }
+        Ok(())
     }
 }
 
@@ -213,9 +220,17 @@ pub(super) fn on_create_foreign_key(
             Ok(action_step(write))
         }
         SchemaState::WRITE_REORGANIZATION => {
-            if let Some(last) = last(&info) {
-                info.foreign_keys.get(last).expect("in range").write().state = SchemaState::PUBLIC;
+            if active.job.is_revertible_sub_job() {
+                active.job.mark_non_revertible();
+                return Ok(action_step(job_only_write(active.job.id, Vec::new())));
             }
+            // Other foreign keys may have been staged since this one was
+            // added.
+            let name = fk.read().name.clone();
+            let Some(stored) = tidb_model::table::find_fk_info_by_name(&info.foreign_keys, name.lowercase()) else {
+                return Err(cancel_ddl_job(active, foreign_key_not_exists(&name)));
+            };
+            stored.write().state = SchemaState::PUBLIC;
             let write = update_version_and_table_info(txn, active, &mut info, true)?;
             active.job.schema_state = SchemaState::PUBLIC;
             Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
@@ -325,6 +340,23 @@ fn check_request(
     }
 }
 
+/// Go `infoschema.ErrForeignKeyNotExists`.
+fn foreign_key_not_exists(name: &CiString) -> TerrorError {
+    tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_EXISTS.gen_with_stack_by_args(&[name.original().into()])
+}
+
+/// Go `cancelAddForeignKey`: a multi-schema change rolls back in reverse
+/// order, so the staged key goes before its supporting index.
+pub(super) fn cancel_add_foreign_key(active: &mut ActiveDdlJob) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    if active.job.multi_schema_info.is_some()
+        && matches!(active.job.schema_state, SchemaState::WRITE_ONLY | SchemaState::WRITE_REORGANIZATION)
+    {
+        active.job.state = JobState::ROLLINGBACK;
+        return Err(tidb_dbterror::ERR_CANCELLED_DDL_JOB.clone().into());
+    }
+    rollingback::cancel_only_not_handled_job(active, SchemaState::NONE)
+}
+
 /// Go `onDropForeignKey`.
 pub(super) fn on_drop_foreign_key(
     txn: &mut JobTxn<'_>,
@@ -344,16 +376,19 @@ fn drop_foreign_key(
     mut info: TableInfo,
     fk_name: &CiString,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
+    if tidb_model::table::find_fk_info_by_name(&info.foreign_keys, fk_name.lowercase()).is_none() {
+        return Err(cancel_ddl_job(active, foreign_key_not_exists(fk_name)));
+    }
+    if !active.job.is_rollingback() && active.job.is_revertible_sub_job() {
+        active.job.mark_non_revertible();
+        return Ok(action_step(job_only_write(active.job.id, Vec::new())));
+    }
     let kept = info
         .foreign_keys
         .iter_deref()
         .filter(|fk| fk.read().name.lowercase() != fk_name.lowercase())
         .map(|fk| fk.read().clone())
         .collect::<Vec<_>>();
-    if kept.len() == info.foreign_keys.len() {
-        let error = &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_NOT_EXISTS;
-        return Err(cancel_ddl_job(active, error.gen_with_stack_by_args(&[fk_name.original().into()])));
-    }
     info.foreign_keys = kept.into();
     let write = update_version_and_table_info(txn, active, &mut info, true)?;
     let state = if active.job.is_rollingback() { JobState::ROLLBACK_DONE } else { JobState::DONE };

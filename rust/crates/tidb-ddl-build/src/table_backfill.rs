@@ -240,7 +240,7 @@ fn fetch_rows(
     batch_cnt: usize,
     decode_context: &RowDecodeContext,
 ) -> Result<(Rows, ReorgBatch), KvTableError> {
-    let decoder = table.row_decoder(None, decode_context)?;
+    let decoder = table.row_decoder_writable(decode_context)?;
     crate::backfilling::iterate_snapshot_keys(
         store,
         start,
@@ -693,7 +693,7 @@ impl KvTableBackfill for TableCommon {
             .original()
             .to_owned();
         let zone = decode_context.zone().clone();
-        let decoder = self.row_decoder(None, decode_context)?;
+        let decoder = self.row_decoder_writable(decode_context)?;
         let types: std::collections::BTreeMap<i64, tidb_datatype::FieldType> = self
             .deletable_columns()
             .iter()

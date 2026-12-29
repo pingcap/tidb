@@ -33,7 +33,7 @@ pub(crate) struct KeyValueWithDupInfo<'t> {
 }
 
 impl KeyValueWithDupInfo<'_> {
-    /// Go `keyValueWithDupInfo.dupErr`, of a key of `row`.
+    /// Go `keyValueWithDupInfo.dupErr`, of a key of `row` (the probe row).
     pub(crate) fn dup_err(&self, table: &TableCommon, row: &[Datum]) -> tidb_terror::MysqlError {
         let (text, key_name) = match self.index {
             // The values as `GenIndexKVIter`'s `Next` cut them in place.
@@ -90,6 +90,9 @@ impl KeyValueWithDupInfo<'_> {
 /// Go `toBeCheckedRow`.
 pub(crate) struct ToBeCheckedRow<'t> {
     pub(crate) row: &'t [Datum],
+    /// Go's `probeRow`, when it is not `row`: the public values and those of
+    /// each writable column a DDL still hides, at the metadata offsets.
+    pub(crate) probe_row: Option<Box<[Datum]>>,
     /// The clustered handle and its record key.
     pub(crate) handle_key: Option<(TableHandle, KeyValueWithDupInfo<'t>)>,
     pub(crate) unique_keys: Vec<KeyValueWithDupInfo<'t>>,
@@ -101,7 +104,7 @@ pub(crate) struct ToBeCheckedRow<'t> {
 impl<'t> ToBeCheckedRow<'t> {
     /// A row without keys: what a foreign key check reads.
     pub(crate) fn of_row(row: &'t [Datum]) -> Self {
-        Self { row, handle_key: None, unique_keys: Vec::new(), physical_id: 0, ignored: false }
+        Self { row, probe_row: None, handle_key: None, unique_keys: Vec::new(), physical_id: 0, ignored: false }
     }
 }
 
@@ -155,16 +158,23 @@ fn get_keys_need_check_one_row<'t>(
     } else {
         None
     };
+    // An explicit _tidb_rowid follows the public columns in `row`: the probe
+    // row keeps it apart from the non-public values the insert writes at those
+    // offsets.
+    let probe_row = table
+        .insert_write_row(row, ctx, Some(ctx), tidb_exprctx::Columns::type_flags(ctx), &zone)
+        .map_err(kv_write_error)?;
+    let index_row = probe_row.as_deref().unwrap_or(row);
     let mut unique_keys = Vec::new();
     // The writable unique indexes: one a DDL is still adding counts too.
     for (index, state) in table.writable_unique_check_indexes() {
-        if index.clustered_primary || !table.index_condition_holds(index, row, &zone).map_err(kv_write_error)? {
+        if index.clustered_primary || !table.index_condition_holds(index, index_row, &zone).map_err(kv_write_error)? {
             continue;
         }
         // Only a distinct key is checked, and that one has no handle in it:
         // the handle 0 is a placeholder.
         let keys = table
-            .index_keys_for_row(index, row, &TableHandle::Int(0), physical_id, &zone)
+            .index_keys_for_row(index, index_row, &TableHandle::Int(0), physical_id, &zone)
             .map_err(kv_write_error)?;
         for (key, distinct) in keys {
             if !distinct {
@@ -175,7 +185,8 @@ fn get_keys_need_check_one_row<'t>(
             unique_keys.push(KeyValueWithDupInfo { new_key: Key::from_bytes(key), temp_key_ver, index: Some(index) });
         }
     }
-    Ok(ToBeCheckedRow { row, handle_key, unique_keys, physical_id, ignored: false })
+    let probe_row = probe_row.map(Vec::into_boxed_slice);
+    Ok(ToBeCheckedRow { row, probe_row, handle_key, unique_keys, physical_id, ignored: false })
 }
 
 /// Go `dataToStrings`, joined as `GenKeyExistsErr` joins it: a binary string,

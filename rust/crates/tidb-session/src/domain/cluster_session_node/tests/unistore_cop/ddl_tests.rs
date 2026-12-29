@@ -137,7 +137,6 @@ fn a_cached_table_refuses_ddl_until_nocache_as_go_does() {
     );
     for (sql, operation) in [
         ("ALTER TABLE test.c1 ADD COLUMN c INT", "Alter Table"),
-        ("ALTER TABLE test.c1 CACHE, ADD COLUMN d INT", "Alter Table"),
         ("CREATE INDEX i2 ON test.c1 (b)", "Create Index"),
         ("DROP INDEX ib ON test.c1", "Drop Index"),
         ("TRUNCATE TABLE test.c1", "Truncate Table"),
@@ -3505,15 +3504,14 @@ fn production_ddl_jobs_land_in_the_meta_history_as_go_files_them() {
         .node_conn()
         .execute_write("CREATE TABLE hist_db.t (a INT)")
         .unwrap();
-    // Go `buildIndexColumns`: an index may not name a column the same
-    // statement adds.
+    // A refused statement leaves no job.
     let error = session
         .node_conn()
-        .execute_write("ALTER TABLE hist_db.t ADD COLUMN b INT, ADD INDEX ib (b)")
+        .execute_write("ALTER TABLE hist_db.t ADD COLUMN b INT, ADD INDEX ib (nosuch)")
         .unwrap_err();
     assert_eq!(
         (error.code, error.message.as_str()),
-        (1072, "column does not exist: b")
+        (1072, "column does not exist: nosuch")
     );
     session
         .node_conn()

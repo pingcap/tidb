@@ -168,21 +168,11 @@ fn timezone_cache_has_pointer_identity_and_receiver_decode_keeps_it() {
 fn runtime_slices_and_job_wrapper_are_source_shallow() {
     let mut multi = MultiSchemaInfo::default();
     assert!(!multi.sub_jobs.is_allocated());
-    assert!(!multi.add_columns.is_allocated());
 
-    multi.add_columns = GoSharedSlice::from_vec_with_capacity(vec![CiString::new("a")], 3);
+    multi.sub_jobs = GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(SubJob::default()))]);
     let copied = multi.clone();
-    assert!(multi.add_columns.backing_ptr_eq(&copied.add_columns));
-    assert_eq!(copied.add_columns.capacity(), 3);
-    multi.add_columns.set(0, CiString::new("changed"));
-    assert_eq!(copied.add_columns.get(0).original(), "changed");
-
-    let foreign = AddForeignKeyInfo {
-        name: CiString::new("fk"),
-        columns: GoSharedSlice::from_vec_with_capacity(vec![CiString::new("a")], 2),
-    };
-    let foreign_copy = foreign.clone();
-    assert!(foreign.columns.backing_ptr_eq(&foreign_copy.columns));
+    multi.sub_jobs.get(0).unwrap().write().schema_version = 7;
+    assert_eq!(copied.sub_jobs.get(0).unwrap().read().schema_version, 7);
 
     let job = GoShared::new(Job {
         id: 7,

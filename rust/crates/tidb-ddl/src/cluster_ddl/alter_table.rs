@@ -61,7 +61,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )?;
             self.table_job(ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE, &schema, &table)
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::ModifyTableEngineAttribute(Some(GoShared::new(
                 tidb_model::ModifyTableEngineAttributeArgs {
@@ -83,7 +83,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             &self.context.metabuild_context(),
         )?;
         let job = self.table_job(ActionType::ACTION_MODIFY_TABLE_COMMENT, &schema, &table.read());
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::ModifyTableComment(Some(GoShared::new(tidb_model::ModifyTableCommentArgs {
                 comment: GoField::new(comment.into()),
@@ -108,7 +108,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 &index_name,
                 invisible,
                 &table,
-                self.multi_schema_info.is_some(),
+                self.bctx.is_some(),
             )? {
                 return Ok(());
             }
@@ -117,7 +117,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 "ALTER INDEX",
                 false,
             )?;
-            if invisible && self.multi_schema_info.is_none() {
+            if invisible && self.bctx.is_none() {
                 super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
                     self.context,
                     &catalog,
@@ -129,7 +129,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             self.table_job(ActionType::ACTION_ALTER_INDEX_VISIBILITY, &schema, &table)
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::AlterIndexVisibility(Some(GoShared::new(
                 tidb_model::AlterIndexVisibilityArgs {
@@ -156,7 +156,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             index_name,
             ..tidb_model::IndexArg::default()
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::ModifyIndex(Some(GoShared::new(tidb_model::ModifyIndexArgs {
                 index_args: vec![index_arg(from), index_arg(to)].into(),
@@ -182,7 +182,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             self.table_job(ActionType::ACTION_DROP_FOREIGN_KEY, &schema, &table)
         };
         job.schema_state = SchemaState::PUBLIC;
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::DropForeignKey(Some(GoShared::new(tidb_model::DropForeignKeyArgs {
                 foreign_key_name: GoField::new(fk_name),
@@ -221,7 +221,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             // Go: "Combined ALTER reaches its actual column states in the
             // owner's batch."
-            if needs_overwrite_cols && self.multi_schema_info.is_none() {
+            if needs_overwrite_cols && self.bctx.is_none() {
                 for column in table.columns.iter_deref() {
                     let column = column.read();
                     if !is_column_affected_by_charset_conversion(&column, &to_charset, &to_collate) {
@@ -251,7 +251,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             "github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyTableCharsetAndCollateJob",
             &mut (),
         );
-        self.do_ddl_job2(job, JobArgsValue::ModifyTableCharsetAndCollate(Some(GoShared::new(args))))
+        self.submit_or_collect(job, JobArgsValue::ModifyTableCharsetAndCollate(Some(GoShared::new(args))))
     }
 
     /// Go `executor.AlterColumn`: SET DEFAULT with `default_value`, else DROP
@@ -287,7 +287,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )?;
             (self.table_job(ActionType::ACTION_SET_DEFAULT_VALUE, &schema, &table), column)
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::SetDefaultValue(Some(GoShared::new(tidb_model::SetDefaultValueArgs {
                 column: GoField::new(Some(GoShared::new(column))),
@@ -397,7 +397,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             (self.table_job(action, &schema, &table), adjusted)
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::RebaseAutoId(Some(GoShared::new(tidb_model::RebaseAutoIDArgs {
                 new_base: GoField::new(new_base),
@@ -623,9 +623,6 @@ impl<E: ExecutorStore> Executor<'_, E> {
         partition: Option<&str>,
         raw_policy: &str,
     ) -> ExecutorResult {
-        if self.multi_schema_info.is_some() {
-            return Err(go_unsupported_multi_schema_change("AFFINITY_POLICY").into());
-        }
         let (policy, ok) = tidb_ast::normalize_table_affinity_policy(raw_policy);
         if !ok {
             return Err(tidb_dbterror::ERR_INVALID_AFFINITY_POLICY

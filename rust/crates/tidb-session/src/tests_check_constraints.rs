@@ -491,7 +491,7 @@ fn alter_check_jobs_reject_multi_schema_combinations_before_rows() {
 }
 
 #[test]
-fn alter_check_admission_uses_original_schema_before_combination_checks() {
+fn alter_check_beside_another_spec_is_refused_before_its_names_are_read() {
     let mut session = Session::new();
     session
         .run("set global tidb_enable_check_constraint=on")
@@ -501,12 +501,18 @@ fn alter_check_admission_uses_original_schema_before_combination_checks() {
         .run("alter table mc add column b int, add constraint cb check(b>0)")
         .unwrap_err()
         .to_mysql_error();
-    assert_eq!(error.code, 1054);
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (8200, "Unsupported multi schema change for add check constraint")
+    );
     let error = session
         .run("alter table mc drop constraint missing, drop column absent")
         .unwrap_err()
         .to_mysql_error();
-    assert_eq!(error.code, 3940);
+    assert_eq!(
+        (error.code, error.message.as_str()),
+        (8200, "Unsupported multi schema change for drop check constraint")
+    );
 }
 
 #[test]

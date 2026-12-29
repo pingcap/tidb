@@ -12,131 +12,102 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! A multi-schema ALTER as Go runs it: every specification's executor builds
-//! its job against the original table and `appendToSubJobs` keeps it as a
-//! sub-job; `multiSchemaChange` checks the set and queues one
-//! `ActionMultiSchemaChange` job. The owner's `onMultiSchemaChange` steps
+//! A multi-schema ALTER as Go runs it: the planner
+//! ([`super::multi_schema_change_planner`]) orders the specifications, their
+//! builders' jobs are collected as sub-jobs and `submitMultiSchemaChange`
+//! queues one `ActionMultiSchemaChange` job. The owner's `onMultiSchemaChange` steps
 //! each sub-job, run as a proxy job through its own action handler, to its
 //! revertible point; then steps them all past it at once under one schema
 //! version; then finishes them one by one. A sub-job that fails before that
 //! point rolls every sub-job back in reverse order.
 
 use super::add_index::action_step;
+use super::multi_schema_change_planner::MultiSchemaBuildCtx;
 use super::job_worker::{run_one_job_step, JobContext, OneJobStep};
 use super::table::update_version_and_table_info;
 use super::*;
 use tidb_model::{GoAny, JobArgs, MultiSchemaInfo, SubJob};
 
-/// Go `ErrRunMultiSchemaChanges`.
-fn run_multi_schema_changes(action: ActionType) -> DdlPlanError {
-    coded_refusal(
-        &tidb_dbterror::ERR_RUN_MULTI_SCHEMA_CHANGES,
-        format!("Unsupported multi schema change for {action}"),
-    )
-}
-
-/// Go `appendToSubJobs`: refuse unsupported sub-jobs when that specification runs.
-pub(super) fn append_to_sub_jobs(
-    specs: &mut Vec<tidb_ddl_jobsubmit::JobSpec>,
-    spec: tidb_ddl_jobsubmit::JobSpec,
-) -> Result<(), DdlPlanError> {
-    MultiSchemaNames::default().fill(&spec)?;
-    specs.push(spec);
-    Ok(())
-}
-
-/// Go `appendToSubJobs` for each built job, then `multiSchemaChange`: the
-/// parent job, `checkMultiSchemaInfo` and `mergeAddIndex`.
-pub(super) fn build_multi_schema_job<E: crate::executor::ExecutorStore>(
-    catalog: &SessionExtendedInfoSchema,
-    executor: &super::Executor<'_, E>,
-    ident: &tidb_model::Ident,
-    specs: Vec<tidb_ddl_jobsubmit::JobSpec>,
-) -> super::executor_alter::ExecutorResult<tidb_ddl_jobsubmit::JobSpec> {
-    let job_context = executor.context;
-    let schema = ident.schema.original();
-    let (schema_id, stored) = locate_table(catalog, schema, ident.name.original())?;
-    let stored = stored.read();
-    let mut info = MultiSchemaInfo::default();
-    let mut names = MultiSchemaNames::default();
-    let mut sub_jobs = Vec::with_capacity(specs.len());
-    // Go master `appendToSubJobs`: each sub-job's involving objects.
-    let mut sub_involving = Vec::new();
-    let mut foreign_key_refs = Vec::new();
-    let mut sub_ops = Vec::with_capacity(specs.len());
-    for spec in specs {
-        names.fill(&spec)?;
-        sub_ops.push((spec.job.type_, spec.args.clone()));
-        append_involving_schema_info(&mut sub_involving, spec.job.involving_schema_info.snapshot());
-        if let JobArgsValue::AddForeignKey(Some(args)) = &spec.args {
-            if let Some(fk) = &args.read().fk_info {
-                let fk = fk.read();
-                foreign_key_refs.push(tidb_model::InvolvingSchemaInfo {
-                    database: fk.ref_schema.lowercase().to_owned().into(),
-                    table: fk.ref_table.lowercase().to_owned().into(),
-                    mode: tidb_model::InvolvingSchemaInfoMode::SHARED,
-                    ..tidb_model::InvolvingSchemaInfo::default()
-                });
-            }
+impl<E: crate::executor::ExecutorStore> super::Executor<'_, E> {
+    /// Go `executor.submitMultiSchemaChange` of the collected sub-jobs, if a
+    /// multi-schema change is being built.
+    pub(super) fn submit_multi_schema_change(
+        &mut self,
+        ident: &tidb_model::Ident,
+    ) -> super::executor_alter::ExecutorResult {
+        let Some(MultiSchemaBuildCtx { mut planner, info, .. }) = self.bctx.take() else {
+            return Ok(());
+        };
+        if info.sub_jobs.is_empty() {
+            return Ok(());
         }
-        let reorg_type = spec
-            .job
-            .reorg_meta
-            .as_ref()
-            .map(|meta| meta.read().reorg_type)
-            .unwrap_or_default();
-        let mut sub = SubJob::default();
-        sub.involving_schema_info = spec.job.involving_schema_info.clone();
-        sub.type_ = spec.job.type_;
-        sub.job_args = GoAny::new(spec.args);
-        sub.raw_args = spec.job.raw_args.clone();
-        sub.schema_state = spec.job.schema_state;
-        sub.snapshot_version = spec.job.snapshot_version;
-        sub.revertible = true;
-        sub.need_reorg = spec.job.need_reorg;
-        sub.reorg_type = reorg_type;
-        sub_jobs.push(sub);
-    }
-    names.check(&stored)?;
-    // Go `checkMultiSchemaInfo`'s `checkOperateBaseTableDependentMViewMinMaxIndexConstraints`.
-    check_operate_base_table_dependent_mview_min_max_index_constraints(catalog, job_context, schema, &stored, &sub_ops)?;
-    merge_add_index(&mut sub_jobs);
-    info.sub_jobs = GoSharedPointerSlice::from_handles(
-        sub_jobs.into_iter().map(GoShared::new).map(Some).collect(),
-    );
-
-    let mut job = table_job(job_context, ActionType::ACTION_MULTI_SCHEMA_CHANGE, schema_id, schema, &stored);
-    // Go master `multiSchemaChange`: the sub-jobs' objects, a log's base
-    // table, the referenced tables of added foreign keys, then the table.
-    let mut involving = Vec::new();
-    append_involving_schema_info(&mut involving, sub_involving.clone());
-    append_involving_schema_info(
-        &mut involving,
-        super::materialized_view::materialized_view_log_base_involving_schema_info(catalog, &schema.go_to_lower(), &stored),
-    );
-    append_involving_schema_info(&mut involving, foreign_key_refs);
-    if !involving.is_empty() {
+        let (schema, table) = self.get_schema_and_table_by_ident(ident)?;
+        let stored = table.read();
+        let (schema_id, schema_name) = {
+            let schema = schema.read();
+            (schema.id, schema.name.clone())
+        };
+        let catalog = self.info_schema()?;
+        let mut involving = Vec::new();
+        for sub in info.sub_jobs.iter_deref() {
+            append_involving_schema_info(&mut involving, sub.read().involving_schema_info.snapshot());
+        }
         append_involving_schema_info(
             &mut involving,
-            vec![tidb_model::InvolvingSchemaInfo {
-                database: schema.go_to_lower().into(),
-                table: stored.name.lowercase().to_owned().into(),
-                ..tidb_model::InvolvingSchemaInfo::default()
-            }],
+            super::materialized_view::materialized_view_log_base_involving_schema_info(
+                &catalog,
+                schema_name.lowercase(),
+                &stored,
+            ),
         );
-        job.involving_schema_info = GoSharedSlice::from_vec(involving);
+        if !involving.is_empty() {
+            append_involving_schema_info(
+                &mut involving,
+                vec![tidb_model::InvolvingSchemaInfo {
+                    database: schema_name.lowercase().to_owned().into(),
+                    table: stored.name.lowercase().to_owned().into(),
+                    ..tidb_model::InvolvingSchemaInfo::default()
+                }],
+            );
+        }
+        let mut job = table_job(
+            self.context,
+            ActionType::ACTION_MULTI_SCHEMA_CHANGE,
+            schema_id,
+            schema_name.original(),
+            &stored,
+        );
+        if !involving.is_empty() {
+            job.involving_schema_info = GoSharedSlice::from_vec(involving);
+        }
+        let info = GoShared::new(info);
+        job.multi_schema_info = Some(info.clone());
+        self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
+        add_ddl_analyze_vars(&mut job, self.context);
+        planner.validate(&info.read(), &catalog, self.context, schema_name.original(), &stored)?;
+        merge_add_index(&mut info.write());
+        drop(stored);
+        self.do_ddl_job_wrapper(tidb_ddl_jobsubmit::JobSpec {
+            job,
+            args: tidb_model::EmptyArgs::into_job_args_value(Some(GoShared::new(tidb_model::EmptyArgs::default()))),
+            id_allocated: true,
+        })
     }
-    info.involving_schema_info = GoSharedSlice::from_vec(sub_involving);
-    job.multi_schema_info = Some(GoShared::new(info));
-    executor.init_job_reorg_meta_from_variables(&mut job, &stored)?;
-    add_ddl_analyze_vars(&mut job, job_context);
-    Ok(tidb_ddl_jobsubmit::JobSpec {
-        job,
-        args: tidb_model::EmptyArgs::into_job_args_value(Some(GoShared::new(
-            tidb_model::EmptyArgs::default(),
-        ))),
-        id_allocated: true,
-    })
+}
+
+/// Go `collectSubJob`.
+pub(super) fn collect_sub_job(info: &mut MultiSchemaInfo, spec: tidb_ddl_jobsubmit::JobSpec) {
+    let mut sub = SubJob::default();
+    sub.type_ = spec.job.type_;
+    sub.job_args = GoAny::new(spec.args);
+    sub.raw_args = spec.job.raw_args.clone();
+    sub.schema_state = spec.job.schema_state;
+    sub.snapshot_version = spec.job.snapshot_version;
+    sub.revertible = true;
+    sub.need_reorg = spec.job.need_reorg;
+    sub.reorg_type = spec.job.reorg_meta.as_ref().map(|meta| meta.read().reorg_type).unwrap_or_default();
+    sub.involving_schema_info = spec.job.involving_schema_info.clone();
+    info.sub_jobs.push_go(sub);
 }
 
 /// Go `appendInvolvingSchemaInfo`: adds each object not already listed; a
@@ -165,304 +136,41 @@ fn append_involving_schema_info(
     }
 }
 
-/// Go `MultiSchemaInfo`'s name lists, filled by `fillMultiSchemaInfo`.
-#[derive(Default)]
-struct MultiSchemaNames {
-    add_columns: Vec<CiString>,
-    drop_columns: Vec<CiString>,
-    modify_columns: Vec<CiString>,
-    position_columns: Vec<CiString>,
-    relative_columns: Vec<CiString>,
-    add_indexes: Vec<CiString>,
-    drop_indexes: Vec<CiString>,
-    alter_indexes: Vec<CiString>,
-    add_foreign_keys: Vec<Vec<CiString>>,
-}
-
-impl MultiSchemaNames {
-    /// Go `fillMultiSchemaInfo`.
-    fn fill(&mut self, spec: &tidb_ddl_jobsubmit::JobSpec) -> Result<(), DdlPlanError> {
-        let after = |position: &Option<GoShared<tidb_ast::JobColumnPosition>>| {
-            position.as_ref().and_then(|position| {
-                let position = position.read();
-                (position.tp == tidb_ast::JobColumnPosition::AFTER)
-                    .then(|| {
-                        position
-                            .relative_column
-                            .as_ref()
-                            .map(|column| column.name.clone())
-                    })
-                    .flatten()
-            })
-        };
-        match (spec.job.type_, &spec.args) {
-            (ActionType::ACTION_ADD_COLUMN, JobArgsValue::TableColumn(Some(args))) => {
-                let args = args.read();
-                if let Some(column) = &args.col {
-                    let column = column.read();
-                    self.add_columns.push(column.name.clone());
-                    for name in column.dependences.snapshot() {
-                        self.relative_columns.push(CiString::new(name.to_string()));
-                    }
-                }
-                if let Some(name) = after(&args.pos) {
-                    self.position_columns.push(name);
-                }
-            }
-            (ActionType::ACTION_DROP_COLUMN, JobArgsValue::TableColumn(Some(args))) => {
-                self.drop_columns.push(args.read().col_name());
-            }
-            (
-                ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY,
-                JobArgsValue::ModifyIndex(Some(args)),
-            ) => {
-                if let Some(arg) = args.read().index_args.get(0) {
-                    self.drop_indexes.push(arg.read().index_name.clone());
-                }
-            }
-            (
-                ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY,
-                JobArgsValue::ModifyIndex(Some(args)),
-            ) => {
-                if let Some(arg) = args.read().index_args.get(0) {
-                    let arg = arg.read();
-                    self.add_indexes.push(arg.index_name.clone());
-                    for part in arg.index_part_specifications.iter_deref() {
-                        if let Some(column) = &part.read().column {
-                            self.relative_columns.push(column.name.clone());
-                        }
-                    }
-                    for column in arg.hidden_cols.iter_deref() {
-                        for name in column.read().dependences.snapshot() {
-                            self.relative_columns.push(CiString::new(name.to_string()));
-                        }
-                    }
-                }
-            }
-            (ActionType::ACTION_RENAME_INDEX, JobArgsValue::ModifyIndex(Some(args))) => {
-                let args = args.read();
-                let name = |position: usize| {
-                    args.index_args
-                        .get(position)
-                        .map(|arg| arg.read().index_name.clone())
-                        .unwrap_or_default()
-                };
-                // Go `GetRenameIndexes`, kept in Go's order.
-                self.add_indexes.push(name(0));
-                self.drop_indexes.push(name(1));
-            }
-            (ActionType::ACTION_MODIFY_COLUMN, JobArgsValue::ModifyColumn(Some(args))) => {
-                let args = args.read();
-                let new_name = args
-                    .column
-                    .as_ref()
-                    .map(|column| column.read().name.clone())
-                    .unwrap_or_default();
-                if new_name.lowercase() != args.old_column_name.lowercase() {
-                    self.add_columns.push(new_name);
-                    self.drop_columns.push(args.old_column_name.clone());
-                } else {
-                    self.modify_columns.push(new_name);
-                }
-                if let Some(name) = after(&args.position) {
-                    self.position_columns.push(name);
-                }
-            }
-            (ActionType::ACTION_SET_DEFAULT_VALUE, JobArgsValue::SetDefaultValue(Some(args))) => {
-                if let Some(column) = args.read().column.get() {
-                    self.modify_columns.push(column.read().name.clone());
-                }
-            }
-            (
-                ActionType::ACTION_ALTER_INDEX_VISIBILITY,
-                JobArgsValue::AlterIndexVisibility(Some(args)),
-            ) => {
-                self.alter_indexes.push(args.read().index_name.get());
-            }
-            (
-                ActionType::ACTION_REBASE_AUTO_ID
-                | ActionType::ACTION_MODIFY_TABLE_COMMENT
-                | ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE
-                | ActionType::ACTION_MODIFY_ENGINE_ATTRIBUTE,
-                _,
-            ) => {}
-            (ActionType::ACTION_ADD_FOREIGN_KEY, JobArgsValue::AddForeignKey(Some(args))) => {
-                if let Some(fk) = &args.read().fk_info {
-                    let fk = fk.read();
-                    self.add_foreign_keys.push(fk.cols.snapshot());
-                }
-            }
-            // Nothing to verify for `DROP FOREIGN KEY`.
-            (ActionType::ACTION_DROP_FOREIGN_KEY, _) => {}
-            (action, _) => return Err(run_multi_schema_changes(action)),
-        }
-        Ok(())
-    }
-
-    /// Go `checkMultiSchemaInfo`.
-    fn check(&self, stored: &TableInfo) -> Result<(), DdlPlanError> {
-        let names = MultiSchemaInfo {
-            add_columns: GoSharedSlice::from_vec(self.add_columns.clone()),
-            drop_columns: GoSharedSlice::from_vec(self.drop_columns.clone()),
-            modify_columns: GoSharedSlice::from_vec(self.modify_columns.clone()),
-            position_columns: GoSharedSlice::from_vec(self.position_columns.clone()),
-            relative_columns: GoSharedSlice::from_vec(self.relative_columns.clone()),
-            add_indexes: GoSharedSlice::from_vec(self.add_indexes.clone()),
-            drop_indexes: GoSharedSlice::from_vec(self.drop_indexes.clone()),
-            alter_indexes: GoSharedSlice::from_vec(self.alter_indexes.clone()),
-            ..MultiSchemaInfo::default()
-        };
-        // Go `checkOperateSameColAndIdx`.
-        tidb_ddl_build::multi_schema_change::check_operate_same_col_and_idx(&names)
-            .map_err(DdlPlanError::from_mysql_error)?;
-        check_visible_column_cnt(stored, self.add_columns.len(), self.drop_columns.len())?;
-        check_operate_drop_index_use_by_foreign_key(
-            stored,
-            &self.drop_indexes,
-            &self.add_foreign_keys,
-        )?;
-        check_add_column_too_many_columns(
-            (stored.columns.len() + self.add_columns.len()).saturating_sub(self.drop_columns.len()),
-        )
-    }
-}
-
-/// Go `buildEffectiveBaseTableInfoForMViewMinMaxIndexConstraints`: the base
-/// table's indexes as the multi-schema change leaves them.
-fn build_effective_base_table_info_for_mview_min_max_index_constraints(
-    base: &TableInfo,
-    sub_ops: &[(ActionType, JobArgsValue)],
-) -> TableInfo {
-    let mut effective = base.clone_like_go();
-    let find = |effective: &TableInfo, name: &str| {
-        effective.indices.iter_deref().find(|index| index.read().name.lowercase() == name.go_to_lower())
-    };
-    for (action, args) in sub_ops {
-        match (*action, args) {
-            (ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY, JobArgsValue::ModifyIndex(Some(args))) => {
-                for arg in args.read().index_args.iter_deref() {
-                    let arg = arg.read();
-                    let mut index = IndexInfo {
-                        name: arg.index_name.clone(),
-                        state: SchemaState::PUBLIC,
-                        ..IndexInfo::default()
-                    };
-                    if arg
-                        .index_option
-                        .as_ref()
-                        .is_some_and(|option| option.read().visibility == 2)
-                    {
-                        index.invisible = true;
-                    }
-                    let mut columns = Vec::new();
-                    let mut usable = true;
-                    for spec in arg.index_part_specifications.iter_deref() {
-                        let spec = spec.read();
-                        let (Some(column), None) = (&spec.column, &spec.expr) else {
-                            usable = false;
-                            break;
-                        };
-                        let Some(info) = effective
-                            .columns
-                            .iter_deref()
-                            .find(|info| info.read().name.lowercase() == column.name.lowercase())
-                        else {
-                            usable = false;
-                            break;
-                        };
-                        columns.push(tidb_model::IndexColumn {
-                            name: column.name.clone(),
-                            offset: info.read().offset,
-                            length: spec.length,
-                            ..tidb_model::IndexColumn::default()
-                        });
-                    }
-                    if usable {
-                        index.columns = columns.into();
-                        effective.indices.push_go(index);
-                    }
-                }
-            }
-            (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, JobArgsValue::ModifyIndex(Some(args))) => {
-                for arg in args.read().index_args.iter_deref() {
-                    let name = arg.read().index_name.lowercase().to_owned();
-                    let kept: Vec<IndexInfo> = effective
-                        .indices
-                        .iter_deref()
-                        .filter(|index| index.read().name.lowercase() != name)
-                        .map(|index| index.read().clone_like_go())
-                        .collect();
-                    effective.indices = kept.into();
-                }
-                if *action == ActionType::ACTION_DROP_PRIMARY_KEY {
-                    effective.pk_is_handle = false;
-                }
-            }
-            (ActionType::ACTION_RENAME_INDEX, JobArgsValue::ModifyIndex(Some(args))) => {
-                let args = args.read();
-                let (Some(from), Some(to)) = (args.index_args.get(0), args.index_args.get(1)) else {
-                    continue;
-                };
-                let (from, to) = (from.read().index_name.clone(), to.read().index_name.clone());
-                if let Some(index) = find(&effective, from.original()) {
-                    index.write().name = to;
-                }
-            }
-            (ActionType::ACTION_ALTER_INDEX_VISIBILITY, JobArgsValue::AlterIndexVisibility(Some(args))) => {
-                let args = args.read();
-                if let Some(index) = find(&effective, args.index_name.get().original()) {
-                    index.write().invisible = args.invisible.get();
-                }
-            }
-            _ => {}
-        }
-    }
-    effective
-}
-
-/// Go `checkOperateBaseTableDependentMViewMinMaxIndexConstraints`.
-fn check_operate_base_table_dependent_mview_min_max_index_constraints(
+/// Go `checkMViewMinMaxIndexes`: every materialized view with MIN/MAX over
+/// `base` keeps an index for it in `effective`, the table `info` leaves.
+pub(super) fn check_mview_min_max_indexes(
     catalog: &SessionExtendedInfoSchema,
-    job_context: &dyn DdlSessionContext,
+    context: &dyn DdlSessionContext,
     schema: &str,
     base: &TableInfo,
-    sub_ops: &[(ActionType, JobArgsValue)],
+    effective: &TableInfo,
+    info: &MultiSchemaInfo,
 ) -> Result<(), DdlPlanError> {
     if base.materialized_view_base.as_ref().is_none_or(|info| info.read().mview_ids.is_empty()) {
         return Ok(());
     }
-    let destructive = sub_ops.iter().any(|(action, args)| match (*action, args) {
-        (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, _) => true,
-        (ActionType::ACTION_ALTER_INDEX_VISIBILITY, JobArgsValue::AlterIndexVisibility(Some(args))) => {
-            args.read().invisible.get()
-        }
-        _ => false,
-    });
-    if !destructive {
-        return Ok(());
-    }
-    let effective = build_effective_base_table_info_for_mview_min_max_index_constraints(base, sub_ops);
     let check = |index_name: &str, op: &str| {
         crate::worker::executor_mview::check_base_table_dependent_mview_min_max_index_constraints_with_effective_table(
-            Some(job_context),
+            Some(context),
             &|id| catalog.table_info_by_id(id).map(|table| table.read().clone_like_go()),
             schema,
             base,
-            &effective,
+            effective,
             "",
             index_name,
             op,
         )
         .map_err(DdlPlanError::from_mysql_error)
     };
-    for (action, args) in sub_ops {
-        match (*action, args) {
-            (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, JobArgsValue::ModifyIndex(Some(args))) => {
+    for sub in info.sub_jobs.iter_deref() {
+        let sub = sub.read();
+        match (sub.type_, sub.job_args_value()) {
+            (ActionType::ACTION_DROP_INDEX | ActionType::ACTION_DROP_PRIMARY_KEY, Some(JobArgsValue::ModifyIndex(Some(args)))) => {
                 for arg in args.read().index_args.iter_deref() {
                     check(arg.read().index_name.original(), "DROP INDEX")?;
                 }
             }
-            (ActionType::ACTION_ALTER_INDEX_VISIBILITY, JobArgsValue::AlterIndexVisibility(Some(args))) => {
+            (ActionType::ACTION_ALTER_INDEX_VISIBILITY, Some(JobArgsValue::AlterIndexVisibility(Some(args)))) => {
                 let args = args.read();
                 if args.invisible.get() {
                     check(args.index_name.get().original(), "ALTER INDEX INVISIBLE")?;
@@ -474,49 +182,53 @@ fn check_operate_base_table_dependent_mview_min_max_index_constraints(
     Ok(())
 }
 
-/// Go `mergeAddIndex`: more than one ADD INDEX become one sub-job at the
-/// end, unless a foreign key needs the order kept.
-fn merge_add_index(sub_jobs: &mut Vec<SubJob>) {
-    if sub_jobs
-        .iter()
-        .any(|sub| sub.type_ == ActionType::ACTION_ADD_FOREIGN_KEY)
-    {
+/// Go `mergeAddIndex`: more than one ADD INDEX become one sub-job, unless a
+/// foreign key needs the order kept.
+fn merge_add_index(info: &mut MultiSchemaInfo) {
+    let count = |action| info.sub_jobs.iter_deref().filter(|sub| sub.read().type_ == action).count();
+    // Foreign key requires the order of adding indexes is unchanged.
+    if count(ActionType::ACTION_ADD_FOREIGN_KEY) > 0 {
         return;
     }
-    let count = sub_jobs
-        .iter()
-        .filter(|sub| sub.type_ == ActionType::ACTION_ADD_INDEX)
-        .count();
-    if count <= 1 {
+    let mut merge_count = count(ActionType::ACTION_ADD_INDEX);
+    if merge_count <= 1 {
         return;
     }
-    let mut merged: Option<SubJob> = None;
-    let mut index_args = Vec::new();
-    let mut kept = Vec::with_capacity(sub_jobs.len());
-    for sub in sub_jobs.drain(..) {
-        if sub.type_ != ActionType::ACTION_ADD_INDEX {
-            kept.push(sub);
+    let args = GoShared::new(tidb_model::ModifyIndexArgs {
+        op_type: tidb_model::IndexOp::ADD_INDEX,
+        ..tidb_model::ModifyIndexArgs::default()
+    });
+    let mut merged = info
+        .sub_jobs
+        .iter_deref()
+        .find(|sub| sub.read().type_ == ActionType::ACTION_ADD_INDEX)
+        .map(|first| {
+            let mut merged = first.read().clone_without_args();
+            merged.raw_args = None;
+            merged.job_args = GoAny::new(JobArgsValue::ModifyIndex(Some(args.clone())));
+            GoShared::new(merged)
+        });
+    let mut sub_jobs = Vec::with_capacity(info.sub_jobs.len() - merge_count + 1);
+    for sub in info.sub_jobs.iter_deref() {
+        let type_ = sub.read().type_;
+        if type_ == ActionType::ACTION_ADD_INDEX {
+            if let Some(JobArgsValue::ModifyIndex(Some(own))) = sub.read().job_args_value() {
+                for arg in own.read().index_args.iter_handles() {
+                    args.write().index_args.push_handle_go(arg);
+                }
+            }
+            merge_count -= 1;
             continue;
         }
-        if let Some(JobArgsValue::ModifyIndex(Some(args))) = sub.job_args_value() {
-            index_args.extend(args.read().index_args.iter_handles());
+        // Keep the merged index last unless a dependent rename must follow
+        // it.
+        if merge_count == 0 && type_ == ActionType::ACTION_MODIFY_COLUMN {
+            sub_jobs.extend(merged.take());
         }
-        if merged.is_none() {
-            let mut first = sub.clone_without_args();
-            first.raw_args = None;
-            merged = Some(first);
-        }
+        sub_jobs.push(sub);
     }
-    let mut merged = merged.expect("more than one ADD INDEX");
-    merged.job_args = GoAny::new(JobArgsValue::ModifyIndex(Some(GoShared::new(
-        tidb_model::ModifyIndexArgs {
-            index_args: GoSharedPointerSlice::from_handles(index_args),
-            op_type: tidb_model::IndexOp::ADD_INDEX,
-            ..tidb_model::ModifyIndexArgs::default()
-        },
-    ))));
-    kept.push(merged);
-    *sub_jobs = kept;
+    sub_jobs.extend(merged);
+    info.sub_jobs = GoSharedPointerSlice::from_handles(sub_jobs.into_iter().map(Some).collect());
 }
 
 /// What one sub-job's step came to (Go `runOneJobStep` on its proxy job).
@@ -753,23 +465,6 @@ fn discard_revertible_sub_job_failure(
                 }
                 if !post_sub.is_normal() && restored.multi_schema_info.is_some() {
                     let restored_subs = sub_jobs_of(restored);
-                    if let Some(dst_sub) = restored_subs.get(sub_idx) {
-                        let mut dst_sub = dst_sub.write();
-                        if post_sub.state == JobState::CANCELLED
-                            || (post_sub.state == JobState::ROLLINGBACK && dst_sub.schema_state != SchemaState::NONE)
-                        {
-                            // Keep Rollingback when the failed sub-job
-                            // already published non-public metadata in an
-                            // earlier step (e.g. ActionAddForeignKey in
-                            // StateWriteOnly, whose cancel handler rolls
-                            // forward instead of dropping the FK). Sub-jobs
-                            // still at StateNone fall through to Cancelling
-                            // so convertJob2RollbackJob can cancel them
-                            // directly without publishing a no-op rollback
-                            // schema version.
-                            dst_sub.state = post_sub.state;
-                        }
-                    }
                     let mut failed = SubJob::default();
                     failed.state = post_sub.state;
                     let failed = GoShared::new(failed);
@@ -958,17 +653,19 @@ pub(super) fn on_multi_schema_change(
             let prev_sub_state = sub.read().state;
             let prev_snapshot_ver = sub.read().snapshot_version;
             let SubJobStep {
-                proxy,
+                mut proxy,
                 step,
                 run_error,
                 panicked,
                 ..
             } = run_sub_job_step(&mut subs, active, sub, seq, version != 0, ctx);
-            // Go's `(job, &proxyJob)`, as a snapshot the callback reads.
+            // Go's `(job, &proxyJob)`: the callback may change the proxy.
+            let mut jobs = (active.job.clone(), proxy.job.clone());
             tidb_failpoint::inject_call(
                 "github.com/pingcap/tidb/pkg/ddl/beforeBatchedMultiSchemaParentJobUpdate",
-                &mut (active.job.clone(), proxy.job.clone()),
+                &mut jobs,
             );
+            proxy.job = jobs.1;
             update_parent_job_from_proxy(&active.job, &proxy.job);
             tidb_failpoint::inject_call(
                 "github.com/pingcap/tidb/pkg/ddl/afterBatchedMultiSchemaParentJobUpdate",
@@ -1206,58 +903,6 @@ pub(super) fn rolling_back_multi_schema_change(
     ))
 }
 
-/// Go `fillMultiSchemaInfo`'s default arm:
-/// `dbterror.ErrRunMultiSchemaChanges.FastGenByArgs(job.Type.String())`.
-pub(super) fn go_unsupported_multi_schema_change(job: &str) -> DdlAdmissionError {
-    DdlAdmissionError::from_terror(
-        &tidb_dbterror::ERR_RUN_MULTI_SCHEMA_CHANGES
-            .gen_with_stack_by_args(&[job.into()]),
-    )
-}
-
-/// Go `checkOperateDropIndexUseByForeignKey` (`multi_schema_change.go`): an
-/// index this ALTER drops cannot be the only one covering a key it adds.
-fn check_operate_drop_index_use_by_foreign_key(
-    tb_info: &TableInfo,
-    drop_indexes: &[CiString],
-    add_foreign_keys: &[Vec<CiString>],
-) -> Result<(), DdlPlanError> {
-    let (dropping_indexes, remain_indexes): (Vec<_>, Vec<_>) =
-        tb_info.indices.iter_handles().partition(|index| {
-            let index = index.as_ref().expect("nil *IndexInfo in TableInfo.Indices");
-            let name = index.read().name.lowercase().to_owned();
-            drop_indexes
-                .iter()
-                .any(|dropped| dropped.lowercase() == name)
-        });
-    let dropping_indexes = tidb_model::GoSharedPointerSlice::from_handles(dropping_indexes);
-    let remain_indexes = tidb_model::GoSharedPointerSlice::from_handles(remain_indexes);
-    for cols in add_foreign_keys {
-        if let Some(dropping_idx) = tidb_model::index::find_index_by_columns_for_foreign_key(
-            tb_info,
-            &dropping_indexes,
-            cols,
-        ) {
-            if tidb_model::index::find_index_by_columns_for_foreign_key(
-                tb_info,
-                &remain_indexes,
-                cols,
-            )
-            .is_none()
-            {
-                return Err(coded_refusal(
-                    &tidb_dbterror::ERR_DROP_INDEX_NEEDED_IN_FOREIGN_KEY,
-                    format!(
-                        "Cannot drop index '{}': needed in a foreign key constraint",
-                        dropping_idx.read().name
-                    ),
-                ));
-            }
-        }
-    }
-    Ok(())
-}
-
 /// Go `MultiSchemaInfo.SkipVersion`: a sub-job stepped after the one that
 /// published this step's schema version.
 pub(super) fn skips_version(job: &Job) -> bool {
@@ -1386,4 +1031,87 @@ fn collect_affected_table_infos_from_involving(catalog: &SessionExtendedInfoSche
         infos.push((schema.read().id, table_id));
     }
     infos
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_model::{ActionType, JobVersion};
+
+    fn sub_job(type_: ActionType, state: JobState, schema_state: SchemaState, revertible: bool) -> SubJob {
+        let mut sub = SubJob::default();
+        (sub.type_, sub.state, sub.schema_state, sub.revertible) = (type_, state, schema_state, revertible);
+        sub
+    }
+
+    /// Go `TestApplyStepOutcomeGuards`, `discardRevertibleSubJobFailure uses
+    /// committed sub-job state on restore`.
+    #[test]
+    fn a_discarded_failure_restores_the_committed_sub_job_state() {
+        for (name, sub, failed, want) in [
+            (
+                "foreign key in write only",
+                sub_job(ActionType::ACTION_ADD_FOREIGN_KEY, JobState::RUNNING, SchemaState::WRITE_ONLY, true),
+                JobState::ROLLINGBACK,
+                JobState::CANCELLING,
+            ),
+            (
+                "rolling back modify column",
+                sub_job(ActionType::ACTION_MODIFY_COLUMN, JobState::RUNNING, SchemaState::NONE, false),
+                JobState::ROLLINGBACK,
+                JobState::CANCELLING,
+            ),
+            (
+                // Even at StateNone, `rollingback_modify_column` may need to clear
+                // PreventNullInsertFlag or ChangingFieldType from a prior step.
+                "cancelled modify column",
+                sub_job(ActionType::ACTION_MODIFY_COLUMN, JobState::RUNNING, SchemaState::NONE, false),
+                JobState::CANCELLED,
+                JobState::CANCELLING,
+            ),
+            (
+                "never started modify column",
+                sub_job(ActionType::ACTION_MODIFY_COLUMN, JobState::NONE, SchemaState::NONE, false),
+                JobState::CANCELLED,
+                JobState::CANCELLED,
+            ),
+        ] {
+            let mut job = Job::default();
+            job.id = 31;
+            job.version = JobVersion::V2;
+            job.type_ = ActionType::ACTION_MULTI_SCHEMA_CHANGE;
+            job.state = JobState::RUNNING;
+            job.multi_schema_info = Some(GoShared::new(tidb_model::MultiSchemaInfo {
+                revertible: true,
+                sub_jobs: vec![
+                    sub_job(ActionType::ACTION_ADD_INDEX, JobState::RUNNING, SchemaState::WRITE_REORGANIZATION, false),
+                    sub,
+                    sub_job(ActionType::ACTION_ADD_COLUMN, JobState::QUEUEING, SchemaState::NONE, true),
+                ]
+                .into(),
+                ..Default::default()
+            }));
+            let entry_bytes = job.encode(true).unwrap();
+
+            let sub_jobs = sub_jobs_of(&job);
+            sub_jobs[1].write().state = failed;
+            let error = DdlPlanError::plain_refusal("mock sub-job failure");
+            let mut proxy = Job::default();
+            proxy.error = Some(GoShared::new(error.to_job_error()));
+            let mut store = crate::job_txn::EmptySnapshot;
+            let txn = JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
+            discard_revertible_sub_job_failure(
+                &txn, &mut job, &sub_jobs, 1, 0, &sub_jobs[1], &proxy, Some(error), false,
+            );
+            let outcome = txn.session().step_ctx.step_outcome.lock().unwrap().take().expect("an outcome");
+            assert!(outcome.discard_writes && outcome.restore_entry_job, "{name}");
+            let restored = super::super::step_savepoint::restore_job(
+                &entry_bytes, &job, outcome.err.as_ref(), outcome.panicked, outcome.apply_job_delta,
+            )
+            .unwrap();
+            assert_eq!(restored.state, JobState::ROLLINGBACK, "{name}");
+            let states: Vec<_> = sub_jobs_of(&restored).iter().map(|sub| sub.read().state).collect();
+            assert_eq!(states, [JobState::CANCELLING, want, JobState::CANCELLED], "{name}");
+        }
+    }
 }

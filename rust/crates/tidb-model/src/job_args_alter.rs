@@ -529,7 +529,7 @@ impl FinishedJobArgs for ModifyIndexArgs {
                 let index = index.read();
                 ids.push(index.index_id);
                 if_exists.push(index.if_exist);
-                globals.push(index.global);
+                globals.push(index.is_global);
             }
             return GoSharedSlice::from_vec(vec![
                 typed_value_any(builtin_type("[]int64", GoTypeKind::Slice), ids),
@@ -831,6 +831,10 @@ pub fn get_drop_index_args(
 ) -> Result<Option<GoShared<ModifyIndexArgs>>, serde_json::Error> {
     if job.version == JobVersion::V2 {
         get_or_decode_args_v2(job)
+    } else if job.is_rollingback() {
+        // V1 persists the decoded arguments after each step. A rolling back
+        // ADD INDEX must retain the partition IDs for delete-range cleanup.
+        get_finished_modify_index_args(job)
     } else {
         decode_drop_index_v1(job)
     }

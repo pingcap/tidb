@@ -998,14 +998,15 @@ impl<'a> InsertValues<'a> {
                 }
             }
         }
+        let probe_row = r.probe_row.as_deref().unwrap_or(r.row);
         for uk in &mut r.unique_keys {
             if exists(&uk.new_key)? {
-                if self.handle_duplicate_key(uk, replace, r.row, r.physical_id)? {
+                if self.handle_duplicate_key(uk, replace, r.row, probe_row, r.physical_id)? {
                     return Ok(true);
                 }
             } else if uk.is_temp_index_key() {
                 uk.new_key = uk.origin_key()?;
-                if exists(&uk.new_key)? && self.handle_duplicate_key(uk, replace, r.row, r.physical_id)? {
+                if exists(&uk.new_key)? && self.handle_duplicate_key(uk, replace, r.row, probe_row, r.physical_id)? {
                     return Ok(true);
                 }
             }
@@ -1020,6 +1021,7 @@ impl<'a> InsertValues<'a> {
         uk: &KeyValueWithDupInfo<'_>,
         replace: bool,
         row: &[Datum],
+        probe_row: &[Datum],
         physical_id: i64,
     ) -> Result<bool, DriverError> {
         // A temporary key can retain history after its duplicate owner has
@@ -1034,7 +1036,7 @@ impl<'a> InsertValues<'a> {
                 return self.remove_row(physical_id, &handle, row, true);
             }
         }
-        self.report_duplicate(uk, row);
+        self.report_duplicate(uk, probe_row);
         Ok(true)
     }
 

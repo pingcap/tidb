@@ -83,7 +83,7 @@ pub use index::{
     VectorIndexInfo, VEC_COSINE_DISTANCE_FN, VEC_L2_DISTANCE_FN,
 };
 pub use job::{
-    AddForeignKeyInfo, AdminCommandOperator, HistoryInfo, InvolvingSchemaInfo,
+    AdminCommandOperator, HistoryInfo, InvolvingSchemaInfo,
     InvolvingSchemaInfoMode, Job, JobMeta, JobPauseReason, JobResumeReason, JobW, JobWarnings,
     MultiSchemaInfo, PersistedRawJson, ResolvedTimeZone, SubJob, TimeZoneLocation, TraceInfo,
 };

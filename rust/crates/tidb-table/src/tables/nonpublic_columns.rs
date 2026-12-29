@@ -198,7 +198,7 @@ impl TableCommon {
     /// table has no non-public column. A delete-only column gets no value; a
     /// changing column casts the column it replaces; any other its original
     /// default.
-    pub(crate) fn insert_write_row(
+    pub fn insert_write_row(
         &self,
         row: &[Datum],
         columns: &dyn tidb_exprctx::Columns,

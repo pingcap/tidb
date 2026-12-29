@@ -217,6 +217,12 @@ pub fn name_path<S: Into<Name>>(parts: impl IntoIterator<Item = S>) -> NamePath 
     parts.into_iter().collect()
 }
 
+/// The last segment of a written object path: the object's own name.
+#[must_use]
+pub fn path_name(path: &[Name]) -> &str {
+    path.last().map_or("", |part| part.as_str())
+}
+
 pub mod ast_errors;
 #[path = "stmt/admin.rs"]
 mod admin;

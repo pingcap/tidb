@@ -1826,12 +1826,12 @@ pub(crate) fn refresh_materialized_view_complete_out_of_place_cutover_job(
 
 /// Go master `pkg/ddl/mview_worker_test.go`'s cutover involving-schema test.
 #[cfg(test)]
-mod mview_worker_tests {
+pub(crate) mod mview_worker_tests {
     use tidb_model::table::{MaterializedViewBaseInfo, MaterializedViewInfo, MaterializedViewLogInfo, MaterializedViewShadowInfo};
     use tidb_model::{GoShared, SchemaState, TableInfo};
 
     /// Go `infoschema.MockInfoSchema(tables)`: the tables, public, in `test`.
-    fn mock_info_schema(tables: Vec<TableInfo>) -> super::SessionExtendedInfoSchema {
+    pub(crate) fn mock_info_schema(tables: Vec<TableInfo>) -> super::SessionExtendedInfoSchema {
         let mut db = tidb_model::db::DBInfo { id: 1, name: tidb_ast::CiString::new("test"), state: SchemaState::PUBLIC, ..Default::default() };
         for mut table in tables {
             table.state = SchemaState::PUBLIC;

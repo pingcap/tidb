@@ -2462,17 +2462,17 @@ fn shared_write_fk_rejection_skips_unrelated_null_warning() {
     }
 }
 
-// Go CreateForeignKey collects original-schema jobs before owner row checks.
+// The planner refuses what a new key cannot share an ALTER with.
 #[test]
 fn alter_foreign_key_original_schema_admission() {
     for (sql, expected) in [
         (
             "add column b int, add constraint fk foreign key(b) references ap(id)",
-            1072,
+            8200,
         ),
         (
             "rename column a to b, add constraint fk foreign key(b) references ap(id)",
-            1072,
+            8200,
         ),
         (
             "add constraint fk foreign key(a) references ap(id), drop foreign key fk",

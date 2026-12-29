@@ -93,7 +93,8 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 false,
             )?;
             let catalog = self.info_schema()?;
-            if self.multi_schema_info.is_none() {
+            let index = index.read();
+            if self.bctx.is_none() {
                 super::materialized_view::check_base_table_dependent_mview_min_max_index_constraints(
                     self.context,
                     &catalog,
@@ -102,14 +103,14 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     index_name,
                     "DROP INDEX",
                 )?;
+                crate::foreign_key_build::check_index_needed_in_foreign_key(
+                    &catalog,
+                    ident.schema.original(),
+                    &stored,
+                    &index,
+                    None,
+                )?;
             }
-            let index = index.read();
-            crate::foreign_key_build::check_index_needed_in_foreign_key(
-                &catalog,
-                ident.schema.original(),
-                &stored,
-                &index,
-            )?;
             let action = if is_pk {
                 ActionType::ACTION_DROP_PRIMARY_KEY
             } else {
@@ -124,7 +125,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             if_exist: if_exists,
             ..tidb_model::IndexArg::default()
         };
-        self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::DROP_INDEX))
+        self.submit_or_collect(job, modify_index_args(arg, tidb_model::IndexOp::DROP_INDEX))
     }
 }
 
@@ -186,11 +187,16 @@ fn check_drop_index(
         remaining.indices = kept.into();
         tidb_ddl_build::table_info_build::check_invisible_index_on_pk(&remaining)
             .map_err(|error| cancel_ddl_job(active, DdlPlanError::Admission(error)))?;
-        // Go `checkIndexNeededInForeignKeyInOwner`.
-        crate::foreign_key_build::check_index_needed_in_foreign_key(
-            catalog, &schema, &stored, &found,
-        )
-        .map_err(|error| cancel_ddl_job(active, DdlPlanError::Admission(error)))?;
+        // Go `checkIndexNeededInForeignKeyInOwner`. The atomic commit batch
+        // applies earlier DROP FOREIGN KEY clauses, so a sub-job checks the
+        // supporting index when its drop starts, skipping cancellation.
+        let checks = active.job.multi_schema_info.as_ref().is_none_or(|info| {
+            active.job.is_rollingback() || (!info.read().revertible && !active.job.is_cancelling())
+        });
+        if checks {
+            crate::foreign_key_build::check_index_needed_in_foreign_key(catalog, &schema, &stored, &found, None)
+                .map_err(|error| cancel_ddl_job(active, DdlPlanError::Admission(error)))?;
+        }
         indexes.push(index);
     }
     // Go `buildEffectiveBaseTableInfoForDropIndexMViewMinMaxConstraints`.

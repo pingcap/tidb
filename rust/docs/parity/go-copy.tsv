@@ -1119,7 +1119,6 @@ type	tidb-datatype::ScalarStringValue tidb-executor-aggfuncs::MaxMinKind	11
 type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5
 type	tidb-ddl-label::RegionLabel tikv-client-rs::RegionLabel	4
 type	tidb-ddl-label::Rule tikv-client-rs::LabelRule	5
-type	tidb-ddl::MultiSchemaNames tidb-model::MultiSchemaInfo	9
 type	tidb-ddl::RecordedObjStore tidb-dxf-importinto::RecordedObjStore	4
 type	tidb-distsql::PagingConfig tidb-kv::Paging	4
 type	tidb-domain-affinity::AffinityGroup tikv-client-rs::AffinityGroup	5

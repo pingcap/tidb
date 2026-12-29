@@ -57,7 +57,7 @@ impl KvTablePartitionReorg for TableCommon {
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<ReorgBatch, KvTableError> {
         let decode_context = RowDecodeContext::for_write(ctx);
-        let decoder = self.row_decoder(None, &decode_context)?;
+        let decoder = self.row_decoder_writable(&decode_context)?;
         // Go `fetchRowColVals`: the records with their raw values, and the key
         // each has in the new partition.
         let (records, mut batch) = crate::backfilling::iterate_snapshot_keys(

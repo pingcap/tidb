@@ -14,6 +14,7 @@ use tidb_ast::{AlterPartitionAction, AlterTableAction, PartitionMaintenanceOp, T
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_model::Ident;
 use tidb_terror::MysqlError;
+use super::multi_schema_change_planner::{MultiSchemaBuildCtx, MultiSchemaPlanner};
 
 /// Why an executor method failed.
 #[derive(Debug)]
@@ -59,9 +60,9 @@ pub(crate) struct Executor<'a, E: ExecutorStore> {
     /// The metadata the methods read, opened by the first read and given up
     /// by a submission, after which the next method reads the schema anew.
     meta: Option<(StatementMeta<E::Snapshot>, Arc<SessionExtendedInfoSchema>)>,
-    /// Go `StmtCtx.MultiSchemaInfo`: while set, a job is collected into it
-    /// instead of submitted.
-    pub(super) multi_schema_info: Option<Vec<JobSpec>>,
+    /// Go passes `bctx` to every builder: while set, the jobs they make are
+    /// collected into it instead of submitted.
+    pub(super) bctx: Option<MultiSchemaBuildCtx>,
     /// The last submitted job's report.
     report: Option<ClusterDdlReport>,
 }
@@ -79,7 +80,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
             context,
             current_db,
             meta: None,
-            multi_schema_info: None,
+            bctx: None,
             report: None,
         };
         let result = statement(&mut executor);
@@ -156,12 +157,8 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         })
     }
 
-    /// Go `executor.DoDDLJobWrapper`: a job of a multi-schema change is
-    /// collected (`appendToSubJobs`), any other is submitted and waited for.
+    /// Go `executor.DoDDLJobWrapper`: the job is submitted and waited for.
     pub(crate) fn do_ddl_job_wrapper(&mut self, job: JobSpec) -> ExecutorResult {
-        if let Some(info) = &mut self.multi_schema_info {
-            return Ok(multi_schema::append_to_sub_jobs(info, job)?);
-        }
         self.meta()?;
         let (mut meta, _) = self.meta.take().expect("opened above");
         let mut jobs = [job];
@@ -221,25 +218,33 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
             name: CiString::new(name),
         };
         let (_, table) = self.get_schema_and_table_by_ident(&ident)?;
-        {
-            let table = table.read();
-            refuse_non_base_table(&table, ident.schema.original(), ident.name.original())?;
+        let planner = {
+            let stored = table.read();
+            refuse_non_base_table(&stored, ident.schema.original(), ident.name.original())?;
             if !allow_materialized_view_related {
                 super::materialized_view::check_alter_table_materialized_view_constraints(
                     &*self.info_schema()?,
-                    &table,
+                    &stored,
                     &alter.actions,
                     "ALTER TABLE",
                 )?;
             }
-            if table.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
+            let planner = if alter.actions.len() > 1 {
+                let mut planner = MultiSchemaPlanner::new(table.clone());
+                planner.prepare(&alter.actions)?;
+                Some(planner)
+            } else {
+                None
+            };
+            if stored.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE
                 && !matches!(alter.actions.as_slice(), [AlterTableAction::Cache(_)])
             {
                 return Err(tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
                     .gen_with_stack_by_args(&["Alter Table".into()])
                     .into());
             }
-        }
+            planner
+        };
         tidb_ddl_build::storage_class::check_storage_class_conflict_in_alter_table_specs(
             alter.actions.iter().flat_map(|action| match action {
                 AlterTableAction::SetTableOptions { options } => options.as_slice(),
@@ -264,35 +269,46 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 }
             }
         }
-        if alter.actions.len() > 1 {
-            self.multi_schema_info = Some(Vec::new());
+        match planner {
+            Some(planner) => planner.execute(self, &ident, &alter),
+            None => self.alter_table_specs(&ident, &alter, alter.actions.iter()),
         }
-        for action in &alter.actions {
+    }
+
+    /// Go `alterTableSpecs`: runs the builder of each of `specs`, which are
+    /// of `alter`.
+    pub(super) fn alter_table_specs<'s>(
+        &mut self,
+        ident: &Ident,
+        alter: &'s AlterTableStmt,
+        specs: impl Iterator<Item = &'s AlterTableAction>,
+    ) -> ExecutorResult {
+        for action in specs {
             match action {
                 AlterTableAction::AddColumn { if_not_exists, column, position } => {
-                    self.add_column(&ident, *if_not_exists, column, None, position)?;
+                    self.add_column(ident, *if_not_exists, column, None, position)?;
                 }
-                AlterTableAction::Partition(action) => self.alter_table_partition_spec(&ident, action)?,
+                AlterTableAction::Partition(action) => self.alter_table_partition_spec(ident, action)?,
                 AlterTableAction::DropColumn { if_exists, name } => {
-                    self.drop_column(&ident, *if_exists, name.last().map_or("", |name| name.as_str()))?;
+                    self.drop_column(ident, *if_exists, name.last().map_or("", |name| name.as_str()))?;
                 }
                 AlterTableAction::DropIndex { if_exists, name } => {
-                    self.drop_index(&ident, name, *if_exists, false)?;
+                    self.drop_index(ident, name, *if_exists, false)?;
                 }
                 AlterTableAction::DropPrimaryKey(_) => {
-                    self.drop_index(&ident, tidb_mysql::consts::PrimaryKeyName, false, false)?;
+                    self.drop_index(ident, tidb_mysql::consts::PrimaryKeyName, false, false)?;
                 }
                 AlterTableAction::RenameIndex(rename) => {
-                    self.rename_index(&ident, &rename.from, &rename.to)?;
+                    self.rename_index(ident, &rename.from, &rename.to)?;
                 }
                 AlterTableAction::ReadOnly(read_only) => {
                     if !tidb_config::config_tree::config::table_lock_enabled() {
                         return Ok(());
                     }
-                    self.alter_table_writeable(&alter, *read_only)?;
+                    self.alter_table_writeable(alter, *read_only)?;
                 }
                 AlterTableAction::AddIndexConstraint(index) if index.kind == IndexConstraintKind::PrimaryKey => {
-                    self.create_primary_key(&ident, &index_statement(&ident, index, tidb_ast::IndexKind::Unique))?;
+                    self.create_primary_key(ident, &index_statement(ident, index, tidb_ast::IndexKind::Unique))?;
                 }
                 AlterTableAction::AddIndexConstraint(index) => {
                     let kind = match index.kind {
@@ -306,25 +322,24 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                         IndexConstraintKind::Columnar => tidb_ast::IndexKind::Columnar,
                         IndexConstraintKind::Spatial => tidb_ast::IndexKind::Spatial,
                     };
-                    self.create_index(&index_statement(&ident, index, kind))?;
+                    self.create_index(&index_statement(ident, index, kind))?;
                 }
-                AlterTableAction::AddForeignKey(definition) => self.create_foreign_key(&ident, definition)?,
+                AlterTableAction::AddForeignKey(definition) => self.create_foreign_key(ident, definition)?,
                 AlterTableAction::AddCheck(definition) => {
-                    if self.context.enable_check_constraint() {
-                        self.create_check_constraint(&ident, definition)?;
+                    // The planner admits CHECK only when disabled. A flag
+                    // change must not start a standalone CHECK job.
+                    if self.bctx.is_none() && self.context.enable_check_constraint() {
+                        self.create_check_constraint(ident, definition)?;
                     } else {
                         self.append_check_constraint_is_off();
                     }
                 }
-                AlterTableAction::DropForeignKey(drop) => self.drop_foreign_key(&ident, &drop.name)?,
+                AlterTableAction::DropForeignKey(drop) => self.drop_foreign_key(ident, &drop.name)?,
                 AlterTableAction::MaskingPolicy(action) => {
-                    if self.multi_schema_info.is_some() {
-                        return Err(go_unsupported_multi_schema_change("masking policy").into());
-                    }
                     let job = crate::worker::executor_masking::alter_table_masking_policy_job(
                         &self.store.latest_schema(),
                         self.store.sess_pool(),
-                        &alter,
+                        alter,
                         action,
                         self.current_db,
                         self.context,
@@ -334,19 +349,19 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                     }
                 }
                 AlterTableAction::ModifyColumn { if_exists, column, position } => {
-                    self.modify_column(&ident, *if_exists, column, position)?;
+                    self.modify_column(ident, *if_exists, column, position)?;
                 }
                 AlterTableAction::ChangeColumn { if_exists, old_name, column, position } => {
-                    self.change_column(&ident, *if_exists, old_name, column, position)?;
+                    self.change_column(ident, *if_exists, old_name, column, position)?;
                 }
                 AlterTableAction::RenameColumn(rename) => {
-                    self.rename_column(&ident, &rename.from, &rename.to)?;
+                    self.rename_column(ident, &rename.from, &rename.to)?;
                 }
                 AlterTableAction::AlterColumnDefault(action) => {
                     let Some(column) = action.name.last() else {
                         return Err(DdlAdmissionError::plain("ALTER COLUMN needs a column name").into());
                     };
-                    self.alter_column(&ident, column.as_str(), action.default_value.as_ref())?;
+                    self.alter_column(ident, column.as_str(), action.default_value.as_ref())?;
                 }
                 AlterTableAction::RenameTable { new_name } => {
                     let (schema, name) = split_name(new_name, self.current_db, "new table name")?;
@@ -354,9 +369,9 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                         schema: CiString::new(schema),
                         name: CiString::new(name),
                     };
-                    self.rename_table(&ident, &new_ident, true)?;
+                    self.rename_table(ident, &new_ident, true)?;
                 }
-                AlterTableAction::SetTableOptions { options } => self.alter_table_options(&ident, options)?,
+                AlterTableAction::SetTableOptions { options } => self.alter_table_options(ident, options)?,
                 AlterTableAction::ConvertCharacterSet { charset, collation } => {
                     // Go keeps the empty name of `CONVERT TO CHARACTER SET
                     // DEFAULT`, which no charset has.
@@ -369,23 +384,23 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                         &options.into_iter().flatten().collect::<Vec<_>>(),
                         self.context.default_collation_for_utf8mb4(),
                     )?;
-                    self.alter_table_charset_and_collate(&ident, &charset, &collate, true)?;
+                    self.alter_table_charset_and_collate(ident, &charset, &collate, true)?;
                 }
                 AlterTableAction::SetTiFlashReplica { hypo, count, labels } => {
-                    self.alter_table_set_ti_flash_replica(&ident, *count, labels, *hypo, false)?;
+                    self.alter_table_set_ti_flash_replica(ident, *count, labels, *hypo, false)?;
                 }
-                AlterTableAction::OrderByColumns { .. } => self.order_by_columns(&ident)?,
+                AlterTableAction::OrderByColumns { .. } => self.order_by_columns(ident)?,
                 AlterTableAction::AlterIndexVisibility(action) => {
-                    self.alter_index_visibility(&ident, &action.name, action.visibility)?;
+                    self.alter_index_visibility(ident, &action.name, action.visibility)?;
                 }
                 AlterTableAction::AlterCheck(action) => {
-                    if self.context.enable_check_constraint() {
-                        self.alter_check_constraint(&ident, &action.name, action.enforced)?;
+                    if self.bctx.is_none() && self.context.enable_check_constraint() {
+                        self.alter_check_constraint(ident, &action.name, action.enforced)?;
                     } else {
                         self.append_check_constraint_is_off();
                     }
                 }
-                AlterTableAction::DropCheck(drop) => self.drop_check_constraint(&ident, &drop.name)?,
+                AlterTableAction::DropCheck(drop) => self.drop_check_constraint(ident, &drop.name)?,
                 AlterTableAction::WithValidation => {
                     self.append_unsupported("ALTER TABLE WITH VALIDATION is currently unsupported");
                 }
@@ -396,18 +411,18 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 AlterTableAction::AddStatistics { .. } | AlterTableAction::DropStatistics { .. } => {
                     return Err(MysqlError::unknown("Extended statistics feature has been removed").into());
                 }
-                AlterTableAction::SetAttributes(attributes) => self.alter_table_attributes(&ident, attributes)?,
+                AlterTableAction::SetAttributes(attributes) => self.alter_table_attributes(ident, attributes)?,
                 AlterTableAction::SetAffinityPolicy { policy, .. } => {
-                    self.alter_table_affinity_policy(&ident, None, policy)?;
+                    self.alter_table_affinity_policy(ident, None, policy)?;
                 }
-                AlterTableAction::Cache(tidb_ast::AlterTableCacheMode::Cache) => self.alter_table_cache(&ident)?,
-                AlterTableAction::Cache(_) => self.alter_table_no_cache(&ident)?,
+                AlterTableAction::Cache(tidb_ast::AlterTableCacheMode::Cache) => self.alter_table_cache(ident)?,
+                AlterTableAction::Cache(_) => self.alter_table_no_cache(ident)?,
                 // MyISAM specific.
                 AlterTableAction::SetKeysEnabled(_) => {}
                 AlterTableAction::SplitRegion { target, option } => {
-                    self.alter_table_set_region_split_policy(&ident, target, option)?;
+                    self.alter_table_set_region_split_policy(ident, target, option)?;
                 }
-                AlterTableAction::RemoveTtl(_) => self.alter_table_remove_ttl(&ident)?,
+                AlterTableAction::RemoveTtl(_) => self.alter_table_remove_ttl(ident)?,
                 AlterTableAction::SetStatsOptions(_)
                 | AlterTableAction::Force
                 | AlterTableAction::SecondaryLoad(_)
@@ -418,7 +433,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 | AlterTableAction::Lock(_) => return Err(unsupported_alter_table_spec()),
             }
         }
-        self.multi_schema_change(&ident)
+        Ok(())
     }
 
     /// The partition specifications of Go `alterTable`'s switch.
@@ -592,10 +607,6 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
     /// Go `alterTable`'s `AlterTableWriteable` case: READ ONLY takes a READ
     /// ONLY table lock, READ WRITE cleans the table's locks up.
     fn alter_table_writeable(&mut self, alter: &AlterTableStmt, read_only: bool) -> ExecutorResult {
-        if self.multi_schema_info.is_some() {
-            let job = if read_only { ActionType::ACTION_LOCK_TABLE } else { ActionType::ACTION_UNLOCK_TABLE };
-            return Err(go_unsupported_multi_schema_change(&job.to_string()).into());
-        }
         if read_only {
             self.lock_tables(&[tidb_ast::TableLock {
                 table: alter.name.clone(),
@@ -618,21 +629,12 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
             .append_warning_parts(tidb_errno::errcode::ErrUnsupportedDDLOperation, message);
     }
 
-    /// Go `executor.multiSchemaChange` over the collected jobs.
-    fn multi_schema_change(&mut self, ident: &Ident) -> ExecutorResult {
-        let Some(jobs) = self.multi_schema_info.take().filter(|jobs| !jobs.is_empty()) else {
-            return Ok(());
-        };
-        let catalog = self.info_schema()?;
-        let job = multi_schema::build_multi_schema_job(&catalog, self, ident, jobs)?;
-        self.do_ddl_job_wrapper(job)
-    }
-
     /// Go master `executor.addMaterializedViewLogColumns`: an ADD COLUMN of
     /// the log per base column, typed as the log keeps it
     /// (`FieldTypeForMaterializedViewLogColumn`), after `after` (the last
     /// tracked column) or first. Several run as one multi-schema change whose
-    /// sub-jobs are submitted in reverse, so the public order is the list's.
+    /// sub-jobs are built in reverse, so the public order is the list's; none
+    /// depends on another, so the planner keeps that order.
     pub(crate) fn add_materialized_view_log_columns(
         &mut self,
         mlog: &Ident,
@@ -642,19 +644,34 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
         let position = after.map_or(tidb_ast::ColumnPosition::First, |after| {
             tidb_ast::ColumnPosition::After([after].into())
         });
-        if base_columns.len() > 1 {
-            self.multi_schema_info = Some(Vec::new());
+        let columns: Vec<_> = base_columns
+            .iter()
+            .rev()
+            .map(|base| {
+                (
+                    tidb_ddl_build::materialized_view::built_type_column_def(base.name.original()),
+                    tidb_ddl_build::materialized_view::field_type_for_materialized_view_log_column(base),
+                )
+            })
+            .collect();
+        if columns.len() > 1 {
+            let specs: Vec<_> = columns
+                .iter()
+                .map(|(column, _)| AlterTableAction::AddColumn {
+                    if_not_exists: false,
+                    column: column.clone(),
+                    position: position.clone(),
+                })
+                .collect();
+            let (_, table) = self.get_schema_and_table_by_ident(mlog)?;
+            let mut planner = MultiSchemaPlanner::new(table);
+            planner.prepare(&specs)?;
+            self.bctx = Some(MultiSchemaBuildCtx::new(planner));
         }
-        for base in base_columns.iter().rev() {
-            self.add_column(
-                mlog,
-                false,
-                &tidb_ddl_build::materialized_view::built_type_column_def(base.name.original()),
-                Some(&tidb_ddl_build::materialized_view::field_type_for_materialized_view_log_column(base)),
-                &position,
-            )?;
+        for (column, built_type) in &columns {
+            self.add_column(mlog, false, column, Some(built_type), &position)?;
         }
-        self.multi_schema_change(mlog)
+        self.submit_multi_schema_change(mlog)
     }
 }
 
@@ -871,14 +888,6 @@ pub(super) fn check_visible_column_cnt(
     ))
 }
 
-/// The rest of Go `createIndex` for one added index named `name`, planned
-/// against `info`, through the checks the in-process builder runs too:
-/// `checkTooLongIndex`; `BuildHiddenColumnInfo` for each expression part, its
-/// column appended to `info` with a fresh id as the job worker's
-/// `createColumnInfoWithPosition` does, and `checkExpressionIndexAutoIncrement`;
-/// `buildIndexColumns`, which resolves and validates every key part;
-/// `checkCreateGlobalIndex`; and `validateCommentLength`. Returns the index,
-/// complete except for its id.
 /// Go `checkAndWarnMissingRegionSplitPolicy`: a new index on a table whose
 /// indexes carry a region split policy draws a warning, read against the
 /// table as the statement found it.

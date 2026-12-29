@@ -2,6 +2,7 @@
 long	tidb-ast::format_into	189
 long	tidb-ast::restore_into	203
 long	tidb-ast::restore_into_with_context	185
+long	tidb-ddl::alter_table_specs	151
 long	tidb-domain-core::new	153
 long	tidb-executor::optimizer_cost_env	222
 long	tidb-executor::session_statement_context_over	272

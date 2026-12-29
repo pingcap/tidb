@@ -305,7 +305,8 @@ mod generated_column;
 mod index;
 mod job_worker;
 pub mod modify_column;
-pub mod multi_schema;
+pub mod multi_schema_change;
+pub(crate) mod multi_schema_change_planner;
 pub mod partition;
 pub mod flashback_cluster;
 pub mod masking_policy;
@@ -769,16 +770,6 @@ fn refuse_non_base_table(
     Ok(())
 }
 
-pub(crate) fn locate_table<'catalog>(
-    catalog: &'catalog SessionExtendedInfoSchema,
-    schema: &str,
-    table: &str,
-) -> Result<(i64, GoShared<TableInfo>), DdlPlanError> {
-    let (database, stored) = crate::executor::get_schema_and_table_by_ident(catalog, schema, table)?;
-    let db_id = database.read().id;
-    Ok((db_id, stored))
-}
-
 /// A schema state as an error's argument.
 fn schema_state_arg(state: SchemaState) -> FormatArg {
     FormatArg::new(state.to_string(), state.0.to_string(), "model.SchemaState")
@@ -972,7 +963,7 @@ pub(crate) use executor_alter::{add_scatter_region, session_job, table_job};
 use generated_column::{check_modify_generated_column, is_generated_related_column};
 use index::{allocate_index_id, find_index};
 use modify_column::check_and_mark_non_revertible;
-use multi_schema::{go_unsupported_multi_schema_change, skips_version};
+use multi_schema_change::skips_version;
 use placement_policy::{
     check_and_normalize_placement_policy, load_policies, partition_has_placement,
     placement_policy_attribute, policy_ref_named,

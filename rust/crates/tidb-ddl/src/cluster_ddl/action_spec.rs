@@ -88,7 +88,7 @@ pub(super) fn run_step(
         ActionType::ACTION_TRUNCATE_TABLE => truncate::on_truncate_table(txn, catalog, active),
         ActionType::ACTION_ADD_COLUMN => add_column::on_add_column(txn, catalog, active, sessions),
         ActionType::ACTION_DROP_COLUMN => drop_column::on_drop_column(txn, catalog, active),
-        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema::on_multi_schema_change(txn, active, ctx),
+        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema_change::on_multi_schema_change(txn, active, ctx),
         ActionType::ACTION_ADD_FOREIGN_KEY => foreign_key::on_create_foreign_key(txn, catalog, active, reorg_outcome),
         ActionType::ACTION_MODIFY_COLUMN => modify_column::on_modify_column(txn, catalog, active, reorg_outcome),
         ActionType::ACTION_REBASE_AUTO_ID => table::on_rebase_auto_increment_id_type(txn, active),
@@ -132,8 +132,8 @@ pub(super) fn run_cancel_step(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let JobContext { catalog, start_ts, .. } = *ctx;
     match active.job.type_ {
-        ActionType::ACTION_ADD_FOREIGN_KEY
-        | ActionType::ACTION_REBASE_AUTO_ID
+        ActionType::ACTION_ADD_FOREIGN_KEY => foreign_key::cancel_add_foreign_key(active),
+        ActionType::ACTION_REBASE_AUTO_ID
         | ActionType::ACTION_RENAME_TABLE
         | ActionType::ACTION_SHARD_ROW_ID
         | ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE
@@ -174,7 +174,7 @@ pub(super) fn run_cancel_step(
         ActionType::ACTION_ADD_COLUMN => add_column::rollingback_add_column(txn, active),
         ActionType::ACTION_DROP_COLUMN => drop_column::rollingback_drop_column(catalog, txn, active),
         ActionType::ACTION_MODIFY_COLUMN => modify_column::rollingback_modify_column(txn, active),
-        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema::rolling_back_multi_schema_change(active),
+        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema_change::rolling_back_multi_schema_change(active),
         ActionType::ACTION_ADD_TABLE_PARTITION => partition::rollingback_add_table_partition(txn, active),
         ActionType::ACTION_DROP_TABLE_PARTITION => partition::rollingback_drop_table_partition(txn, active),
         ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {

@@ -1044,30 +1044,34 @@ fn is_alter_table_only_exchange_partition(actions: &[AlterTableAction]) -> bool 
     matches!(actions, [AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange { .. })])
 }
 
-/// Go master `isAlterTableOnlyAddColumnsAtEnd` over resolved specs
-/// (`resolve_alter_table_spec` splits a parenthesized ADD COLUMN).
-fn is_alter_table_only_add_columns_at_end(actions: &[AlterTableAction]) -> bool {
+/// Go master `isAlterTableOnlyAddColumnsAtEndOrIndexOperations` over resolved
+/// specs (`resolve_alter_table_spec` splits a parenthesized ADD COLUMN).
+fn is_alter_table_only_add_columns_at_end_or_index_operations(actions: &[AlterTableAction]) -> bool {
     !actions.is_empty()
         && actions.iter().all(|action| {
-            matches!(action, AlterTableAction::AddColumn { position: tidb_ast::ColumnPosition::Default, .. })
+            is_alter_table_index_operation(action)
+                || matches!(action, AlterTableAction::AddColumn { position: tidb_ast::ColumnPosition::Default, .. })
         })
 }
 
 /// Go master `isAlterTableOnlyIndexOperations`.
 fn is_alter_table_only_index_operations(actions: &[AlterTableAction]) -> bool {
+    !actions.is_empty() && actions.iter().all(is_alter_table_index_operation)
+}
+
+/// Go master `isAlterTableIndexOperation`.
+fn is_alter_table_index_operation(action: &AlterTableAction) -> bool {
     use tidb_ast::IndexConstraintKind as Kind;
-    !actions.is_empty()
-        && actions.iter().all(|action| match action {
-            AlterTableAction::DropIndex { .. }
-            | AlterTableAction::DropPrimaryKey(_)
-            | AlterTableAction::RenameIndex(_)
-            | AlterTableAction::AlterIndexVisibility(_) => true,
-            AlterTableAction::AddIndexConstraint(constraint) => matches!(
-                constraint.kind,
-                Kind::Key | Kind::Index | Kind::Unique | Kind::UniqueKey | Kind::UniqueIndex
-            ),
-            _ => false,
-        })
+    match action {
+        AlterTableAction::DropIndex { .. }
+        | AlterTableAction::DropPrimaryKey(_)
+        | AlterTableAction::RenameIndex(_)
+        | AlterTableAction::AlterIndexVisibility(_) => true,
+        AlterTableAction::AddIndexConstraint(constraint) => {
+            matches!(constraint.kind, Kind::Key | Kind::Index | Kind::Unique | Kind::UniqueKey | Kind::UniqueIndex)
+        }
+        _ => false,
+    }
 }
 
 /// Go master `hasAlterTableAddUniqueIndexOperation`.
@@ -1186,10 +1190,7 @@ pub(crate) fn check_alter_table_materialized_view_constraints(
     }
     check_protected_materialized_view_shadow_constraint(table, op)?;
     if table.materialized_view_base.as_ref().is_some_and(|base| !base.read().mview_ids.is_empty()) {
-        if is_alter_tiflash_replica(actions)
-            || is_alter_table_only_index_operations(actions)
-            || is_alter_table_only_add_columns_at_end(actions)
-        {
+        if is_alter_tiflash_replica(actions) || is_alter_table_only_add_columns_at_end_or_index_operations(actions) {
             return Ok(());
         }
         check_alter_table_only_non_renaming_modify_or_change_columns(actions, op)?;
@@ -4320,24 +4321,9 @@ mod mview_worker_tests {
         }
     }
 
-    struct EmptySnapshot;
-
-    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(None)
-        }
-
-        fn scan_prefix(
-            &mut self,
-            _: &[u8],
-        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(Vec::new())
-        }
-    }
-
     /// Go `mockstore.NewMockStore()` + `kv.RunInNewTxn` + `meta.NewMutator`.
     fn run_in_new_txn(f: impl FnOnce(&mut super::JobTxn<'_>)) {
-        let mut store = EmptySnapshot;
+        let mut store = crate::job_txn::EmptySnapshot;
         let mut txn = super::JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
         f(&mut txn);
     }

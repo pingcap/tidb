@@ -42,7 +42,6 @@ pub mod table_lock;
 pub mod column_changes;
 pub mod table_lifecycle;
 pub mod label_rules;
-pub mod multi_schema_change;
 pub mod cluster;
 pub mod ddl_executor;
 pub mod sequence;

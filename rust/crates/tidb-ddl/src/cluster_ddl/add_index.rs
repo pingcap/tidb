@@ -510,7 +510,8 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 check_materialized_view_index_writable_column_constraints(&stored, &hidden_cols)?;
             }
 
-            let final_columns = columns_with(&stored, &hidden_cols);
+            let tbl_info = self.validation_table(&stored);
+            let final_columns = columns_with(tbl_info, &hidden_cols);
             // Check before the job is put to the queue. This check is
             // redundant, but useful: the fail path is particularly fast. For
             // the same reason, decide whether the index is global here.
@@ -523,7 +524,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             };
             check_create_global_index(
                 &mut |warning| ctx.append_warning(warning),
-                &stored,
+                tbl_info,
                 index_name.original(),
                 &index_columns.into(),
                 unique,
@@ -534,12 +535,12 @@ impl<E: ExecutorStore> Executor<'_, E> {
             let condition = statement.options.condition.as_ref();
             if is_hypo {
                 for (i, col) in hidden_cols.iter_mut().enumerate() {
-                    col.id = stored.max_column_id + i as i64 + 1;
-                    col.offset = (stored.columns.len() + i) as i64;
+                    col.id = tbl_info.max_column_id + i as i64 + 1;
+                    col.offset = (tbl_info.columns.len() + i) as i64;
                     col.state = SchemaState::PUBLIC;
                 }
-                let mut hypo_tbl_info = stored.clone_like_go();
-                hypo_tbl_info.columns = columns_with(&stored, &hidden_cols);
+                let mut hypo_tbl_info = tbl_info.clone_like_go();
+                hypo_tbl_info.columns = columns_with(tbl_info, &hidden_cols);
                 let index_info = tidb_ddl_build::index::build_index_info(
                     Some(&ctx),
                     &hypo_tbl_info,
@@ -567,7 +568,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
 
             let condition_string =
-                tidb_ddl_build::index::check_and_build_index_condition_string(Some(&ctx), &stored, condition)?;
+                tidb_ddl_build::index::check_and_build_index_condition_string(Some(&ctx), tbl_info, condition)?;
             // A partial index needs a fast reorganization.
             if !condition_string.is_empty()
                 && !job.reorg_meta.as_ref().is_some_and(|meta| meta.read().is_fast_reorg)
@@ -575,11 +576,11 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 return Err(unsupported_partial_index().into());
             }
             // Check if we should warn about missing region split policy.
-            check_and_warn_missing_region_split_policy(&stored, &index_name, self.context);
+            check_and_warn_missing_region_split_policy(tbl_info, &index_name, self.context);
             let arg = tidb_model::IndexArg {
                 unique,
                 index_name,
-                index_part_specifications: job_index_parts(&parts).into(),
+                index_part_specifications: self.resolve_pre_rename_index_parts(job_index_parts(&parts)).into(),
                 index_option: Some(GoShared::new(option)),
                 hidden_cols: hidden_cols.into(),
                 auto_pre_split: matches!(pre_split_regions, Some(tidb_ast::IndexPreSplitRegions::Auto)),
@@ -589,7 +590,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             };
             (job, arg)
         };
-        let result = self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
+        let result = self.submit_or_collect(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX));
         // Key exists, but the IF NOT EXISTS flag is true, so we ignore this
         // error. Go passes `false` for a unique index of ALTER TABLE.
         self.ignore_job_error(result, statement.if_not_exists, &tidb_dbterror::ERR_DUP_KEY_NAME)
@@ -715,18 +716,28 @@ impl<E: ExecutorStore> Executor<'_, E> {
                     .into());
             }
             // Check before the job is put to the queue, as `create_index` does.
+            let tbl_info = self.validation_table(&stored);
             let ctx = self.context.metabuild_context();
             let specifications: Vec<_> = statement.parts.iter().map(IndexPartSpecification::from).collect();
             let (index_columns, _) =
-                build_index_columns(Some(&ctx), &stored.columns, &specifications, ColumnarIndexType::NA)?;
-            tidb_ddl_build::index::check_pk_on_generated_column(&stored, &statement.parts)?;
+                build_index_columns(Some(&ctx), &tbl_info.columns, &specifications, ColumnarIndexType::NA)?;
+            tidb_ddl_build::index::check_pk_on_generated_column(tbl_info, &statement.parts)?;
+            // The owner's NULL-to-NOT-NULL conversion requires a public
+            // column.
+            for part in &index_columns {
+                let col = tbl_info.columns.get(part.offset as usize).expect("a column of the key");
+                let col = col.read();
+                if col.id < 0 && col.get_flag() & u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL) == 0 {
+                    return Err(tidb_dbterror::ERR_PRIMARY_CANT_HAVE_NULL.gen_with_stack_by_args(&[]).into());
+                }
+            }
             let mut option = IndexOption {
                 tp: tp.0,
                 ..IndexOption::from(&statement.options)
             };
             check_create_global_index(
                 &mut |warning| ctx.append_warning(warning),
-                &stored,
+                tbl_info,
                 index_name.original(),
                 &index_columns.into(),
                 true,
@@ -751,7 +762,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
             (job, arg)
         };
-        self.do_ddl_job2(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX))
+        self.submit_or_collect(job, modify_index_args(arg, tidb_model::IndexOp::ADD_INDEX))
     }
 }
 
@@ -1090,7 +1101,11 @@ fn check_and_build_index_info(
         added.affect_column = tidb_ddl_build::index::build_affect_column(&added, info)?;
     }
     if is_pk {
-        tidb_ddl_build::index::check_pk_on_generated_column(info, &index_parts_of_job(arg)?)?;
+        tidb_ddl_build::index::check_pk_columns(
+            info,
+            &index_parts_of_job(arg)?,
+            job.multi_schema_info.is_some(),
+        )?;
     }
     added.id = allocate_index_id(info);
     let added = GoShared::new(added);
@@ -1118,46 +1133,26 @@ fn check_and_build_index_info(
 /// `[public..., non-public...]` order every `Cols()` reader relies on -- a
 /// column a sibling sub-job is still adding otherwise leaves a hole.
 fn move_and_update_hidden_columns_to_public(info: &mut TableInfo, index: &GoShared<IndexInfo>) {
-    let offsets: Vec<i64> = index
-        .read()
-        .columns
-        .iter_deref()
-        .map(|part| part.read().offset)
-        .collect();
-    let hidden: std::collections::HashSet<i64> = offsets
-        .iter()
-        .copied()
-        .filter(|offset| {
-            info.columns
-                .get(*offset as usize)
-                .is_some_and(|column| column.read().hidden)
-        })
-        .collect();
-    if hidden.is_empty() {
-        return;
-    }
-    let first_non_public = info
-        .columns
-        .iter_deref()
-        .position(|column| column.read().state != SchemaState::PUBLIC)
-        .unwrap_or(info.columns.len() - 1);
-    // Go re-reads each part's offset as it goes: an earlier move shifts the
-    // later parts' offsets through `MoveColumnInfo`.
-    for position in 0..offsets.len() {
-        let offset = index
-            .read()
-            .columns
-            .get(position)
-            .expect("index part")
-            .read()
-            .offset;
-        if let Some(column) = info.columns.get(offset as usize) {
-            column.write().state = SchemaState::PUBLIC;
+    let parts: Vec<_> = index.read().columns.iter_deref().collect();
+    let mut first_non_public = 0;
+    for part in parts {
+        // Moving a hidden column also changes offsets of later key parts.
+        let offset = part.read().offset;
+        let column = info.columns.get(offset as usize).expect("an index part names a column");
+        if !column.read().hidden || column.read().state == SchemaState::PUBLIC {
+            continue;
         }
-        // Go tests membership with the part's CURRENT offset, as here.
-        if hidden.contains(&offset) {
-            info.move_column_info(offset as isize, first_non_public as isize);
+        while first_non_public < offset
+            && info
+                .columns
+                .get(first_non_public as usize)
+                .is_some_and(|column| column.read().state == SchemaState::PUBLIC)
+        {
+            first_non_public += 1;
         }
+        column.write().state = SchemaState::PUBLIC;
+        info.move_column_info(offset as isize, first_non_public as isize);
+        first_non_public += 1;
     }
 }
 
@@ -2137,9 +2132,11 @@ fn plan_rollback_add_index(
                 index_args: index_ids
                     .iter()
                     .zip(args.read().index_args.iter_deref())
-                    .map(|(id, arg)| tidb_model::IndexArg {
+                    .zip(&indexes)
+                    .map(|((id, arg), index)| tidb_model::IndexArg {
                         index_id: *id,
                         if_exist: arg.read().if_exist,
+                        is_global: index.read().global,
                         ..tidb_model::IndexArg::default()
                     })
                     .collect::<Vec<_>>()
@@ -2411,19 +2408,43 @@ mod next_gen_local_sort_tests {
 mod rollingback_tests {
     use super::*;
 
-    struct EmptySnapshot;
-
-    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(None)
-        }
-
-        fn scan_prefix(
-            &mut self,
-            _: &[u8],
-        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(Vec::new())
-        }
+    /// Go `TestMultiSchemaPlannerMixedIndexPublication`: publishing an index's
+    /// new hidden columns leaves its other columns' states alone.
+    #[test]
+    fn test_multi_schema_planner_mixed_index_publication() {
+        let table_of = |columns: &[(bool, SchemaState)], parts: &[i64]| {
+            let columns: Vec<_> = (0_i64..)
+                .zip(columns)
+                .map(|(offset, (hidden, state))| tidb_model::ColumnInfo {
+                    id: offset + 1,
+                    offset,
+                    hidden: *hidden,
+                    state: *state,
+                    ..Default::default()
+                })
+                .collect();
+            let parts: Vec<_> =
+                parts.iter().map(|offset| tidb_model::IndexColumn { offset: *offset, ..Default::default() }).collect();
+            let mut info = TableInfo { columns: columns.into(), ..Default::default() };
+            info.indices.push_go(IndexInfo { columns: parts.into(), ..Default::default() });
+            let index = info.indices.get(0).unwrap();
+            move_and_update_hidden_columns_to_public(&mut info, &index);
+            let columns: Vec<_> =
+                info.columns.iter_deref().map(|col| col.read().clone()).map(|col| (col.id, col.offset, col.state)).collect();
+            let parts: Vec<_> = index.read().columns.iter_deref().map(|part| part.read().offset).collect();
+            (columns, parts)
+        };
+        let (public, reorganizing) = (SchemaState::PUBLIC, SchemaState::WRITE_REORGANIZATION);
+        // A hidden column that is already public stays where it is.
+        assert_eq!(
+            table_of(&[(false, public), (true, public), (true, reorganizing)], &[2, 1]),
+            (vec![(1, 0, public), (2, 1, public), (3, 2, public)], vec![2, 1])
+        );
+        // The hidden column moves before the column added beside it.
+        assert_eq!(
+            table_of(&[(false, reorganizing), (true, SchemaState::NONE)], &[1, 0]),
+            (vec![(2, 0, public), (1, 1, reorganizing)], vec![0, 1])
+        );
     }
 
     /// Go `TestCancelQueuedAddIndexKeepsExistingIndex` (8523c574c48), its
@@ -2433,7 +2454,7 @@ mod rollingback_tests {
     #[test]
     fn test_cancel_queued_add_index_keeps_existing_index() {
         for version in [tidb_model::JobVersion::V1, tidb_model::JobVersion::V2] {
-            let mut store = EmptySnapshot;
+            let mut store = crate::job_txn::EmptySnapshot;
             let mut txn = JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
             let mut job = Job::default();
             job.id = 10;
