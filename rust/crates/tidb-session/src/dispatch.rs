@@ -192,12 +192,20 @@ pub(crate) fn query_has_lock(stmt: &Stmt) -> bool {
     tidb_executor::access_path::has_lock_clause(stmt)
 }
 
+/// The query of a statement whose plan the plan cache holds.
+fn cached_query(stmt: &Stmt) -> &tidb_ast::QueryStmt {
+    let Stmt::Query(query) = stmt else {
+        unreachable!("a cached query plan's statement is a query")
+    };
+    query
+}
+
 /// A planner-owned SELECT tree offered to the ordinary statement executor.
 /// `used` records whether the schema still matched while the catalog was
 /// locked; a moved schema falls through to ordinary physical planning.
 pub(crate) struct RetainedSelectPlan<'a> {
     physical: &'a mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    schema_version: u64,
+    execution: &'a tidb_executor::PlanCacheExecution,
     used: &'a mut bool,
 }
 
@@ -1193,7 +1201,6 @@ impl Session {
     ) -> Result<Option<PendingExecution>, DriverError> {
         let started = tidb_goruntime::time::Instant::now();
         let cache_hit = execution.cache_hit();
-        let schema_version = execution.schema_version();
         let parameters = execution.parameters();
         self.set_statement_arbitration_key(prepared.sql());
         self.active_resource_group.clone_from(&self.vars.resource_group);
@@ -1230,33 +1237,12 @@ impl Session {
             {
                 return Ok(None);
             }
-            let current_db = self.statement_db();
             let stmt_ctx = self
                 .statement_context_for_stmt(statement, false)
                 .with_prepared_params(parameters.clone())
                 .with_cached_plan_digest(std::sync::Arc::clone(digest));
-            self.with_catalog_retrieving(&stmt_ctx, |catalog| {
-                if schema_version != catalog.schema_version() {
-                    return Ok(None);
-                }
-                let Stmt::Query(query) = statement else {
-                    return Err(DriverError::unsupported(
-                        "prepared SELECT cache entry is not a query",
-                    ));
-                };
-                let open_query = if execution.plan().contains_sequence_functions() {
-                    tidb_executor::driver::open_query_meta_stmt_with_physical
-                } else {
-                    tidb_executor::driver::open_query_meta_stmt_with_physical_without_sequence_validation
-                };
-                open_query(
-                    query,
-                    Some(&mut *physical),
-                    catalog,
-                    &current_db,
-                    &stmt_ctx,
-                )
-                .map(|record_set| Some((record_set.with_column_infos(Some(std::sync::Arc::clone(column_infos))), stmt_ctx.clone())))
+            self.open_cached_record_set(statement, physical, execution, &stmt_ctx).map(|opened| {
+                opened.map(|record_set| (record_set.with_column_infos(Some(std::sync::Arc::clone(column_infos))), stmt_ctx))
             })
         });
         let Some(opened) = opened else {
@@ -1299,7 +1285,7 @@ impl Session {
                     Some(privilege_requests),
                     BroughtPlan::Select(RetainedSelectPlan {
                         physical,
-                        schema_version: execution.schema_version(),
+                        execution,
                         used: &mut used,
                     }),
                 )
@@ -2804,9 +2790,9 @@ impl Session {
         select_plan: Option<RetainedSelectPlan<'_>>,
         non_prepared: Option<&tidb_planner::plan_cacheable_checker::ParameterizedSelect>,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        if let Some(RetainedSelectPlan { physical, schema_version, used }) = select_plan {
+        if let Some(RetainedSelectPlan { physical, execution, used }) = select_plan {
             let ctx = self.exec_stmt_ctx(stmt)?;
-            let opened = self.open_cached_plan(stmt, physical, schema_version, binding, ctx)?;
+            let opened = self.open_cached_plan(stmt, physical, execution, binding, ctx)?;
             *used = opened.is_some();
             return Ok(opened);
         }
@@ -2834,7 +2820,7 @@ impl Session {
                 // Go `adjustCachedPlan`: a hit is planned already, and
                 // `len(bindSQL) > 0` is `FoundInBinding`.
                 let pending = binding.filter(|_| !cache_hit);
-                self.open_cached_plan(statement, physical, execution.schema_version(), pending, ctx)
+                self.open_cached_plan(statement, physical, &execution, pending, ctx)
             })
             .transpose()
             .inspect_err(|_| settle_binding(binding))?
@@ -2855,39 +2841,40 @@ impl Session {
         &mut self,
         stmt: &Stmt,
         physical: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-        schema_version: u64,
+        execution: &tidb_executor::PlanCacheExecution,
         binding: Option<&tidb_planner::optimize::SqlBinding>,
         ctx: tidb_sessionctx::StmtContext,
     ) -> Result<Option<PendingExecution>, DriverError> {
-        let Stmt::Query(query) = stmt else {
-            unreachable!("a cached query plan's statement is a query")
+        let opened = self
+            .open_cached_record_set(stmt, physical, execution, &ctx)
+            .inspect_err(|_| settle_binding(binding))?;
+        let Some(record_set) = opened else {
+            return Ok(None);
         };
-        let current_db = self.statement_db();
-        let opened = self.with_catalog_retrieving(&ctx, |catalog| {
-            (schema_version == catalog.schema_version())
-                .then(|| {
-                    tidb_executor::driver::open_query_meta_stmt_with_physical(
-                        query,
-                        Some(&mut *physical),
-                        catalog,
-                        &current_db,
-                        &ctx,
-                    )
-                })
-                .transpose()
-        });
-        match opened {
-            Ok(None) => Ok(None),
-            Ok(Some(record_set)) => {
-                self.planned_with_binding(binding, &ctx);
-                self.finish_select(query, record_set, ctx).map(Some)
+        self.planned_with_binding(binding, &ctx);
+        self.finish_select(cached_query(stmt), record_set, ctx).map(Some)
+    }
+
+    /// Opens the executors of a plan the cache holds. `None` when the schema
+    /// moved since it was planned.
+    fn open_cached_record_set(
+        &mut self,
+        stmt: &Stmt,
+        physical: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        execution: &tidb_executor::PlanCacheExecution,
+        ctx: &tidb_sessionctx::StmtContext,
+    ) -> Result<Option<tidb_executor::driver::RecordSet>, DriverError> {
+        let query = cached_query(stmt);
+        self.with_catalog_retrieving(ctx, |catalog| {
+            if execution.schema_version() != catalog.schema_version() {
+                return Ok(None);
             }
-            Err(error) => {
-                settle_binding(binding);
-                self.drain_eval_warnings(&ctx);
-                Err(error)
+            if execution.plan().contains_sequence_functions() {
+                tidb_executor::driver::validate_sequence_names(query, ctx)?;
             }
-        }
+            tidb_executor::driver::open_compiled_query(query, physical, catalog, ctx).map(Some)
+        })
+        .inspect_err(|_| self.drain_eval_warnings(ctx))
     }
 
     /// Go `buildSelectInto` wraps the target plan in a `SelectIntoExec`, which

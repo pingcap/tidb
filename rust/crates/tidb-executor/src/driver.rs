@@ -196,7 +196,7 @@ pub(crate) fn run_query_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<SelectMeta, DriverError> {
-    open_query_meta_stmt_with_physical(query, None, catalog, current_db, ctx)?.collect()
+    open_query_stmt(query, catalog, current_db, ctx)?.collect()
 }
 
 // An EXECUTE's `planner.Optimize`: Go plans the prepared statement inside
@@ -358,69 +358,21 @@ pub(super) fn run_physical_set_opr_stmt(
 
 pub use tidb_planner::optimize::planner_error_to_driver;
 
-/// Runs one parsed `SELECT` against the catalog, for a caller that has
-/// already rewritten the statement (session-variable binding, for instance)
-/// and must not go back through SQL text.
-pub fn run_select_meta_stmt(
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    run_select_meta_stmt_with_physical(select, None, catalog, current_db, ctx)
-}
-
-/// Runs one parsed `SELECT` through the ordinary executor builder, optionally
-/// consuming a physical tree already selected by the planner. Go's fresh and
-/// cached plans both enter `executorBuilder.build`; this is that common seam.
-pub fn run_select_meta_stmt_with_physical(
-    select: &tidb_ast::SelectStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    run_query_meta_stmt_with_physical(
-        &QueryStmt::Select(Box::new(select.clone())),
-        physical,
-        catalog,
-        current_db,
-        ctx,
-    )
-}
-
-/// Runs one parsed query through the ordinary physical executor builder,
-/// optionally consuming a cache-rebuilt tree selected by the planner.
-pub fn run_query_meta_stmt_with_physical(
+/// Compiles a query and opens it without draining its result. The statement
+/// owner retains its snapshot until this record set finishes.
+///
+/// # Errors
+///
+/// The query's compile, build and open errors.
+pub fn open_query_stmt(
     query: &QueryStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    open_query_meta_stmt_with_physical(query, physical, catalog, current_db, ctx)?.collect()
-}
-
-/// Opens a fresh or cache-rebuilt query without draining its result. The
-/// statement owner retains its snapshot until this record set finishes.
-pub fn open_query_meta_stmt_with_physical(
-    query: &QueryStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    match physical {
-        Some(physical) => {
-            validate_sequence_names(query, ctx)?;
-            crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
-        }
-        None => {
-            tidb_planner::preprocess::validate_query_usage(query, ctx)?;
-            let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
-            crate::adapter::exec_stmt::open_query(query, &mut physical, catalog, ctx)
-        }
-    }
+    tidb_planner::preprocess::validate_query_usage(query, ctx)?;
+    let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
+    open_compiled_query(query, &mut physical, catalog, ctx)
 }
 
 /// Go `Compiler.Compile` for a preprocessed query: its sequence names are
@@ -456,22 +408,6 @@ pub fn open_compiled_query(
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
     crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
-}
-
-/// Opens a prepared query whose sequence expressions were checked when the
-/// cache plan was created. Non-sequence prepared statements skip the AST copy
-/// and visitor walk on every cache hit.
-pub fn open_query_meta_stmt_with_physical_without_sequence_validation(
-    query: &QueryStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<RecordSet, DriverError> {
-    match physical {
-        Some(physical) => crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx),
-        None => open_query_meta_stmt_with_physical(query, None, catalog, current_db, ctx),
-    }
 }
 
 /// Go `planner.Optimize` for a `ShowStmt` the preprocess walk resolved

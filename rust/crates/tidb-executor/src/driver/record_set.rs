@@ -283,9 +283,8 @@ mod tests {
         let tidb_ast::Stmt::Query(query) = &statement else {
             unreachable!()
         };
-        super::super::open_query_meta_stmt_with_physical(
+        super::super::open_query_stmt(
             query,
-            None,
             &super::super::SessionExtendedInfoSchema::mock(),
             "test",
             &ctx,
