@@ -510,6 +510,12 @@ type StatementContext struct {
 	// logical build round produced an order-aware join reorder candidate that is
 	// worth exploring in a dedicated alternative round.
 	AlternativeLogicalPlanOrderAwareJoinReorder bool
+	// AlternativeLogicalPlanMixedStorageEngines indicates that round 1's chosen
+	// physical plan reads from both TiKV and TiFlash, and holds no single-scan
+	// index join that an engine-restricted rebuild could trade for a full scan.
+	// The round driver uses this to enable the tikv-only round, which rebuilds
+	// the plan with TiKV only so a fully homogeneous plan competes on cost.
+	AlternativeLogicalPlanMixedStorageEngines bool
 	// AlternativeLogicalPlanMissingTiFlashPath prevents a TiFlash-only rebuild
 	// when a data source cannot be read from TiFlash.
 	AlternativeLogicalPlanMissingTiFlashPath bool
@@ -703,6 +709,7 @@ func (sc *StatementContext) ResetAlternativeLogicalPlanSignals() {
 	sc.AlternativeLogicalPlanSameOrderIndexJoin = false
 	sc.AlternativeLogicalPlanPreferCorrelate = false
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = false
+	sc.AlternativeLogicalPlanMixedStorageEngines = false
 	sc.AlternativeLogicalPlanMissingTiFlashPath = false
 	sc.AlternativeLogicalPlanHasStoreTypeHint = false
 }
@@ -730,6 +737,25 @@ func (sc *StatementContext) MarkAlternativeLogicalPlanPreferCorrelate() {
 // logical build round produced an order-aware join reorder candidate.
 func (sc *StatementContext) MarkAlternativeLogicalPlanOrderAwareJoinReorder() {
 	sc.AlternativeLogicalPlanOrderAwareJoinReorder = true
+}
+
+// MarkAlternativeLogicalPlanMixedStorageEngines records that round 1's chosen
+// physical plan reads from both TiKV and TiFlash and is eligible for the
+// engine-restricted rounds.
+func (sc *StatementContext) MarkAlternativeLogicalPlanMixedStorageEngines() {
+	sc.AlternativeLogicalPlanMixedStorageEngines = true
+}
+
+// MarkAlternativeLogicalPlanMissingTiFlashPath records that a DataSource in the
+// current build has no TiFlash access path, making a fully-TiFlash plan impossible.
+func (sc *StatementContext) MarkAlternativeLogicalPlanMissingTiFlashPath() {
+	sc.AlternativeLogicalPlanMissingTiFlashPath = true
+}
+
+// MarkAlternativeLogicalPlanHasStoreTypeHint records that a DataSource in the
+// current build carries an explicit READ_FROM_STORAGE engine preference.
+func (sc *StatementContext) MarkAlternativeLogicalPlanHasStoreTypeHint() {
+	sc.AlternativeLogicalPlanHasStoreTypeHint = true
 }
 
 // CtxID returns the context id of the statement

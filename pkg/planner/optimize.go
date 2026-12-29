@@ -627,6 +627,19 @@ func shouldTryOrderAwareReorderRound(sessVars *variable.SessionVars) bool {
 	return sessVars.EnableAlternativeLogicalPlans && sessVars.StmtCtx.AlternativeLogicalPlanOrderAwareJoinReorder
 }
 
+// shouldTryTiKVOnlyRound gates the tikv-only round. It fires only when round
+// 1's plan actually mixes TiKV and TiFlash reads (a TiKV-only plan was never
+// costed as a whole), never when a READ_FROM_STORAGE hint pins an engine (the
+// cost comparison must not override an explicit user choice), and never under
+// enforced MPP (its cost discount would make the cross-round comparison
+// meaningless).
+func shouldTryTiKVOnlyRound(sessVars *variable.SessionVars) bool {
+	return sessVars.EnableAlternativeLogicalPlans &&
+		sessVars.StmtCtx.AlternativeLogicalPlanMixedStorageEngines &&
+		!sessVars.StmtCtx.AlternativeLogicalPlanHasStoreTypeHint &&
+		!sessVars.IsMPPEnforced()
+}
+
 // alternativeRound describes one alternative logical-plan round.
 // adjustFlag adjusts the optimization flags for the round.
 // enabled returns true when the round should be attempted.
@@ -669,6 +682,22 @@ var alternativeRounds = [...]alternativeRound{
 		name:       "order-aware-join-reorder",
 		adjustFlag: func(flag uint64) uint64 { return flag | rule.FlagOrderAwareJoinReorder },
 		enabled:    shouldTryOrderAwareReorderRound,
+	},
+	{
+		// tikv-only: rebuild the plan with TiFlash removed from the isolation
+		// read engines so every table is read from TiKV. Round 1's bottom-up
+		// search picks a storage engine per DataSource through local cost
+		// comparisons, so when it produces a plan mixing TiKV and TiFlash
+		// reads, the TiKV-only plan was never costed as a whole. This round
+		// builds that missing alternative and lets the strict-`<` cost
+		// comparison decide.
+		name:    "tikv-only",
+		enabled: shouldTryTiKVOnlyRound,
+		setup: func(sv *variable.SessionVars) func() {
+			saved := sv.IsolationReadEngines
+			sv.IsolationReadEngines = map[kv.StoreType]struct{}{kv.TiKV: {}, kv.TiDB: {}}
+			return func() { sv.IsolationReadEngines = saved }
+		},
 	},
 	{
 		// Run after the other ordinary rounds so the current cost winner
@@ -760,6 +789,25 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		return p, names, 0, nil
 	}
 
+	// The tikv-only round arms on the shape of round 1's chosen plan rather
+	// than on a build-time signal: only a plan that actually mixes TiKV and
+	// TiFlash reads leaves the TiKV-only alternative uncosted. (The tiflash-only
+	// round has its own gate on the current cost winner.)
+	//
+	// A single-scan index join is the exception. Its inner side probes the
+	// handle or a covering index, so it reads only the rows the outer side asks
+	// for, and a TiKV-only rebuild is not guaranteed to keep that: pinning the
+	// outer side to TiKV can re-cost the join into a full-scan hash join. Trading a bounded probe for a full
+	// scan is the way this feature can turn a good mixed plan into a slow one,
+	// so leave those plans exactly as round 1 built them instead of putting
+	// them up for a cost comparison.
+	if needRestoreLogicalPlanCtx && bestPlan != nil {
+		hasTiKV, hasTiFlash := core.StorageEngineUsage(bestPlan)
+		if hasTiKV && hasTiFlash && !core.HasSingleScanIndexJoin(bestPlan) {
+			sessVars.StmtCtx.MarkAlternativeLogicalPlanMixedStorageEngines()
+		}
+	}
+
 	// Pre-compute which rounds are enabled based on the signals from the first
 	// (default) build. This prevents signal leakage: alternative rounds rebuild
 	// the plan and may set AlternativeLogicalPlan* signals as a side effect,
@@ -785,7 +833,8 @@ func optimize(ctx context.Context, sctx planctx.PlanContext, node *resolve.NodeW
 		}
 		restoreLogicalPlanBuildCtx(sessVars, initialLogicalPlanCtx)
 		failpoint.Inject("failIfAlternativeLogicalPlanRoundTriggered", func(val failpoint.Value) {
-			if testSQL, ok := val.(string); ok && testSQL == node.Node.OriginalText() {
+			if testRoundAndSQL, ok := val.(string); ok &&
+				testRoundAndSQL == round.name+":"+node.Node.OriginalText() {
 				failpoint.Return(nil, nil, 0, errors.New("unexpected alternative logical plan round"))
 			}
 		})
