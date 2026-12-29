@@ -5294,6 +5294,7 @@ func (b *PlanBuilder) buildDataSource(ctx context.Context, tn *ast.TableName, as
 		authErr = plannererrors.ErrTableaccessDenied.FastGenByArgs("SELECT", sessionVars.User.AuthUsername, sessionVars.User.AuthHostname, tableInfo.Name.L)
 	}
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, dbName.L, tableInfo.Name.L, "", authErr)
+	b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = len(b.buildingViewStack) > 0
 
 	if tbl.Type().IsVirtualTable() {
 		if tn.TableSample != nil {
@@ -6046,6 +6047,7 @@ func (b *PlanBuilder) BuildDataSourceFromView(ctx context.Context, dbName ast.CI
 
 	if b.ctx.GetSessionVars().StmtCtx.InExplainStmt {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.ShowViewPriv, dbName.L, tableInfo.Name.L, "", plannererrors.ErrViewNoExplain)
+		b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = true
 	}
 
 	if len(tableInfo.Columns) != selectLogicalPlan.Schema().Len() {

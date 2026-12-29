@@ -3231,3 +3231,120 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	err = tk.ExecToErr(`SELECT * FROM sem_view_db.v_inv_cluster`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied), "unexpected error: %v", err)
 }
+
+func TestNormalObjectNameUsedByTemporaryTable(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("create database tmp_name")
+	rootTk.MustExec("create database tmp_name_src")
+	rootTk.MustExec("use tmp_name")
+	rootTk.MustExec("create table t (id int, v int)")
+	rootTk.MustExec("insert into t values (1, 1)")
+	rootTk.MustExec("create view v as select 1 as a")
+	rootTk.MustExec("create sql security invoker view v_invoker as select * from t")
+	rootTk.MustExec("create definer = 'root'@'%' view v_definer as select * from t")
+	rootTk.MustExec("create sequence s")
+	rootTk.MustExec("create table tmp_name_src.src (id int)")
+	rootTk.MustExec("create user u_tmp_name, u_tmp_name_other")
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name_other")
+	rootTk.MustExec("grant create temporary tables on tmp_name.* to u_tmp_name")
+	rootTk.MustExec("grant select, show view on tmp_name.v_invoker to u_tmp_name")
+	rootTk.MustExec("grant select on tmp_name.v_definer to u_tmp_name")
+	rootTk.MustExec("grant alter, create, drop on tmp_name_src.* to u_tmp_name")
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "u_tmp_name", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("use tmp_name")
+
+	// These statements work on normal tables, views and sequences. The results don't depend on whether there are
+	// temporary tables with the same names.
+	checkNormalObjects := func() {
+		for _, sql := range []string{
+			"revoke select on t from u_tmp_name_other",
+			"grant select on t to u_tmp_name_other",
+			"create view new_obj as select 1 as a",
+			"create or replace view v as select 2 as a",
+			"drop view v",
+			"show create view v",
+			"create sequence new_obj",
+			"alter sequence s restart with 100",
+			"drop sequence s",
+			"show create sequence s",
+			"create table new_obj (id int)",
+			"recover table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj to new_obj1",
+			"rename table tmp_name_src.src to new_obj",
+			"rename table tmp_name_src.src to tmp_name_src.src1, tmp_name_src.src1 to new_obj",
+			"alter table tmp_name_src.src rename to new_obj",
+			"alter table tmp_name_src.src add column c int, rename to new_obj",
+			"show table t next_row_id",
+			"select * from v_invoker",
+			"select (select count(*) from v_invoker)",
+			"insert into t_tmp select * from v_invoker",
+			"explain select * from v_invoker",
+		} {
+			err := tk.ExecToErr(sql)
+			require.Error(t, err, sql)
+			require.True(t, plannererrors.ErrTableaccessDenied.Equal(err) || plannererrors.ErrPrivilegeCheckFail.Equal(err), "%s: %v", sql, err)
+		}
+		tk.MustQuery("select * from v_definer").Check(testkit.Rows("1 1"))
+	}
+	tk.MustExec("create temporary table t_tmp (id int, v int)")
+	checkNormalObjects()
+	for _, name := range []string{"t", "v", "s", "new_obj"} {
+		tk.MustExec("create temporary table " + name + " (id int, v int)")
+	}
+	checkNormalObjects()
+	rootTk.MustQuery("select table_name, table_priv from mysql.tables_priv where user = 'u_tmp_name_other'").Check(testkit.Rows("t Select"))
+	rootTk.MustQuery("select * from v").Check(testkit.Rows("1"))
+	rootTk.MustQuery("select nextval(s)").Check(testkit.Rows("1"))
+
+	// These statements work on the temporary tables.
+	for _, sql := range []string{
+		"insert into t values (2, 2)",
+		"replace into t values (3, 3)",
+		"update t set v = 20 where id = 2",
+		"delete from t where id = 3",
+		"with cte as (select * from t) select * from cte",
+		"(select * from t) union all (select * from v)",
+		"select * from t for update",
+		"select (select v from t)",
+		"set @a = (select v from t)",
+		"do (select v from t)",
+		"explain select * from t",
+		"explain analyze select * from t",
+		"trace select * from t",
+		"show create table t",
+		"show placement for table t",
+		"show tables where 1 in (select id from t)",
+		"analyze table t",
+		"prepare stmt from 'select * from t where id = ?'",
+		"set @id = 2",
+		"execute stmt using @id",
+		"truncate table t",
+		"drop table t",
+	} {
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err, sql)
+		if rs != nil {
+			tk.ResultSetToResult(rs, sql)
+		}
+	}
+	// DDL statements don't support temporary tables.
+	for _, sql := range []string{
+		"alter table v add column c int",
+		"create index idx on v(id)",
+		"drop index idx on v",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+	}
+
+	// The sequence is shown even if there is a temporary table with the same name.
+	rootTk.MustExec("create temporary table s (id int)")
+	rs, err := rootTk.Exec("show create sequence s")
+	require.NoError(t, err)
+	require.Equal(t, "Sequence", rs.Fields()[0].ColumnAsName.O)
+	require.Equal(t, "Create Sequence", rs.Fields()[1].ColumnAsName.O)
+	require.NoError(t, rs.Close())
+}

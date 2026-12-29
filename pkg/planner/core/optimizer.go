@@ -249,21 +249,63 @@ func VisitInfo4PrivCheck(ctx context.Context, is infoschema.InfoSchema, node ast
 				}
 			}
 		}
-	case *ast.GrantStmt, *ast.DropSequenceStmt, *ast.DropPlacementPolicyStmt:
-		// Some statements ignore local temporary tables, so they should check the privileges on normal tables.
-		privVisitInfo = vs
-	default:
-		privVisitInfo = make([]visitInfo, 0, len(vs))
-		for _, v := range vs {
-			if needCheckTmpTablePriv(ctx, is, v) {
-				privVisitInfo = append(privVisitInfo, v)
+	case *ast.ExplainStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.TraceStmt:
+		return VisitInfo4PrivCheck(ctx, is, stmt.Stmt, vs)
+	case *ast.SelectStmt, *ast.SetOprStmt, *ast.InsertStmt, *ast.UpdateStmt, *ast.DeleteStmt, *ast.LoadDataStmt,
+		*ast.ImportIntoStmt, *ast.DoStmt, *ast.SetStmt, *ast.TruncateTableStmt, *ast.AnalyzeTableStmt, *ast.DropStatsStmt,
+		*ast.CompactTableStmt, *ast.CreateIndexStmt, *ast.DropIndexStmt, *ast.LockTablesStmt:
+		// Every table name in these statements can refer to a local temporary table. Some of the statements don't
+		// support local temporary tables, and the executors report it.
+		privVisitInfo = excludeLocalTempTables(ctx, is, vs, func(*visitInfo) bool { return true })
+	case *ast.AlterTableStmt:
+		// Only the altered table can be a local temporary table. The other names, such as the new name of the table,
+		// are for normal tables.
+		privVisitInfo = excludeLocalTempTables(ctx, is, vs, func(v *visitInfo) bool { return v.isOnTable(stmt.Table) })
+	case *ast.RenameTableStmt:
+		// It's the same as `ALTER TABLE ... RENAME`.
+		privVisitInfo = excludeLocalTempTables(ctx, is, vs, func(v *visitInfo) bool {
+			return slices.ContainsFunc(stmt.TableToTables, func(t *ast.TableToTable) bool { return v.isOnTable(t.OldTable) })
+		})
+	case *ast.ShowStmt:
+		privVisitInfo = excludeLocalTempTables(ctx, is, vs, func(v *visitInfo) bool {
+			switch stmt.Tp {
+			case ast.ShowCreateTable, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
+				return true
+			default:
+				// The object to show is not a local temporary table, but the tables in the `WHERE` clause can be.
+				return stmt.Table == nil || !v.isOnTable(stmt.Table)
 			}
-		}
+		})
+	default:
+		// The other statements ignore local temporary tables, so they should check the privileges on normal tables.
+		privVisitInfo = vs
 	}
 	return
 }
 
+// excludeLocalTempTables removes the visitInfo on local temporary tables from vs. canBeTempTable reports whether the
+// name in the visitInfo can refer to a local temporary table. If not, the visitInfo is kept.
+func excludeLocalTempTables(
+	ctx context.Context,
+	is infoschema.InfoSchema,
+	vs []visitInfo,
+	canBeTempTable func(*visitInfo) bool,
+) []visitInfo {
+	kept := make([]visitInfo, 0, len(vs))
+	for i := range vs {
+		if !canBeTempTable(&vs[i]) || needCheckTmpTablePriv(ctx, is, vs[i]) {
+			kept = append(kept, vs[i])
+		}
+	}
+	return kept
+}
+
 func needCheckTmpTablePriv(ctx context.Context, is infoschema.InfoSchema, v visitInfo) bool {
+	if v.ignoreLocalTempTable {
+		return true
+	}
 	if v.db != "" && v.table != "" {
 		// Other statements on local temporary tables except `CREATE` do not check any privileges.
 		tb, err := is.TableByName(ctx, ast.NewCIStr(v.db), ast.NewCIStr(v.table))

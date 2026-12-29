@@ -69,6 +69,7 @@ import (
 	handleutil "github.com/pingcap/tidb/pkg/statistics/handle/util"
 	"github.com/pingcap/tidb/pkg/table"
 	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/table/temptable"
 	"github.com/pingcap/tidb/pkg/types"
 	driver "github.com/pingcap/tidb/pkg/types/parser_driver"
 	"github.com/pingcap/tidb/pkg/util/chunk"
@@ -97,6 +98,9 @@ type visitInfo struct {
 	column        string
 	err           error
 	alterWritable bool
+	// ignoreLocalTempTable means the name always refers to a normal table, even if there is a local temporary table
+	// with the same name. For example, the tables in a view.
+	ignoreLocalTempTable bool
 	// if multiple privileges is provided, user should
 	// have at least one privilege to pass the check.
 	dynamicPrivs     []string
@@ -110,8 +114,14 @@ func (v *visitInfo) Equals(other *visitInfo) bool {
 		v.column == other.column &&
 		v.err == other.err &&
 		v.alterWritable == other.alterWritable &&
+		v.ignoreLocalTempTable == other.ignoreLocalTempTable &&
 		reflect.DeepEqual(v.dynamicPrivs, other.dynamicPrivs) &&
 		v.dynamicWithGrant == other.dynamicWithGrant
+}
+
+// isOnTable returns whether the visitInfo is about the table.
+func (v *visitInfo) isOnTable(tn *ast.TableName) bool {
+	return v.db == tn.Schema.L && v.table == tn.Name.L
 }
 
 // clauseCode indicates in which clause the column is currently.
@@ -3875,7 +3885,12 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 		}
 	case ast.ShowCreateTable, ast.ShowCreateSequence, ast.ShowCreateMaterializedViewLog, ast.ShowPlacementForTable, ast.ShowPlacementForPartition:
 		var err error
-		if table, err := b.is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
+		is := b.is
+		if show.Tp == ast.ShowCreateSequence {
+			// It always shows the sequence, even if there is a local temporary table with the same name.
+			is = temptable.DetachLocalTemporaryTableInfoSchema(is)
+		}
+		if table, err := is.TableByName(ctx, show.Table.Schema, show.Table.Name); err == nil {
 			isView = table.Meta().IsView()
 			isSequence = table.Meta().IsSequence()
 			isTempTableLocal = table.Meta().TempTableType == model.TempTableLocal
