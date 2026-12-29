@@ -33,6 +33,7 @@ use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_sqlkiller::SqlKiller;
 
 use crate::cluster_analyze::{analyze_independent_index_with_progress, AnalyzeError, AnalyzeStatement};
+use tidb_stats::analyze::AnalyzeOptions;
 use tidb_planner::plan_builder::analyze::{
     Analyze, AnalyzeColumnsTask, AnalyzeIndexTask, AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, AnalyzeTableID,
 };
@@ -181,21 +182,6 @@ fn build_analyze<'a>(
     Ok(tasks)
 }
 
-/// The executor's options from Go's filled option map.
-fn analyze_options_of(opts: &AnalyzeOpts) -> crate::analyze::AnalyzeOptions {
-    let get = |opt| opts.get(&opt).copied().unwrap_or_default();
-    let num_samples = get(AnalyzeOptionType::NumSamples);
-    let sample_rate = f64::from_bits(get(AnalyzeOptionType::SampleRate));
-    crate::analyze::AnalyzeOptions {
-        num_buckets: get(AnalyzeOptionType::NumBuckets) as isize,
-        num_topn: get(AnalyzeOptionType::NumTopN) as isize,
-        num_samples: num_samples as usize,
-        sample_rate: (num_samples == 0 && sample_rate >= 0.0).then_some(sample_rate),
-        requested_ndv_rate: f64::from_bits(get(AnalyzeOptionType::NdvRate)),
-        ndv_rate: None,
-    }
-}
-
 /// Go `buildAnalyzeSamplingPushdown`.
 #[allow(clippy::too_many_arguments)]
 fn build_analyze_sampling_pushdown<'a>(
@@ -210,18 +196,17 @@ fn build_analyze_sampling_pushdown<'a>(
     notes: &mut Vec<(bool, u16, String)>,
 ) -> Result<AnalyzeTask<'a>, ClusterAnalyzeError> {
     let info = &task.analyze_info;
-    let opts = info.v2_options.as_ref().map_or(&plan.opts, |options| &options.filled_opts);
+    let options = info.v2_options.as_ref().map_or(plan.opts, |options| options.filled_opts);
     let mut snapshot = snapshot;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectAnalyzeSnapshot", |val| {
         snapshot = val.int() as u64;
     });
-    let (count, modify_count, no_meta) = stats_meta_count_and_modify_count(stats_pool, info.table_id.get_statistics_id())?;
-    let realtime_count = (!no_meta).then_some(count);
+    let (count, modify_count, _) = stats_meta_count_and_modify_count(stats_pool, info.table_id.get_statistics_id())?;
     let (mut count, mut modify_count) = (count, modify_count);
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectBaseCount", |val| count = val.int());
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/injectBaseModifyCount", |val| modify_count = val.int());
-    let mut options = analyze_options_of(opts);
-    if options.num_samples == 0 && options.sample_rate.is_none() {
+    let mut sample_rate = if options.num_samples == 0 { options.sample_rate } else { 0.0 };
+    if sample_rate < 0.0 {
         // Go `getAdjustedSampleRate`.
         let tbl_info = task.tbl_info.read();
         let physical_id = info.table_id.get_statistics_id();
@@ -241,7 +226,7 @@ fn build_analyze_sampling_pushdown<'a>(
             &info.table_name,
             &info.partition_name,
         );
-        options.sample_rate = Some(rate);
+        sample_rate = rate;
         let message = if info.partition_name.is_empty() {
             format!(
                 "Analyze use auto adjusted sample rate {rate:.6} for table {}.{}, reason to use this rate is \"{reason}\"",
@@ -259,9 +244,10 @@ fn build_analyze_sampling_pushdown<'a>(
     // not look unused. TiKV reads every row at 1.
     let (rate, raised) = choose_ndv_rate(
         task,
-        opts,
+        &options,
         count,
-        options.sample_rate.unwrap_or(0.0),
+        sample_rate,
+        plan.sampled_ndv_threshold,
         || {
             approximate_counts
                 .approximate_table_count(
@@ -275,20 +261,19 @@ fn build_analyze_sampling_pushdown<'a>(
         },
         notes,
     );
-    if rate < 1.0 || raised {
-        options.ndv_rate = Some(rate);
-    }
     let mut statement = vars.clone();
     statement.schema = info.db_name.clone();
     statement.table = info.table_name.clone();
     statement.options = options;
+    statement.sample_rate = sample_rate;
+    statement.ndv_rate = (rate < 1.0 || raised).then_some(rate);
     let selected_columns =
         (!task.all_columns).then(|| task.cols_info.iter().map(|column| column.read().id).collect::<HashSet<_>>());
     let job = AnalyzeJobSpec {
         schema: info.db_name.clone(),
         table: info.table_name.clone(),
         partition: info.partition_name.clone(),
-        job_info: prepare_analyze_columns_job_info(vars.auto_analyze, task, &options),
+        job_info: prepare_analyze_columns_job_info(task, &statement),
     };
     Ok(AnalyzeTask {
         kind: AnalyzeTaskKind::Col(task),
@@ -298,7 +283,6 @@ fn build_analyze_sampling_pushdown<'a>(
         selected_columns,
         base_count: count,
         base_modify_count: modify_count,
-        realtime_count,
         snapshot,
     })
 }
@@ -318,16 +302,16 @@ fn stats_count_far_behind_pd(stats_count: f64, pd_count: f64) -> bool {
 /// NDV, and whether it was raised to cover the TopN and histogram sample.
 fn choose_ndv_rate(
     task: &AnalyzeColumnsTask,
-    opts: &AnalyzeOpts,
+    opts: &AnalyzeOptions,
     count: i64,
     sample_rate: f64,
+    sampled_ndv_threshold: i64,
     approximate_count: impl FnOnce() -> f64,
     notes: &mut Vec<(bool, u16, String)>,
 ) -> (f64, bool) {
-    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
-    let mut rate = f64::from_bits(opts.get(&AnalyzeOptionType::NdvRate).copied().unwrap_or_default());
+    let mut rate = opts.ndv_rate;
     // 1 NDVRATE reads every row whatever the row count, so skip the PD lookup.
-    if threshold == 0 || rate >= 1.0 {
+    if sampled_ndv_threshold == 0 || rate >= 1.0 {
         return (1.0, false);
     }
     let mut rows = count as f64;
@@ -335,16 +319,15 @@ fn choose_ndv_rate(
     if stats_count_far_behind_pd(rows, approx) {
         rows = approx;
     }
-    if rows <= threshold as f64 {
+    if rows <= sampled_ndv_threshold as f64 {
         return (1.0, false);
     }
     if rate <= 0.0 {
-        rate = MIN_NDV_RATE.max(threshold as f64 / rows);
+        rate = MIN_NDV_RATE.max(sampled_ndv_threshold as f64 / rows);
     }
     let mut needed = sample_rate;
-    let samples = opts.get(&AnalyzeOptionType::NumSamples).copied().unwrap_or_default();
-    if samples > 0 {
-        needed = (samples as f64 / rows).min(1.0);
+    if opts.num_samples > 0 {
+        needed = (opts.num_samples as f64 / rows).min(1.0);
     }
     if rate >= needed {
         return (rate, false);
@@ -373,10 +356,9 @@ fn choose_ndv_rate(
 /// Go `warnUnusedNDVRate`: warns when the tables and partitions to analyze
 /// ask for an NDVRATE below 1 but none samples rows, because none has more
 /// than `tidb_analyze_sampled_ndv_threshold` rows.
-fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<'_>]) {
+fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<'_>], sampled_ndv_threshold: i64) {
     // Zero turns sampled NDV off, so skip the warning.
-    let threshold = tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst);
-    if threshold == 0 {
+    if sampled_ndv_threshold == 0 {
         return;
     }
     let (mut requested, mut used) = (false, false);
@@ -386,10 +368,10 @@ fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<
             continue;
         }
         // The builder sends NdvRate only above the threshold.
-        if task.statement.options.ndv_rate.is_some() {
+        if task.statement.ndv_rate.is_some() {
             used = true;
         }
-        let rate = task.statement.options.requested_ndv_rate;
+        let rate = task.statement.options.ndv_rate;
         if rate > 0.0 && rate < 1.0 {
             requested = true;
         }
@@ -398,7 +380,7 @@ fn warn_unused_ndv_rate(warnings: &mut Vec<(u16, String)>, tasks: &[AnalyzeTask<
         warnings.push((
             1105,
             format!(
-                "NDVRATE is not used because no table or partition has more rows than {}({threshold})",
+                "NDVRATE is not used because no table or partition has more rows than {}({sampled_ndv_threshold})",
                 tidb_vardef::tidb_vars::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD
             ),
         ));
@@ -417,7 +399,7 @@ fn build_analyze_index_pushdown<'a>(
     let mut statement = vars.clone();
     statement.schema = info.db_name.clone();
     statement.table = info.table_name.clone();
-    statement.options = analyze_options_of(&plan.opts);
+    statement.options = plan.opts;
     AnalyzeTask {
         kind: AnalyzeTaskKind::Idx(task),
         table_id: info.table_id,
@@ -431,7 +413,6 @@ fn build_analyze_index_pushdown<'a>(
         selected_columns: None,
         base_count: 0,
         base_modify_count: 0,
-        realtime_count: None,
         snapshot,
     }
 }
@@ -439,13 +420,13 @@ fn build_analyze_index_pushdown<'a>(
 /// Go `prepareAnalyzeColumnsJobInfo` with `prepareIndexes` and
 /// `prepareColumns`.
 fn prepare_analyze_columns_job_info(
-    auto_analyze: bool,
     task: &AnalyzeColumnsTask,
-    options: &crate::analyze::AnalyzeOptions,
+    statement: &AnalyzeStatement,
 ) -> String {
+    let options = &statement.options;
     let tbl_info = task.tbl_info.read();
     let mut b = String::new();
-    if auto_analyze {
+    if statement.auto_analyze {
         b.push_str("auto ");
     }
     b.push_str("analyze table");
@@ -495,13 +476,13 @@ fn prepare_analyze_columns_job_info(
             b.push_str(" all columns");
         }
     }
-    b.push_str(&format!(" with {} buckets, {} topn, ", options.num_buckets, options.num_topn));
+    b.push_str(&format!(" with {} buckets, {} topn, ", options.histogram.num_buckets, options.histogram.num_top_n));
     if options.num_samples != 0 {
         b.push_str(&format!("{} samples", options.num_samples));
     } else {
-        b.push_str(&format!("{} samplerate", options.sample_rate.unwrap_or(1.0)));
+        b.push_str(&format!("{} samplerate", tidb_go_strconv::format_float(statement.sample_rate, b'g', -1, 64)));
     }
-    if let Some(rate) = options.ndv_rate {
+    if let Some(rate) = statement.ndv_rate {
         b.push_str(&format!(", {} ndvrate", tidb_go_strconv::format_float(rate, b'g', -1, 64)));
     }
     b
@@ -540,7 +521,7 @@ pub fn save_analyze_options(
     vars: &AnalyzeStatement,
     options_map: &std::collections::BTreeMap<i64, tidb_planner::plan_builder::analyze::V2AnalyzeOptions>,
 ) -> Result<(), MysqlError> {
-    if !vars.persist_options || options_map.is_empty() {
+    if options_map.is_empty() {
         return Ok(());
     }
     // Only to save table options if dynamic prune mode.
@@ -722,8 +703,6 @@ struct AnalyzeTask<'a> {
     /// Go `baseCount` / `baseModifyCnt`.
     base_count: i64,
     base_modify_count: i64,
-    /// The `mysql.stats_meta` count, `None` without a row.
-    realtime_count: Option<i64>,
     /// Go `snapshot`: the statement's read timestamp at the build
     /// (`getSnapshotTS`), which the task reads at under
     /// `tidb_enable_analyze_snapshot`.
@@ -935,7 +914,7 @@ pub fn analyze_exec_next<S: StoreClient>(
     // Filter the locked tables.
     let (tasks, need_analyze_table_cnt, skipped_tables) = filter_and_collect_tasks(tasks, stats_pool)?;
     warn_locked_table_msg(&mut report.exec_warnings, need_analyze_table_cnt, &skipped_tables);
-    warn_unused_ndv_rate(&mut report.exec_warnings, &tasks);
+    warn_unused_ndv_rate(&mut report.exec_warnings, &tasks, plan.sampled_ndv_threshold);
     if tasks.is_empty() {
         return Ok(report);
     }
@@ -1354,7 +1333,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
                 &table,
                 task.table_id.get_statistics_id(),
                 statement,
-                task.realtime_count,
                 sample_ts,
                 task.selected_columns.as_ref(),
                 crate::cluster_analyze::sampling::adaptive_anlayze_dist_sql_concurrency(
@@ -1396,7 +1374,6 @@ impl<S: StoreClient> AnalyzeExec<'_, S> {
             task.table_id.get_statistics_id(),
             &index,
             statement,
-            &statement.options,
             start_ts,
             crate::cluster_analyze::sampling::adaptive_anlayze_dist_sql_concurrency(
                 statement.scan_concurrency,

@@ -32,6 +32,7 @@ use tidb_jemalloc as _;
 
 pub mod statistics_errors;
 pub mod analysis_policy;
+pub mod analyze;
 pub mod analyze_jobs;
 pub mod analyze_version_policy;
 pub mod builder;
@@ -74,7 +75,7 @@ pub use analyze_version_policy::analyze_version_matches;
 pub use builder::{
     build_column, build_column_hist, build_hist_and_topn, try_build_column_histogram,
     try_build_column_histogram_in_place, try_build_hist_and_topn, build_hist_and_top_n,
-    try_build_hist_and_topn_tracked, BuildOptions, BuilderMemoryBuffer, ComparedBytesResult,
+    try_build_hist_and_topn_tracked, BuilderMemoryBuffer, ComparedBytesResult,
     HistogramAndTopN, HistogramBuildError, SampleCollector, SampleItem, SequentialRangeChecker,
 };
 pub use cmsketch::{

@@ -3989,6 +3989,10 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
         Some((row.user, host))
     }
 
+    fn global_vars_accessor(&self) -> Option<std::sync::Arc<dyn tidb_variable::GlobalVarAccessor>> {
+        Some(self.vars.global_sysvars())
+    }
+
     fn analyze_plan_vars(&self) -> tidb_planner::plan_builder::analyze::AnalyzePlanVars {
         use tidb_vardef::tidb_vars;
         let vars = &self.vars;
@@ -4002,20 +4006,6 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             analyze_skip_column_types: system(tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES)
                 .map(|value| tidb_variable::varsutil::parse_analyze_skip_column_types(&value))
                 .unwrap_or_default(),
-            // Go `vardef.PersistAnalyzeOptions` / `vardef.AnalyzeColumnOptions`:
-            // process-wide, set by the global variables' hooks.
-            persist_analyze_options: tidb_vardef::PERSIST_ANALYZE_OPTIONS.load(std::sync::atomic::Ordering::SeqCst),
-            analyze_column_options: {
-                let value = tidb_vardef::ANALYZE_COLUMN_OPTIONS
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if value.is_empty() {
-                    tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned()
-                } else {
-                    value
-                }
-            },
         }
     }
 

@@ -53,13 +53,17 @@ fn partition_item(fm_hashes: impl IntoIterator<Item = u64>) -> PartitionStatsIte
     }
 }
 
+/// 256 buckets and `num_top_n` values.
+fn options(num_top_n: u64) -> tidb_stats::analyze::HistogramOptions {
+    tidb_stats::analyze::HistogramOptions { num_buckets: 256, num_top_n, allow_top_n_pruning: num_top_n == 100, ..Default::default() }
+}
+
 #[test]
 fn source_merge_item_uses_fm_ndv_and_clears_bucket_ndv() {
     let killer = SqlKiller::default();
     let merged = merge_partition_stats_item(
         Some(&Utc),
-        100,
-        256,
+        options(100),
         20,
         &FieldType::new(FieldTypeCode::Tiny),
         false,
@@ -79,8 +83,7 @@ fn source_merge_item_without_fm_uses_go_s_nil_ndv() {
     item.fm_sketch = None;
     let merged = merge_partition_stats_item(
         Some(&Utc),
-        100,
-        256,
+        options(100),
         10,
         &FieldType::new(FieldTypeCode::Tiny),
         false,
@@ -100,8 +103,7 @@ fn source_empty_histograms_are_noop() {
     {
         let merged = merge_partition_stats_item(
             Some(&Utc),
-            0,
-            256,
+            options(0),
             0,
             &FieldType::new(FieldTypeCode::LongLong),
             false,
@@ -126,8 +128,7 @@ fn source_merge_item_preserves_the_kill_error() {
     item.topn = Some(topn);
     let error = merge_partition_stats_item(
         Some(&Utc),
-        1,
-        256,
+        options(1),
         10,
         &FieldType::new(FieldTypeCode::Tiny),
         false,

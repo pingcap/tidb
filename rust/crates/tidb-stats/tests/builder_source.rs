@@ -25,11 +25,23 @@
 use std::panic::AssertUnwindSafe;
 
 use tidb_datatype::{Datum, VectorFloat32};
+use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::builder::{
-    build_column, build_hist_and_topn, BuildOptions, ComparedBytesResult, HistogramBuildError,
+    build_column, build_hist_and_topn, ComparedBytesResult, HistogramBuildError,
     SampleCollector, SampleItem, SequentialRangeChecker,
 };
 use tidb_memory::{Tracker, TRACK_MEM_WHEN_EXCEEDS};
+
+/// Go `analyzeSettings.resolve`'s histogram options under the registry
+/// defaults of 256 buckets and 100 TopN values.
+fn histogram_options(num_buckets: i64, num_top_n: i64) -> HistogramOptions {
+    HistogramOptions {
+        num_buckets: num_buckets as u64,
+        num_top_n: num_top_n as u64,
+        allow_top_n_pruning: num_top_n == 100,
+        allow_bucket_reduction: num_buckets == 256,
+    }
+}
 
 /// An integer sample, encoded the way an order-preserving key encoder would:
 /// sign-flipped big-endian, so byte order is numeric order.
@@ -115,11 +127,7 @@ fn a_full_sample_puts_every_row_in_the_histogram() {
     let built = build_hist_and_topn(
         1,
         &collector(&values),
-        BuildOptions {
-            num_buckets: 4,
-            num_topn: 0,
-            ..BuildOptions::default()
-        },
+        histogram_options(4, 0),
         true,
     );
     let buckets = &built.histogram.buckets;
@@ -165,7 +173,7 @@ fn a_full_sample_puts_every_row_in_the_histogram() {
 fn a_small_full_sample_is_described_entirely_by_the_topn() {
     let mut values = vec![7_i64; 8];
     values.extend([1, 2, 3, 4, 5, 6]);
-    let built = build_hist_and_topn(1, &collector(&values), BuildOptions::default(), true);
+    let built = build_hist_and_topn(1, &collector(&values), histogram_options(256, 100), true);
     let topn = built.topn.expect("a TopN");
     assert_eq!(topn.num(), 7, "every distinct value is a TopN entry");
     assert!(
@@ -194,7 +202,7 @@ fn a_small_full_sample_is_described_entirely_by_the_topn() {
 #[test]
 fn a_column_wider_than_the_topn_gets_buckets_for_the_remainder() {
     let values: Vec<i64> = (1..=300).collect();
-    let built = build_hist_and_topn(1, &collector(&values), BuildOptions::default(), true);
+    let built = build_hist_and_topn(1, &collector(&values), histogram_options(256, 100), true);
     let topn = built.topn.expect("a TopN");
     assert!(
         topn.num() <= 100,
@@ -226,7 +234,7 @@ fn a_column_wider_than_the_topn_gets_buckets_for_the_remainder() {
 #[test]
 fn the_topn_and_the_histogram_together_account_for_every_row() {
     let values = vec![1, 1, 1, 1, 2, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10];
-    let built = build_hist_and_topn(1, &collector(&values), BuildOptions::default(), true);
+    let built = build_hist_and_topn(1, &collector(&values), histogram_options(256, 100), true);
     let topn_total: u64 = built
         .topn
         .as_ref()
@@ -257,11 +265,7 @@ fn a_repeated_value_stays_inside_one_bucket() {
     let built = build_hist_and_topn(
         1,
         &collector(&values),
-        BuildOptions {
-            num_buckets: 5,
-            num_topn: 0,
-            ..BuildOptions::default()
-        },
+        histogram_options(5, 0),
         true,
     );
     let holding: Vec<_> = built
@@ -282,7 +286,7 @@ fn a_repeated_value_stays_inside_one_bucket() {
 /// difference between "analyzed and empty" and "never analyzed".
 #[test]
 fn an_empty_column_produces_no_buckets() {
-    let built = build_hist_and_topn(1, &collector(&[]), BuildOptions::default(), true);
+    let built = build_hist_and_topn(1, &collector(&[]), histogram_options(256, 100), true);
     assert!(built.histogram.buckets.is_empty());
     assert!(built.topn.is_none());
     assert_eq!(built.histogram.ndv, 0);
@@ -308,7 +312,7 @@ fn correlation_reads_the_physical_order() {
                 unique: false,
                 total_size: 80,
             },
-            BuildOptions::default(),
+            histogram_options(256, 100),
             true,
         );
         assert!(
@@ -324,7 +328,7 @@ fn correlation_reads_the_physical_order() {
 #[test]
 fn an_index_histogram_has_no_correlation() {
     let values: Vec<i64> = (1..=10).collect();
-    let built = build_hist_and_topn(1, &collector(&values), BuildOptions::default(), false);
+    let built = build_hist_and_topn(1, &collector(&values), histogram_options(256, 100), false);
     assert_eq!(built.histogram.correlation, 0.0);
 }
 
@@ -335,7 +339,7 @@ fn nulls_are_counted_outside_the_histogram() {
     let values: Vec<i64> = (1..=10).collect();
     let mut collected = collector(&values);
     collected.null_count = 5;
-    let built = build_hist_and_topn(1, &collected, BuildOptions::default(), true);
+    let built = build_hist_and_topn(1, &collected, histogram_options(256, 100), true);
     assert_eq!(built.histogram.null_count, 5);
     let stored: i64 = built
         .histogram
@@ -360,10 +364,7 @@ fn a_user_chosen_topn_size_is_honoured() {
     let built = build_hist_and_topn(
         1,
         &collector(&values),
-        BuildOptions {
-            num_topn: 1,
-            ..BuildOptions::default()
-        },
+        histogram_options(256, 1),
         true,
     );
     let topn = built.topn.expect("a TopN");
@@ -412,11 +413,7 @@ fn build_hist_and_topn_sorts_the_callers_samples_in_place() {
     let result = tidb_stats::builder::build_hist_and_top_n(
         1,
         &mut collected,
-        BuildOptions {
-            num_buckets: 2,
-            num_topn: 0,
-            ..BuildOptions::default()
-        },
+        histogram_options(2, 0),
         true,
         |sample, _| {
             codec_calls += 1;
@@ -445,11 +442,7 @@ fn negative_sizes_keep_go_empty_and_nonempty_boundaries() {
     let empty_result = tidb_stats::builder::build_hist_and_top_n(
         1,
         &mut empty,
-        BuildOptions {
-            num_buckets: -1,
-            num_topn: -1,
-            ..BuildOptions::default()
-        },
+        histogram_options(-1, -1),
         true,
         |_, _| -> ComparedBytesResult<std::convert::Infallible> {
             panic!("the source returns before sorting, allocation, or encoding")
@@ -462,11 +455,7 @@ fn negative_sizes_keep_go_empty_and_nonempty_boundaries() {
         tidb_stats::builder::build_hist_and_top_n(
             1,
             &mut nonempty,
-            BuildOptions {
-                num_buckets: 0,
-                num_topn: -1,
-                ..BuildOptions::default()
-            },
+            histogram_options(0, -1),
             true,
             |sample, _| {
                 ComparedBytesResult::<std::convert::Infallible>::success(sample.encoded.clone())
@@ -493,11 +482,7 @@ fn negative_histogram_capacity_panics_after_sort_before_topn_or_codec() {
         tidb_stats::builder::build_hist_and_top_n(
             1,
             &mut nonempty,
-            BuildOptions {
-                num_buckets: -1,
-                num_topn: 1,
-                ..BuildOptions::default()
-            },
+            histogram_options(-1, 1),
             true,
             |sample, _| {
                 codec_calls += 1;
@@ -575,11 +560,7 @@ fn sort_error_wins_before_negative_bucket_panic() {
         tidb_stats::builder::build_hist_and_top_n(
             1,
             &mut collected,
-            BuildOptions {
-                num_buckets: -1,
-                num_topn: 0,
-                ..BuildOptions::default()
-            },
+            histogram_options(-1, 0),
             true,
             |sample, _| {
                 ComparedBytesResult::<std::convert::Infallible>::success(sample.encoded.clone())
@@ -597,7 +578,7 @@ fn codec_error_keeps_partial_allocation_accounting() {
     let result = tidb_stats::builder::try_build_hist_and_topn_tracked(
         1,
         &mut collected,
-        BuildOptions::default(),
+        histogram_options(256, 100),
         true,
         Some(tracker.clone()),
         |_, _| {

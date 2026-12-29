@@ -37,7 +37,6 @@
 //! cumulative, exactly as Go's in-memory `Bucket.Count` is.
 
 use std::borrow::{Borrow, Cow};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tidb_chunk::column::VAR_ELEM_LEN;
@@ -46,6 +45,7 @@ use tidb_charset::Collation;
 use tidb_generic::BoundedMinHeap;
 use tidb_memory::Tracker;
 
+use crate::analyze::HistogramOptions;
 use crate::cmsketch::TopN;
 use crate::correlation::calc_correlation;
 use crate::go_stable_sort::go_stable_sort_by;
@@ -220,24 +220,6 @@ impl Drop for BuilderMemoryBuffer {
     }
 }
 
-/// The knobs `ANALYZE ... WITH n BUCKETS, m TOPN` sets.
-#[derive(Clone, Copy, Debug)]
-pub struct BuildOptions {
-    /// `WITH n BUCKETS`, or the session default.
-    pub num_buckets: isize,
-    /// `WITH m TOPN`, or the session default.
-    pub num_topn: isize,
-}
-
-impl Default for BuildOptions {
-    fn default() -> Self {
-        Self {
-            num_buckets: tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(Ordering::SeqCst) as isize,
-            num_topn: tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(Ordering::SeqCst) as isize,
-        }
-    }
-}
-
 /// Go `TopNWithRange`: a TopN candidate plus the run of the sorted sample
 /// array it occupies, so the histogram pass can skip exactly those rows
 /// without searching for them.
@@ -300,11 +282,6 @@ impl SequentialRangeChecker {
             None => false,
         }
     }
-}
-
-/// Go `isAnalyzeDefaultValue`.
-const fn is_analyze_default_value(value: isize, default_value: u64) -> bool {
-    value >= 0 && value as u64 == default_value
 }
 
 /// What `processTopNValue` weighs a candidate against: the size asked for,
@@ -401,7 +378,7 @@ fn prune_topn_item(
 pub fn build_hist_and_topn(
     id: i64,
     collector: &SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
 ) -> HistogramAndTopN {
     let mut samples: Vec<_> = collector.samples.iter().collect();
@@ -425,7 +402,7 @@ pub fn build_hist_and_topn(
 pub fn try_build_hist_and_topn<E>(
     id: i64,
     collector: &SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     mut compared_bytes: impl FnMut(&SampleItem, bool) -> Result<Vec<u8>, E>,
 ) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
@@ -448,7 +425,7 @@ pub fn try_build_hist_and_topn<E>(
 pub fn build_hist_and_top_n<E>(
     id: i64,
     collector: &mut SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     compared_bytes: impl FnMut(&SampleItem, bool) -> ComparedBytesResult<E>,
 ) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
@@ -459,7 +436,7 @@ pub fn build_hist_and_top_n<E>(
 pub fn try_build_hist_and_topn_tracked<E>(
     id: i64,
     collector: &mut SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     tracker: Option<Arc<Tracker>>,
     mut compared_bytes: impl FnMut(&SampleItem, bool) -> ComparedBytesResult<E>,
@@ -518,7 +495,7 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     mut histogram: Histogram,
     samples: &mut [S],
     count: i64,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     tracker: Option<Arc<Tracker>>,
     mut compared_bytes: impl for<'a> FnMut(&'a SampleItem, bool) -> SampleEncoding<'a, E>,
@@ -539,19 +516,14 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     // `numBuckets`, so a negative value cannot reach Go's later `<= 0`
     // return. Only zero reaches that branch.
     sort_builder_samples(samples).map_err(HistogramBuildError::Compare)?;
-    assert!(
-        options.num_buckets >= 0,
-        "histogram bucket count cannot be negative"
-    );
-    histogram = new_built_histogram(&histogram, samples, is_column, options.num_buckets as usize);
+    // Go `numBuckets, numTopN := int(opts.NumBuckets), int(opts.NumTopN)`.
+    let (num_buckets, num_topn) = (options.num_buckets as isize, options.num_top_n as isize);
+    assert!(num_buckets >= 0, "histogram bucket count cannot be negative");
+    histogram = new_built_histogram(&histogram, samples, is_column, num_buckets as usize);
 
     let sample_num = samples.len() as i64;
     let sample_factor = count as f64 / sample_num as f64;
-    let num_topn = options.num_topn;
-    let allow_pruning = is_analyze_default_value(
-        num_topn,
-        tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(Ordering::SeqCst),
-    );
+    let allow_pruning = options.allow_top_n_pruning;
     let policy = TopNPolicy {
         num_topn,
         allow_pruning,
@@ -651,7 +623,7 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
         topn.append_owned(std::mem::take(&mut item.encoded).into_owned(), scaled);
     }
 
-    if have_all_ndv || options.num_buckets == 0 {
+    if have_all_ndv || num_buckets == 0 {
         return Ok(HistogramAndTopN {
             histogram,
             topn: Some(topn),
@@ -662,16 +634,11 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     let samples_excluding_topn = sample_num - topn_sample_count;
     if samples_excluding_topn > 0 {
         let remaining_ndv = ndv - len_topn;
-        let mut num_buckets = options.num_buckets as i64;
+        let mut num_buckets = num_buckets as i64;
         // Nothing was pruned away, so there is no skew left for the buckets
         // to describe, and asking for 256 of them would only split a smooth
         // distribution into noise.
-        if len_topn < num_topn as i64
-            && is_analyze_default_value(
-                options.num_buckets,
-                tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(Ordering::SeqCst),
-            )
-        {
+        if len_topn < num_topn as i64 && options.allow_bucket_reduction {
             num_buckets = (remaining_ndv / BUCKET_NDV_DIVISOR).max(1).min(num_buckets);
         }
         let mut checker = SequentialRangeChecker::new(&pruned);

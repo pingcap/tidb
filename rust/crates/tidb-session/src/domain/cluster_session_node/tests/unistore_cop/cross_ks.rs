@@ -106,7 +106,15 @@ fn test_manager() {
         .get_latest()
         .table_info_by_name("mysql", "tidb_import_jobs")
         .unwrap();
+    // Non-pessimistic read-only statements in internal explicit transactions
+    // take no metadata lock; other accesses to a system table take it, except
+    // to a table of the DDL framework.
+    assert!(pins.blocker(i64::MAX, &[table.read().id]).is_none());
+    rows(&mut session, "delete from mysql.tidb_import_jobs where id = -1");
     assert!(pins.blocker(i64::MAX, &[table.read().id]).is_some());
+    let (_, ddl_job) = target.factory.catalog.get_latest().table_info_by_name("mysql", "tidb_ddl_job").unwrap();
+    rows(&mut session, "delete from mysql.tidb_ddl_job where job_id = -1");
+    assert!(pins.blocker(i64::MAX, &[ddl_job.read().id]).is_none());
     rows(&mut session, "commit");
     assert!(pins.blocker(i64::MAX, &[table.read().id]).is_none());
     // Closing a target session with table locks enabled must not look up
@@ -276,6 +284,7 @@ fn read_global_variables_of_target_keyspace() {
 
     // A variable with a `GetGlobal` hook reads the value of this instance.
     rows(&mut tk, "set global tidb_enable_check_constraint = on");
+    tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(false, std::sync::atomic::Ordering::SeqCst);
     cache.load().unwrap();
     assert_eq!(globals.get("tidb_enable_check_constraint").unwrap(), "ON");
     assert_eq!(globals.get_for_global_scope("tidb_enable_check_constraint").unwrap(), "OFF");

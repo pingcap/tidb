@@ -695,7 +695,7 @@ impl ClusterStatsSessionState {
             // Go `ResetContextOfStmt`: a statement starts without the kill
             // signal its session got before.
             self.with_session(|session| {
-                session.session.sql_killer().reset();
+                session.session.session_memory.reset_sql_killer();
                 Ok(())
             })?;
             None

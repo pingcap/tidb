@@ -28,6 +28,7 @@ use tidb_generic::BoundedMinHeap;
 use tidb_sqlkiller::SqlKiller;
 
 use super::{compare_histogram_bound, Histogram};
+use crate::analyze::HistogramOptions;
 use crate::cmsketch::{TopN, TopNEntry};
 use crate::cmsketch_util::{top_n_meta_to_datum, TopNDecodeError};
 use crate::scalar_geometry::calc_fraction_from_datums;
@@ -371,16 +372,14 @@ fn sum_partition_totals(hists: &[Option<&Histogram>]) -> (i64, i64, i64, usize) 
 }
 
 /// Go `selectGlobalTopN` (step 1d): the global TopN (dropping singletons
-/// when more candidates competed than slots and the size is the analyze
-/// default), the promoted values, and their summed bucket Repeats.
+/// when more candidates competed than slots and the options allow it), the promoted values, and their summed bucket Repeats.
 fn select_global_top_n<F: Fn(&TopNCandidate, &TopNCandidate) -> isize>(
     top_n_heap: &BoundedMinHeap<TopNCandidate, F>,
-    num_top_n: u32,
+    opts: HistogramOptions,
     num_candidates: usize,
 ) -> (Option<TopN>, HashSet<Vec<u8>>, i64) {
     let mut top_n_slice = top_n_heap.to_sorted_slice();
-    let default_num_top_n = tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst);
-    if u64::from(num_top_n) == default_num_top_n && num_candidates > num_top_n as usize {
+    if opts.allow_top_n_pruning && num_candidates > opts.num_top_n as usize {
         top_n_slice.retain(|entry| entry.total_count >= 2);
     }
     let mut global_top_n_map = HashSet::new();
@@ -388,7 +387,7 @@ fn select_global_top_n<F: Fn(&TopNCandidate, &TopNCandidate) -> isize>(
     if top_n_slice.is_empty() {
         return (None, global_top_n_map, promoted_repeats);
     }
-    let mut global_top_n = TopN::new(num_top_n as usize);
+    let mut global_top_n = TopN::new(opts.num_top_n as usize);
     for entry in &top_n_slice {
         global_top_n.append(&entry.encoded, entry.total_count);
         global_top_n_map.insert(entry.encoded.clone());
@@ -433,10 +432,10 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
     top_ns: &[Option<&TopN>],
     hists: &[Option<&Histogram>],
     field_type: &FieldType,
-    num_top_n: u32,
-    exp_bucket_number: i64,
+    opts: HistogramOptions,
     is_index: bool,
 ) -> Result<(Option<TopN>, Histogram), GlobalMergeError> {
+    let exp_bucket_number = opts.num_buckets as i64;
     debug_assert!(exp_bucket_number > 0, "expBucketNumber must be positive");
     if hists.len() > usize::from(u16::MAX) {
         return Err(GlobalMergeError::Other(format!(
@@ -487,7 +486,7 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
     // 1c: merge-walk both cursors; each unique value is one candidate with
     // its TopN counts plus the bucket Repeats at that upper.
     let mut top_n_heap = BoundedMinHeap::new(
-        num_top_n as isize,
+        opts.num_top_n as isize,
         Some(|a: &TopNCandidate, b: &TopNCandidate| match a.total_count.cmp(&b.total_count) {
             Ordering::Less => -1,
             Ordering::Equal => 0,
@@ -541,7 +540,7 @@ pub fn merge_part_top_n_and_hist_to_global<TZ: TimeZone + 'static>(
     let all_top_n = std::mem::take(&mut top_n_cur.entries);
 
     // 1d: the global TopN; its values' Repeats leave the histogram.
-    let (global_top_n, global_top_n_map, promoted_repeats) = select_global_top_n(&top_n_heap, num_top_n, num_candidates);
+    let (global_top_n, global_top_n_map, promoted_repeats) = select_global_top_n(&top_n_heap, opts, num_candidates);
     tot_hist_count = tot_hist_count.wrapping_sub(promoted_repeats);
 
     // 1e: the non-promoted TopN values enter the histogram.

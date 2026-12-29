@@ -39,10 +39,11 @@ use std::borrow::Cow;
 use tidb_codec::encode_value;
 use tidb_charset::Collation;
 use tidb_datatype::{CollationCollator, Datum, EvalType, FieldType, FieldTypeCode};
-use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
+use tidb_stats::analyze::{AnalyzeOptions, HistogramOptions};
+use tidb_stats::builder::{build_hist_and_topn, SampleCollector, SampleItem, EMPTY_SAMPLE_ITEM_SIZE};
 use tidb_stats::cmsketch::TopN;
 use tidb_stats::histogram::Histogram;
-use tidb_stats::row_sampler::{get_adjusted_sample_rate, RowSampleCollector};
+use tidb_stats::row_sampler::RowSampleCollector;
 use tidb_stats::sample_bytes::MAX_SAMPLE_VALUE_LENGTH;
 
 /// `statistics.Version2`, the only generation this engine writes.
@@ -102,53 +103,6 @@ impl From<AnalyzeError> for crate::DriverError {
     }
 }
 
-/// The knobs one `ANALYZE TABLE ... WITH ...` statement set.
-///
-/// Every field is already the *effective* value: the statement's, or the
-/// session default when the statement named none.
-#[derive(Clone, Copy, Debug)]
-pub struct AnalyzeOptions {
-    /// `WITH n BUCKETS`.
-    pub num_buckets: isize,
-    /// `WITH m TOPN`.
-    pub num_topn: isize,
-    /// `WITH k SAMPLES`; `0` leaves the rate in charge.
-    pub num_samples: usize,
-    /// `WITH r SAMPLERATE`; `None` derives it from the table's row count.
-    pub sample_rate: Option<f64>,
-    /// Go `opts[ast.AnalyzeOptNDVRate]`: the NDVRATE the statement or the
-    /// saved options ask for, or a non-positive value for none.
-    pub requested_ndv_rate: f64,
-    /// Go `AnalyzeColumnsReq.NdvRate`: the rate `chooseNDVRate` sends.
-    pub ndv_rate: Option<f64>,
-}
-
-impl Default for AnalyzeOptions {
-    fn default() -> Self {
-        Self {
-            num_buckets: tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS
-                .load(std::sync::atomic::Ordering::SeqCst) as isize,
-            num_topn: tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N
-                .load(std::sync::atomic::Ordering::SeqCst) as isize,
-            num_samples: 0,
-            sample_rate: None,
-            requested_ndv_rate: -1.0,
-            ndv_rate: None,
-        }
-    }
-}
-
-impl AnalyzeOptions {
-    /// The subset the histogram builder reads.
-    #[must_use]
-    pub const fn build_options(&self) -> BuildOptions {
-        BuildOptions {
-            num_buckets: self.num_buckets,
-            num_topn: self.num_topn,
-        }
-    }
-}
-
 /// Shared statement authority retained by ANALYZE without formatting its internals.
 #[derive(Clone)]
 pub struct AnalyzeEvalContext(crate::StmtContext);
@@ -199,8 +153,6 @@ pub struct AnalyzeStatement {
     /// The ordinary executor path is shared; this marker only affects the
     /// analyze-job identity exposed through `mysql.analyze_jobs`.
     pub auto_analyze: bool,
-    /// Live global gate for reading and saving `mysql.analyze_options`.
-    pub persist_options: bool,
     /// Whether this statement uses Go's dynamic partition-pruning mode.
     pub dynamic_partition_prune: bool,
     /// Pinned `tidb_skip_missing_partition_stats` value for global merging.
@@ -224,8 +176,12 @@ pub struct AnalyzeStatement {
     pub sampling_stats_concurrency: usize,
     /// Shared statement evaluation and warning context for virtual sample values.
     pub eval_context: AnalyzeEvalContext,
-    /// The effective knobs.
+    /// Go `baseAnalyzeExec.opts`.
     pub options: AnalyzeOptions,
+    /// Go `AnalyzeColumnsReq.SampleRate`, zero under `WITH n SAMPLES`.
+    pub sample_rate: f64,
+    /// Go `AnalyzeColumnsReq.NdvRate`: the rate `chooseNDVRate` sends.
+    pub ndv_rate: Option<f64>,
     /// Go `e.ctx.GetDistSQLCtx()`'s statistics and `e.planID`.
     pub runtime_stats: AnalyzeRuntimeStats,
 }
@@ -261,7 +217,6 @@ impl AnalyzeStatement {
             schema: String::new(),
             table: String::new(),
             auto_analyze: false,
-            persist_options: true,
             dynamic_partition_prune: true,
             skip_missing_partition_stats: true,
             enable_ddl_analyze_exec_opt: false,
@@ -273,6 +228,8 @@ impl AnalyzeStatement {
             sampling_stats_concurrency: tidb_vardef::defaults::DEF_BUILD_SAMPLING_STATS_CONCURRENCY as usize,
             eval_context: crate::StmtContext::for_query().into(),
             options: AnalyzeOptions::default(),
+            sample_rate: 0.0,
+            ndv_rate: None,
             runtime_stats: AnalyzeRuntimeStats::default(),
         }
     }
@@ -568,8 +525,6 @@ pub struct AnalyzedTable {
     pub scanned_rows: i64,
     /// Rows the sampler kept.
     pub sampled_rows: i64,
-    /// The Bernoulli rate in force, or `1.0` under `WITH n SAMPLES`.
-    pub sample_rate: f64,
     /// One per [`AnalyzePlan::columns`] entry, in the same order.
     pub columns: Vec<AnalyzedHistogram>,
     /// One per [`AnalyzePlan::indexes`] entry, in the same order.
@@ -578,13 +533,9 @@ pub struct AnalyzedTable {
 
 /// Go `buildSamplingStats` after the region collectors are merged: decodes the
 /// samples, orders them by handle and builds every histogram.
-///
-/// `realtime_count` is the table's current `mysql.stats_meta.count`, which
-/// Go's `getAdjustedSampleRate` reads.
 pub fn build_sampling_stats(
     plan: &AnalyzePlan,
-    options: &AnalyzeOptions,
-    realtime_count: Option<i64>,
+    options: HistogramOptions,
     collector: RowSampleCollector,
     concurrency: usize,
     mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
@@ -594,14 +545,12 @@ pub fn build_sampling_stats(
     if slots.len() != plan.slot_count() || samples.iter().any(|row| row.columns.len() < plan.columns.len()) {
         return Err(AnalyzeError::Unsupported("ANALYZE collector does not match its schema".to_owned()));
     }
-    let sample_rate = options.sample_rate.unwrap_or_else(|| get_adjusted_sample_rate(realtime_count, None));
-    build_collector_parts(plan, *options, sample_rate, count, slots, samples, concurrency, mem_tracker)
+    build_collector_parts(plan, options, count, slots, samples, concurrency, mem_tracker)
 }
 
 fn build_collector_parts(
     plan: &AnalyzePlan,
-    options: AnalyzeOptions,
-    sample_rate: f64,
+    options: HistogramOptions,
     scanned_rows: i64,
     slot_stats: Vec<tidb_stats::row_sampler::SlotStats>,
     sampled: Vec<tidb_stats::row_sampler::SampledRow>,
@@ -672,7 +621,6 @@ fn build_collector_parts(
     Ok(AnalyzedTable {
         scanned_rows,
         sampled_rows: sampled.len() as i64,
-        sample_rate,
         columns,
         indexes,
     })
@@ -681,7 +629,7 @@ fn build_collector_parts(
 /// One column's `samplingBuildTask`; a virtual column has no histogram.
 fn build_column(
     plan: &AnalyzePlan,
-    options: AnalyzeOptions,
+    options: HistogramOptions,
     scanned_rows: i64,
     slot_stats: &[tidb_stats::row_sampler::SlotStats],
     sampled: &[tidb_stats::row_sampler::SampledRow],
@@ -730,12 +678,12 @@ fn build_column(
             ordinal: row.ordinal,
         });
     }
-    let mut built_with = options.build_options();
+    let mut built_with = options;
     // A column a single-column unique index covers has no repeated value
     // to put in a TopN, so Go asks for none rather than storing a list of
     // ones.
     if plan.unique_covered[position] {
-        built_with.num_topn = 0;
+        built_with.num_top_n = 0;
     }
     memory.flush_buffered();
     let built = build_hist_and_topn(column.id, &collected, built_with, true);
@@ -752,7 +700,7 @@ fn build_column(
 /// One index's `samplingBuildTask`.
 fn build_index(
     plan: &AnalyzePlan,
-    options: AnalyzeOptions,
+    options: HistogramOptions,
     scanned_rows: i64,
     slot_stats: &[tidb_stats::row_sampler::SlotStats],
     sampled: &[tidb_stats::row_sampler::SampledRow],
@@ -789,9 +737,9 @@ fn build_index(
             ordinal: 0,
         });
     }
-    let mut built_with = options.build_options();
+    let mut built_with = options;
     if index.single_column_unique {
-        built_with.num_topn = 0;
+        built_with.num_top_n = 0;
     }
     memory.flush_buffered();
     let built = build_hist_and_topn(index.id, &collected, built_with, false);
@@ -898,9 +846,19 @@ fn encode_key_of(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tidb_stats::row_sampler::SamplePolicy;
+
+    /// The options of an ANALYZE that names none, under the registry's
+    /// defaults.
+    pub(crate) fn default_analyze_options() -> tidb_stats::analyze::AnalyzeOptions {
+        tidb_planner::plan_builder::analyze::AnalyzeSettings::default().resolve(&std::collections::BTreeMap::new())
+    }
+
+    pub(crate) fn default_histogram_options() -> tidb_stats::analyze::HistogramOptions {
+        default_analyze_options().histogram
+    }
 
     #[test]
     fn execution_errors_retain_column_and_storage_identity() {
@@ -999,8 +957,7 @@ mod tests {
                 ];
                 let built = build_collector_parts(
                     &plan,
-                    AnalyzeOptions::default(),
-                    0.1,
+                    HistogramOptions::default(),
                     5,
                     slots,
                     Vec::new(),
@@ -1042,39 +999,17 @@ mod tests {
             SamplePolicy::Bernoulli { sample_rate: 0.1 },
             &tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_ANALYZE_MEMORY, -1),
         );
-        let options = AnalyzeOptions {
-            sample_rate: Some(0.1),
-            requested_ndv_rate: -1.0,
-            ndv_rate: None,
-            ..AnalyzeOptions::default()
-        };
-        let built = build_sampling_stats(&plan, &options, Some(100), collector, 2, None, decode_sample).unwrap();
+        let options = default_histogram_options();
+        let built = build_sampling_stats(&plan, options, collector, 2, None, decode_sample).unwrap();
         assert_eq!(built.scanned_rows, 100);
         assert_eq!(built.sampled_rows, 10);
         assert_eq!(built.columns[0].histogram.ndv, 100);
     }
 
     #[test]
-    fn stats_builder_options_preserve_the_signed_go_integer_domain() {
-        let options = AnalyzeOptions {
-            num_buckets: -1,
-            num_topn: -2,
-            ..AnalyzeOptions::default()
-        };
-        let built = options.build_options();
-        assert_eq!(built.num_buckets, -1);
-        assert_eq!(built.num_topn, -2);
-    }
-
-    #[test]
     fn reservoir_heap_order_does_not_replace_physical_handle_order() {
         let plan = one_int_column_plan();
-        let options = AnalyzeOptions {
-            num_buckets: 3,
-            num_topn: 0,
-            num_samples: 3,
-            ..AnalyzeOptions::default()
-        };
+        let options = HistogramOptions { num_buckets: 3, ..HistogramOptions::default() };
         // The values are not in handle order, so the correlation pins the
         // sample ordinals and not merely the chosen row set.
         let rows = [(3, 1), (1, 2), (2, 3)].map(|(value, handle)| vec![Datum::Int(value), Datum::Int(handle)]);
@@ -1089,7 +1024,7 @@ mod tests {
             SamplePolicy::Reservoir { max_sample_size: 3 },
             &tidb_memory::Tracker::new(tidb_memory::LABEL_FOR_ANALYZE_MEMORY, -1),
         );
-        let analyzed = build_sampling_stats(&plan, &options, None, collector, 1, None, decode_sample).unwrap();
+        let analyzed = build_sampling_stats(&plan, options, collector, 1, None, decode_sample).unwrap();
         assert_eq!(analyzed.sampled_rows, 3);
         assert_eq!(analyzed.columns[0].histogram.correlation, -0.5);
     }

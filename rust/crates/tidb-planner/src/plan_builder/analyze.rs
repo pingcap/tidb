@@ -22,6 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use tidb_infoschema::table_source::TableSource;
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, SchemaState, TableInfo};
 use tidb_planner_core_base::PlanError;
+use tidb_stats::analyze::{AnalyzeOptions, HistogramOptions};
 
 use super::PlanBuilder;
 use tidb_exprctx::Columns;
@@ -133,7 +134,7 @@ pub struct V2AnalyzeOptions {
     /// Go `RawOpts`: the explicit and saved options, saved after ANALYZE.
     pub raw_opts: AnalyzeOpts,
     /// Go `FilledOpts`: [`Self::raw_opts`] with the defaults filled in.
-    pub filled_opts: AnalyzeOpts,
+    pub filled_opts: AnalyzeOptions,
     /// Go `ResetOpts`: the options an ANALYZE of the whole table resets.
     pub reset_opts: AnalyzeResets,
     /// Go `ColChoice`.
@@ -201,13 +202,14 @@ pub struct Analyze {
     /// Go `IdxTasks`.
     pub idx_tasks: Vec<AnalyzeIndexTask>,
     /// Go `Opts`.
-    pub opts: AnalyzeOpts,
+    pub opts: AnalyzeOptions,
+    /// Go `SampledNDVThreshold`.
+    pub sampled_ndv_threshold: i64,
     /// Go `OptionsMap`: the options of each physical table.
     pub options_map: BTreeMap<i64, V2AnalyzeOptions>,
 }
 
-/// What Go's `buildAnalyze` reads from `SessionVars` and the analyze
-/// globals.
+/// What Go's `buildAnalyze` reads from `SessionVars`.
 #[derive(Clone, Debug)]
 pub struct AnalyzePlanVars {
     /// Go `SessionVars.AnalyzeVersion`.
@@ -218,10 +220,6 @@ pub struct AnalyzePlanVars {
     pub enable_ddl_analyze_exec_opt: bool,
     /// Go `SessionVars.AnalyzeSkipColumnTypes`.
     pub analyze_skip_column_types: BTreeSet<String>,
-    /// Go `vardef.PersistAnalyzeOptions`.
-    pub persist_analyze_options: bool,
-    /// Go `vardef.AnalyzeColumnOptions`.
-    pub analyze_column_options: String,
 }
 
 impl Default for AnalyzePlanVars {
@@ -231,8 +229,6 @@ impl Default for AnalyzePlanVars {
             dynamic_prune: true,
             enable_ddl_analyze_exec_opt: false,
             analyze_skip_column_types: BTreeSet::new(),
-            persist_analyze_options: true,
-            analyze_column_options: tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned(),
         }
     }
 }
@@ -252,24 +248,98 @@ fn analyze_option_limit(opt: AnalyzeOptionType) -> u64 {
     }
 }
 
-/// Go `AnalyzeOptionDefault`.
-#[must_use]
-pub fn analyze_option_default() -> AnalyzeOpts {
-    BTreeMap::from([
-        (
-            AnalyzeOptionType::NumBuckets,
-            tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(std::sync::atomic::Ordering::SeqCst),
-        ),
-        (
-            AnalyzeOptionType::NumTopN,
-            tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst),
-        ),
-        (AnalyzeOptionType::CmSketchWidth, 2048),
-        (AnalyzeOptionType::CmSketchDepth, 5),
-        (AnalyzeOptionType::NumSamples, 0),
-        (AnalyzeOptionType::SampleRate, (-1f64).to_bits()),
-        (AnalyzeOptionType::NdvRate, (-1f64).to_bits()),
-    ])
+/// Go `analyzeSettings`: a snapshot of the keyspace defaults for one
+/// ANALYZE. A service node can analyze several keyspaces with different
+/// settings at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnalyzeSettings {
+    default_num_buckets: u64,
+    default_num_top_n: u64,
+    default_column_choice: ColumnChoice,
+    sampled_ndv_threshold: i64,
+    persist_options: bool,
+}
+
+impl Default for AnalyzeSettings {
+    /// The registry's defaults.
+    fn default() -> Self {
+        use tidb_vardef::defaults;
+        Self {
+            default_num_buckets: defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_BUCKETS as u64,
+            default_num_top_n: defaults::DEF_TIDB_ANALYZE_DEFAULT_NUM_TOP_N as u64,
+            default_column_choice: ColumnChoice::All,
+            sampled_ndv_threshold: defaults::DEF_TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD,
+            persist_options: defaults::DEF_TIDB_PERSIST_ANALYZE_OPTIONS,
+        }
+    }
+}
+
+/// Go `loadAnalyzeSettings`.
+fn load_analyze_settings(global_vars: &dyn tidb_variable::GlobalVarAccessor) -> Result<AnalyzeSettings, PlanError> {
+    use tidb_vardef::tidb_vars;
+    let value = |name: &str| global_vars.get(name).map_err(PlanError::from);
+    let num_buckets = value(tidb_vars::TIDB_ANALYZE_DEFAULT_NUM_BUCKETS)?;
+    let num_top_n = value(tidb_vars::TIDB_ANALYZE_DEFAULT_NUM_TOP_N)?;
+    let column_options = value(tidb_vars::TIDB_ANALYZE_COLUMN_OPTIONS)?;
+    let sampled_ndv_threshold = value(tidb_vars::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD)?;
+    let persist_options = value(tidb_vars::TIDB_PERSIST_ANALYZE_OPTIONS)?;
+    let parse_uint = |value: &str| tidb_go_strconv::parse_uint(value, 10, 64).map_err(|(_, error)| errorf(error.error()));
+    Ok(AnalyzeSettings {
+        default_num_buckets: parse_uint(&num_buckets)?,
+        default_num_top_n: parse_uint(&num_top_n)?,
+        sampled_ndv_threshold: tidb_go_strconv::parse_int(&sampled_ndv_threshold, 10, 64)
+            .map_err(|(_, error)| errorf(error.error()))?,
+        persist_options: tidb_vardef::option_values::tidb_opt_on(&persist_options),
+        // SET GLOBAL accepts mixed case and stores the original spelling in
+        // mysql.global_variables.
+        default_column_choice: match column_options.to_ascii_uppercase().as_str() {
+            "PREDICATE" => ColumnChoice::Predicate,
+            "ALL" => ColumnChoice::All,
+            _ => {
+                // Usually, this won't happen.
+                tidb_stats_handle_logutil::stats_logger().warn(
+                    "Unknown default column choice, analyze all columns",
+                    &[tidb_log::Field::new("choice", tidb_log::Value::Str(column_options))],
+                );
+                ColumnChoice::All
+            }
+        },
+    })
+}
+
+impl AnalyzeSettings {
+    /// Go `analyzeSettings.resolve`: applies defaults only after merging the
+    /// explicit and saved options. The defaults never go into `opts`: the
+    /// next ANALYZE must follow SET GLOBAL.
+    #[must_use]
+    pub fn resolve(&self, opts: &AnalyzeOpts) -> AnalyzeOptions {
+        let value = |key, fallback| opts.get(&key).copied().unwrap_or(fallback);
+        let num_buckets = value(AnalyzeOptionType::NumBuckets, self.default_num_buckets);
+        let num_top_n = value(AnalyzeOptionType::NumTopN, self.default_num_top_n);
+        AnalyzeOptions {
+            histogram: HistogramOptions {
+                num_buckets,
+                num_top_n,
+                // A TopN size other than the active default is one the user
+                // wants honored.
+                allow_top_n_pruning: num_top_n == self.default_num_top_n,
+                allow_bucket_reduction: num_buckets == self.default_num_buckets,
+            },
+            num_samples: value(AnalyzeOptionType::NumSamples, 0),
+            sample_rate: f64::from_bits(value(AnalyzeOptionType::SampleRate, (-1f64).to_bits())),
+            ndv_rate: f64::from_bits(value(AnalyzeOptionType::NdvRate, (-1f64).to_bits())),
+            cm_sketch_width: value(AnalyzeOptionType::CmSketchWidth, 2048),
+            cm_sketch_depth: value(AnalyzeOptionType::CmSketchDepth, 5),
+        }
+    }
+}
+
+/// Go `analyzeStmtOptions`: the statement's options and `DEFAULT` resets,
+/// apart from the settings that resolve each table and partition.
+struct AnalyzeStmtOptions {
+    settings: AnalyzeSettings,
+    explicit_opts: AnalyzeOpts,
+    reset_opts: AnalyzeResets,
 }
 
 fn errorf(message: String) -> PlanError {
@@ -368,15 +438,6 @@ fn handle_analyze_options(opts: &[tidb_ast::AnalyzeOption]) -> Result<(AnalyzeOp
         )));
     }
     Ok((opt_map, reset_opts))
-}
-
-/// Go `fillAnalyzeOptions`.
-#[must_use]
-pub fn fill_analyze_options(opt_map: &AnalyzeOpts) -> AnalyzeOpts {
-    analyze_option_default()
-        .into_iter()
-        .map(|(key, default_val)| (key, opt_map.get(&key).copied().unwrap_or(default_val)))
-        .collect()
 }
 
 /// Go `mergeAnalyzeOptions`: a statement's option wins over the saved one,
@@ -538,20 +599,20 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let stats_version = vars.analyze_version;
         // Require INSERT and SELECT privilege for tables.
         self.require_insert_and_select_priv(analyze.tables.iter());
-        // Without saved options DEFAULT only means this run's default, which
-        // filling in the options gives.
-        let (opts, _) = handle_analyze_options(&analyze.options)?;
-        if let Some(bits) = opts.get(&AnalyzeOptionType::NdvRate) {
-            if f64::from_bits(*bits) < 1.0
-                && tidb_vardef::ANALYZE_SAMPLED_NDV_THRESHOLD.load(std::sync::atomic::Ordering::SeqCst) == 0
-            {
+        let (explicit_opts, reset_opts) = handle_analyze_options(&analyze.options)?;
+        let settings = self
+            .session_ctx
+            .and_then(|session| session.global_vars_accessor())
+            .map_or(Ok(AnalyzeSettings::default()), |global_vars| load_analyze_settings(&*global_vars))?;
+        if let Some(bits) = explicit_opts.get(&AnalyzeOptionType::NdvRate) {
+            if f64::from_bits(*bits) < 1.0 && settings.sampled_ndv_threshold == 0 {
                 return Err(errorf(format!(
                     "sampled NDV is disabled because {} is 0",
                     tidb_vardef::tidb_vars::TIDB_ANALYZE_SAMPLED_NDV_THRESHOLD
                 )));
             }
         }
-        let filled_opts = fill_analyze_options(&opts);
+        let opts = AnalyzeStmtOptions { settings, explicit_opts, reset_opts };
         let mut tables = Vec::with_capacity(analyze.tables.len());
         for path in &analyze.tables {
             tables.push(self.analyze_table_name(path)?);
@@ -564,7 +625,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 self.append_analyze_version_overwrite_warning();
             }
         }
-        self.build_analyze_table(analyze, &tables, filled_opts, stats_version, &vars)
+        self.build_analyze_table(analyze, &tables, &opts, stats_version, &vars)
     }
 
     /// Go `resolveCtx.GetTableName(tbl)` for an `ANALYZE` target.
@@ -604,13 +665,20 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &mut self,
         analyze: &tidb_ast::AnalyzeTableStmt,
         tables: &[TableNameW],
-        opts: AnalyzeOpts,
+        opts: &AnalyzeStmtOptions,
         version: i64,
         vars: &AnalyzePlanVars,
     ) -> Result<Analyze, PlanError> {
-        // Go `Analyze{Opts: opts}.Init(b.ctx, b.getSelectOffset())`.
-        let mut p = Analyze { id: self.plan_ids.alloc(), opts, ..Analyze::default() };
-        let use_persisted_options = vars.persist_analyze_options;
+        // Go `Analyze{…}.Init(b.ctx, b.getSelectOffset())`. These options are
+        // the fallback when `tidb_persist_analyze_options` is off, where
+        // DEFAULT only means this run's default; the options of each table
+        // take precedence.
+        let mut p = Analyze {
+            id: self.plan_ids.alloc(),
+            opts: opts.settings.resolve(&opts.explicit_opts),
+            sampled_ndv_threshold: opts.settings.sampled_ndv_threshold,
+            ..Analyze::default()
+        };
         // Construct tasks for each table.
         for tbl in tables {
             // Go master `CheckMViewReadable`.
@@ -629,7 +697,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 tbl,
                 &tables[0],
                 version,
-                use_persisted_options,
+                opts,
                 vars,
             )?;
         }
@@ -664,7 +732,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         tbl: &TableNameW,
         first_table_name: &TableNameW,
         version: i64,
-        persist_opts: bool,
+        opts: &AnalyzeStmtOptions,
         vars: &AnalyzePlanVars,
     ) -> Result<(), PlanError> {
         let is_analyze_table = analyze.partitions.is_empty();
@@ -673,7 +741,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             _ => (false, &[][..]),
         };
         let all_special_global_index = self.check_is_all_special_global_index(analyze, tbl)?;
-        let (ast_opts, ast_resets) = handle_analyze_options(&analyze.options)?;
         // Get all column info which need to be analyzed.
         let (ast_col_choice, column_names) = match &analyze.target {
             tidb_ast::AnalyzeTarget::AllColumns => (ColumnChoice::All, &[][..]),
@@ -713,6 +780,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let (ast_cols_info, _) = self.get_full_analyze_columns_info(
             tbl,
             ast_col_choice,
+            opts.settings.default_column_choice,
             &ast_col_list,
             &mut predicate_cols,
             &mut must_analyzed_cols,
@@ -721,12 +789,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             vars,
         )?;
         let (options_map, cols_info_map) = self.gen_v2_analyze_options(
-            persist_opts,
+            opts,
             tbl,
             is_analyze_table,
             &physical_ids,
-            &ast_opts,
-            &ast_resets,
             ast_col_choice,
             &ast_col_list,
             &mut predicate_cols,
@@ -856,6 +922,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &self,
         tbl: &TableNameW,
         column_choice: ColumnChoice,
+        default_column_choice: ColumnChoice,
         specified_cols: &[GoShared<ColumnInfo>],
         predicate_cols: &mut CalcOnceMap,
         must_analyzed_cols: &mut CalcOnceMap,
@@ -872,16 +939,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 tidb_hack::go_to_lower(&tbl.name)
             ));
         }
+        let column_choice = if column_choice == ColumnChoice::Default { default_column_choice } else { column_choice };
         match column_choice {
-            ColumnChoice::Default => match vars.analyze_column_options.to_ascii_uppercase().as_str() {
-                "ALL" => Ok((all(), Vec::new())),
-                "PREDICATE" => Ok((
-                    self.get_columns_based_on_predicate_columns(tbl, predicate_cols, must_analyzed_cols, must_all_columns)?,
-                    Vec::new(),
-                )),
-                _ => Ok((all(), Vec::new())),
-            },
-            ColumnChoice::All => Ok((all(), Vec::new())),
+            ColumnChoice::Default | ColumnChoice::All => Ok((all(), Vec::new())),
             ColumnChoice::Predicate => Ok((
                 self.get_columns_based_on_predicate_columns(tbl, predicate_cols, must_analyzed_cols, must_all_columns)?,
                 Vec::new(),
@@ -1133,12 +1193,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     #[allow(clippy::too_many_arguments)]
     fn gen_v2_analyze_options(
         &self,
-        persist: bool,
+        opts: &AnalyzeStmtOptions,
         tbl: &TableNameW,
         is_analyze_table: bool,
         physical_ids: &[i64],
-        ast_opts: &AnalyzeOpts,
-        ast_resets: &AnalyzeResets,
         ast_col_choice: ColumnChoice,
         ast_col_list: &[GoShared<ColumnInfo>],
         predicate_cols: &mut CalcOnceMap,
@@ -1148,10 +1206,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     ) -> Result<(BTreeMap<i64, V2AnalyzeOptions>, BTreeMap<i64, Vec<GoShared<ColumnInfo>>>), PlanError> {
         let mut options_map = BTreeMap::new();
         let mut cols_info_map = BTreeMap::new();
-        if !persist {
+        if !opts.settings.persist_options {
             return Ok((options_map, cols_info_map));
         }
-        let (mut ast_opts, mut ast_resets) = (ast_opts.clone(), ast_resets.clone());
+        let (mut ast_opts, mut ast_resets) = (opts.explicit_opts.clone(), opts.reset_opts.clone());
         let (mut ast_col_choice, mut ast_col_list) = (ast_col_choice, ast_col_list.to_vec());
         if !is_analyze_table
             && vars.dynamic_prune
@@ -1174,10 +1232,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             (tbl_col_choice, tbl_col_list) =
                 pick_column_list(ast_col_choice, &ast_col_list, tbl_saved_col_choice, &tbl_saved_col_list);
         }
-        let tbl_filled_opts = fill_analyze_options(&tbl_opts);
+        let tbl_filled_opts = opts.settings.resolve(&tbl_opts);
         let (tbl_cols_info, tbl_col_list) = self.get_full_analyze_columns_info(
             tbl,
             tbl_col_choice,
+            opts.settings.default_column_choice,
             &tbl_col_list,
             predicate_cols,
             must_analyzed_cols,
@@ -1190,7 +1249,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             V2AnalyzeOptions {
                 phy_table_id: table_id,
                 raw_opts: tbl_opts.clone(),
-                filled_opts: tbl_filled_opts.clone(),
+                filled_opts: tbl_filled_opts,
                 reset_opts: if is_analyze_table { ast_resets.clone() } else { AnalyzeResets::new() },
                 col_choice: tbl_col_choice,
                 column_list: tbl_col_list.clone(),
@@ -1209,7 +1268,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     V2AnalyzeOptions {
                         phy_table_id: physical_id,
                         raw_opts: tbl_opts.clone(),
-                        filled_opts: tbl_filled_opts.clone(),
+                        filled_opts: tbl_filled_opts,
                         reset_opts: AnalyzeResets::new(),
                         col_choice: tbl_col_choice,
                         column_list: tbl_col_list.clone(),
@@ -1236,12 +1295,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 pick_column_list(par_saved_col_choice, &par_saved_col_list, tbl_saved_col_choice, &tbl_saved_col_list);
             // Then merge statement level options.
             let merged_opts = merge_analyze_options(&ast_opts, &stmt_resets, &saved_opts);
-            let filled_merged_opts = fill_analyze_options(&merged_opts);
+            let filled_merged_opts = opts.settings.resolve(&merged_opts);
             let (final_col_choice, merged_col_list) =
                 pick_column_list(ast_col_choice, &ast_col_list, saved_col_choice, &saved_col_list);
             let (final_cols_info, final_col_list) = self.get_full_analyze_columns_info(
                 tbl,
                 final_col_choice,
+                opts.settings.default_column_choice,
                 &merged_col_list,
                 predicate_cols,
                 must_analyzed_cols,
@@ -1384,7 +1444,7 @@ mod tests {
     use tidb_model::{GoShared, TableInfo};
 
     use super::{
-        fill_analyze_options, get_physical_ids_and_partition_names, handle_analyze_options, merge_analyze_options,
+        get_physical_ids_and_partition_names, handle_analyze_options, load_analyze_settings, merge_analyze_options,
         AnalyzeOptionType, AnalyzeOpts, AnalyzeResets, CMSKETCH_SIZE_LIMIT,
     };
 
@@ -1392,8 +1452,8 @@ mod tests {
         tidb_ast::AnalyzeOption { value: (value != "DEFAULT").then(|| value.to_owned()), kind }
     }
 
-    /// Go `mergeAnalyzeOptions` then `fillAnalyzeOptions`: a statement option
-    /// wins, a saved one fills in, the defaults fill the rest.
+    /// Go `mergeAnalyzeOptions` then `analyzeSettings.resolve`: a statement
+    /// option wins, a saved one fills in, the defaults fill the rest.
     #[test]
     fn statement_options_merge_over_saved_before_defaults() {
         let saved = AnalyzeOpts::from([
@@ -1407,9 +1467,42 @@ mod tests {
         assert_eq!(merged.get(&AnalyzeOptionType::NumTopN), Some(&0));
         assert_eq!(merged.get(&AnalyzeOptionType::NumSamples), Some(&9));
         assert_eq!(merged.get(&AnalyzeOptionType::SampleRate), Some(&0.25f64.to_bits()));
-        let filled = fill_analyze_options(&AnalyzeOpts::new());
-        assert_eq!(filled.get(&AnalyzeOptionType::CmSketchWidth), Some(&2048));
-        assert_eq!(filled.get(&AnalyzeOptionType::SampleRate), Some(&(-1f64).to_bits()));
+        let resolved = super::AnalyzeSettings::default().resolve(&merged);
+        assert_eq!((resolved.histogram.num_buckets, resolved.histogram.num_top_n), (11, 0));
+        assert_eq!((resolved.num_samples, resolved.sample_rate, resolved.ndv_rate), (9, 0.25, -1.0));
+        assert_eq!((resolved.cm_sketch_width, resolved.cm_sketch_depth), (2048, 5));
+    }
+
+    /// Go `TestAnalyzeBucketAndTopNDefaultsFromGlobalVars`.
+    #[test]
+    fn test_analyze_bucket_and_top_n_defaults_from_global_vars() {
+        use tidb_vardef::tidb_vars::{TIDB_ANALYZE_DEFAULT_NUM_BUCKETS, TIDB_ANALYZE_DEFAULT_NUM_TOP_N};
+        use tidb_variable::GlobalVarAccessor as _;
+        let vars = tidb_variable::MockGlobalAccessor::new();
+        let set = |name, value: &str| {
+            vars.set_with_time_zone(name, value.to_owned(), &tidb_datatype::SessionTimeZone::default()).unwrap();
+        };
+        set(TIDB_ANALYZE_DEFAULT_NUM_BUCKETS, "512");
+        set(TIDB_ANALYZE_DEFAULT_NUM_TOP_N, "150");
+        let settings = load_analyze_settings(&vars).unwrap();
+
+        // A later change must not affect a statement that already read its defaults.
+        set(TIDB_ANALYZE_DEFAULT_NUM_TOP_N, "100");
+        let hist = settings.resolve(&AnalyzeOpts::new()).histogram;
+        assert_eq!((hist.num_buckets, hist.num_top_n), (512, 150));
+        assert!(hist.allow_bucket_reduction);
+        assert!(hist.allow_top_n_pruning);
+
+        let hist = settings
+            .resolve(&[(AnalyzeOptionType::NumBuckets, 1024), (AnalyzeOptionType::NumTopN, 150)].into())
+            .histogram;
+        assert_eq!(hist.num_buckets, 1024);
+        assert!(!hist.allow_bucket_reduction);
+        assert!(hist.allow_top_n_pruning);
+
+        let hist = settings.resolve(&[(AnalyzeOptionType::NumTopN, 0)].into()).histogram;
+        assert_eq!(hist.num_top_n, 0);
+        assert!(!hist.allow_top_n_pruning);
     }
 
     /// Go `TestHandleAnalyzeOptionsWithDefault`.

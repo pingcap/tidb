@@ -105,8 +105,7 @@ impl From<HistogramMergeError> for GlobalStatsMergeError {
 /// Pinned Go's per-column/per-index merge after partition payload collection.
 pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
     timezone: Option<&TZ>,
-    requested_topn: u32,
-    expected_buckets: usize,
+    opts: tidb_stats::analyze::HistogramOptions,
     total_count: i64,
     field_type: &FieldType,
     is_index: bool,
@@ -136,8 +135,7 @@ pub fn merge_partition_stats_item<TZ: TimeZone + 'static>(
         &topns,
         &histograms,
         field_type,
-        requested_topn,
-        expected_buckets as i64,
+        opts,
         is_index,
     )?;
     histogram.ndv = global_ndv;

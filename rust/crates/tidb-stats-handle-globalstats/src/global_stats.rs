@@ -88,10 +88,8 @@ pub struct MergeSession<'a, TZ> {
     pub timezone: Option<&'a TZ>,
     /// Go `&sctx.GetSessionVars().SQLKiller`, the caller's.
     pub killer: &'a SqlKiller,
-    /// Go `opts[ast.AnalyzeOptNumTopN]`.
-    pub num_topn: u32,
-    /// Go `opts[ast.AnalyzeOptNumBuckets]`.
-    pub num_buckets: usize,
+    /// Go `opts statistics.HistogramOptions`.
+    pub opts: tidb_stats::analyze::HistogramOptions,
 }
 
 /// A global merge's failure.
@@ -603,8 +601,7 @@ impl<'a> GlobalStatsMerger<'a> {
                 &all_topn,
                 &all_hg,
                 &field_type,
-                session.num_topn,
-                session.num_buckets as i64,
+                session.opts,
                 is_index,
             )
             .map_err(|error| GlobalStatsError::Merge(GlobalStatsMergeError::from(error)))?;

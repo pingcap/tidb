@@ -62,6 +62,7 @@ tidb-autoid = { path = "../tidb-autoid" }
 tidb-plannererrors = { path = "../tidb-plannererrors" }
 tidb-domainutil = { path = "../tidb-domainutil" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
+tidb-stats-handle-logutil = { path = "../tidb-stats-handle-logutil" }
 tidb-stats-handle-util = { path = "../tidb-stats-handle-util" }
 tidb-terror = { path = "../tidb-terror" }
 tidb-parser-types = { path = "../tidb-parser-types" }

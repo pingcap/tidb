@@ -362,8 +362,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         };
         // Go `buildAnalyze`: "auto " when the session is `InRestrictedSQL`.
         statement.auto_analyze = self.session_vars().restricted_sql;
-        // Go `vardef.PersistAnalyzeOptions`.
-        statement.persist_options = tidb_vardef::PERSIST_ANALYZE_OPTIONS.load(std::sync::atomic::Ordering::SeqCst);
         statement.dynamic_partition_prune = self.session_vars().is_dynamic_partition_prune_enabled();
         statement.skip_missing_partition_stats =
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);

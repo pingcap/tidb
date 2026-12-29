@@ -18,12 +18,24 @@
 //! Each test cites its Go file and function; golden strings are byte-exact.
 
 use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
+use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::analyze_version_matches;
-use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem};
+use tidb_stats::builder::{build_hist_and_topn, SampleCollector, SampleItem};
 use tidb_stats::histogram::Histogram;
 use tidb_stats::row_sampler::{RowSampleBuilder, RowSampleCollector, RowSampleRng, SamplePolicy};
 use tidb_stats::topn_decoded_string;
 use tidb_kv::{Handle, IntHandle};
+
+/// Go `analyzeSettings.resolve`'s histogram options under the registry
+/// defaults of 256 buckets and 100 TopN values.
+fn histogram_options(num_buckets: i64, num_top_n: i64) -> HistogramOptions {
+    HistogramOptions {
+        num_buckets: num_buckets as u64,
+        num_top_n: num_top_n as u64,
+        allow_top_n_pruning: num_top_n == 100,
+        allow_bucket_reduction: num_buckets == 256,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -185,11 +197,7 @@ fn build_stats_on_row_sample() {
     let out = build_hist_and_topn(
         1,
         &collector,
-        BuildOptions {
-            num_buckets: 5,
-            num_topn: 4,
-            ..BuildOptions::default()
-        },
+        histogram_options(5, 4),
         true,
     );
     let topn_string =
@@ -242,11 +250,7 @@ fn build_sample_full_ndv() {
     let out = build_hist_and_topn(
         1,
         &collector,
-        BuildOptions {
-            num_buckets: 0,
-            num_topn: 100,
-            ..BuildOptions::default()
-        },
+        histogram_options(0, 100),
         true,
     );
     let topn_string =
@@ -266,31 +270,11 @@ fn build_sample_full_ndv() {
 
 #[test]
 fn build_hist_and_topn_uses_analyze_default_globals() {
-    use std::sync::atomic::Ordering;
-
-    struct RestoreDefaults {
-        buckets: u64,
-        top_n: u64,
-    }
-
-    impl Drop for RestoreDefaults {
-        fn drop(&mut self) {
-            tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.store(self.buckets, Ordering::SeqCst);
-            tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(self.top_n, Ordering::SeqCst);
-        }
-    }
-
-    // Go stores the session defaults into vardef globals; the Rust entrypoint
-    // reads those same process globals.
-    let _restore = RestoreDefaults {
-        buckets: tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(Ordering::SeqCst),
-        top_n: tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(Ordering::SeqCst),
-    };
-    tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.store(4, Ordering::SeqCst);
-    tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(4, Ordering::SeqCst);
-    let options = |num_buckets: isize, num_topn: isize| BuildOptions {
+    let options = |num_buckets, num_top_n, allow_top_n_pruning, allow_bucket_reduction| HistogramOptions {
         num_buckets,
-        num_topn,
+        num_top_n,
+        allow_top_n_pruning,
+        allow_bucket_reduction,
     };
     let mut samples = Vec::new();
     let mut ordinal = 0_isize;
@@ -310,16 +294,16 @@ fn build_hist_and_topn_uses_analyze_default_globals() {
         total_size: 35 * 8,
     };
 
-    let out = build_hist_and_topn(1, &collector, options(4, 4), true);
+    let out = build_hist_and_topn(1, &collector, options(4, 4, true, true), true);
     let topn = out.topn.expect("topn requested");
     assert_eq!(topn.num(), 1);
     assert_eq!(out.histogram.buckets.len(), 2);
 
-    let explicit = build_hist_and_topn(1, &collector, options(4, 5), true);
+    let explicit = build_hist_and_topn(1, &collector, options(4, 5, false, true), true);
     let explicit_topn = explicit.topn.expect("topn requested");
     assert_eq!(explicit_topn.num(), 5);
 
-    let explicit = build_hist_and_topn(1, &collector, options(5, 4), true);
+    let explicit = build_hist_and_topn(1, &collector, options(5, 4, true, false), true);
     let explicit_topn = explicit.topn.expect("topn requested");
     assert_eq!(explicit_topn.num(), 1);
     assert!(explicit.histogram.buckets.len() > out.histogram.buckets.len());

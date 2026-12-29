@@ -28,6 +28,7 @@ use tidb_planner_cardinality::row_count_estimator::{
 use tidb_planner_property::stats_info::IndexRowCounts;
 use tidb_ranger::Range;
 use tidb_sqlkiller::{KillSignal, SqlKiller};
+use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, Histogram};
 use tidb_stats::TopN;
 
@@ -111,6 +112,18 @@ struct MergeCase {
     estimates: Option<Estimates>,
 }
 
+impl MergeCase {
+    /// Go `mergeCase.histogramOptions`.
+    fn histogram_options(&self, prune: bool) -> HistogramOptions {
+        HistogramOptions {
+            num_top_n: u64::from(self.num_top_n),
+            num_buckets: self.exp_buckets as u64,
+            allow_top_n_pruning: prune,
+            ..HistogramOptions::default()
+        }
+    }
+}
+
 /// Go `newCaseFieldType`.
 fn new_case_field_type(tp: Option<FieldTypeCode>, is_index: bool) -> FieldType {
     if is_index {
@@ -155,11 +168,11 @@ fn build_inputs(tc: &MergeCase) -> (Vec<TopN>, Vec<Histogram>, FieldType) {
     (top_ns, hists, tp)
 }
 
-fn merge(tc: &MergeCase, killer: &SqlKiller) -> Result<(Option<TopN>, Histogram), String> {
+fn merge(tc: &MergeCase, prune: bool, killer: &SqlKiller) -> Result<(Option<TopN>, Histogram), String> {
     let (top_ns, hists, tp) = build_inputs(tc);
     let top_n_refs: Vec<_> = top_ns.iter().map(Some).collect();
     let hist_refs: Vec<_> = hists.iter().map(Some).collect();
-    merge_part_top_n_and_hist_to_global(Some(&Utc), killer, &top_n_refs, &hist_refs, &tp, tc.num_top_n, tc.exp_buckets, tc.is_index)
+    merge_part_top_n_and_hist_to_global(Some(&Utc), killer, &top_n_refs, &hist_refs, &tp, tc.histogram_options(prune), tc.is_index)
         .map_err(|error| error.to_string())
 }
 
@@ -169,7 +182,7 @@ fn run_merge_case(tc: &MergeCase) {
     if tc.pre_kill {
         killer.send_kill_signal(KillSignal::QueryInterrupted);
     }
-    let result = merge(tc, &killer);
+    let result = merge(tc, false, &killer);
     if let Some(sub) = tc.want_err_sub {
         let error = result.expect_err(tc.name);
         assert!(error.contains(sub), "{}: {error}", tc.name);
@@ -770,11 +783,11 @@ fn test_merge_part_top_n_and_hist_to_global_errors() {
     let killer = SqlKiller::default();
     let tp = FieldType::new(FieldTypeCode::Long);
     // nil_topns_and_hists
-    assert!(merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &[], &[], &tp, 2, 10, false).is_err());
+    assert!(merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &[], &[], &tp, HistogramOptions { num_top_n: 2, num_buckets: 10, ..Default::default() }, false).is_err());
     // all_nil_histograms
     let mut top_n = TopN::new(2);
     top_n.append(&encode_datum(&di(1)), 5);
-    let error = merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &[Some(&top_n), Some(&top_n)], &[None, None], &tp, 2, 10, false)
+    let error = merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &[Some(&top_n), Some(&top_n)], &[None, None], &tp, HistogramOptions { num_top_n: 2, num_buckets: 10, ..Default::default() }, false)
         .unwrap_err()
         .to_string();
     assert!(error.contains("no partition histograms"), "{error}");
@@ -811,7 +824,7 @@ fn test_merge_part_top_n_and_hist_to_global_virtual_hist_chunking() {
         })
         .collect();
     let tc = MergeCase { name: "virtual_hist_chunking", parts, num_top_n: NUM_TOP_N, exp_buckets: EXP_BUCKETS, ..Default::default() };
-    let (g_top_n, g_hist) = merge(&tc, &SqlKiller::default()).unwrap();
+    let (g_top_n, g_hist) = merge(&tc, false, &SqlKiller::default()).unwrap();
 
     let virtual_size = NUM_PARTS * TOP_N_PER_PART - i64::from(NUM_TOP_N);
     assert!(virtual_size > i64::from(u16::MAX), "fixture must produce a virtual hist larger than u16::MAX");
@@ -846,7 +859,7 @@ fn test_merge_part_top_n_and_hist_to_global_singleton_filter() {
 
     // 1. Explicit numTopN with an over-budget pool keeps singletons.
     let explicit = MergeCase { name: "explicit_topn_keeps_singletons_over_budget", num_top_n: 3, exp_buckets: 5, parts: vec![hist_part(gen_singletons(5))], ..Default::default() };
-    let (top_n, hist) = merge(&explicit, &killer).unwrap();
+    let (top_n, hist) = merge(&explicit, false, &killer).unwrap();
     let top_n = top_n.expect("explicit numTopN must retain singletons");
     assert_eq!(top_n.entries().len(), 3);
     rows_preserved(&explicit, Some(&top_n), &hist);
@@ -859,7 +872,7 @@ fn test_merge_part_top_n_and_hist_to_global_singleton_filter() {
         parts: vec![hist_part(gen_singletons(default_top_n + 50))],
         ..Default::default()
     };
-    let (top_n, hist) = merge(&default_tc, &killer).unwrap();
+    let (top_n, hist) = merge(&default_tc, true, &killer).unwrap();
     if let Some(top_n) = &top_n {
         assert!(top_n.entries().iter().all(|m| m.count >= 2), "default-topn global TopN must not contain a value with count < 2");
     }
@@ -867,7 +880,7 @@ fn test_merge_part_top_n_and_hist_to_global_singleton_filter() {
 
     // 3. Pool below capacity keeps singletons.
     let small = MergeCase { name: "global_topn_keeps_singletons_below_capacity", num_top_n: 20, exp_buckets: 4, parts: vec![hist_part(gen_singletons(4))], ..Default::default() };
-    let (top_n, hist) = merge(&small, &killer).unwrap();
+    let (top_n, hist) = merge(&small, true, &killer).unwrap();
     let top_n = top_n.expect("singletons must be retained when heap is below capacity");
     assert_eq!(top_n.entries().len(), 4);
     rows_preserved(&small, Some(&top_n), &hist);
@@ -880,24 +893,16 @@ fn test_merge_part_top_n_and_hist_to_global_singleton_filter() {
         parts: vec![hist_part(gen_singletons(default_top_n))],
         ..Default::default()
     };
-    let (top_n, hist) = merge(&exact, &killer).unwrap();
+    let (top_n, hist) = merge(&exact, true, &killer).unwrap();
     let top_n = top_n.expect("singletons must be retained when the pool exactly fills the heap");
     assert_eq!(top_n.entries().len(), default_top_n as usize);
     rows_preserved(&exact, Some(&top_n), &hist);
 
-    // 5. The gate follows tidb_analyze_default_num_topn.
-    let old_default = tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(std::sync::atomic::Ordering::SeqCst);
-    tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(150, std::sync::atomic::Ordering::SeqCst);
-    struct Restore(u64);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(self.0, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-    let _restore = Restore(old_default);
-
+    // 5. The gate follows tidb_analyze_default_num_topn rather than the
+    // constant: the planner applies the variable, so the cases pass its
+    // decision.
     let sysvar = MergeCase { name: "sysvar_default_topn_filters_singletons", num_top_n: 150, exp_buckets: 128, parts: vec![hist_part(gen_singletons(200))], ..Default::default() };
-    let (top_n, hist) = merge(&sysvar, &killer).unwrap();
+    let (top_n, hist) = merge(&sysvar, true, &killer).unwrap();
     if let Some(top_n) = &top_n {
         assert!(top_n.entries().iter().all(|m| m.count >= 2), "numTopN matching the active default must not keep a value with count < 2");
     }
@@ -910,7 +915,7 @@ fn test_merge_part_top_n_and_hist_to_global_singleton_filter() {
         parts: vec![hist_part(gen_singletons(default_top_n + 50))],
         ..Default::default()
     };
-    let (top_n, hist) = merge(&constant, &killer).unwrap();
+    let (top_n, hist) = merge(&constant, false, &killer).unwrap();
     let top_n = top_n.expect("numTopN differing from the active default must retain singletons");
     assert_eq!(top_n.entries().len(), default_top_n as usize);
     rows_preserved(&constant, Some(&top_n), &hist);
@@ -931,7 +936,7 @@ fn test_merge_part_top_n_and_hist_to_global_probed_layouts() {
             parts: vec![hist_part(buckets.iter().map(|&(lo, up, mass, repeat)| b(di(lo), di(up), mass, repeat)).collect())],
             ..Default::default()
         };
-        let (top_n, hist) = merge(&tc, &SqlKiller::default()).unwrap();
+        let (top_n, hist) = merge(&tc, false, &SqlKiller::default()).unwrap();
         let top_n = top_n.expect("a global TopN");
         let layout: Vec<_> = hist
             .buckets

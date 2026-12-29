@@ -400,6 +400,12 @@ impl SessionMemory {
         &self.roots.session.killer
     }
 
+    /// Go `ResetContextOfStmt`'s `SQLKiller.Reset()`, for a statement that
+    /// starts no command of its own.
+    pub fn reset_sql_killer(&self) {
+        self.query_cancellation.reset(&self.roots.session.killer, || renew_dispatch(&self.config));
+    }
+
     /// Starts the cancellation lifetime for one wire command.
     #[must_use]
     pub fn begin_query_cancellation(&self) -> tidb_sqlkiller::StatementCancellation {

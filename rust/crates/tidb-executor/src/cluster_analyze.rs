@@ -46,7 +46,7 @@ use tidb_model::SchemaState;
 use tidb_stats_handle_storage::cluster_stats_load::{ClusterStatsItem, ClusterTableStats};
 use tidb_syssession::mysql_system_tables::SystemTableError;
 
-pub use crate::analyze::{AnalyzeOptions, AnalyzeStatement, STATS_VERSION_2};
+pub use crate::analyze::{AnalyzeStatement, STATS_VERSION_2};
 
 /// Why one `ANALYZE TABLE` could not run on this tier.
 ///
@@ -109,8 +109,6 @@ pub struct AnalyzeReport {
     pub scanned_rows: i64,
     /// Rows the sampler kept.
     pub sampled_rows: i64,
-    /// The Bernoulli rate in force, or `1.0` under `WITH n SAMPLES`.
-    pub sample_rate: f64,
 }
 fn report_from_analyzed(
     analyzed: crate::analyze::AnalyzedTable,
@@ -155,7 +153,6 @@ fn report_from_analyzed(
         stats,
         scanned_rows: analyzed.scanned_rows,
         sampled_rows: analyzed.sampled_rows,
-        sample_rate: analyzed.sample_rate,
     }
 }
 
@@ -177,7 +174,6 @@ pub(crate) fn analyze_independent_index_with_progress<S>(
     physical_id: i64,
     index: &IndexInfo,
     statement: &AnalyzeStatement,
-    options: &AnalyzeOptions,
     version: u64,
     concurrency: u64,
     timeout: std::time::Duration,
@@ -188,9 +184,7 @@ pub(crate) fn analyze_independent_index_with_progress<S>(
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
 {
-    let error = |e: String| AnalyzeError::unsupported(e);
-    let num_buckets = usize::try_from(options.num_buckets).map_err(|_| error("invalid ANALYZE bucket count".to_owned()))?;
-    let num_topn = u32::try_from(options.num_topn).map_err(|_| error("invalid ANALYZE TopN count".to_owned()))?;
+    let num_topn = statement.options.histogram.num_top_n as u32;
     let cancellation = std::sync::Arc::new(tidb_kv::CancelHandle::default());
     let _cancel_guard = sampling::SamplingCancellation::start(killer, cancellation.clone())?;
     // Go `buildAnalyzeIndexPushdown`.
@@ -202,12 +196,12 @@ where
         is_common_handle_primary: false,
         analyze_pb: crate::analyze_idx::analyze_index_req(
             index.columns.len(),
-            options.num_buckets as i64,
+            statement.options.histogram.num_buckets as i64,
             num_topn,
             statement.eval_context.push_down_flags(),
             statement.eval_context.session_zone().dag_zone().1,
         ),
-        num_buckets,
+        num_buckets: statement.options.histogram.num_buckets as usize,
         num_topn,
         concurrency,
         snapshot: version,
@@ -244,7 +238,6 @@ where
         },
         scanned_rows: count,
         sampled_rows: count,
-        sample_rate: 1.0,
     })
 }
 
@@ -373,7 +366,7 @@ fn cluster_analyze_plan(
 
 #[cfg(test)]
 mod tests {
-    use super::{cluster_analyze_plan, AnalyzeOptions};
+    use super::cluster_analyze_plan;
     use tidb_ast::CiString;
     use tidb_datatype::UNSPECIFIED_LENGTH;
     use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -441,7 +434,8 @@ mod tests {
             let mut statement = crate::analyze::AnalyzeStatement::session_vars();
             statement.schema = "test".to_owned();
             statement.table = "t".to_owned();
-            statement.options.sample_rate = Some(1.0);
+            statement.options = crate::analyze::tests::default_analyze_options();
+            statement.sample_rate = 1.0;
             let proto = RowSampleCollectorProto {
                 ndv_sample_count: None,
                 count: 4,
@@ -492,7 +486,6 @@ mod tests {
                 &virtuals,
                 42,
                 &statement,
-                Some(4),
                 100,
                 &plan,
                 &schema,
@@ -576,7 +569,7 @@ mod tests {
         .unwrap();
         let handle = |_: &mut Vec<Datum>| Ok(tidb_kv::IntHandle::new(1).into());
         assert_eq!(
-            crate::analyze::build_sampling_stats(&plan, &AnalyzeOptions::default(), None, collector, 1, None, handle)
+            crate::analyze::build_sampling_stats(&plan, crate::analyze::tests::default_histogram_options(), collector, 1, None, handle)
                 .unwrap()
                 .columns
                 .iter()
@@ -680,7 +673,7 @@ mod tests {
         assert_eq!(schema.handle_positions, vec![1, 0]);
         assert_eq!(schema.statistics_slots(&plan), vec![0, 1, 2]);
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_tblctx::StaticMutateContext::new())
+            .request(&plan, &crate::analyze::tests::default_analyze_options(), 0.01, None, 0, &tidb_tblctx::StaticMutateContext::new())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -708,7 +701,7 @@ mod tests {
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
         let request = schema
-            .request(&plan, &AnalyzeOptions::default(), 0.01, 0, &tidb_tblctx::StaticMutateContext::new())
+            .request(&plan, &crate::analyze::tests::default_analyze_options(), 0.01, None, 0, &tidb_tblctx::StaticMutateContext::new())
             .unwrap();
         let request: tidb_proto::tipb::AnalyzeReq =
             prost::Message::decode(request.data.as_slice()).unwrap();
@@ -740,7 +733,7 @@ mod tests {
         let plan = cluster_analyze_plan(&table, None, false).unwrap();
         let schema = super::sampling::SamplingSchema::new(&table, &plan).unwrap();
         let ctx = tidb_tblctx::StaticMutateContext::new();
-        let request = schema.request(&plan, &AnalyzeOptions::default(), 0.01, 0, &ctx).unwrap();
+        let request = schema.request(&plan, &crate::analyze::tests::default_analyze_options(), 0.01, None, 0, &ctx).unwrap();
         let request: tidb_proto::tipb::AnalyzeReq = prost::Message::decode(request.data.as_slice()).unwrap();
         let sent = request.col_req.unwrap().columns_info;
         assert_eq!(sent.iter().map(|column| column.default_val.is_some()).collect::<Vec<_>>(), [false, true, false]);

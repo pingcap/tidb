@@ -15,7 +15,8 @@
 //! Schema projection for Go master buildAnalyzeSamplingPushdown.
 use prost::Message;
 use tidb_datatype::CollationCollator;
-use super::{AnalyzeError, AnalyzeOptions, AnalyzePlan};
+use super::{AnalyzeError, AnalyzePlan};
+use tidb_stats::analyze::AnalyzeOptions;
 use tidb_model::table_info::TableInfo;
 use tidb_model::{ColumnInfo, GoShared};
 use tidb_proto::{analyze_input, tipb};
@@ -242,11 +243,11 @@ impl SamplingSchema {
         &self,
         plan: &AnalyzePlan,
         options: &AnalyzeOptions,
-        rate: f64,
+        sample_rate: f64,
+        ndv_rate: Option<f64>,
         flags: u64,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<EncodedColumnRequest, AnalyzeError> {
-        let sample_rate = if options.num_samples > 0 { 0.0 } else { rate };
         let mut columns_info = tidb_util::misc::columns_to_proto(&self.columns, self.pk_is_handle, false, false);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
             ctx,
@@ -260,11 +261,11 @@ impl SamplingSchema {
             flags: Some(flags),
             time_zone_offset: Some(ctx.time_zone().dag_zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
-                bucket_size: Some(options.num_buckets as i64),
+                bucket_size: Some(options.histogram.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
                 sketch_size: Some(tidb_stats::MAX_SKETCH_SIZE as i64),
                 sample_rate: Some(sample_rate),
-                ndv_rate: options.ndv_rate,
+                ndv_rate,
                 columns_info,
                 primary_column_ids: if self.common_handle {
                     self.primary_ids.clone()
@@ -422,7 +423,6 @@ pub(crate) fn analyze_table<S>(
     table: &TableInfo,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
-    realtime_count: Option<i64>,
     snapshot: u64,
     selected_columns: Option<&std::collections::HashSet<i64>>,
     concurrency: u64,
@@ -443,13 +443,11 @@ where
         super::virtual_samples::VirtualSamples::new(table, &plan, &statement.eval_context)?;
     let schema = SamplingSchema::new(table, &plan)?;
     let options = &statement.options;
-    let rate = options.sample_rate.unwrap_or_else(|| {
-        tidb_stats::row_sampler::get_adjusted_sample_rate(realtime_count, None)
-    });
     let request = schema.request(
         &plan,
         options,
-        rate,
+        statement.sample_rate,
+        statement.ndv_rate,
         statement.eval_context.push_down_flags(),
         &*statement.eval_context,
     )?;
@@ -517,7 +515,6 @@ where
         &virtuals,
         physical_id,
         statement,
-        realtime_count,
         snapshot,
         &plan,
         &schema,
@@ -663,7 +660,6 @@ pub(super) fn finish_samples(
     virtuals: &super::virtual_samples::VirtualSamples,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
-    realtime_count: Option<i64>,
     snapshot: u64,
     plan: &AnalyzePlan,
     schema: &SamplingSchema,
@@ -673,8 +669,7 @@ pub(super) fn finish_samples(
     let timezone = statement.eval_context.session_zone();
     let analyzed = crate::analyze::build_sampling_stats(
         plan,
-        &statement.options,
-        realtime_count,
+        statement.options.histogram,
         collector,
         statement.sampling_stats_concurrency,
         mem_tracker,
@@ -757,7 +752,7 @@ where
     
     use tidb_stats::row_sampler::SamplePolicy;
     let error = |e: String| AnalyzeError::unsupported(e);
-    let policy = SamplePolicy::new_row_sample_collector(options.num_samples, request.sample_rate)
+    let policy = SamplePolicy::new_row_sample_collector(options.num_samples as usize, request.sample_rate)
         .ok_or_else(|| error("invalid ANALYZE sample policy".to_owned()))?;
     let transport = native_transport(opener, timeout).map_err(error)?;
     let (read_ts, isolation) = read_policy(snapshot_enabled, snapshot);

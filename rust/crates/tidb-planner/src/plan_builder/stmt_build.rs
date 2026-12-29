@@ -75,8 +75,13 @@ pub trait SessionPlanContext {
     /// Go `handleutil.GlobalAutoAnalyzeProcessList.Contains(id)`.
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool;
 
-    /// What Go's `buildAnalyze` reads from `SessionVars` and the analyze
-    /// globals.
+    /// Go `SessionVars.GlobalVarsAccessor`; `None` for a context without a
+    /// session, which plans with the registry's defaults.
+    fn global_vars_accessor(&self) -> Option<std::sync::Arc<dyn tidb_variable::GlobalVarAccessor>> {
+        None
+    }
+
+    /// What Go's `buildAnalyze` reads from `SessionVars`.
     fn analyze_plan_vars(&self) -> super::analyze::AnalyzePlanVars {
         super::analyze::AnalyzePlanVars::default()
     }
