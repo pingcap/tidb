@@ -1637,6 +1637,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, BTreeMap<usize, Column>), PlanError> {
         self.mark_cte_recursive_forbidden_operator();
+        // Deriving a TopN needs a window function; the rule only visits the
+        // plan when the variable is on, so it is recorded here to cover OFF
+        // too. A WINDOW clause no function refers to builds no window.
+        if groups.iter().any(|(_, funcs)| !funcs.is_empty()) {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_DERIVE_TOP_N);
+        }
         let ordered: Vec<SpecId> =
             sort_window_specs(arena, &groups.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         let by_spec: BTreeMap<SpecId, &Vec<usize>> =

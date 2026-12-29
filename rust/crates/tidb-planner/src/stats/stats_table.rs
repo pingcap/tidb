@@ -53,6 +53,7 @@ pub fn get_stats_table(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     physical_table_id: i64,
 ) -> Option<std::sync::Arc<Table>> {
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_OBJECTIVE);
     let opt_objective_determinate = !ctx
         .optimizer_cost_env()
         .session

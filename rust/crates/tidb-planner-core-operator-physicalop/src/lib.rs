@@ -537,6 +537,9 @@ pub fn exhaust_physical_plans_4_logical_projection(
         .and_then(tidb_planner_core_operator_logicalop::LogicalPlan::schema)
         .map_or(0, Schema::len);
     let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.exprs);
+    if child_prop.task_tp != TaskType::CopSingleRead {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PROJECTION_PUSH_DOWN);
+    }
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
         && ctx.sctx.allow_projection_push_down()

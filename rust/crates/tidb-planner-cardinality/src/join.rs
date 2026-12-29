@@ -49,11 +49,19 @@ pub fn estimate_full_join_row_count(
     let (left_key_ndv, left_col_cnt) = ndv(left_keys, left_profile);
     let (right_key_ndv, right_col_cnt) = ndv(right_keys, right_profile);
     let count = product / tidb_mathutil::float_max(left_key_ndv, right_key_ndv);
+    // The length is that of the equal keys even when the null-aware ones gave
+    // the NDVs, so it can be negative: with no join keys each side still
+    // reports a matched length of one.
+    let remained_keys = left_join_keys.len() as f64 - left_col_cnt.max(right_col_cnt) as f64;
+    if remained_keys != 0.0 {
+        // A positive threshold also turns on the correction below, whatever
+        // the join type and whether or not the join is reordered.
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THRESHOLD);
+    }
     if join_reorder_threshold <= 0 {
         return count;
     }
     // Every remaining join key multiplies by 0.9, supposing that is the
-    // correlation between them (Presto's estimate). The length is that of the
-    // equal keys even when the null-aware ones gave the NDVs.
-    count * 0.9_f64.powf(left_join_keys.len() as f64 - left_col_cnt.max(right_col_cnt) as f64)
+    // correlation between them (Presto's estimate).
+    count * 0.9_f64.powf(remained_keys)
 }

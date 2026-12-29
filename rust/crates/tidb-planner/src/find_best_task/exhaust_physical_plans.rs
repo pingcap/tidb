@@ -450,6 +450,9 @@ fn enumerate_index_join_by_outer_idx(
     // computed the avgInnerRowCnt
     let build_rows = child_row_count(p, outer_idx);
     let avg_inner_row_count = if build_rows > 0.0 { p.equal_cond_out_cnt / build_rows } else { 0.0 };
+    if enable_ratio_prune {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_JOIN_MAX_SCAN_ROWS_RATIO);
+    }
     if enable_ratio_prune
         && should_prune_index_join_by_scan_ratio(
             ctx.sctx.index_join_max_scan_rows_ratio(),

@@ -593,6 +593,7 @@ fn apply_predicate_simplification_helper(
     let mut predicates = push_down_nots(predicates, ctx.builder);
     match join {
         Some((left, right)) if propagate => {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ALWAYS_KEEP_JOIN_KEY);
             predicates = propagate_constant_for_join(ctx, left, right, predicates, valid);
         }
         _ if propagate => predicates = propagate_constant(ctx, predicates, valid),

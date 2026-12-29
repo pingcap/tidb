@@ -963,9 +963,13 @@ fn get_pushed_down_top_n(
         prefix_len: 0,
     };
     let heavy: Vec<usize> = (0..p.by_items.len()).filter(|&index| contain_heavy_function(&p.by_items[index].expr)).collect();
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_56318, "ON");
+    let optimizes = ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_56318, true) && !heavy.is_empty();
+    if optimizes && store_tp == StoreType::TiKv {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PROJECTION_PUSH_DOWN);
+    }
     // TiKV computes the projection only when it may be pushed.
-    let reuse = ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_56318, true)
-        && !heavy.is_empty()
+    let reuse = optimizes
         && (store_tp != StoreType::TiKv || ctx.sctx.allow_projection_push_down());
     if !reuse {
         let mut top_n = new_top_n();

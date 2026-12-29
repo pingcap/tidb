@@ -230,6 +230,14 @@ fn check_valid_join(join: &LogicalJoin) -> bool {
     )
 }
 
+/// Go `allowAggPushDown`: whether `tidb_opt_agg_push_down` is on. It is asked
+/// only once an aggregation sits on a join or union the rule could push
+/// through, so the variable is recorded only for queries it can change.
+fn allow_agg_push_down(ctx: &RuleContext<'_>) -> bool {
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_AGG_PUSH_DOWN);
+    ctx.allow_agg_push_down
+}
+
 /// Go `checkAnyCountAndSum` (`rule_aggregation_push_down.go:306`), over the
 /// INDEXED descriptors.
 fn check_any_count_and_sum(funcs: &[AggFuncDesc], idxs: &[usize]) -> bool {
@@ -924,7 +932,7 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                 .next()
                 .ok_or_else(|| PlanError::internal("aggregation has no child"))?;
             plan = match child {
-                LogicalPlan::Join(join) if check_valid_join(&join) && ctx.allow_agg_push_down => {
+                LogicalPlan::Join(join) if check_valid_join(&join) && allow_agg_push_down(ctx) => {
                     push_down_over_join(ctx, *agg, *join)?
                 }
                 child => {
@@ -944,7 +952,7 @@ fn agg_push_down(ctx: &RuleContext<'_>, plan: LogicalPlan) -> Result<LogicalPlan
                         other => other,
                     };
                     let child = match child {
-                        LogicalPlan::UnionAll(union) if ctx.allow_agg_push_down => {
+                        LogicalPlan::UnionAll(union) if allow_agg_push_down(ctx) => {
                             let (union, _) = try_agg_push_down_for_union(ctx, &mut agg, *union)?;
                             LogicalPlan::UnionAll(Box::new(union))
                         }

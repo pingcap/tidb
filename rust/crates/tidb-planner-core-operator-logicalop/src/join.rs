@@ -1102,6 +1102,7 @@ impl LogicalJoin {
             self.join_type,
             LogicalJoinType::AntiLeftOuterSemi | LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiSemi
         );
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ALWAYS_KEEP_JOIN_KEY);
         let outcome = tidb_expr::constant_propagation::prop_const_for_outer_join(
             ctx.builder,
             ctx.use_plan_cache,

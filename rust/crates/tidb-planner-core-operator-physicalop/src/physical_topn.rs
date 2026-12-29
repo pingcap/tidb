@@ -173,6 +173,7 @@ fn get_phys_top_n_with_partial_order_property(
 
 /// Go `canUsePartialOrder4TopN`.
 fn can_use_partial_order_4_top_n(lt: &LogicalTopN, ctx: &ExhaustContext<'_>) -> bool {
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PARTIAL_ORDERED_INDEX_FOR_TOP_N);
     ctx.sctx.is_partial_ordered_index_for_top_n_enabled()
         && !lt.by_items.is_empty()
         && lt.base.children().first().is_some_and(check_partial_order_pattern)

@@ -125,6 +125,9 @@ pub fn get_stream_aggs(
         if !prop.is_prefix(&child_prop) {
             continue;
         }
+        if la.has_distinct() {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_DISTINCT_AGG_PUSH_DOWN);
+        }
         if la.has_distinct() && ctx.sctx.allow_distinct_agg_push_down() && !la.distinct_args_meets_property() {
             // if distinct agg push down is allowed, while the distinct args doesn't meet the required property, continue
             // to next possible property check.

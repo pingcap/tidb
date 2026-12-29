@@ -186,8 +186,11 @@ pub(super) fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &Dispatc
     if op.join_type == LogicalJoinType::FullOuter {
         return false;
     }
-    if op.equal_conditions.is_empty() && !op.is_naaj() && ctx.session.mpp_join.allow_cartesian_bcj == 2 {
-        return true;
+    if op.equal_conditions.is_empty() && !op.is_naaj() {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CARTESIAN_BCJ);
+        if ctx.session.mpp_join.allow_cartesian_bcj == 2 {
+            return true;
+        }
     }
     let [left, right] = plan.children() else {
         return false;
@@ -336,6 +339,7 @@ pub(super) fn try_to_get_mpp_hash_join(
             raise(ctx, "MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.");
             return Vec::new();
         }
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CARTESIAN_BCJ);
         if ctx.session.mpp_join.allow_cartesian_bcj == 0 {
             raise(ctx, "MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variable `tidb_opt_broadcast_cartesian_join`.");
             return Vec::new();
@@ -396,6 +400,7 @@ pub(super) fn try_to_get_mpp_hash_join(
             // TiFlash builds either side of a non-null-aware, non-cross
             // semi/anti-semi join.
             preferred_build_index = 1;
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_MPP_OUTER_JOIN_FIXED_BUILD_SIDE);
             if !ctx.session.mpp_join.outer_join_fixed_build_side && count1 > count0 {
                 preferred_build_index = 0;
             }
@@ -405,6 +410,7 @@ pub(super) fn try_to_get_mpp_hash_join(
         }
     }
     if matches!(op.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter) {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_MPP_OUTER_JOIN_FIXED_BUILD_SIDE);
         if use_bcj || op.is_naaj() || op.equal_conditions.is_empty() || ctx.session.mpp_join.outer_join_fixed_build_side {
             if !ctx.session.mpp_join.outer_join_fixed_build_side {
                 fixed_build_side = true;

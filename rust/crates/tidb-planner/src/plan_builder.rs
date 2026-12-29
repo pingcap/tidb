@@ -1846,6 +1846,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             in_insert_stmt: false,
             flags: RewriterSessionFlags {
                 allow_in_subq_to_join_and_agg: ctx.allow_in_subq_to_join_and_agg(),
+                has_allow_in_subq_to_join_and_agg_hint: ctx.has_allow_in_subq_to_join_and_agg_hint(),
                 enable_correlate_subquery: ctx.enable_correlate_subquery(),
                 enable_no_decorrelate_in_select: ctx.enable_no_decorrelate_in_select(),
                 enable_semi_join_rewrite: ctx.enable_semi_join_rewrite(),

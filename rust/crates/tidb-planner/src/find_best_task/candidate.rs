@@ -372,6 +372,7 @@ pub fn compare_candidates(
         (scan, true)
     };
     let risk = compare_risk(left, right);
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RANGE_MAX_COUNT);
     let eq = compare_eq_or_in(left, right, range_max_count);
     let predicates = access + risk + eq;
     let total = access + scan + matched + global;

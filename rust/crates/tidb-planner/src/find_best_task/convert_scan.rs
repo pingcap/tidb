@@ -140,8 +140,11 @@ pub(super) fn get_original_physical_index_scan(
     let mut row_count = path.count_after_access().unwrap_or(table_rows);
     let ds_rows = ds.base.base.stats_info().map_or(0.0, StatsInfo::row_count);
     let has_filters = !path.index_filters.is_empty() || !path.table_filters.is_empty();
-    if (is_match_prop || prop.is_sort_item_empty())
-        && prop.expected_cnt < ds_rows
+    let scales_by_expected = (is_match_prop || prop.is_sort_item_empty()) && prop.expected_cnt < ds_rows;
+    if scales_by_expected && has_filters {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_THRESH);
+    }
+    if scales_by_expected
         && !ignore_index_scan_expected_count(
             ctx.sctx.opt_ordering_idx_sel_thresh(),
             ds.access_path_min_selectivity,

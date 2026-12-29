@@ -610,6 +610,11 @@ pub fn dynamic_prune_fallback(
 ) -> bool {
     let global_stats_ready = crate::stats::stats_table::table_statistics(ctx, catalog, table_id)
         .is_some_and(|statistics| statistics.last_analyze_version > 0);
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44262, if ctx.skip_missing_partition_stats() { "ON" } else { "OFF" });
+    if ctx.optimizer_fix_control().get_str(tidb_fixcontrol::FIX_44262).is_none() {
+        // The variable supplies the value while the fix control is unset.
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
+    }
     let allow_dynamic_without_stats = ctx.optimizer_fix_control().get_bool_with_default(
         tidb_fixcontrol::FIX_44262,
         ctx.skip_missing_partition_stats(),

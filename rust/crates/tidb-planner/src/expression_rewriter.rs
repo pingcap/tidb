@@ -231,6 +231,8 @@ use tidb_hint::{HINT_FLAG_NO_DECORRELATE, HINT_FLAG_SEMI_JOIN_REWRITE};
 pub struct RewriterSessionFlags {
     /// Go `GetAllowInSubqToJoinAndAgg()`.
     pub allow_in_subq_to_join_and_agg: bool,
+    /// Go `StmtCtx.HasAllowInSubqToJoinAndAggHint`.
+    pub has_allow_in_subq_to_join_and_agg_hint: bool,
     /// Go `EnableCorrelateSubquery`.
     pub enable_correlate_subquery: bool,
     /// Go `EnableNoDecorrelateInSelect`.
@@ -246,6 +248,7 @@ impl Default for RewriterSessionFlags {
         Self {
             // Go `vardef.DefOptInSubqToJoinAndAgg` is true.
             allow_in_subq_to_join_and_agg: true,
+            has_allow_in_subq_to_join_and_agg_hint: false,
             enable_correlate_subquery: false,
             enable_no_decorrelate_in_select: false,
             enable_semi_join_rewrite: false,
@@ -1640,6 +1643,11 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         // identical values. If neither is safe, fall back to a semi apply.
         let mut dedup = None;
         let mut outer = outer;
+        if !not && !as_scalar && cor_cols.is_empty() && !self.env.flags.has_allow_in_subq_to_join_and_agg_hint {
+            // A USE_TOJA hint overrides the variable, which then has no
+            // effect on this statement.
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_IN_SUBQ_TO_JOIN_AND_AGG);
+        }
         if self.env.flags.allow_in_subq_to_join_and_agg
             && !not
             && !as_scalar

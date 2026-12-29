@@ -186,6 +186,29 @@ pub fn is_aggregate_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Aggregate { .. } | Expr::GroupConcat { .. })
 }
 
+/// Go `skewDistinctAggApplicable`: whether the skew distinct rewrite can apply
+/// to these aggregate functions, on any store. It mirrors the checks of the
+/// rule: exactly one DISTINCT aggregate, and every aggregate a supported
+/// function over at most one column or constant.
+fn skew_distinct_agg_applicable(agg_funcs: &[Expr]) -> bool {
+    let mut distinct_count = 0;
+    for function in agg_funcs {
+        let Expr::Aggregate { name, distinct, args, .. } = function else {
+            return false;
+        };
+        distinct_count += usize::from(*distinct);
+        if args.len() > 1 || !args.iter().all(|arg| matches!(arg, Expr::Column(_)) || arg.is_value_expr()) {
+            return false;
+        }
+        match tidb_mysql::to_lowercase(name).as_str() {
+            agg_names::COUNT | agg_names::SUM | agg_names::MAX | agg_names::MIN => {}
+            agg_names::AVG if *distinct => {}
+            _ => return false,
+        }
+    }
+    distinct_count == 1
+}
+
 /// Whether `expr` contains a window call anywhere — Go `ast.HasWindowFlag`.
 #[must_use]
 pub fn has_window_flag(expr: &Expr) -> bool {
@@ -1035,6 +1058,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             | flags::PREDICATE_PUSH_DOWN
             | flags::ELIMINATE_AGG
             | flags::ELIMINATE_PROJECTION;
+        if !group_by_items.is_empty() && skew_distinct_agg_applicable(agg_funcs) {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SKEW_DISTINCT_AGG);
+        }
         if self.ctx.enable_skew_distinct_agg() {
             self.opt_flag |= flags::SKEW_DISTINCT_AGG;
         }

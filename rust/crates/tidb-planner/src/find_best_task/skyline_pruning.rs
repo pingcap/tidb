@@ -771,6 +771,7 @@ pub(super) fn append_pruned_range_candidates(
         // work for no benefit. Above a positive RangeMaxCount, still consider
         // shorter prefixes in case probing many missing keys costs more than
         // scanning a prefix.
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RANGE_MAX_COUNT);
         let threshold = usize::try_from(ctx.sctx.range_max_count()).unwrap_or(0);
         if index.read().unique
             && ranges_cover_all_index_columns(path, index)

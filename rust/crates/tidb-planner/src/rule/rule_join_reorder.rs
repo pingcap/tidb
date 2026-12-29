@@ -74,6 +74,7 @@ impl LogicalOptRule for JoinReOrderSolver {
         context: &RuleContext<'_>,
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_ADVANCED_JOIN_REORDER);
         let result = if context.advanced_join_reorder {
             tidb_planner_core_joinorder::optimize(context, plan.clone())
         } else {
@@ -113,6 +114,11 @@ fn optimize_recursive(
                     .join_types
                     .iter()
                     .all(|join_type| join_type.join_type == LogicalJoinType::Inner);
+                if all_inner {
+                    // Only all-inner-join groups ask the threshold: others
+                    // are always greedy.
+                    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THRESHOLD);
+                }
                 let use_greedy = !all_inner
                     || i32::try_from(group.len()).unwrap_or(i32::MAX)
                         > context.join_reorder_threshold;
@@ -232,6 +238,7 @@ fn without_projection_inline<'a>(context: &RuleContext<'a>) -> RuleContext<'a> {
 /// Go `extractJoinGroupImpl`.
 fn extract_join_group_impl(context: &RuleContext<'_>, plan: &mut LogicalPlan) -> JoinGroupResult {
     if let LogicalPlan::Selection(selection) = plan {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THROUGH_SEL);
         if context.join_reorder_through_sel
             && !selection.conditions.iter().any(|condition| {
                 is_mutable_effects_expr(condition) || check_non_deterministic(condition)

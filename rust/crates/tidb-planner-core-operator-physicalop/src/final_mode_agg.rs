@@ -103,7 +103,11 @@ fn can_use_3_stage_4_single_distinct_agg(
     group_by_items: &[Expression],
     enable_3_stage_distinct_agg: bool,
 ) -> bool {
-    if !enable_3_stage_distinct_agg || !group_by_items.is_empty() {
+    if !group_by_items.is_empty() {
+        return false;
+    }
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT3_STAGE_DISTINCT_AGG);
+    if !enable_3_stage_distinct_agg {
         return false;
     }
     let mut distinct_count = 0;
@@ -142,7 +146,12 @@ fn can_use_3_stage_4_multi_distinct_agg(
     enable_3_stage_multi_distinct_agg: bool,
     append_warning: &mut dyn FnMut(&str),
 ) -> Option<GroupingSets> {
-    if !enable_3_stage_distinct_agg || !enable_3_stage_multi_distinct_agg || !group_by_items.is_empty() {
+    if !group_by_items.is_empty() {
+        return None;
+    }
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT3_STAGE_DISTINCT_AGG);
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE3_STAGE_MULTI_DISTINCT_AGG);
+    if !enable_3_stage_distinct_agg || !enable_3_stage_multi_distinct_agg {
         return None;
     }
     let grouping_sets = can_use_3_stage_4_multi_distinct_agg_inner(agg_funcs, append_warning);

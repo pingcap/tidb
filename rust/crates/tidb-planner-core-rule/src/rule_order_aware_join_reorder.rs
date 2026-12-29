@@ -102,6 +102,7 @@ fn optimize_recursive(
             middle_filters,
         ),
         LogicalPlan::Selection(selection) => {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THROUGH_SEL);
             if context.join_reorder_through_sel
                 && !selection.conditions.iter().any(is_mutable_effects_expr)
             {

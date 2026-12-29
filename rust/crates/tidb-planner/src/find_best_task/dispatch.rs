@@ -1197,7 +1197,7 @@ fn find_best_task_4_logical_data_source(
     let mut direct_prop = prop.clone();
     direct_prop.can_add_enforcer = false;
     let direct = find_best_task_4_logical_data_source(ds, &direct_prop, ctx)?;
-    if !direct.invalid() && !ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_46177, true) {
+    if !direct.invalid() && !explore_enforced_plan(ctx) {
         return Ok(direct);
     }
 
@@ -1284,8 +1284,10 @@ pub(super) fn adjust_index_scan_count_by_expected(
         return count_after_access;
     }
     // Go `AdjustRowCountForIndexScanByLimit` records the ratio whenever it
-    // runs.
+    // runs, and the exponent since an index scan has no correlated column
+    // (`crossEstimateIndexRowCount` never answers).
     crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
+    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_EXP_FACTOR);
     if count_after_access <= 0.0 {
         return count_after_access;
     }
@@ -1747,6 +1749,7 @@ pub(super) fn adjust_row_count_for_table_scan_by_limit(
             // estimate counts.
             row_count = tidb_mathutil::float_max(uniform_est, corr_est);
         } else if correlation.abs() < 1.0 {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_EXP_FACTOR);
             let correlation_factor = (1.0 - correlation.abs()).powf(ctx.session.correlation_options.exponent as f64);
             row_count = tidb_mathutil::float_min(count_after_access, uniform_est / correlation_factor);
         }
@@ -1775,10 +1778,15 @@ fn cross_estimate_table_row_count(
 ) -> (f64, bool, f64) {
     let options = ctx.session.correlation_options;
     let Some(table_stats) = ds.table_stats.as_deref().filter(|stats| {
-        options.enabled && !path.table_filters.is_empty() && !stats.hist_coll().is_some_and(|hist| hist.pseudo)
+        !path.table_filters.is_empty() && !stats.hist_coll().is_some_and(|hist| hist.pseudo)
     }) else {
         return (0.0, false, 0.0);
     };
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_CORRELATION_ADJUSTMENT);
+    if !options.enabled {
+        return (0.0, false, 0.0);
+    }
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_THRESHOLD);
     let (column_count, column, correlation) =
         filter_column_correlation(table_stats, &path.table_filters, options.threshold);
     // The histogram reflects the value distribution of the whole table.
@@ -2194,6 +2202,7 @@ fn apply_logical_hint_var_eigen(
         // DISTINCT aggregate prefers the candidate over a root or MPP child
         // task, "the same behavior as before like types := {RootTask} only".
         LogicalPlan::Aggregation(aggregation) if aggregation.has_distinct() => {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_DISTINCT_AGG_PUSH_DOWN);
             if ctx.sctx.allow_distinct_agg_push_down() {
                 child_is_cop
             } else {
@@ -2203,6 +2212,13 @@ fn apply_logical_hint_var_eigen(
         LogicalPlan::Aggregation(aggregation) => aggregation.prefer_agg_to_cop && child_is_cop,
         _ => false,
     }
+}
+
+/// Go `exploreEnforcedPlan`: whether to explore enforced plans for a data
+/// source that already found an unenforced one (issue #46177).
+fn explore_enforced_plan(ctx: &DispatchContext<'_>) -> bool {
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_46177, "ON");
+    ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_46177, true)
 }
 
 /// What Go `hasNormalPreferTask` reads of a candidate and its first child
@@ -2219,9 +2235,10 @@ impl NormalPreference {
         // Go `pushLimitOrTopNForcibly`.
         let meet_threshold = match plan {
             LogicalPlan::Limit(_) => true,
+            LogicalPlan::TopN(_) if matches!(pp, PhysicalPlan::Limit(_)) => true,
             LogicalPlan::TopN(topn) => {
-                matches!(pp, PhysicalPlan::Limit(_))
-                    || topn.count.saturating_add(topn.offset) <= limit_push_down_threshold
+                tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_LIMIT_PUSH_DOWN_THRESHOLD);
+                topn.count.saturating_add(topn.offset) <= limit_push_down_threshold
             }
             _ => false,
         };

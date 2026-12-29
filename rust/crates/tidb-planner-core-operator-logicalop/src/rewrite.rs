@@ -959,6 +959,9 @@ impl PruneColumns<'_, '_> {
         // scalar subquery's left outer apply whose inner columns nothing
         // uses, and prunes the outer child in its place with the parent's
         // columns; the inner child is never pruned.
+        if matches!(&*node, LogicalPlan::Apply(_)) {
+            tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_45822, "ON");
+        }
         let eliminate_apply = matches!(
             &*node,
             LogicalPlan::Apply(op) if op.can_eliminate_apply(

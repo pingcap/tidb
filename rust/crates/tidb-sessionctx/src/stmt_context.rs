@@ -2966,6 +2966,7 @@ pub struct StmtContextData {
     enable_correlate_subquery: bool,
     /// Go `SessionVars.GetAllowInSubqToJoinAndAgg()`.
     allow_in_subq_to_join_and_agg: bool,
+    has_allow_in_subq_to_join_and_agg_hint: bool,
     /// Go `SessionVars.GetMaxExecutionTime()`, in milliseconds.
     max_execution_time_ms: u64,
     /// Go `SessionVars.DMLMaxExecutionTime` for this statement; zero
@@ -3401,10 +3402,12 @@ context_configuration! {
         self
     }
 
-    /// Sets Go `SessionVars.GetAllowInSubqToJoinAndAgg()` for this statement.
+    /// Sets Go `SessionVars.GetAllowInSubqToJoinAndAgg()` for this statement
+    /// and `HasAllowInSubqToJoinAndAggHint`, whether a USE_TOJA hint gave it.
     #[must_use]
-    pub fn with_allow_in_subq_to_join_and_agg(mut self, allow: bool) -> Self {
+    pub fn with_allow_in_subq_to_join_and_agg(mut self, allow: bool, hinted: bool) -> Self {
         self.allow_in_subq_to_join_and_agg = allow;
+        self.has_allow_in_subq_to_join_and_agg_hint = hinted;
         self
     }
 
@@ -4433,6 +4436,7 @@ statement_context_fields! {
             skip_cte_consumer_counts: false,
             enable_correlate_subquery: false,
             allow_in_subq_to_join_and_agg: true,
+            has_allow_in_subq_to_join_and_agg_hint: false,
             max_execution_time_ms: 0,
             dml_max_execution_time_ms: 0,
             dml_timeout_exempt: DmlTimeoutExempt::default(),
@@ -5333,6 +5337,11 @@ impl StmtContext {
     /// Returns Go `SessionVars.GetAllowInSubqToJoinAndAgg()`.
     pub fn allow_in_subq_to_join_and_agg(&self) -> bool {
         self.allow_in_subq_to_join_and_agg
+    }
+
+    /// Returns Go `StmtHints.HasAllowInSubqToJoinAndAggHint`.
+    pub fn has_allow_in_subq_to_join_and_agg_hint(&self) -> bool {
+        self.has_allow_in_subq_to_join_and_agg_hint
     }
 
     /// Returns `@@tidb_opt_enable_no_decorrelate_in_select`.

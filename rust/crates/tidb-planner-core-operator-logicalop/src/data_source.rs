@@ -1727,6 +1727,9 @@ pub fn index_path_is_single_scan(
     source_index: &tidb_model::GoShared<tidb_model::IndexInfo>,
     opt_prefix_index_single_scan: bool,
 ) -> bool {
+    if index_has_prefix_column(ds, source_index) {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFIX_INDEX_SINGLE_SCAN);
+    }
     if opt_prefix_index_single_scan {
         if let Some(required) = &ds.cols_requiring_full_len {
             return required
@@ -1739,6 +1742,19 @@ pub fn index_path_is_single_scan(
         }
     }
     (0..ds.columns.len()).all(|position| index_covers_column(ds, source_index, position, false))
+}
+
+/// Whether `index` keeps only a prefix of one of its columns, which
+/// `tidb_opt_prefix_index_single_scan` is about (Go asks its `IdxColLens`).
+pub fn index_has_prefix_column(ds: &crate::DataSource, index: &tidb_model::GoShared<tidb_model::IndexInfo>) -> bool {
+    index.read().columns.iter_deref().any(|index_column| {
+        let index_column = index_column.read();
+        index_column.length != tidb_datatype::UNSPECIFIED_LENGTH
+            && !ds
+                .schema_column_for_index_column(&index_column)
+                .and_then(|column| column.ret_type.as_deref())
+                .is_some_and(|field_type| index_column.length == field_type.flen())
+    })
 }
 
 /// Go `isIndexCoveringColumns` for one column of the data source's schema.

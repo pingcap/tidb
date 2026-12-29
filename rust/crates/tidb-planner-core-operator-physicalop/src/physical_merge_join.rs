@@ -325,7 +325,11 @@ fn get_enforced_merge_join(p: &LogicalJoin, prop: &PhysicalProperty, ctx: &Exhau
 /// Go `ShouldSkipHashJoin`.
 #[must_use]
 pub fn should_skip_hash_join(p: &LogicalJoin, ctx: &ExhaustContext<'_>) -> bool {
-    p.prefer_any(&[join_hint_flags::NO_HASH_JOIN]) || !ctx.sctx.enable_hash_join()
+    if p.prefer_any(&[join_hint_flags::NO_HASH_JOIN]) {
+        return true;
+    }
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_HASH_JOIN);
+    !ctx.sctx.enable_hash_join()
 }
 
 /// Go `moveEqualToOtherConditions`: the other conditions, and the equal

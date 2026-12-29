@@ -464,6 +464,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for (consumer_count, cte) in consumer_counts.iter().copied().zip(&with.ctes) {
             let consumer_count = if in_view_body { 0 } else { consumer_count };
             let index = self.outer_ctes.len();
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_FORCE_INLINE_CTE);
             self.outer_ctes.push(super::OuterCte {
                 name: go_to_lower(&cte.name),
                 name_original: cte.name.clone(),
@@ -1247,6 +1248,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// looking at the rest.
     #[must_use]
     pub fn try_to_build_sequence(&mut self, ctes: &[usize], plan: LogicalPlan) -> LogicalPlan {
+        if !ctes.is_empty() {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_MPP_SHARED_CTE_EXECUTION);
+        }
         if !self.ctx.enable_mpp_shared_cte_execution() {
             return plan;
         }
