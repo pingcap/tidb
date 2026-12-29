@@ -266,7 +266,7 @@ func TestDumpPlanReplayerAPI(t *testing.T) {
 	require.ErrorContains(t, err, "INSERT command denied to user 'load_user'@'%' for table 't'")
 	// The denied load changes nothing.
 	_, err = db.Exec("select * from planReplayer.t")
-	require.ErrorContains(t, err, "Table 'planReplayer.t' doesn't exist")
+	require.ErrorContains(t, err, "Table 'planreplayer.t' doesn't exist")
 	tk.MustExec("grant insert, select on planReplayer.* to load_user")
 
 	// PLAN REPLAYER LOAD does not change the variables that SEM restricts, the same as SET

@@ -279,6 +279,7 @@ func checkData(t *testing.T, path string, client *testserverclient.TestServerCli
 	tk.MustExec("drop stats test")
 
 	tk.MustExec("create user load_stats_user")
+	defer tk.MustExec("drop user load_stats_user")
 	userDB, err := sql.Open("mysql", client.GetDSN(func(config *mysql.Config) {
 		config.User = "load_stats_user"
 		config.DBName = ""
