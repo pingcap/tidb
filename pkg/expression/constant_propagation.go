@@ -172,8 +172,8 @@ func ValidCompareConstantPredicateHelper(ctx EvalContext, eq *ScalarFunction, co
 	return col, con
 }
 
-// validEqualCond checks if the cond is an expression like [column eq constant].
-func validEqualCond(ctx EvalContext, cond Expression) (*Column, *Constant) {
+// ExtractColumnEqualConstant returns the column and constant in a matching equality, in either operand order.
+func ExtractColumnEqualConstant(ctx EvalContext, cond Expression) (*Column, *Constant) {
 	if eq, ok := cond.(*ScalarFunction); ok {
 		if eq.FuncName.L != ast.EQ {
 			return nil, nil
@@ -540,7 +540,7 @@ func (s *propConstSolver) pickNewEQConds(visited []bool) (retMapper map[int]*Con
 		if visited[i] {
 			continue
 		}
-		col, con := validEqualCond(s.ctx.GetEvalCtx(), cond)
+		col, con := ExtractColumnEqualConstant(s.ctx.GetEvalCtx(), cond)
 		// Then we check if this CNF item is a false constant. If so, we will set the whole condition to false.
 		var ok bool
 		if col == nil {
@@ -777,7 +777,7 @@ func (s *propOuterJoinConstSolver) pickEQCondsOnOuterCol(retMapper map[int]*Cons
 		if visited[i+condsOffset] {
 			continue
 		}
-		col, con := validEqualCond(s.ctx.GetEvalCtx(), cond)
+		col, con := ExtractColumnEqualConstant(s.ctx.GetEvalCtx(), cond)
 		// Then we check if this CNF item is a false constant. If so, we will set the whole condition to false.
 		var ok bool
 		if col == nil {

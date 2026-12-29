@@ -336,28 +336,23 @@ func (e *Engine) loadRangeBatchData(
 	readDurHist.Observe(readSecond)
 
 	sortStart := time.Now()
-	oldSortyGor := sorty.MaxGor
-	sorty.MaxGor = uint64(e.workerConcurrency.Load() * 2)
-	var dupKey, dupVal atomic.Pointer[[]byte]
-	sorty.Sort(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
-		cmp := bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key)
-		if cmp < 0 { // strict comparator like < or >
+	sorty.SortMG(len(e.memKVsAndBuffers.kvs), func(i, k, r, s int) bool {
+		failpoint.InjectCall("duringSortKVs", e)
+		if bytes.Compare(e.memKVsAndBuffers.kvs[i].Key, e.memKVsAndBuffers.kvs[k].Key) < 0 {
 			if r != s {
 				e.memKVsAndBuffers.kvs[r], e.memKVsAndBuffers.kvs[s] = e.memKVsAndBuffers.kvs[s], e.memKVsAndBuffers.kvs[r]
 			}
 			return true
 		}
-		if cmp == 0 && i != k {
-			if dupKey.Load() == nil {
-				key := slices.Clone(e.memKVsAndBuffers.kvs[i].Key)
-				dupKey.Store(&key)
-				value := slices.Clone(e.memKVsAndBuffers.kvs[i].Value)
-				dupVal.Store(&value)
-			}
-		}
 		return false
-	})
-	sorty.MaxGor = oldSortyGor
+	}, int(e.workerConcurrency.Load())*2)
+	dupIdx := -1
+	for i := 1; i < len(e.memKVsAndBuffers.kvs); i++ {
+		if bytes.Equal(e.memKVsAndBuffers.kvs[i-1].Key, e.memKVsAndBuffers.kvs[i].Key) {
+			dupIdx = i
+			break
+		}
+	}
 	sortDur := time.Since(sortStart)
 	sortSecond := sortDur.Seconds()
 	sortDurHist.Observe(sortSecond)
@@ -366,11 +361,13 @@ func (e *Engine) loadRangeBatchData(
 	// of OnDuplicateKeyError, but to make keep compatible with the old code, we
 	// keep this behavior.
 	// TODO: remove this when we have have fully integrated the OnDuplicateKey.
-	if k, v := dupKey.Load(), dupVal.Load(); k != nil {
+	if dupIdx >= 0 {
+		dup := &e.memKVsAndBuffers.kvs[dupIdx]
 		if e.onDup == engineapi.OnDuplicateKeyIgnore {
-			return errors.Errorf("duplicate key found: %s", hex.EncodeToString(*k))
+			return errors.Errorf("duplicate key found: %s", hex.EncodeToString(dup.Key))
 		} else if e.onDup == engineapi.OnDuplicateKeyError {
-			return common.ErrFoundDuplicateKeys.FastGenByArgs(*k, *v)
+			// The error can outlive the buffers holding the sorted KVs.
+			return common.ErrFoundDuplicateKeys.FastGenByArgs(slices.Clone(dup.Key), slices.Clone(dup.Value))
 		}
 	}
 	readAndSortSecond := time.Since(readStart).Seconds()
@@ -387,7 +384,7 @@ func (e *Engine) loadRangeBatchData(
 		deduplicateDur        time.Duration
 	)
 	deduplicatedKVs = e.memKVsAndBuffers.kvs
-	dupFound := dupKey.Load() != nil
+	dupFound := dupIdx >= 0
 	if dupFound {
 		start := time.Now()
 		if e.onDup == engineapi.OnDuplicateKeyRecord {

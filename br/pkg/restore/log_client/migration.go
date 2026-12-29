@@ -436,8 +436,10 @@ func (wm *WithMigrations) Compactions(ctx context.Context, s storeapi.Storage) i
 	})
 }
 
-func (wm *WithMigrations) IngestedSSTs(ctx context.Context, s storeapi.Storage) iter.TryNextor[*backuppb.IngestedSSTs] {
-	filteredOut := iter.FilterOut(stream.LoadIngestedSSTs(ctx, s, wm.fullBackups), func(ebk stream.IngestedSSTsGroup) bool {
+func (wm *WithMigrations) IngestedSSTs(
+	ctx context.Context, s storeapi.Storage, concurrency uint,
+) iter.TryNextor[*backuppb.IngestedSSTs] {
+	filteredOut := iter.FilterOut(stream.LoadIngestedSSTs(ctx, s, wm.fullBackups, concurrency), func(ebk stream.IngestedSSTsGroup) bool {
 		gts := ebk.GroupTS()
 		// Note: if a backup happens during restoring, though its `backupts` is less than the ingested ssts' groupts,
 		// it is still possible that it backed the restored stuffs up.

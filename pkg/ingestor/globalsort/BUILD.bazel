@@ -41,7 +41,6 @@ go_library(
         "@com_github_jfcg_sorty_v2//:sorty",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_failpoint//:failpoint",
-        "@com_github_pkg_errors//:errors",
         "@com_github_prometheus_client_golang//prometheus",
         "@com_github_stretchr_testify//require",
         "@org_uber_go_atomic//:atomic",
@@ -64,7 +63,7 @@ go_test(
     ],
     embed = [":globalsort"],
     flaky = True,
-    shard_count = 43,
+    shard_count = 44,
     deps = [
         "//pkg/dxf/framework/taskexecutor/execute",
         "//pkg/ingestor/engineapi",

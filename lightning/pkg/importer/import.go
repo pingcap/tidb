@@ -903,6 +903,46 @@ func (rc *Controller) saveStatusCheckpoint(ctx context.Context, tableName string
 	}
 }
 
+const finalCheckpointUpdateTimeout = 15 * time.Second
+
+// newCheckpointUpdateContext derives a context that preserves parent's values
+// and remains live for up to graceTimeout after parent is canceled, allowing
+// final drained checkpoint updates to commit on context-aware backends (such as
+// MySQL and cloud object storage) without blocking shutdown indefinitely.
+func newCheckpointUpdateContext(parent context.Context, graceTimeout time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	base := context.WithoutCancel(parent)
+	if parent.Err() != nil {
+		return context.WithTimeout(base, graceTimeout)
+	}
+	ctx, cancel := context.WithCancel(base)
+	var (
+		mu    sync.Mutex
+		timer *time.Timer
+		done  bool
+	)
+	stop := context.AfterFunc(parent, func() {
+		mu.Lock()
+		defer mu.Unlock()
+		if done {
+			return
+		}
+		timer = time.AfterFunc(graceTimeout, cancel)
+	})
+	return ctx, func() {
+		stop()
+		mu.Lock()
+		done = true
+		if timer != nil {
+			timer.Stop()
+		}
+		mu.Unlock()
+		cancel()
+	}
+}
+
 // listenCheckpointUpdates will combine several checkpoints together to reduce database load.
 func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 	var lock sync.Mutex
@@ -912,7 +952,10 @@ func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 	hasCheckpoint := make(chan struct{}, 1)
 	defer close(hasCheckpoint)
 
+	updateCtx, cancelUpdate := newCheckpointUpdateContext(rc.taskCtx, finalCheckpointUpdateTimeout)
+
 	go func() {
+		defer cancelUpdate()
 		for range hasCheckpoint {
 			lock.Lock()
 			cpd := coalesed
@@ -925,7 +968,7 @@ func (rc *Controller) listenCheckpointUpdates(logger log.Logger) {
 			failpoint.Inject("SlowDownCheckpointUpdate", func() {})
 
 			if len(cpd) > 0 {
-				err := rc.checkpointsDB.Update(rc.taskCtx, cpd)
+				err := rc.checkpointsDB.Update(updateCtx, cpd)
 				for _, w := range ws {
 					w <- common.NormalizeOrWrapErr(common.ErrUpdateCheckpoint, err)
 				}
@@ -1587,12 +1630,14 @@ func (rc *Controller) importTables(ctx context.Context) (finalErr error) {
 		m.BytesCounter.WithLabelValues(metric.StateTotalRestore).Add(float64(totalDataSizeToRestore))
 	}
 
+submitLoop:
 	for i := range allTasks {
 		wg.Add(1)
 		select {
 		case taskCh <- allTasks[i]:
 		case <-ctx.Done():
-			return ctx.Err()
+			wg.Done()
+			break submitLoop
 		}
 	}
 

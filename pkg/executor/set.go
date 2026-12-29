@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/extworkload"
+	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -41,6 +42,7 @@ import (
 	disttaskutil "github.com/pingcap/tidb/pkg/util/disttask"
 	"github.com/pingcap/tidb/pkg/util/gcutil"
 	"github.com/pingcap/tidb/pkg/util/logutil"
+	semv1 "github.com/pingcap/tidb/pkg/util/sem"
 	sem "github.com/pingcap/tidb/pkg/util/sem/compat"
 	semv2 "github.com/pingcap/tidb/pkg/util/sem/v2"
 	"github.com/tikv/client-go/v2/oracle/oracles"
@@ -141,8 +143,8 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		}
 	}
 
-	// Check read-only system variables in SEM mode.
-	if semv2.IsEnabled() && semv2.IsReadOnlyVariable(v.Name) {
+	// Check read-only system variables and the cloud storage endpoint allowlist in SEM mode.
+	if semv2.IsEnabled() && (semv2.IsReadOnlyVariable(v.Name) || sysVar.Name == vardef.TiDBCloudStorageAllowedEndpoints) {
 		// Internal sessions (for example the sessions of the TTL job manager)
 		// have no privilege manager bound. They must not be blocked here, and
 		// the missing manager must not be dereferenced.
@@ -159,6 +161,11 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 		sessionVars.StmtCtx.AppendWarning(exeerrors.ErrSettingNoopVariable.FastGenByArgs(sysVar.Name))
 	}
 	if sysVar.HasInstanceScope() && !v.IsGlobal && sessionVars.EnableLegacyInstanceScope {
+		// The planner checks explicit SET INSTANCE, but the implicit instance write is only known here.
+		pm := privilege.GetPrivilegeManager(e.Ctx())
+		if !v.IsInstance && pm != nil && !pm.RequestDynamicVerification(sessionVars.ActiveRoles, "SYSTEM_VARIABLES_ADMIN", false) {
+			return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or SYSTEM_VARIABLES_ADMIN")
+		}
 		// For backward compatibility we will change the v.IsInstance to true,
 		// and append a warning saying this will not be supported in future.
 		v.IsInstance = true
@@ -171,6 +178,12 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 			return err
 		}
 		if v.IsGlobal {
+			// Check the evaluated URI before storage validation can open a server file.
+			if name == vardef.TiDBCloudStorageURI {
+				if err := e.checkCloudStorageURIPrivilege(valStr); err != nil {
+					return err
+				}
+			}
 			err = sessionVars.GlobalVarsAccessor.SetGlobalSysVar(ctx, name, valStr)
 			if err != nil {
 				return err
@@ -285,6 +298,22 @@ func (e *SetExecutor) setSysVariable(ctx context.Context, name string, v *expres
 	// Clients are often noisy in setting session variables such as
 	// autocommit, timezone, etc
 	logutil.BgLogger().Debug("set session var", zap.Uint64("conn", sessionVars.ConnectionID), zap.String("name", name), zap.String("val", valStr))
+	return nil
+}
+
+func (e *SetExecutor) checkCloudStorageURIPrivilege(uri string) error {
+	u, err := objstore.ParseRawURL(uri)
+	if err != nil || !objstore.UsesCredentialsFile(u) {
+		// Leave malformed URIs to the normal storage validator.
+		return nil
+	}
+	if semv1.IsEnabled() {
+		return plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("SET GLOBAL tidb_cloud_storage_uri with credentials-file")
+	}
+	pm := privilege.GetPrivilegeManager(e.Ctx())
+	if pm != nil && !pm.RequestVerification(e.Ctx().GetSessionVars().ActiveRoles, "", "", "", mysql.FilePriv) {
+		return plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE")
+	}
 	return nil
 }
 

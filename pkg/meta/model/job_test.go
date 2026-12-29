@@ -19,7 +19,6 @@ import (
 	"encoding/json"
 	"fmt"
 	goast "go/ast"
-	"go/parser"
 	"go/token"
 	"strconv"
 	"testing"
@@ -324,42 +323,14 @@ func TestSchemaState(t *testing.T) {
 }
 
 func TestActionTypeReserved(t *testing.T) {
-	fset := token.NewFileSet()
-	f, err := parser.ParseFile(fset, "job.go", jobSrc, 0)
-	require.NoError(t, err)
-
 	const reservedStart = int64(200)
 	const reservedEnd = int64(256)
 
-	for _, decl := range f.Decls {
-		genDecl, ok := decl.(*goast.GenDecl)
-		if !ok || genDecl.Tok != token.CONST {
-			continue
-		}
-
-		var prevType goast.Expr
-		for _, spec := range genDecl.Specs {
-			valueSpec, ok := spec.(*goast.ValueSpec)
-			require.True(t, ok)
-
-			if valueSpec.Type != nil {
-				prevType = valueSpec.Type
-			}
-			if !isIdentName(prevType, "ActionType") {
-				continue
-			}
-
-			require.Greaterf(t, len(valueSpec.Values), 0, "unexpected ActionType spec without value: %v", valueSpec.Names)
-
-			for i, name := range valueSpec.Names {
-				expr := valueSpec.Values[min(i, len(valueSpec.Values)-1)]
-				value, ok := int64Value(expr)
-				require.Truef(t, ok, "unexpected ActionType value for %s: %T", name.Name, expr)
-				require.Falsef(t, value >= reservedStart && value < reservedEnd,
-					"action %s must not be in reserved range [%d, %d), but got %d",
-					name.Name, reservedStart, reservedEnd, value)
-			}
-		}
+	for tp, name := range declaredActionTypes(t) {
+		value := int64(tp)
+		require.Falsef(t, value >= reservedStart && value < reservedEnd,
+			"action %s must not be in reserved range [%d, %d), but got %d",
+			name, reservedStart, reservedEnd, value)
 	}
 }
 
@@ -493,6 +464,8 @@ func TestJobCheckInvolvingSchemaInfo(t *testing.T) {
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "p"}}}},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "*"}}}},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{ResourceGroup: "r"}}}},
+		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{AffinityTableGroup: "g"}}}},
+		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{ResourceGroup: "r", AffinityTableGroup: "g"}}}, errStr: "must involve only one type of object"},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{ResourceGroup: "*"}}}},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "p", ResourceGroup: "r"}}}, errStr: "must involve only one type of object"},
 		{job: &Job{InvolvingSchemaInfo: []InvolvingSchemaInfo{{Policy: "p", Database: "d"}}}, errStr: "must involve only one type of object"},
@@ -534,6 +507,7 @@ func TestJobCheckInvolvingSchemaInfo(t *testing.T) {
 				{Database: InvolvingNone, Table: InvolvingNone},
 				{Policy: "PolicyName"},
 				{ResourceGroup: "ResourceGroupName"},
+				{AffinityTableGroup: "GroupName"},
 			},
 		}
 
@@ -548,6 +522,7 @@ func TestJobCheckInvolvingSchemaInfo(t *testing.T) {
 			{Database: InvolvingNone, Table: InvolvingNone},
 			{Policy: "policyname"},
 			{ResourceGroup: "resourcegroupname"},
+			{AffinityTableGroup: "groupname"},
 		}, job.InvolvingSchemaInfo)
 	})
 }

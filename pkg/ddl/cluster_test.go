@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/affinity"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta"
@@ -37,6 +38,7 @@ import (
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
+	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -50,11 +52,39 @@ import (
 	"github.com/tikv/client-go/v2/oracle"
 )
 
+const nextGenFlashbackSkip = "FLASHBACK CLUSTER is not supported in nextgen"
+
 type flashbackTestStore struct{ helper.Storage }
 
 func (flashbackTestStore) Name() string { return "TiKV" }
 
+func TestFlashbackClusterRejectedInNextGen(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("FLASHBACK CLUSTER is supported in classic")
+	}
+	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	expected := variable.ErrNotSupportedInNextGen.FastGenByArgs(
+		"FLASHBACK CLUSTER",
+	)
+	tk.MustGetErrMsg("flashback cluster to timestamp ''", expected.Error())
+	tk.MustGetErrMsg("flashback cluster to tso 1", expected.Error())
+	err := domain.GetDomain(tk.Session()).DDLExecutor().FlashbackCluster(
+		tk.Session(), 1,
+	)
+	require.True(t, variable.ErrNotSupportedInNextGen.Equal(err), "%v", err)
+	tk.MustQuery(
+		"select job_id from mysql.tidb_ddl_job where type = ?",
+		int(model.ActionFlashbackCluster),
+	).Check(testkit.Rows())
+	tk.MustQuery(
+		"admin show ddl jobs 100 where job_type = 'flashback cluster'",
+	).Check(testkit.Rows())
+}
+
 func TestFlashbackClusterRetryAfterSchemaVersionError(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	if kerneltype.IsNextGen() {
 		testenv.UpdateConfigForNextgen(t)
 	}
@@ -150,6 +180,9 @@ func TestFlashbackClusterRetryAfterSchemaVersionError(t *testing.T) {
 }
 
 func TestFlashbackCloseAndResetPDSchedule(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
@@ -198,6 +231,9 @@ func TestFlashbackCloseAndResetPDSchedule(t *testing.T) {
 }
 
 func TestAddDDLDuringFlashback(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -232,6 +268,9 @@ func TestAddDDLDuringFlashback(t *testing.T) {
 }
 
 func TestGlobalVariablesOnFlashback(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -310,6 +349,9 @@ func TestGlobalVariablesOnFlashback(t *testing.T) {
 }
 
 func TestCancelFlashbackCluster(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
@@ -356,6 +398,9 @@ func TestCancelFlashbackCluster(t *testing.T) {
 }
 
 func TestFlashbackClusterWithMaterializedViews(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	const createLog = "create materialized view log on mv_guard.base (a)"
 	const createMV = "create materialized view mv_guard.mv (a, cnt) as select a, count(*) from mv_guard.base group by a"
 	const dropLog = "drop materialized view log on mv_guard.base"
@@ -516,6 +561,9 @@ func TestFlashbackTableMaterializedViews(t *testing.T) {
 }
 
 func TestFlashbackClusterWithMaskingPolicyID(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
@@ -573,7 +621,65 @@ func TestFlashbackClusterWithMaskingPolicyID(t *testing.T) {
 	require.ErrorContains(t, err, "Detected modified system table")
 }
 
+func TestFlashbackClusterWithAffinityTableGroups(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
+	t.Cleanup(serverinfo.SetAffinityTableGroupCapabilityForTest())
+	store := testkit.CreateMockStore(t)
+	affinity.InitManager(nil)
+	t.Cleanup(func() { vardef.EnableAffinityTableGroup.Store(false) })
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("set global tidb_enable_affinity_table_group = on")
+	tk.MustExec("create affinity table group g partitions 2 member_slots = 2")
+
+	timeBeforeDrop, _, safePointSQL, resetGC := MockGC(tk)
+	defer resetGC()
+	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockFlashbackTest", `return(true)`)
+	schemaVersion := func() int64 {
+		ver, err := meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetSchemaVersion()
+		require.NoError(t, err)
+		return ver
+	}
+	flashbackAfter := func(dropDiffs bool, sqls ...string) error {
+		time.Sleep(10 * time.Millisecond)
+		ts, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
+		require.NoError(t, err)
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/injectSafeTS",
+			fmt.Sprintf("return(%v)", oracle.GoTimeToTS(oracle.GetTimeFromTS(ts).Add(10*time.Second))))
+		before := schemaVersion()
+		for _, sql := range sqls {
+			tk.MustExec(sql)
+		}
+		if dropDiffs {
+			require.NoError(t, kv.RunInNewTxn(kv.WithInternalSourceType(context.Background(), kv.InternalTxnDDL), store, true,
+				func(_ context.Context, txn kv.Transaction) error {
+					for ver := before + 1; ver <= schemaVersion(); ver++ {
+						if err := txn.Delete(meta.NewMutator(txn).EncodeSchemaDiffKey(ver)); err != nil {
+							return err
+						}
+					}
+					return nil
+				}))
+		}
+		return tk.ExecToErr(fmt.Sprintf("flashback cluster to timestamp '%s'", oracle.GetTimeFromTS(ts).Format(types.TimeFSPFormat)))
+	}
+
+	// Existing groups do not block flashback if they are unchanged.
+	require.NoError(t, flashbackAfter(false, "create table t (a int)"))
+
+	const createSQL, dropSQL = "create affinity table group g2 partitions 1 member_slots = 1", "drop affinity table group g2"
+	// Without schema diffs, comparing the groups at both endpoints finds the changes.
+	require.ErrorContains(t, flashbackAfter(true, createSQL), "Detected affinity table group changes")
+	require.ErrorContains(t, flashbackAfter(true, dropSQL), "Detected affinity table group changes")
+}
+
 func TestFlashbackClusterWithAffinityChanges(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	cli := &truncateAffinityPDClient{manager: affinity.NewMockManager()}

@@ -104,8 +104,6 @@ func TestHTTPAPIDocSync(t *testing.T) {
 		"/tables/{db}/{table}/disk-usage":            {},
 		"/tables/{db}/{table}/ranges":                {},
 		"/test/{mod}/{op}":                           {},
-		"/test/ddl/hook":                             {},
-		"/test/ttl/trigger/{db}/{table}":             {},
 		"/tiflash/replica-deprecated":                {},
 		"/web/trace":                                 {},
 		"/web/trace/":                                {},

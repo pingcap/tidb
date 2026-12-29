@@ -23,9 +23,9 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/parser/ast"
-	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/session"
 	"github.com/pingcap/tidb/pkg/sessionctx"
+	"github.com/pingcap/tidb/pkg/statistics"
 	statstestutil "github.com/pingcap/tidb/pkg/statistics/handle/ddl/testutil"
 	"github.com/pingcap/tidb/pkg/statistics/handle/globalstats"
 	"github.com/pingcap/tidb/pkg/statistics/handle/types"
@@ -1068,7 +1068,8 @@ partitions 12;`)
 	infoSchema := dom.InfoSchema()
 	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)
-	dom.StatsHandle().AnalyzeHandle().MergePartitionStats2GlobalStatsByTableID(se, core.AnalyzeOptionDefault(), infoSchema, &types.GlobalStatsInfo{StatsVersion: 2}, tbl.Meta().ID)
+	opts := statistics.HistogramOptions{NumBuckets: 256, NumTopN: 100, AllowTopNPruning: true}
+	dom.StatsHandle().AnalyzeHandle().MergePartitionStats2GlobalStatsByTableID(se, opts, infoSchema, &types.GlobalStatsInfo{StatsVersion: 2}, tbl.Meta().ID)
 }
 
 func TestGlobalStatsMergeCombined(t *testing.T) {
@@ -1213,7 +1214,7 @@ func TestGlobalStatsSampledNDV(t *testing.T) {
 		tk.MustExec("update mysql.stats_histograms set null_count=10 where table_id in (?,?) and is_index=0 and hist_id=?", part0, part1, colB)
 	}
 	h := dom.StatsHandle()
-	opts := map[ast.AnalyzeOptionType]uint64{ast.AnalyzeOptNumBuckets: 10, ast.AnalyzeOptNumTopN: 0}
+	opts := statistics.HistogramOptions{NumBuckets: 10}
 	mergedNDV := func(t *testing.T, isIndex bool, id int64) int64 {
 		merged, err := globalstats.MergePartitionStats2GlobalStats(tk.Session(), h.Pool(), h.Tables(), opts, dom.InfoSchema(), tbl, isIndex, []int64{id})
 		require.NoError(t, err)

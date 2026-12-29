@@ -711,9 +711,38 @@ func TestRecoverTablePrivilege(t *testing.T) {
 	tk.MustExec("drop user 'testrecovertable'@'localhost';")
 }
 
+const nextGenFlashbackSkip = "FLASHBACK CLUSTER is not supported in nextgen"
+
 func TestRecoverClusterMeetError(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
+
+	// Flashback without super privilege.
+	tk.MustExec("CREATE USER 'testflashback'@'localhost';")
+	newTk := testkit.NewTestKit(t, store)
+	user := &auth.UserIdentity{Username: "testflashback", Hostname: "localhost"}
+	require.NoError(t, newTk.Session().Auth(user, nil, nil, nil))
+	const flashbackToTimestamp = "flashback cluster to timestamp '%s'"
+	restoreTime := time.Now().Add(-30 * time.Second)
+	sql := fmt.Sprintf(flashbackToTimestamp, restoreTime)
+	newTk.MustGetErrCode(sql, errno.ErrPrivilegeCheckFail)
+	tk.MustExec("drop user 'testflashback'@'localhost';")
+
+	if kerneltype.IsNextGen() {
+		expected := variable.ErrNotSupportedInNextGen
+		tk.MustGetDBError(
+			"flashback cluster to timestamp '2020-01-01 00:00:00'", expected,
+		)
+		tk.MustGetDBError("flashback cluster to tso 1", expected)
+		tk.MustQuery(
+			"select job_id from mysql.tidb_ddl_job where type = ?",
+			int(model.ActionFlashbackCluster),
+		).Check(testkit.Rows())
+		tk.MustQuery(
+			"admin show ddl jobs 100 where job_type = 'flashback cluster'",
+		).Check(testkit.Rows())
+		return
+	}
 
 	tk.MustContainErrMsg(fmt.Sprintf("flashback cluster to timestamp '%s'", time.Now().Add(30*time.Second)), "Not support flashback cluster in non-TiKV env")
 
@@ -738,13 +767,6 @@ func TestRecoverClusterMeetError(t *testing.T) {
 	// out of GC safe point range.
 	tk.MustGetErrCode(fmt.Sprintf("flashback cluster to timestamp '%s'", time.Now().Add(0-60*60*60*time.Second)), int(variable.ErrSnapshotTooOld.Code()))
 
-	// Flashback without super privilege.
-	tk.MustExec("CREATE USER 'testflashback'@'localhost';")
-	newTk := testkit.NewTestKit(t, store)
-	require.NoError(t, newTk.Session().Auth(&auth.UserIdentity{Username: "testflashback", Hostname: "localhost"}, nil, nil, nil))
-	newTk.MustGetErrCode(fmt.Sprintf("flashback cluster to timestamp '%s'", time.Now().Add(0-30*time.Second)), errno.ErrPrivilegeCheckFail)
-	tk.MustExec("drop user 'testflashback'@'localhost';")
-
 	if kerneltype.IsClassic() {
 		// detect modify system table
 		nowTS, err := tk.Session().GetStore().GetOracle().GetTimestamp(context.Background(), &oracle.Option{})
@@ -765,6 +787,9 @@ func TestRecoverClusterMeetError(t *testing.T) {
 }
 
 func TestFlashbackWithSafeTs(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
@@ -826,6 +851,9 @@ func TestFlashbackWithSafeTs(t *testing.T) {
 }
 
 func TestFlashbackTSOWithSafeTs(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
@@ -887,6 +915,9 @@ func TestFlashbackTSOWithSafeTs(t *testing.T) {
 }
 
 func TestFlashbackRetryGetMinSafeTime(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 
@@ -1349,7 +1380,7 @@ func TestFlashbackSchemaMaterializedViewAtomicity(t *testing.T) {
 }
 
 func TestFlashbackSchemaMaterializedViewLogBaseline(t *testing.T) {
-	store := testkit.CreateMockStore(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("set tidb_mview_enable=on")
 	timeBeforeDrop, _, safePointSQL, resetGC := mockGC(tk)
@@ -1369,8 +1400,21 @@ func TestFlashbackSchemaMaterializedViewLogBaseline(t *testing.T) {
 	const sourcesSQL = "select * from mysql.tidb_mview_fast_refresh_source_info order by mview_id, mlog_id"
 	before := tk.MustQuery(sourcesSQL).Rows()
 	require.True(t, exeerrors.ErrMVRefreshLogBaselineChanged.Equal(tk.ExecToErr("refresh materialized view mv2 fast")))
+	// Only one of the two MVs has an unapplied ALTER.
+	dom.DDLNotifier().Stop()
+	tk.MustExec("alter materialized view log on t purge")
+	tk.MustExec("insert into mysql.tidb_mvservice_schedule_sync_state select 'MV', min(MVIEW_ID), 1, 1, 'PENDING' from mysql.tidb_mview_refresh_info")
+	const syncState = "select * from mysql.tidb_mvservice_schedule_sync_state order by OBJECT_TYPE, OBJECT_ID"
+	wantState := tk.MustQuery(syncState).Rows()
+	require.Len(t, wantState, 2)
+	log := wantState[0]
+	require.Equal(t, "APPLIED", log[4])
 	tk.MustExec("drop database mv_recover_baseline")
+	tk.MustQuery(syncState).Check(testkit.Rows())
+	// Simulate delivery of the log ALTER after DROP but before its DROP event.
+	tk.MustExec("insert into mysql.tidb_mvservice_schedule_sync_state values ('MLOG', ?, ?, ?, 'PENDING')", log[1], log[2], log[3])
 	tk.MustExec("flashback database mv_recover_baseline")
+	tk.MustQuery(syncState).Check(wantState)
 	require.Equal(t, before, tk.MustQuery(sourcesSQL).Rows())
 	tk.MustExec("use mv_recover_baseline")
 	require.True(t, exeerrors.ErrMVRefreshLogBaselineChanged.Equal(tk.ExecToErr("refresh materialized view mv2 fast")))
@@ -1432,6 +1476,9 @@ func mockGC(tk *testkit.TestKit) (string, string, string, func()) {
 }
 
 func TestFlashbackClusterWithManyDBs(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip(nextGenFlashbackSkip)
+	}
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 

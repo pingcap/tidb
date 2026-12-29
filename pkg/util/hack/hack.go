@@ -15,6 +15,7 @@
 package hack
 
 import (
+	"runtime"
 	"unsafe"
 )
 
@@ -44,4 +45,23 @@ func init() {
 // GetBytesFromPtr return a bytes array from the given ptr and length
 func GetBytesFromPtr(ptr unsafe.Pointer, length int) []byte {
 	return unsafe.Slice((*byte)(ptr), length)
+}
+
+// GrowStack16K pre-grows the current goroutine's stack to at least 16 KB.
+//
+// An out-of-line 8 KB stack frame (8192 B + saved BP + ~928 B Go stackGuard >
+// 8 KB) forces a goroutine starting with a 2/4/8 KB stack to grow to 16 KB in a
+// single shallow runtime.morestack call at worker entry, then releases the 8 KB
+// frame on return so nearly the full ~15 KB usable stack remains available to
+// subsequent calls.
+//
+// Keeping the target at 16 KB (rather than a 16 KB inline ballast, which forces
+// a 32 KB stack) is intentional: Go's per-P mcache.stackcache only caches stacks
+// strictly smaller than _StackCacheSize (32 KB in runtime/stack.go), so 32 KB
+// stacks fall back to mheap_.allocManual/freeManual under the global heap lock.
+//
+//go:noinline
+func GrowStack16K() {
+	var data [8192]byte
+	runtime.KeepAlive(&data)
 }

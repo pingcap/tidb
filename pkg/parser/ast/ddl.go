@@ -28,6 +28,8 @@ import (
 var (
 	_ DDLNode = &AlterTableStmt{}
 	_ DDLNode = &AlterSequenceStmt{}
+	_ DDLNode = &CreateAffinityTableGroupStmt{}
+	_ DDLNode = &DropAffinityTableGroupStmt{}
 	_ DDLNode = &AlterPlacementPolicyStmt{}
 	_ DDLNode = &AlterResourceGroupStmt{}
 	_ DDLNode = &CreateDatabaseStmt{}
@@ -801,7 +803,8 @@ func (n *FullTextParserSpec) ValidateParams() string {
 		if n.Ngram != nil {
 			return "fulltext parser PATH_HIERARCHY does not support NGRAM parameters"
 		}
-	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1, FullTextParserTypeExactV1:
+	case FullTextParserTypeStandardV1, FullTextParserTypeMultilingualV1,
+		FullTextParserTypeJapaneseV1, FullTextParserTypeExactV1:
 		if n.Ngram != nil || n.PathHierarchy != nil {
 			return "fulltext parser " + n.ParserType.SQLName() + " does not support parameters"
 		}
@@ -985,7 +988,7 @@ type IndexOption struct {
 // so an older TiDB binary can execute a legacy shared-parser FULLTEXT DDL job.
 // The old implementation only supports STANDARD and MULTILINGUAL.
 //
-// For NGRAM/PATH_HIERARCHY/EXACT or for column-level parsers the legacy field
+// For other parsers or column-level definitions, the legacy field
 // is cleared, so an older owner that ignores FullTextParser and the typed parts
 // would build the index with STANDARD silently during a rolling upgrade. Such
 // jobs are only safe once every TiDB server understands the typed form, so
@@ -2683,6 +2686,85 @@ func (n *CreatePlacementPolicyStmt) Accept(v Visitor) (Node, bool) {
 	return v.Leave(n)
 }
 
+// CreateAffinityTableGroupStmt is a statement to create an affinity table group.
+type CreateAffinityTableGroupStmt struct {
+	ddlNode
+
+	IfNotExists bool
+	GroupName   CIStr
+	Partitions  uint64
+	// MemberSlots is nil when MEMBER_SLOTS is omitted.
+	MemberSlots *uint64
+}
+
+// Restore implements Node interface.
+func (n *CreateAffinityTableGroupStmt) Restore(ctx *format.RestoreCtx) error {
+	if ctx.Flags.HasTiDBSpecialCommentFlag() {
+		if strings.Contains(n.GroupName.O, "*/") {
+			return errors.New("cannot restore CREATE AFFINITY TABLE GROUP as a TiDB special comment: group name contains a comment terminator")
+		}
+		return restoreStmtInSpecialComment(ctx, n, tidb.FeatureIDAffinityTableGroup)
+	}
+
+	ctx.WriteKeyWord("CREATE AFFINITY TABLE GROUP ")
+	if n.IfNotExists {
+		ctx.WriteKeyWord("IF NOT EXISTS ")
+	}
+	ctx.WriteName(n.GroupName.O)
+	ctx.WriteKeyWord(" PARTITIONS ")
+	ctx.WritePlainf("%d", n.Partitions)
+	if n.MemberSlots != nil {
+		ctx.WriteKeyWord(" MEMBER_SLOTS ")
+		ctx.WritePlainf("= %d", *n.MemberSlots)
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *CreateAffinityTableGroupStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*CreateAffinityTableGroupStmt)
+	return v.Leave(n)
+}
+
+// DropAffinityTableGroupStmt is a statement to drop an affinity table group.
+type DropAffinityTableGroupStmt struct {
+	ddlNode
+
+	IfExists  bool
+	GroupName CIStr
+}
+
+// Restore implements Node interface.
+func (n *DropAffinityTableGroupStmt) Restore(ctx *format.RestoreCtx) error {
+	if ctx.Flags.HasTiDBSpecialCommentFlag() {
+		if strings.Contains(n.GroupName.O, "*/") {
+			return errors.New("cannot restore DROP AFFINITY TABLE GROUP as a TiDB special comment: group name contains a comment terminator")
+		}
+		return restoreStmtInSpecialComment(ctx, n, tidb.FeatureIDAffinityTableGroup)
+	}
+
+	ctx.WriteKeyWord("DROP AFFINITY TABLE GROUP ")
+	if n.IfExists {
+		ctx.WriteKeyWord("IF EXISTS ")
+	}
+	ctx.WriteName(n.GroupName.O)
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *DropAffinityTableGroupStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*DropAffinityTableGroupStmt)
+	return v.Leave(n)
+}
+
 // MaskingPolicyState represents the optional ENABLE/DISABLE state of a masking policy.
 type MaskingPolicyState struct {
 	Enabled  bool
@@ -3743,6 +3825,7 @@ const (
 	TableOptionSequence
 	TableOptionAffinity
 	TableOptionStartTransaction
+	TableOptionAffinityTableGroup
 	TableOptionPlacementPolicy = TableOptionType(PlacementOptionPolicy)
 	TableOptionStatsBuckets    = TableOptionType(StatsOptionBuckets)
 	TableOptionStatsTopN       = TableOptionType(StatsOptionTopN)
@@ -4203,6 +4286,16 @@ func (n *TableOption) Restore(ctx *format.RestoreCtx) error {
 		})
 	case TableOptionStartTransaction:
 		ctx.WriteKeyWord("START TRANSACTION")
+	case TableOptionAffinityTableGroup:
+		if ctx.Flags.HasTiDBSpecialCommentFlag() && strings.Contains(n.StrValue, "*/") {
+			return errors.New("cannot restore AFFINITY TABLE GROUP as a TiDB special comment: group name contains a comment terminator")
+		}
+		return ctx.WriteWithSpecialComments(tidb.FeatureIDAffinityTableGroup, func() error {
+			ctx.WriteKeyWord("AFFINITY TABLE GROUP ")
+			ctx.WritePlain("= ")
+			ctx.WriteName(n.StrValue)
+			return nil
+		})
 	default:
 		return errors.Errorf("invalid TableOption: %d", n.Tp)
 	}

@@ -29,6 +29,7 @@ import (
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
+	"github.com/pingcap/tidb/pkg/meta/masking"
 	"github.com/pingcap/tidb/pkg/meta/metadef"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
@@ -88,6 +89,11 @@ func WithPreprocessorReturn(ret *PreprocessorReturn) PreprocessOpt {
 // by the caller instead of upgrading table metadata through MDL.
 func useProvidedInfoSchemaAsIs(p *preprocessor) {
 	p.useInfoSchemaAsIs = true
+}
+
+func forMViewSchemaInference(proc *preprocessor) {
+	useProvidedInfoSchemaAsIs(proc)
+	proc.flag |= inMViewSchemaInference
 }
 
 // TryAddExtraLimit trys to add an extra limit for SELECT or UNION statement when sql_select_limit is set.
@@ -188,6 +194,7 @@ const (
 	inImportInto
 	// inAnalyze is set when visiting an analyze statement.
 	inAnalyze
+	inMViewSchemaInference
 )
 
 // PreprocessorReturn is used to retain information obtained in the preprocessor.
@@ -263,6 +270,10 @@ type preprocessor struct {
 	err error
 
 	resolveCtx *resolve.Context
+
+	// Skip sequence name resolution in unsupported masking expressions. DDL
+	// validation rejects them after the implicit commit.
+	skipMaskingPolicyExpr ast.ExprNode
 
 	// useInfoSchemaAsIs keeps table resolution on the infoschema selected by the
 	// caller, instead of upgrading table metadata to the latest domain schema.
@@ -574,8 +585,9 @@ func (p *preprocessor) extractSchema(in ast.Node) []ast.CIStr {
 		dbNames = append(dbNames, p.extractUpdateSchemas(node)...)
 	case *ast.SelectStmt:
 		if node.LockInfo != nil {
+			vars := p.sctx.GetSessionVars()
 			if logicalop.IsSelectForUpdateLockType(node.LockInfo.LockType) ||
-				(logicalop.IsSelectForShareLockType(node.LockInfo.LockType) && p.sctx.GetSessionVars().SharedLockPromotion) {
+				(node.LockInfo.IsForShare() && (vars.EnableSelectForShare || vars.SharedLockPromotion)) {
 				allTables := func(*ast.TableName, *resolve.TableNameW) bool { return true }
 				dbNames = append(dbNames, p.schemasForMatchingTables(node.LockInfo.Tables, allTables)...)
 				if len(dbNames) == 0 {
@@ -627,6 +639,9 @@ func (p *preprocessor) checkSchemaReadOnly(dbName ast.CIStr) {
 }
 
 func (p *preprocessor) Enter(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		return true
+	}
 	switch node := in.(type) {
 	case *ast.AdminStmt:
 		p.checkAdminCheckTableGrammar(node)
@@ -666,6 +681,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		p.flag |= inCreateOrDropTable
 		p.resolveCreateTableStmt(node)
 		p.checkCreateTableGrammar(node)
+	case *ast.CreateMaskingPolicyStmt:
+		if masking.CheckExpressionSyntax(node.Expr) != nil {
+			p.skipMaskingPolicyExpr = node.Expr
+		}
 	case *ast.CreateViewStmt:
 		p.stmtTp = TypeCreate
 		p.flag |= inCreateOrDropTable
@@ -703,6 +722,10 @@ func (p *preprocessor) Enter(in ast.Node) bool {
 		}
 		p.resolveAlterTableStmt(node)
 		p.checkAlterTableGrammar(node)
+	case *ast.AlterTableSpec:
+		if node.MaskingPolicyExpr != nil && masking.CheckExpressionSyntax(node.MaskingPolicyExpr) != nil {
+			p.skipMaskingPolicyExpr = node.MaskingPolicyExpr
+		}
 	case *ast.AlterMaterializedViewStmt:
 		p.stmtTp = TypeAlter
 		// ALTER MATERIALIZED VIEW validates its target during DDL handling; do not
@@ -1058,6 +1081,10 @@ func (p *preprocessor) checkBindGrammar(originNode, hintedNode ast.StmtNode, def
 }
 
 func (p *preprocessor) Leave(in ast.Node) bool {
+	if in == p.skipMaskingPolicyExpr {
+		p.skipMaskingPolicyExpr = nil
+		return p.err == nil
+	}
 	switch x := in.(type) {
 	case *ast.CreateTableStmt:
 		p.flag &= ^inCreateOrDropTable
@@ -1490,6 +1517,9 @@ func (p *preprocessor) checkCreateViewWithSelect(stmt ast.Node) {
 			return
 		}
 		if s.LockInfo != nil && s.LockInfo.LockType != ast.SelectLockNone {
+			if p.rejectSkipLocked(s.LockInfo) {
+				return
+			}
 			s.LockInfo.LockType = ast.SelectLockNone
 			return
 		}
@@ -1799,33 +1829,42 @@ func (p *preprocessor) checkConstraintGrammar(stmt *ast.Constraint) {
 	p.err = checkIndexSpecs(stmt.Option, stmt.Keys)
 }
 
+func (p *preprocessor) rejectSkipLocked(lock *ast.SelectLockInfo) bool {
+	if lock != nil && (lock.LockType == ast.SelectLockForUpdateSkipLocked || lock.LockType == ast.SelectLockForShareSkipLocked) {
+		p.err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("SKIP LOCKED")
+		return true
+	}
+	return false
+}
+
 func (p *preprocessor) checkSelectNoopFuncs(stmt *ast.SelectStmt) {
-	noopFuncsMode := p.sctx.GetSessionVars().NoopFuncsMode
-	if noopFuncsMode == variable.OnInt {
-		// Set `ForShareLockEnabledByNoop` properly before returning.
-		// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-		// executed as `for update` statements despite setting of noop functions.
-		if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-			stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-			!p.sctx.GetSessionVars().SharedLockPromotion {
-			p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
-		}
+	if p.rejectSkipLocked(stmt.LockInfo) {
 		return
 	}
-	// When `tidb_enable_shared_lock_promotion` is enabled, the `for share` statements would be
-	// executed as `for update` statements.
-	if stmt.LockInfo != nil && (stmt.LockInfo.LockType == ast.SelectLockForShare ||
-		stmt.LockInfo.LockType == ast.SelectLockForShareNoWait) &&
-		!p.sctx.GetSessionVars().SharedLockPromotion {
-		err := expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE")
-		if noopFuncsMode == variable.OffInt {
-			p.err = err
-			return
-		}
-		// NoopFuncsMode is Warn, append an error
-		p.sctx.GetSessionVars().StmtCtx.AppendWarning(err)
-		p.sctx.GetSessionVars().StmtCtx.ForShareLockEnabledByNoop = true
+	if stmt.LockInfo.IsForShare() {
+		p.err = checkForShareMode(p.sctx.GetSessionVars())
 	}
+}
+
+// Prepared statements must check the current mode again at EXECUTE.
+func checkForShareMode(vars *variable.SessionVars) error {
+	if vars.EnableSelectForShare {
+		vars.StmtCtx.HasNativeSelectForShare = true
+		return nil
+	}
+	if vars.SharedLockPromotion {
+		return nil
+	}
+	if vars.NoopFuncsMode != variable.OnInt {
+		if vars.NoopFuncsMode == variable.OffInt {
+			return expression.ErrFunctionsNoopImpl.GenWithStack("FOR SHARE (LOCK IN SHARE MODE) is disabled; " +
+				"on TiDB Classic, set tidb_enable_select_for_share=ON in a pessimistic READ COMMITTED or REPEATABLE READ transaction " +
+				"(tidb_enable_noop_functions alone does not lock rows)")
+		}
+		vars.StmtCtx.AppendWarning(expression.ErrFunctionsNoopImpl.GenWithStackByArgs("LOCK IN SHARE MODE"))
+	}
+	vars.StmtCtx.ForShareLockEnabledByNoop = true
+	return nil
 }
 
 func (p *preprocessor) checkGroupBy(stmt *ast.GroupByClause) {
@@ -1983,6 +2022,9 @@ func checkUnsupportedTableOptions(options []*ast.TableOption) error {
 			err = dbterror.ErrTableOptionInsertMethodUnsupported
 		case ast.TableOptionEngine:
 			err = checkTableEngine(option.StrValue)
+		case ast.TableOptionAffinityTableGroup:
+			// TODO: remove this case when DDL handles the AFFINITY TABLE GROUP option.
+			err = plannererrors.ErrNotSupportedYet.GenWithStackByArgs("AFFINITY TABLE GROUP")
 		}
 		if err != nil {
 			return err
@@ -2252,7 +2294,7 @@ func (p *preprocessor) handleTableName(tn *ast.TableName) {
 		return
 	}
 
-	if p.stmtTp == TypeSelect {
+	if p.stmtTp == TypeSelect && p.flag&inMViewSchemaInference == 0 {
 		if p.err = p.staleReadProcessor.OnSelectTable(tn); p.err != nil {
 			return
 		}
@@ -2838,8 +2880,8 @@ func tryLockMDLAndUpdateSchemaIfNecessary(ctx context.Context, sctx base.PlanCon
 			return nil, err
 		}
 		dbInfoLatest, _ := latestIS.SchemaByName(dbName)
-		if dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
-			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbInfo.Name.L)
+		if dbInfo == nil || dbInfoLatest == nil || dbInfo.ReadOnly != dbInfoLatest.ReadOnly {
+			return nil, domain.ErrInfoSchemaChanged.GenWithStack("public schema %s read only state has changed", dbName.L)
 		}
 		if !skipLock {
 			sctx.GetSessionVars().GetRelatedTableForMDL().Store(tbl.Meta().ID, domainSchemaVer)

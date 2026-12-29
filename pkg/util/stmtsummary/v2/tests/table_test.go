@@ -32,6 +32,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/executor"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
@@ -280,6 +281,15 @@ func TestStmtSummaryTable(t *testing.T) {
 }
 
 func TestStmtSummaryRUVersion(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		const engineFormula = "cpuwork + scanbyte + netbyte + frontendcompilebyte + hashstaterow + joinoutputrow + writestatement + operatornum + writekey + writebyte"
+		calculator, err := executor.CompileFormula(engineFormula, engineFormula,
+			"("+engineFormula+") * 10", "tidbRU + tikvRU + tiflashRU")
+		require.NoError(t, err)
+		previous := executor.StatementRUFormulaCalculator
+		executor.StatementRUFormulaCalculator = calculator
+		t.Cleanup(func() { executor.StatementRUFormulaCalculator = previous })
+	}
 	defer config.RestoreFunc()()
 	setupStmtSummary()
 	defer closeStmtSummary()

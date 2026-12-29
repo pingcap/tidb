@@ -138,6 +138,7 @@ type PointGetExecutor struct {
 	snapshot         kv.Snapshot
 	done             bool
 	lock             bool
+	inShareMode      bool
 	lockWaitTime     int64
 	rowDecoder       *rowcodec.ChunkDecoder
 
@@ -212,10 +213,12 @@ func (e *PointGetExecutor) Init(p *physicalop.PointGetPlan) {
 	e.done = false
 	if e.tblInfo.TempTableType == model.TempTableNone {
 		e.lock = p.Lock
-		e.lockWaitTime = p.LockWaitTime
+		e.inShareMode = p.InShareMode
+		e.lockWaitTime = physicalop.ResolveLockWaitTime(p.LockWaitTime, e.Ctx().GetSessionVars().LockWaitTimeout)
 	} else {
 		// Temporary table should not do any lock operations
 		e.lock = false
+		e.inShareMode = false
 		e.lockWaitTime = 0
 	}
 	e.rowDecoder = decoder
@@ -513,6 +516,15 @@ func applyMaskingExprs(sctx sessionctx.Context, schema *expression.Schema, maski
 				if err != nil {
 					return err
 				}
+				if fieldType := fieldTypes[colIdx]; fieldType.GetType() == mysql.TypeBit {
+					// BIT expressions can return integers, but the chunk stores BIT values as bytes.
+					switch result.Kind() {
+					case types.KindInt64:
+						result.SetMysqlBit(types.EncodeBitValue(uint64(result.GetInt64()), fieldType.GetFlen()))
+					case types.KindUint64:
+						result.SetMysqlBit(types.EncodeBitValue(result.GetUint64(), fieldType.GetFlen()))
+					}
+				}
 				maskedChunk.AppendDatum(colIdx, &result)
 			} else {
 				datum := row.GetDatum(colIdx, schema.Columns[colIdx].RetType)
@@ -691,7 +703,7 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 			return nil, err
 		}
 
-		lockCtx, err := newLockCtx(e.Ctx(), lockWaitTime, 1, false)
+		lockCtx, err := newSelectLockCtx(e.Ctx(), lockWaitTime, 1, e.inShareMode)
 		if err != nil {
 			return nil, err
 		}
@@ -701,9 +713,10 @@ func (e *PointGetExecutor) lockKeyBase(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		lockCtx.IterateValuesNotLocked(func(k, v []byte) {
-			seVars.TxnCtx.SetPessimisticLockCache(k, v)
-		})
+		// An RC miss has no lock to keep the cached absence valid in the next statement.
+		if v, ok := lockCtx.Values[string(key)]; ok && !v.AlreadyLocked && (!lockOnlyIfExists || v.Exists) {
+			seVars.TxnCtx.SetPessimisticLockCache(key, v.Value)
+		}
 		if len(e.handleVal) > 0 {
 			seVars.TxnCtx.SetPessimisticLockCache(e.idxKey, e.handleVal)
 		}

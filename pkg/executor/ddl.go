@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
@@ -268,6 +269,10 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		err = e.executeDropResourceGroup(x)
 	case *ast.AlterResourceGroupStmt:
 		err = e.executeAlterResourceGroup(x)
+	case *ast.CreateAffinityTableGroupStmt:
+		err = e.ddlExecutor.CreateAffinityTableGroup(e.Ctx(), x)
+	case *ast.DropAffinityTableGroupStmt:
+		err = e.ddlExecutor.DropAffinityTableGroup(e.Ctx(), x)
 	}
 	if err != nil {
 		// If the owner return ErrTableNotExists error when running this DDL, it may be caused by schema changed,
@@ -677,6 +682,12 @@ func (e *DDLExec) getRecoverTableByTableName(tableName *ast.TableName, forFlashb
 }
 
 func (e *DDLExec) executeFlashBackCluster(s *ast.FlashBackToTimestampStmt) error {
+	if kerneltype.IsNextGen() {
+		return variable.ErrNotSupportedInNextGen.GenWithStackByArgs(
+			"FLASHBACK CLUSTER",
+		)
+	}
+
 	// Check `TO TSO` clause
 	if s.FlashbackTSO > 0 {
 		return e.ddlExecutor.FlashbackCluster(e.Ctx(), s.FlashbackTSO)

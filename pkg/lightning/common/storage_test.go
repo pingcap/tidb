@@ -29,3 +29,9 @@ func TestGetStorageSize(t *testing.T) {
 	require.Greater(t, size.Capacity, uint64(0))
 	require.Greater(t, size.Available, uint64(0))
 }
+
+func TestMinFreeDiskBytes(t *testing.T) {
+	require.Equal(t, uint64(0), common.MinFreeDiskBytes(0))
+	require.Equal(t, uint64(10), common.MinFreeDiskBytes(100))
+	require.Equal(t, uint64(11), common.MinFreeDiskBytes(101))
+}

@@ -189,6 +189,7 @@ func TestSensitiveStatement(t *testing.T) {
 
 func TestTableOptimizerHintRestore(t *testing.T) {
 	testCases := []NodeRestoreTestCase{
+		{"USE_INDEX(t1)", "USE_INDEX(`t1` )"},
 		{"USE_INDEX(t1 c1)", "USE_INDEX(`t1` `c1`)"},
 		{"USE_INDEX(test.t1 c1)", "USE_INDEX(`test`.`t1` `c1`)"},
 		{"USE_INDEX(@sel_1 t1 c1)", "USE_INDEX(@`sel_1` `t1` `c1`)"},
@@ -223,7 +224,11 @@ func TestTableOptimizerHintRestore(t *testing.T) {
 		{"INDEX_LOOKUP_PUSHDOWN(t1@sel_1 c1)", "INDEX_LOOKUP_PUSHDOWN(`t1`@`sel_1` `c1`)"},
 		{"INDEX_LOOKUP_PUSHDOWN(test.t1@sel_1 c1)", "INDEX_LOOKUP_PUSHDOWN(`test`.`t1`@`sel_1` `c1`)"},
 		{"INDEX_LOOKUP_PUSHDOWN(test.t1@sel_1 partition(p0) c1)", "INDEX_LOOKUP_PUSHDOWN(`test`.`t1`@`sel_1` PARTITION(`p0`) `c1`)"},
+		{"SKIP_SCAN(t1)", "SKIP_SCAN(`t1` )"},
 		{"SKIP_SCAN(t1 idx1)", "SKIP_SCAN(`t1` `idx1`)"},
+		{"NO_SKIP_SCAN()", "NO_SKIP_SCAN()"},
+		{"NO_SKIP_SCAN(t1)", "NO_SKIP_SCAN(`t1`)"},
+		{"NO_SKIP_SCAN(t1, idx1, idx2)", "NO_SKIP_SCAN(`t1` `idx1`, `idx2`)"},
 		{"NO_SKIP_SCAN(test.t1@sel_1 partition(p0) idx1)", "NO_SKIP_SCAN(`test`.`t1`@`sel_1` PARTITION(`p0`) `idx1`)"},
 		{"SKIP_SCAN(skip_scan no_skip_scan)", "SKIP_SCAN(`skip_scan` `no_skip_scan`)"},
 		{"TIFLASH_LM_FILTER(t1, c1, c2)", "TIFLASH_LM_FILTER(`t1`, `c1`, `c2`)"},

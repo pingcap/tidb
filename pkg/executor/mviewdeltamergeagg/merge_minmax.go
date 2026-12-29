@@ -227,11 +227,36 @@ func (e *Exec) buildMinMaxMerger(
 	}
 }
 
+// MatchesOutputType checks whether a refresh value fits the stored MV column
+// without conversion. CREATE MATERIALIZED VIEW can promote a multibyte TEXT
+// result to MEDIUMTEXT when interpreting its byte limit as a character count.
+func MatchesOutputType(output, input *types.FieldType) bool {
+	if output.Equal(input) {
+		return true
+	}
+	if output.GetType() != mysql.TypeMediumBlob || input.GetType() != mysql.TypeBlob {
+		return false
+	}
+	cs, err := charset.GetCharsetInfo(input.GetCharset())
+	if err != nil || cs.Maxlen <= 1 {
+		return false
+	}
+	textLen, _ := mysql.GetDefaultFieldLengthAndDecimal(mysql.TypeBlob)
+	if input.GetFlen() != textLen {
+		return false
+	}
+	mediumLen, _ := mysql.GetDefaultFieldLengthAndDecimal(mysql.TypeMediumBlob)
+	promoted := *input
+	promoted.SetType(mysql.TypeMediumBlob)
+	promoted.SetFlen(mediumLen)
+	return output.Equal(&promoted)
+}
+
 func validateMinMaxValueTypes(outputTp, addedTp, removedTp *types.FieldType) error {
 	if outputTp == nil || addedTp == nil || removedTp == nil {
 		return errors.New("type is unavailable")
 	}
-	if !outputTp.Equal(addedTp) || !outputTp.Equal(removedTp) {
+	if !addedTp.Equal(removedTp) || !MatchesOutputType(outputTp, addedTp) {
 		return errors.Errorf(
 			"value type mismatch: output=%s added=%s removed=%s",
 			outputTp.String(),
