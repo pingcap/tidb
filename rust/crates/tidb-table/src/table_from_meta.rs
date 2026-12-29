@@ -1190,6 +1190,25 @@ pub fn default_value_from_meta(
     crate::column_default::default_of_column(default.as_ref(), column, zone)
 }
 
+/// Go `evalFieldDefaultValue(field, tblInfo)`: the evaluation a simple
+/// expression over `table` takes as its source table.
+pub fn eval_field_default_value<'a>(
+    table: &'a tidb_model::TableInfo,
+    zone: &'a tidb_datatype::SessionTimeZone,
+) -> impl Fn(&str) -> Result<tidb_expr::expression::Expression, tidb_exprctx::EvalError> + 'a {
+    move |name| {
+        let column = table
+            .find_public_column_by_name(name)
+            .ok_or_else(|| tidb_exprctx::EvalError::UnknownColumnInClause(name.to_owned(), "field_list"))?;
+        let column = column.read();
+        let value = default_value_from_meta(table.name.original(), &column, zone)?;
+        Ok(tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
+            value,
+            column.field_type.clone(),
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

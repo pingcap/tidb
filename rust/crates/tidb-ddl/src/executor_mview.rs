@@ -822,8 +822,11 @@ pub(crate) fn build_mview_single_table_expr(
     let columns: Vec<tidb_model::ColumnInfo> = base.cols().iter_deref().map(|column| column.read().clone()).collect();
     let context = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
     let ids = tidb_exprctx::SimplePlanColumnIdAllocator::new(0);
-    let mut options =
-        tidb_expr::simple_expr::BuildOptions::new().with_table_info(&context, &ids, base_schema, &table, &columns)?;
+    let zone = tidb_expr::column_resolver::ColumnResolver::time_zone(&context);
+    let default = tidb_table::table_from_meta::eval_field_default_value(base, &zone);
+    let mut options = tidb_expr::simple_expr::BuildOptions::new()
+        .with_source_table(tidb_expr::simple_expr::SourceTable(&default))
+        .with_table_info(&context, &ids, base_schema, &table, &columns)?;
     if disable_constant_folding {
         options = options.with_disable_constant_folding();
     }

@@ -32,7 +32,7 @@ use tidb_datatype::{FieldName, FieldNameMetadata, FieldType, IdentifierMetadata}
 use tidb_expr::column::Column;
 use tidb_exprctx::SimplePlanColumnIdAllocator;
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::ContextResolver;
+use tidb_expr::column_resolver::{ColumnResolver, ContextResolver};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
     column_infos_2_columns_and_names_with_collate, compose_dnf_condition, extract_columns,
@@ -435,14 +435,19 @@ fn new_cop_context_base(
         .iter()
         .map(|column| column.read().clone())
         .collect::<Vec<_>>();
+    let context = ContextResolver(&*expr_context.eval);
+    let zone = ColumnResolver::time_zone(&context);
+    let default = tidb_table::table_from_meta::eval_field_default_value(&table, &zone);
     let (expr_column_infos, _) = column_infos_2_columns_and_names_with_collate(
-        &ContextResolver(&*expr_context.eval),
+        &context,
         &expr_context.column_ids,
         &IdentifierMetadata::default(),
         &table.name,
         &views,
+        Some(tidb_expr::simple_expr::SourceTable(&default)),
         expr_context.new_collation_enabled(),
     )?;
+    drop(default);
     let handle_output_offsets = resolve_indices_for_handle(&expr_column_infos, &handle_ids);
     let (virtual_columns_output_offsets, virtual_columns_field_types) =
         collect_virtual_column_offsets_and_types(&expr_column_infos);

@@ -140,6 +140,14 @@ fn test_add_index_fetch_rows_from_coprocessor() {
         assert_eq!(handle.iter().map(|part| part.as_raw_bytes().unwrap()).collect::<Vec<_>>(), [text.as_bytes(); 2]);
         assert_eq!(value, Datum::Int(i));
     }
+
+    // Not in Go's test: a virtual column that reads another's DEFAULT.
+    let fetched = fetch(
+        "create table t (a bigint primary key, b int default 3, g int as (default(b) + b) virtual, index idx (g))",
+        &|i| format!("{i}, {i}, default"),
+    );
+    let expected: Vec<_> = (0..8).map(|i| (vec![Datum::Int(i)], Datum::Int(i + 3))).collect();
+    assert_eq!(fetched, expected);
 }
 
 /// Go `TestAddIndexJSONExtractProjectionPushdown`.

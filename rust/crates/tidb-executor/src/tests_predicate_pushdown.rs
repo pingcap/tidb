@@ -19,7 +19,7 @@ mod tests {
     use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions};
 
     /// Builds an expression over these columns.
-    fn over_columns(columns: &[(&str, tidb_datatype::FieldType)]) -> BuildOptions {
+    fn over_columns(columns: &[(&str, tidb_datatype::FieldType)]) -> BuildOptions<'static> {
         let schema = columns.iter().enumerate().map(|(i, (_, ty))| {
             let mut column = tidb_expr::column::Column::new(i as i64 + 1, ty.clone());
             column.id = i as i64 + 1;

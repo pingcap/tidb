@@ -60,13 +60,10 @@
 //!   generated-column string's names against the `TableInfo` BEFORE building,
 //!   because its rewriter needs `ColumnNameExpr.Refer`. This port resolves
 //!   names through [`SchemaNameResolver`] during the single rewrite walk, so
-//!   the pre-pass has no counterpart and the `tblInfo` argument of
-//!   `WithInputSchemaAndNames` is not carried.
-//! - `// boundary:` Go `DEFAULT(col)`. `buildSimpleExpr`'s `SourceTable` also
-//!   feeds `DEFAULT(col)`, which needs `ColumnInfo.DefaultValue` /
-//!   `DefaultIsExpr`. That leg is NOT ported; it stays available to callers
-//!   through [`ColumnResolver::resolve_default`], which
-//!   [`SchemaNameResolver`] forwards to its base context.
+//!   the pre-pass has no counterpart.
+//! - `// boundary:` Go `SourceTable`, which `DEFAULT(col)` reads. A stored
+//!   default is evaluated above this crate, so [`SourceTable`] holds the
+//!   evaluation instead of the table.
 //! - `// boundary:` `WithUseNewCollate`. Stored and reported, but this crate
 //!   derives collation from the process-wide
 //!   `tidb_datatype::new_collation_enabled()` rather than a
@@ -235,19 +232,32 @@ impl ColumnInfoSource for tidb_model::ColumnInfo {
     }
 }
 
+/// Go `BuildOptions.SourceTable`: the default of the table's column of a
+/// name, as `evalFieldDefaultValue` evaluates it.
+#[derive(Clone, Copy)]
+pub struct SourceTable<'a>(pub &'a dyn Fn(&str) -> Result<Expression, EvalError>);
+
+impl std::fmt::Debug for SourceTable<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SourceTable")
+    }
+}
+
 /// Go `BuildOptions` (`expression.go:55`): the optional settings a simple
 /// build accepts.
 ///
 /// Go applies variadic `BuildOption` closures; Rust uses consuming builder
 /// methods, one per Go option, with the same names.
 #[derive(Debug, Clone, Default)]
-pub struct BuildOptions {
+pub struct BuildOptions<'a> {
     /// Go `InputSchema`.
     pub input_schema: Option<Schema>,
     /// Go `InputNames`.
     pub input_names: Vec<FieldName>,
     /// Go `SourceTableDB`.
     pub source_table_db: IdentifierMetadata,
+    /// Go `SourceTable`.
+    pub source_table: Option<SourceTable<'a>>,
     /// Go `AllowCastArray`: whether `CAST(.. AS .. ARRAY)` builds.
     pub allow_cast_array: bool,
     /// Go `TargetFieldType`: when set, the built expression is wrapped in a
@@ -263,7 +273,7 @@ pub struct BuildOptions {
     pub deferred_functions: Vec<&'static str>,
 }
 
-impl BuildOptions {
+impl<'a> BuildOptions<'a> {
     /// Go's zero `BuildOptions` with `UseNewCollate` seeded from the process
     /// collation mode, which is what `buildSimpleExpr` does before applying
     /// any option.
@@ -275,15 +285,20 @@ impl BuildOptions {
         }
     }
 
-    /// Go `WithInputSchemaAndNames(schema, names, table)`.
-    ///
-    /// The `table` argument is dropped: it exists in Go only to reach
-    /// `DEFAULT(col)` metadata, which this seed does not port (see the module
-    /// boundary note).
+    /// Go `WithInputSchemaAndNames(schema, names, table)`; `table` is
+    /// [`Self::with_source_table`]'s.
     #[must_use]
     pub fn with_input_schema_and_names(mut self, schema: Schema, names: Vec<FieldName>) -> Self {
         self.input_schema = Some(schema);
         self.input_names = names;
+        self
+    }
+
+    /// The `table` of Go `WithInputSchemaAndNames` and `WithTableInfo`; call
+    /// it before [`Self::with_table_info`], whose generated columns read it.
+    #[must_use]
+    pub fn with_source_table(mut self, table: SourceTable<'a>) -> Self {
+        self.source_table = Some(table);
         self
     }
 
@@ -311,6 +326,7 @@ impl BuildOptions {
                 &self.source_table_db,
                 table_name,
                 col_infos,
+                self.source_table,
             )?;
             self.input_schema = Some(Schema::new(columns));
             self.input_names = names;
@@ -376,6 +392,8 @@ pub struct SchemaNameResolver<'a> {
     disable_fold: bool,
     /// Go `rewriter.allowBuildCastArray`, from `BuildOptions.AllowCastArray`.
     allow_cast_array: bool,
+    /// Go `rewriter.sourceTable`.
+    source_table: Option<SourceTable<'a>>,
 }
 
 impl<'a> SchemaNameResolver<'a> {
@@ -388,6 +406,7 @@ impl<'a> SchemaNameResolver<'a> {
             names,
             disable_fold: false,
             allow_cast_array: false,
+            source_table: None,
         }
     }
 }
@@ -448,11 +467,27 @@ impl ColumnResolver for SchemaNameResolver<'_> {
         self.base.resolve_default(path)
     }
 
+    /// Go `evalDefaultExprForTable`, when there is a source table.
     fn resolve_default_in_query(
         &self,
         path: &[tidb_ast::Name],
     ) -> Option<Result<Expression, crate::EvalError>> {
-        self.base.resolve_default_in_query(path)
+        let Some(SourceTable(default)) = self.source_table else {
+            return self.base.resolve_default_in_query(path);
+        };
+        Some(match find_field_name(self.names, &qualified_name_of(path)) {
+            Ok(Some(index)) => {
+                let name = &self.names[index].names;
+                let column = if name.original_column.lower.is_empty() { &name.column } else { &name.original_column };
+                default(&column.lower)
+            }
+            Ok(None) => Err(EvalError::UnknownColumnInClause(path.join("."), "field list")),
+            Err(error) => Err(EvalError::Conversion(tidb_terror::TerrorError::registered(
+                tidb_terror::TerrorClass::Expression,
+                tidb_terror::TerrorCode::new(1052),
+                error.to_string(),
+            ))),
+        })
     }
 
     fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
@@ -600,6 +635,7 @@ pub fn build_simple_expr(
     let mut resolver = SchemaNameResolver::new(ctx, schema, &options.input_names);
     resolver.disable_fold = options.disable_fold;
     resolver.allow_cast_array = options.allow_cast_array;
+    resolver.source_table = options.source_table;
 
     let mut expr = rewrite_expr_resolved(node, &resolver)?;
     if !options.deferred_functions.is_empty() {
@@ -905,6 +941,7 @@ pub fn column_infos_2_columns_and_names<C: ColumnInfoSource>(
     db_name: &IdentifierMetadata,
     tbl_name: &CiString,
     col_infos: &[C],
+    source_table: Option<SourceTable<'_>>,
 ) -> Result<(Vec<Column>, Vec<FieldName>), SimpleExprError> {
     column_infos_2_columns_and_names_with_collate(
         ctx,
@@ -912,6 +949,7 @@ pub fn column_infos_2_columns_and_names<C: ColumnInfoSource>(
         db_name,
         tbl_name,
         col_infos,
+        source_table,
         tidb_datatype::new_collation_enabled(),
     )
 }
@@ -929,6 +967,7 @@ pub fn column_infos_2_columns_and_names_with_collate<C: ColumnInfoSource>(
     db_name: &IdentifierMetadata,
     tbl_name: &CiString,
     col_infos: &[C],
+    source_table: Option<SourceTable<'_>>,
     use_new_collate: bool,
 ) -> Result<(Vec<Column>, Vec<FieldName>), SimpleExprError> {
     let table = IdentifierMetadata::from_parts(tbl_name.original(), tbl_name.lowercase());
@@ -969,10 +1008,11 @@ pub fn column_infos_2_columns_and_names_with_collate<C: ColumnInfoSource>(
         // still has no truncate-level knob, so its warning suppression remains
         // a higher-layer boundary while the built expression is the same.
         let node = parse_select_field_expr(generated)?;
-        let options = BuildOptions::new()
+        let mut options = BuildOptions::new()
             .with_input_schema_and_names(mock_schema.clone(), names.clone())
             .with_allow_cast_array(true)
             .with_use_new_collate(use_new_collate);
+        options.source_table = source_table;
         let mut virtual_expr = build_simple_expr(ctx, &node, &options)?;
         resolve_indices_in_place(&mut virtual_expr, &mock_schema)?;
         columns[at].virtual_expr = Some(Box::new(virtual_expr));
@@ -1115,6 +1155,7 @@ mod tests {
             &IdentifierMetadata::default(),
             &CiString::new("t"),
             &table,
+            None,
         )
         .expect("converts");
 
@@ -1937,6 +1978,7 @@ mod tests {
             &IdentifierMetadata::new("test"),
             &CiString::new("t"),
             &table,
+            None,
             true,
         )
         .expect("converts");
@@ -2007,6 +2049,7 @@ mod tests {
             &IdentifierMetadata::new("test"),
             &CiString::new("t"),
             &table,
+            None,
         )
         .expect("converts");
 

@@ -3263,6 +3263,7 @@ create materialized view v6(x,y) as select a,count(1) from t where connection_id
 create materialized view v7(x,y) as select a,count(1) from t where tidb_version()='x' group by a
 create materialized view v8(x,y) as select a,count(1) from t where row_count()=0 group by a
 create materialized view v9(x,y) as select a,count(1) from t where default(a) is null group by a
+=> ERR 8200 CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions
 create materialized view v10(x,y) as select a,count(1) from t where user()='x' group by a
 => ERR 1105 Missing session variable when eval builtin
 create materialized view v11(x,y) as select a,count(1) from t where now()>'2020-01-01' group by a
@@ -3289,7 +3290,6 @@ show create materialized view v20
 => RS v20|CREATE MATERIALIZED VIEW `v20` (`x`, `y`) REFRESH FAST AS SELECT /*+ USE_INDEX(`test`.`t` ) HASH_AGG()*/ `a`,COUNT(1) FROM `test`.`t` GROUP BY `a`|utf8mb4|utf8mb4_bin
 create materialized view v21(x,y,z) as select a,sum(c),count(1) from t group by a
 alter table t modify column c int not null first
-=> ERR 8200 MODIFY COLUMN on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns
 alter table t modify column c bigint not null
 => ERR 8200 MODIFY COLUMN on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns
 ## materialized_view_build_errors
