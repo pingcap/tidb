@@ -119,6 +119,10 @@ Rules for performance work:
   applies to the text `PREPARE`. Rust redacts both.
 - `CREATE GLOBAL BINDING` for a statement whose planning fails on a masked value
   answers the original value in its error. Rust redacts it.
+- `EXPLAIN EXPLORE` misses plans of a statement with a decorrelatable subquery:
+  `genPlanUnderState` plans one tree for every state and takes its hints out again
+  only when the state has a leading or index hint, so a `NO_DECORRELATE` hint stays
+  for all later states. Rust plans each state with its own hints alone.
 
 ## Not ported yet
 
