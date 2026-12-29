@@ -39,7 +39,10 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
+tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-temptable = { path = "../tidb-temptable" }

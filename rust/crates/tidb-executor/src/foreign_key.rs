@@ -651,7 +651,7 @@ impl FKCheckExec {
             .lookup_index
             .ok_or_else(|| DriverError::unsupported("foreign key check has no index"))?;
         let (key, distinct) = tbl
-            .gen_index_key(index_id, vals, None, tbl.table_id(), &ctx.session_zone())
+            .gen_index_key(index_id, &vals, None, tbl.table_id(), &ctx.session_zone())
             .map_err(crate::driver::kv_write_error)?;
         Ok((Key::from_bytes(key), !(distinct && self.plan.idx_is_exclusive)))
     }

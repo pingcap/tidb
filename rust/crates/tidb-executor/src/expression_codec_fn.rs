@@ -114,7 +114,7 @@ fn encode_key_from_row(
         idx_dts.push(convert_to(ctx, value.clone(), &ft)?);
     }
     let zone = ctx.time_zone();
-    tbl.gen_index_key(idx_info.id, idx_dts, Some(&handle), physical_id, &zone)
+    tbl.gen_index_key(idx_info.id, &idx_dts, Some(&handle), physical_id, &zone)
         .map(|(key, _)| key)
         .map_err(|error| raw(error.into_mysql_error().message))
 }

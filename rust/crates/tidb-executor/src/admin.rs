@@ -705,15 +705,15 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         if let Some((table_info, index_infos)) = plan.filter(|_| fast_check) {
             let checked = index_infos.len();
             let is = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
-            crate::fast_check_table::FastCheckTableExec::new(
+            let exec = crate::fast_check_table::FastCheckTableExec::new(
                 &ctx,
                 self.session_vars(),
                 database,
                 (table_info, index_infos),
                 self.snapshot_ts(&ctx),
                 is,
-            )?
-            .next(&|| self.get_sys_session())?;
+            )?;
+            std::sync::Arc::new(exec).next(self.get_sys_session()?)?;
             return Ok(checked);
         }
         self.run_check_table_exec(&database, &name, only_index.as_deref(), statement, &ctx)
@@ -833,9 +833,10 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<(), DriverError>;
     /// Go `executor.TakeSnapshot`, which the workload repository installs.
     fn take_snapshot(&self) -> Option<TakeSnapshot>;
-    /// Go `BaseExecutor.GetSysSession`: a system session of the domain, whose
-    /// SQL `FastCheckTableExec` runs under `kv.InternalTxnAdmin`.
-    fn get_sys_session(&self) -> Result<Box<dyn crate::fast_check_table::SysSession>, DriverError>;
+    /// Go `BaseExecutor.GetSysSession`, for the workers of
+    /// `FastCheckTableExec`: a system session of the domain, whose SQL runs
+    /// under `kv.InternalTxnAdmin`.
+    fn get_sys_session(&self) -> Result<crate::fast_check_table::GetSysSession, DriverError>;
     /// Go `SimpleExec.executeFlush`'s `FlushPrivileges` arm: reload the
     /// privilege cache and notify the domain.
     fn flush_privileges(&mut self) -> Result<(), DriverError>;

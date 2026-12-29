@@ -261,7 +261,10 @@ pub fn build_dag_pb(
 }
 
 /// Go `constructTableScanPB`.
-fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<tipb::Executor, MysqlError> {
+///
+/// # Errors
+/// A column's default does not encode.
+pub fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<tipb::Executor, MysqlError> {
     let table = base.table_info.read();
     let columns = &base.scan_column_infos;
     let mut scan = tidb_table::tables::scan_from_infos::build_table_scan_from_infos(&table, columns, false);
@@ -281,7 +284,7 @@ fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<ti
 
 /// Go `TryPushDownSelection`: appends a selection to a table scan DAG if TiKV
 /// can evaluate the entire index condition.
-pub(crate) fn try_push_down_selection(
+pub fn try_push_down_selection(
     base: &CopContextBase,
     dag: &mut tipb::DagRequest,
     expr: Option<&Expression>,

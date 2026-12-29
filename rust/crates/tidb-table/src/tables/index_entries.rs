@@ -662,7 +662,7 @@ impl TableCommon {
     pub fn gen_index_key(
         &self,
         index_id: i64,
-        values: Vec<Datum>,
+        values: &[Datum],
         handle: Option<&TableHandle>,
         physical_id: i64,
         zone: &SessionTimeZone,
@@ -677,7 +677,7 @@ impl TableCommon {
         else {
             return Err(KvTableError::Decode("no such index".to_owned()));
         };
-        self.index_key_of_values(index, &values, handle, physical_id, zone, false)
+        self.index_key_of_values(index, values, handle, physical_id, zone, false)
     }
 
     /// Go `GenIndexKey` over one value tuple and an optional handle.

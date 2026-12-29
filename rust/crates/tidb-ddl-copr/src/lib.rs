@@ -762,6 +762,41 @@ mod tests {
         assert!(!context.base().expr_context.new_collation_enabled());
     }
 
+    // Go `TestNewCopContextSingleIndex`'s "SET pass-through blocks JSON
+    // projection".
+    #[test]
+    fn set_pass_through_blocks_json_projection() {
+        let build = |code| {
+            let mut json = ColumnInfo::new(2, "j", FieldType::new(FieldTypeCode::Json));
+            json.offset = 1;
+            let mut generated = ColumnInfo::new(3, "g", FieldType::new(FieldTypeCode::LongLong));
+            generated.offset = 2;
+            generated.generated_expr_string = "json_length(j)".to_owned();
+            generated.dependences.insert("j");
+            let mut columns = vec![ColumnInfo::new(1, "s", FieldType::new(code)), json, generated];
+            for column in &mut columns {
+                column.state = SchemaState::PUBLIC;
+            }
+            let index = IndexInfo {
+                id: 1,
+                name: CiString::new("idx"),
+                columns: vec![index_column("s", 0), index_column("g", 2)].into(),
+                state: SchemaState::PUBLIC,
+                ..IndexInfo::default()
+            };
+            let table = TableInfo {
+                name: CiString::new("t"),
+                columns: columns.into(),
+                indices: vec![index.clone()].into(),
+                ..TableInfo::default()
+            };
+            new_cop_context_single_index(context(), 0, GoShared::new(table), GoShared::new(index), "")
+                .expect("context builds")
+        };
+        assert!(!build(FieldTypeCode::Long).base().projection_pb_exprs.is_empty());
+        assert!(build(FieldTypeCode::Set).base().projection_pb_exprs.is_empty());
+    }
+
     // Go `TestResolveIndicesForHandle`.
     #[test]
     fn resolve_indices_for_handle_matches_go_cases() {

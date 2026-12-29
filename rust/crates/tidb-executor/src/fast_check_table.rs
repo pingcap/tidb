@@ -31,6 +31,8 @@ use tidb_table::tables::TableHandle;
 
 use crate::admin_check::{kv_handle_of, AdminCheckError, ReportContext};
 use crate::{DriverError, StmtContext};
+use operator::{AsyncOperator, Operator as _, SimpleDataChannel, WithSource as _};
+use tidb_resourcemanager_pool_workerpool::{NoResult, TaskMayPanic, Worker, WorkerPool};
 use tidb_sqlexec::{ExecutionContext, SqlExecutor};
 use tikv_client::trace::TraceContext;
 use tikv_client::util::with_internal_source_type;
@@ -138,14 +140,79 @@ impl FastCheckTableExec {
         })
     }
 
-    /// Go `FastCheckTableExec.Next`: checks every index, each on its own
-    /// system session. Go hands the indexes to three workers and answers the
-    /// first failure; this checks them in order.
-    pub(crate) fn next(
-        &self,
-        get_sys_session: &dyn Fn() -> Result<Box<dyn SysSession>, DriverError>,
-    ) -> Result<(), DriverError> {
-        self.index_infos.iter().try_for_each(|idx_info| handle_task(self, get_sys_session, idx_info))
+    /// Go `FastCheckTableExec.Next`: checks every index, invisible ones
+    /// included, and answers the first failure.
+    pub(crate) fn next(self: Arc<Self>, get_sys_session: GetSysSession) -> Result<(), DriverError> {
+        if self.index_infos.is_empty() {
+            return Ok(());
+        }
+        let ch = SimpleDataChannel::new();
+        let wctx = Arc::new(operator::Context::new());
+        let worker = CheckIndexWorker { e: Arc::clone(&self), get_sys_session };
+        let op = AsyncOperator::new(
+            Arc::clone(&wctx),
+            WorkerPool::new(
+                "checkIndex".to_owned(),
+                tidb_resourcemanager_util::Component::CheckTable,
+                FAST_CHECK_TABLE_INDEX_CONCURRENCY as isize,
+                move || Some(Box::new(worker.clone())),
+                vec![],
+            ),
+        );
+        op.set_source(ch.clone());
+        op.open().map_err(operator_error)?;
+        for index_offset in 0..self.index_infos.len() {
+            if !ch.send_or_done(CheckIndexTask { index_offset }, &wctx) {
+                break;
+            }
+        }
+        ch.finish();
+        let closed = op.close();
+        wctx.operator_err().map_or(closed, Err).map_err(operator_error)
+    }
+}
+
+/// Go `BaseExecutor.GetSysSession`, which every worker calls for each index.
+pub type GetSysSession = Arc<dyn Fn() -> Result<Box<dyn SysSession>, DriverError> + Send + Sync>;
+
+/// Go `fastCheckTableIndexConcurrency`.
+pub(crate) const FAST_CHECK_TABLE_INDEX_CONCURRENCY: usize = 3;
+
+/// The error a worker answered.
+fn operator_error(error: operator::OperatorError) -> DriverError {
+    match error.cause().downcast_ref::<DriverError>() {
+        Some(error) => error.clone(),
+        None => DriverError::from(tidb_terror::MysqlError::unknown(error.to_string())),
+    }
+}
+
+/// Go `checkIndexTask`.
+struct CheckIndexTask {
+    index_offset: usize,
+}
+
+impl TaskMayPanic<operator::OperatorError> for CheckIndexTask {
+    /// Go `RecoverArgs`.
+    fn recover_args(&self) -> (String, String, Option<operator::OperatorError>) {
+        ("fast_check_table".to_owned(), "checkIndexTask".to_owned(), None)
+    }
+}
+
+/// Go `checkIndexWorker`.
+#[derive(Clone)]
+struct CheckIndexWorker {
+    e: Arc<FastCheckTableExec>,
+    get_sys_session: GetSysSession,
+}
+
+impl Worker<CheckIndexTask, NoResult, operator::OperatorError> for CheckIndexWorker {
+    fn handle_task(&mut self, task: CheckIndexTask, _: &mut dyn FnMut(NoResult)) -> Result<(), operator::OperatorError> {
+        handle_task(&self.e, &*self.get_sys_session, &self.e.index_infos[task.index_offset])
+            .map_err(operator::OperatorError::from_error)
+    }
+
+    fn close(&mut self) -> Result<(), operator::OperatorError> {
+        Ok(())
     }
 }
 
@@ -499,7 +566,7 @@ fn handle_task(
         };
         let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
             let w_table = w_table.as_ref()?;
-            let values = idx_row.values[..idx_info.columns.len().min(idx_row.values.len())].to_vec();
+            let values = &idx_row.values[..idx_info.columns.len().min(idx_row.values.len())];
             w_table
                 .gen_index_key(idx_info.id, values, Some(&TableHandle::from(&idx_row.handle)), tbl_meta.id, &exec.zone)
                 .ok()

@@ -1103,8 +1103,8 @@ fn admin_check_compares_every_entry_of_a_multi_valued_index() {
         assert_check_passes(&mut session, "admin check index t_partial_ts by_flag");
     }
 
-    // Each scan's DAG: whether it reads the index, and whether its last
-    // executor is a selection.
+    // Each scan's DAG: whether it reads the index, and whether it has a
+    // selection.
     for push in [true, false] {
         let _fp = (!push).then(|| {
             tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher", "return(\"\")")
@@ -1116,8 +1116,8 @@ fn admin_check_compares_every_entry_of_a_multi_valued_index() {
                 return;
             };
             let dag: tidb_proto::tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
-            let last = dag.executors.last().expect("an executor");
-            sent.lock().unwrap().push((dag.executors[0].idx_scan.is_some(), last.selection.is_some()));
+            let selects = dag.executors.iter().any(|executor| executor.selection.is_some());
+            sent.lock().unwrap().push((dag.executors[0].idx_scan.is_some(), selects));
         })));
         assert_check_passes(&mut session, "admin check index t_partial_ts by_flag");
         session.set_store_send_hook(None);
@@ -1146,7 +1146,7 @@ fn first_index_key(session: &mut Session, table: &str, partition: Option<usize>,
             let id = tbl.index_list_for_check()[0].read().id;
             let handle = tidb_table::tables::TableHandle::Int(handle);
             let zone = tidb_datatype::SessionTimeZone::utc();
-            let key = tbl.gen_index_key(id, vec![tidb_datatype::Datum::Int(value)], Some(&handle), physical_id, &zone);
+            let key = tbl.gen_index_key(id, &[tidb_datatype::Datum::Int(value)], Some(&handle), physical_id, &zone);
             Ok(key.expect("the index key").0)
         })
         .unwrap()
@@ -1157,6 +1157,157 @@ fn assert_inconsistent(session: &mut Session, sql: &str, handle: i64) {
     let (code, message) = error_of(session, sql);
     assert_eq!(code, 8223, "{sql}: {message}");
     assert!(message.contains(&format!("handle: {handle}, ")), "{sql}: {message}");
+}
+
+/// Runs `sql` with `check` over the DAG of each request it sends, and
+/// whether it scans the index, as Go's `CheckSelectRequestHook` does over each
+/// `kv.Request` (one region, without paging). The hook sees every request of
+/// the store: those of the background sessions read system tables only.
+fn run_with_dags(
+    session: &mut Session,
+    sql: &str,
+    check: impl Fn(&tidb_proto::tipb::DagRequest, bool) + Send + Sync + 'static,
+) -> Result<(), (u16, String)> {
+    session.set_store_send_hook(Some(std::sync::Arc::new(move |request| {
+        if let Some(request) = request.as_any().downcast_ref::<tikv_client::proto::coprocessor::Request>() {
+            let dag: tidb_proto::tipb::DagRequest = prost::Message::decode(&request.data[..]).unwrap();
+            let index = dag.executors[0].idx_scan.as_ref();
+            let table = index.map(|scan| scan.table_id()).or_else(|| Some(dag.executors[0].tbl_scan.as_ref()?.table_id()));
+            if table.is_some_and(|table| !tidb_metadef::is_reserved_id(table)) {
+                check(&dag, index.is_some());
+            }
+        }
+    })));
+    let answer = session.run(sql).map(drop).map_err(|error| {
+        let error = error.to_mysql_error();
+        (error.code, error.message)
+    });
+    session.set_store_send_hook(None);
+    answer
+}
+
+/// Go `TestFastAdminCheckMVHashPushdown`: TiKV answers only the handles of a
+/// pass's bucket when it can hash them on both sides.
+#[test]
+fn test_fast_admin_check_mv_hash_pushdown() {
+    use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+    use std::sync::Arc;
+    use tidb_proto::tipb::ScalarFuncSig;
+
+    const SWITCHER: &str = "github.com/pingcap/tidb/pkg/expression/PushDownTestSwitcher";
+    let mut session = Session::new();
+    set_fast_check(&mut session, true);
+    session.run("set tidb_executor_concurrency = 4").unwrap();
+    let bucket_size = &tidb_executor::fast_check_table::CHECK_TABLE_FAST_BUCKET_SIZE;
+    let old_size = bucket_size.swap(2, SeqCst);
+
+    session
+        .run(
+            "create table t (j json, flag int, id int primary key,
+        index m ((cast(j->'$.tags' as signed array))) where flag = 1)",
+        )
+        .unwrap();
+    session
+        .run(
+            "insert into t with recursive s as (select 1 n union all select n+1 from s where n<512)
+        select json_object('tags', json_array(n,n,n+1,n+2)), n%3<>0, n from s",
+        )
+        .unwrap();
+    for shift in [512, 1024, 2048] {
+        session.run(&format!("insert into t select j, flag, id+{shift} from t")).unwrap();
+    }
+    assert_check_passes(&mut session, "admin check index t m");
+    let key = first_index_key(&mut session, "t", None, 5, 5);
+    session.delete_store_key_for_test(&key).unwrap();
+
+    let mut local_scans = 0;
+    for mode in ["push", "local", "fallback"] {
+        match mode {
+            "local" => tidb_failpoint::enable(SWITCHER, r#"return("")"#).unwrap(),
+            // Allow handle hashing but avoid caching a JSON projection across
+            // passes.
+            "fallback" => tidb_failpoint::enable(SWITCHER, r#"return("eq,mod,crc32,md5,concat_ws,cast")"#).unwrap(),
+            _ => {}
+        }
+        let counts = Arc::new([const { AtomicU32::new(0) }; 4]);
+        let seen = Arc::clone(&counts);
+        let answer = run_with_dags(&mut session, "admin check index t m", move |dag, is_index| {
+            let [scans, filtered] = [usize::from(is_index), 2 + usize::from(is_index)].map(|at| &seen[at]);
+            let round = scans.fetch_add(1, SeqCst) + 1;
+            let last = dag.executors.last().unwrap();
+            let projection = last.projection.as_ref().map_or(&[][..], |projection| &projection.exprs);
+            if mode == "local" || (mode == "fallback" && round > 3) {
+                assert_eq!(dag.executors.len(), 1, "{mode} {round}: {dag:?}");
+                assert!(last.projection.is_none(), "{mode} {round}: {dag:?}");
+                return;
+            }
+            if mode == "push" && !is_index {
+                assert!(projection.iter().any(|expr| expr.sig() == ScalarFuncSig::JsonExtractSig), "{dag:?}");
+            }
+            if round == 1 {
+                return;
+            }
+            assert_eq!(projection.last().expect("a projection").sig(), ScalarFuncSig::Crc32, "{mode} {round}");
+            assert_eq!(dag.output_offsets.len(), projection.len());
+            if round > 2 {
+                let conditions = &dag.executors[1].selection.as_ref().expect("a selection").conditions;
+                let eq = conditions.last().unwrap();
+                assert_eq!(eq.sig(), ScalarFuncSig::EqInt);
+                let remainder = &eq.children[0];
+                assert_eq!(remainder.sig(), ScalarFuncSig::ModIntUnsignedUnsigned);
+                assert_eq!(remainder.children[0].sig(), ScalarFuncSig::Crc32);
+                let divisor = tidb_codec::decode_uint(remainder.children[1].val.as_ref().unwrap()).unwrap().1;
+                assert_eq!(divisor, 1 << (round - 2));
+                filtered.fetch_add(1, SeqCst);
+                if mode == "fallback" && !is_index && round == 3 {
+                    // Both sides of this pass are already built. Force the
+                    // next pass to restart locally.
+                    tidb_failpoint::enable(SWITCHER, r#"return("")"#).unwrap();
+                }
+            }
+        });
+        tidb_failpoint::disable(SWITCHER);
+        let (code, message) = answer.expect_err("an entry is missing");
+        assert_eq!(code, 8223, "{mode}: {message}");
+        assert!(message.contains("handle: 5, "), "{mode}: {message}");
+        let [table_scans, index_scans, table_filtered, index_filtered] = [0, 1, 2, 3].map(|at| counts[at].load(SeqCst));
+        assert_eq!(table_scans, index_scans, "{mode}");
+        assert_eq!(table_filtered, index_filtered, "{mode}");
+        match mode {
+            "push" => assert!(table_filtered >= 2, "{table_filtered}"),
+            "local" => local_scans = table_scans,
+            // Both runs share the initial checksum scan. Fallback adds two
+            // pushed bucket passes.
+            _ => assert_eq!((table_filtered, table_scans), (1, local_scans + 2)),
+        }
+    }
+
+    for sql in [
+        "create table p (k varchar(16), j json, primary key(k(3)) clustered, index m ((cast(j as signed array))))",
+        "insert into p values ('abcdef','[1,2]')",
+        "create table g (id int primary key, j json, unique index m ((cast(j as unsigned array))) global) partition by hash(id) partitions 2",
+        "insert into g values (1,'[1,2]'),(2,'[3,4]')",
+        "create table mv_set (id int primary key, s set('a','b','c'), j json, key idx (s, (cast(j as unsigned array))))",
+        "insert into mv_set values (1, 'a,c', '[1,2]')",
+    ] {
+        session.run(sql).unwrap();
+    }
+    let _bucketed = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/forceAdminCheckBucketed",
+        "return(true)",
+    );
+    for sql in ["admin check index p m", "admin check index g m", "admin check table mv_set"] {
+        let indexes = Arc::new(AtomicU32::new(0));
+        let seen = Arc::clone(&indexes);
+        run_with_dags(&mut session, sql, move |dag, is_index| {
+            assert_eq!(dag.executors.len(), 1, "expected a scan without projection");
+            seen.fetch_add(u32::from(is_index), SeqCst);
+        })
+        .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        // The forced bucket pass must run after the initial checksum scan.
+        assert_eq!(indexes.load(SeqCst), 2, "{sql}");
+    }
+    bucket_size.store(old_size, SeqCst);
 }
 
 /// Go `TestFastAdminCheckTableWithMultiValuedIndex`.
@@ -1316,7 +1467,8 @@ fn test_fast_admin_check_table_with_multi_valued_index() {
         let key = first_index_key(&mut session, "t_swap", None, new, handle);
         session.put_store_key_for_test(&key, ENTRY).unwrap();
     }
-    assert_inconsistent(&mut session, "admin check table t_swap", 1);
+    // Which of the two is reported is up to the handles' hashes.
+    assert_eq!(error_of(&mut session, "admin check table t_swap").0, 8223);
 
     // 9. One row with more array elements than the lookup threshold: the
     // refinement stops at the largest modulus and keeps a valid filter.
