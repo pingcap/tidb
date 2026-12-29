@@ -802,3 +802,27 @@ DROP VIEW IF EXISTS privilege__column_masking_policy.v_mask;
 DROP VIEW IF EXISTS privilege__column_masking_policy.v_view_mask;
 DROP USER IF EXISTS cmp_allowed, cmp_denied, cmp_runtime, cmp_role_user, cmp_query, cmp_mask_creator, cmp_mask_alter, cmp_mask_drop, cmp_mask_none, cmp_prepare, cmp_rename, cmp_part, cmp_txn, cmp_prepare_dml, cmp_prepare_toggle, cmp_prepare_recreate, cmp_view, cmp_prepare_ud;
 DROP ROLE IF EXISTS cmp_unmask_role;
+CREATE TABLE privilege__column_masking_policy.src_trace(id INT PRIMARY KEY, c VARCHAR(20));
+CREATE TABLE privilege__column_masking_policy.src_trace_none(id INT PRIMARY KEY, c VARCHAR(20));
+CREATE TABLE privilege__column_masking_policy.dst_trace(id INT, c VARCHAR(20));
+INSERT INTO privilege__column_masking_policy.src_trace VALUES (1, 'alpha'), (2, 'bravo');
+INSERT INTO privilege__column_masking_policy.src_trace_none VALUES (3, 'alpha'), (4, 'bravo');
+CREATE MASKING POLICY p_trace ON privilege__column_masking_policy.src_trace(c)
+AS CASE WHEN current_user() = 'root@%' THEN c ELSE MASK_FULL(c) END RESTRICT ON (INSERT_INTO_SELECT) ENABLE;
+CREATE MASKING POLICY p_trace_none ON privilege__column_masking_policy.src_trace_none(c)
+AS CASE WHEN current_user() = 'root@%' THEN c ELSE MASK_FULL(c) END RESTRICT ON NONE ENABLE;
+DROP USER IF EXISTS cmp_trace;
+Level	Code	Message
+Note	3162	User cmp_trace@% does not exist.
+CREATE USER cmp_trace;
+GRANT SELECT, INSERT ON privilege__column_masking_policy.* TO cmp_trace;
+INSERT INTO dst_trace SELECT id, c FROM src_trace;
+Error 8278 (HY000): Access to masked column 'c' is blocked by the masking policy RESTRICT ON setting. Contact the policy administrator to check the expression and current user or role.
+TRACE INSERT INTO dst_trace SELECT id, c FROM src_trace;
+TRACE INSERT INTO dst_trace SELECT id, c FROM src_trace_none;
+SELECT id, c FROM dst_trace ORDER BY id;
+id	c
+3	XXXXX
+4	XXXXX
+DROP TABLE privilege__column_masking_policy.src_trace, privilege__column_masking_policy.src_trace_none, privilege__column_masking_policy.dst_trace;
+DROP USER cmp_trace;

@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	core "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
@@ -1058,4 +1059,101 @@ func TestMaskingPolicyUserVarSetVarFunction(t *testing.T) {
 			tk.MustQuery("select release_all_locks()").Check(testkit.Rows("2"))
 		}
 	}
+}
+
+func TestMaskingPolicyTrace(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	login := func(name string) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: name, Hostname: "%"}, nil, nil, nil))
+		tk.MustExec("use test")
+		return tk
+	}
+	root := login("root")
+	root.MustExec("create table tr_src(id int primary key, c varchar(20), n bigint)")
+	root.MustExec("insert into tr_src values (1, 'alpha', 424242), (2, 'bravo', 424243)")
+	root.MustExec("create table tr_none like tr_src")
+	root.MustExec("insert into tr_none select * from tr_src")
+	root.MustExec("create table tr_dst(id bigint primary key, c varchar(20))")
+	const maskC = " as case when current_user() = 'root@%' then c else mask_full(c) end restrict on "
+	root.MustExec("create masking policy p on tr_src(c)" + maskC + "(insert_into_select, update_select, delete_select) enable")
+	root.MustExec("create masking policy pn on tr_src(n) as case when current_user() = 'root@%' then n else 0 end enable")
+	root.MustExec("create masking policy p on tr_none(c)" + maskC + "none enable")
+	root.MustExec("create user tr_user")
+	root.MustExec("grant select, insert, update, delete on test.* to tr_user")
+	user := login("tr_user")
+
+	for _, format := range []string{"row", "json", "log"} {
+		trace := "trace format='" + format + "' "
+		// RESTRICT ON is enforced, and nothing is written.
+		user.MustQuery(trace + "insert into tr_dst select id, c from tr_src")
+		user.MustQuery(trace + "replace into tr_dst select id, c from tr_src")
+		root.MustQuery("select * from tr_dst").Check(testkit.Rows())
+		root.MustExec("insert into tr_dst values (1, 'alpha')")
+		user.MustQuery(trace + "update tr_dst set c = (select c from tr_src where id = 2)")
+		user.MustQuery(trace + "delete from tr_dst where c = (select c from tr_src where id = 1)")
+		root.MustQuery("select * from tr_dst").Check(testkit.Rows("1 alpha"))
+		root.MustExec("delete from tr_dst")
+
+		// Without RESTRICT ON, the masked values are written, by normal and
+		// fast plans.
+		user.MustQuery(trace + "insert into tr_dst select id, c from tr_none")
+		root.MustQuery("select * from tr_dst order by id").Check(testkit.Rows("1 XXXXX", "2 XXXXX"))
+		root.MustExec("delete from tr_dst")
+		user.MustQuery(trace + "insert into tr_dst select id, c from tr_none where id = 1")
+		root.MustQuery("select * from tr_dst").Check(testkit.Rows("1 XXXXX"))
+		root.MustExec("delete from tr_dst")
+
+		// Original values cannot be kept in a user variable.
+		user.MustExec("set @leak = null")
+		user.MustQuery(trace + "select @leak := c from tr_src where id = 1")
+		user.MustQuery(trace + "select 1 from tr_src where (@leak := c) is not null")
+		user.MustQuery("select @leak").Check(testkit.Rows("<nil>"))
+
+		// The user allowed by the policy is not affected.
+		root.MustQuery(trace + "insert into tr_dst select id, c from tr_src")
+		root.MustQuery("select * from tr_dst order by id").Check(testkit.Rows("1 alpha", "2 bravo"))
+		root.MustExec("delete from tr_dst")
+	}
+
+	// The trace reports the denial.
+	rows := user.MustQuery("trace format='log' insert into tr_dst select id, c from tr_src").Rows()
+	require.Contains(t, fmt.Sprint(rows), "[planner:8278]Access to masked column 'c'")
+
+	// The trace does not contain original values. A subquery is evaluated while
+	// planning and becomes a scan range. The range is on the masked value, or it
+	// is redacted if the predicate uses the original value.
+	const maskedRange = "trace format='log' select id from tr_dst where id > (select n from tr_src where id = 1)"
+	require.Contains(t, fmt.Sprint(user.MustQuery(maskedRange).Rows()), "range: [(0,+inf]]")
+	for _, subquery := range []string{
+		"select max(n) from tr_src where id = 1",
+		"select sum(n) from tr_src where id = 1",
+		"select max(n) over () from tr_src where id = 1",
+		"select max(d) from (select n + 0 as d from tr_src where id = 1) x",
+		"select group_concat(n) from tr_src where id = 1",
+	} {
+		for _, format := range []string{"row", "json", "log"} {
+			sql := "trace format='" + format + "' select id from tr_dst where id > (" + subquery + ")"
+			require.NotContains(t, fmt.Sprint(user.MustQuery(sql).Rows()), "424242", sql)
+		}
+		sql := "trace format='log' select id from tr_dst where id > (" + subquery + ")"
+		require.Contains(t, fmt.Sprint(user.MustQuery(sql).Rows()), "range: [(?,+inf]]", sql)
+		require.Contains(t, fmt.Sprint(root.MustQuery(sql).Rows()), "range: [(424242,+inf]]", sql)
+	}
+
+	// The session is back to normal after TRACE.
+	user.MustQuery("select id, c from tr_src order by id").Check(testkit.Rows("1 XXXXX", "2 XXXXX"))
+	require.False(t, user.Session().GetSessionVars().InTraceStmt)
+	require.False(t, user.Session().GetSessionVars().InRestrictedSQL)
+
+	// Internal SQL run by a traced statement in the same session stays exempt.
+	vars := user.Session().GetSessionVars()
+	vars.InRestrictedSQL, vars.InTraceStmt = true, true
+	require.False(t, vars.SkipMaskingPolicy())
+	ctx := kv.WithInternalSourceType(context.Background(), kv.InternalTxnOthers)
+	rs, err := user.Session().ExecuteInternal(ctx, "select c from test.tr_src where id = 1")
+	require.NoError(t, err)
+	user.ResultSetToResult(rs, "internal SQL").Check(testkit.Rows("alpha"))
+	require.True(t, vars.InTraceStmt)
+	vars.InRestrictedSQL, vars.InTraceStmt = false, false
 }

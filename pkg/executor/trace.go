@@ -156,10 +156,13 @@ func (e *TraceExec) executeChild(ctx context.Context, se sqlexec.SQLExecutor) {
 	// For audit log plugin to log the statement correctly.
 	// Should be logged as 'explain ...', instead of the executed SQL.
 	vars := e.Ctx().GetSessionVars()
-	origin := vars.InRestrictedSQL
+	origin, originInTraceStmt := vars.InRestrictedSQL, vars.InTraceStmt
 	vars.InRestrictedSQL = true
+	// The traced statement belongs to the user unless TRACE itself is internal.
+	vars.InTraceStmt = !origin
 	defer func() {
 		vars.InRestrictedSQL = origin
+		vars.InTraceStmt = originInTraceStmt
 	}()
 	ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnTrace)
 	rs, err := se.ExecuteStmt(ctx, e.stmtNode)
