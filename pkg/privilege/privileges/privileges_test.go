@@ -1353,8 +1353,44 @@ func TestAdminCommand(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrPrivilegeCheckFail))
 
-	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
-	tk.MustExec("ADMIN SHOW DDL JOBS")
+	reloadStmts := []string{
+		"ADMIN FLUSH BINDINGS",
+		"ADMIN RELOAD BINDINGS",
+		"ADMIN RELOAD EXPR_PUSHDOWN_BLACKLIST",
+		"ADMIN RELOAD OPT_RULE_BLACKLIST",
+		"ADMIN FLUSH INSTANCE PLAN_CACHE",
+	}
+	for _, sql := range reloadStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrSpecificAccessDenied, sql)
+	}
+	// Do not run it with the privilege, because it waits 40 seconds for TiDB nodes that do not exist.
+	require.ErrorIs(t, tk.ExecToErr("ADMIN RELOAD CLUSTER BINDINGS"), plannererrors.ErrSpecificAccessDenied)
+
+	pluginStmts := []string{
+		"ADMIN PLUGINS ENABLE audit",
+		"ADMIN PLUGINS DISABLE audit",
+	}
+	for _, sql := range pluginStmts {
+		require.ErrorIs(t, tk.ExecToErr(sql), plannererrors.ErrPrivilegeCheckFail, sql)
+	}
+
+	// It clears only the plan cache of the own session.
+	tk.MustExec("ADMIN FLUSH SESSION PLAN_CACHE")
+
+	root := testkit.NewTestKit(t, store)
+	require.NoError(t, root.Session().Auth(&auth.UserIdentity{Username: "root", Hostname: "localhost"}, nil, nil, nil))
+	root.MustExec("ADMIN SHOW DDL JOBS")
+	for _, sql := range pluginStmts {
+		// The test loads no plugin, so this error shows that the privilege check passed.
+		require.ErrorContains(t, root.ExecToErr(sql), "plugin 'audit' not found", sql)
+	}
+	for _, priv := range []string{"RELOAD", "SUPER"} {
+		root.MustExec("GRANT " + priv + " ON *.* TO 'test_admin'@'localhost'")
+		for _, sql := range reloadStmts {
+			tk.MustExec(sql)
+		}
+		root.MustExec("REVOKE " + priv + " ON *.* FROM 'test_admin'@'localhost'")
+	}
 }
 
 func TestLoadDataPrivilege(t *testing.T) {
@@ -2255,6 +2291,22 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 			errcode: mysql.ErrTableaccessDenied,
 		},
 		{
+			sql:     "lock stats tmp",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "unlock stats tmp",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "flush stats_delta tmp cluster",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
+			sql:     "refresh stats tmp cluster",
+			errcode: mysql.ErrTableaccessDenied,
+		},
+		{
 			sql: "show create table tmp",
 		},
 		{
@@ -2313,6 +2365,19 @@ func TestCreateTmpTablesPriv(t *testing.T) {
 				tk.MustGetErrCode(executeStmt, test.errcode)
 			}
 		}
+	}
+
+	// A local temporary table with the name of a statistics table does not give access to the statistics.
+	tk.Session().Auth(&auth.UserIdentity{Username: "vcreate_tmp_all", Hostname: "localhost"}, nil, nil, nil)
+	for table, sql := range map[string]string{
+		"stats_meta":         "SHOW STATS_META",
+		"stats_histograms":   "SHOW STATS_HISTOGRAMS",
+		"stats_buckets":      "SHOW STATS_BUCKETS",
+		"stats_table_locked": "SHOW STATS_LOCKED",
+	} {
+		tk.MustExec("CREATE TEMPORARY TABLE mysql." + table + "(id int)")
+		tk.MustGetErrCode(sql, mysql.ErrTableaccessDenied)
+		tk.MustQuery("SELECT * FROM mysql." + table).Check(testkit.Rows())
 	}
 }
 
@@ -3310,6 +3375,13 @@ func TestNormalObjectNameUsedByTemporaryTable(t *testing.T) {
 	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "u_tmp_name", Hostname: "%"}, nil, nil, nil))
 	tk.MustExec("use tmp_name")
 
+	// The privileges are checked again when the prepared statement is executed.
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name")
+	tk.MustExec("prepare stmt_invoker from 'select * from v_invoker'")
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	rootTk.MustExec("revoke select on tmp_name.t from u_tmp_name")
+
 	// These statements work on normal tables, views and sequences. The results don't depend on whether there are
 	// temporary tables with the same names.
 	checkNormalObjects := func() {
@@ -3334,6 +3406,8 @@ func TestNormalObjectNameUsedByTemporaryTable(t *testing.T) {
 			"alter table tmp_name_src.src add column c int, rename to new_obj",
 			"show table t next_row_id",
 			"show create materialized view log on base",
+			"show materialized view log on base wait_purge",
+			"execute stmt_invoker",
 			"select * from v_invoker",
 			"select (select count(*) from v_invoker)",
 			"insert into t_tmp select * from v_invoker",
