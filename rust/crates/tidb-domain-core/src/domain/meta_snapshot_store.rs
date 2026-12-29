@@ -95,16 +95,6 @@ impl RawTransaction for ClusterMetaSnapshot {
         Err(read_only())
     }
 
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, MetaError> {
-        let end = Vec::from(Key::from(prefix.to_vec()).prefix_next());
-        let mut pairs = Vec::new();
-        self.iterate_range(prefix, &end, &mut |key, value| {
-            pairs.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        })?;
-        Ok(pairs)
-    }
-
     /// A batch at a time, as client-go's scanner reads.
     fn iterate_range(
         &mut self,

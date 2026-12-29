@@ -804,7 +804,7 @@ use tidb_exprctx::NoColumns;
                 if lu || ru {
                     output.add_flags(FieldTypeFlags::UNSIGNED);
                 }
-                let ctx = tidb_sessionctx::StmtContext::default();
+                let ctx = tidb_sessionctx::StmtContext::default().with_truncate_level(tidb_exprctx::Level::Warn);
                 let expression = tidb_expr::new_function(
                     &ctx,
                     "intdiv",

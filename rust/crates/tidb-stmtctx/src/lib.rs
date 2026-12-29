@@ -24,6 +24,10 @@ pub mod process_plan;
 pub mod statement_pushdown;
 pub mod used_stats;
 
+/// Go `DefaultStmtErrLevels`: the default error levels for statement.
+pub const DEFAULT_STMT_ERR_LEVELS: tidb_errctx::LevelMap =
+    tidb_errctx::LevelMap::strict().with_level(tidb_errctx::ErrGroup::DividedByZero, tidb_errctx::Level::Warn);
+
 pub use process_plan::{BriefPlanSource, PlanRenderer, PlanSource, ProcessPlanInfo, RunawayRuleKillAction, StoredPlan};
 
 /// Go `stmtctx.ReservedRowIDAlloc`: the row ids a statement reserved as one

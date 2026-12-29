@@ -1144,8 +1144,22 @@ impl StmtCells {
 /// The statement's shared data and its handles into the session's observation
 /// of it. Every executor keeps a context, so it is two pointers and a copy
 /// counts two references, however much a statement carries.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct StmtContext(Shared<StmtContextData>, Option<Arc<StatementHandles>>);
+
+impl Default for StmtContext {
+    /// Go `NewStmtCtx`'s error levels, over zero values.
+    fn default() -> Self {
+        let levels = tidb_stmtctx::DEFAULT_STMT_ERR_LEVELS;
+        let data = StmtContextData {
+            division_by_zero: levels.get(ErrGroup::DividedByZero),
+            bad_null: levels.get(ErrGroup::BadNull),
+            truncate: levels.get(ErrGroup::Truncate),
+            ..StmtContextData::default()
+        };
+        Self(Shared::new(data), None)
+    }
+}
 
 /// The statement's handles into the session's observation of it (Go keeps
 /// them on `StmtCtx`). They are beside the data, not in it: a context kept
@@ -7978,15 +7992,8 @@ impl StmtContext {
         context
     }
 
-    /// Go `ddl.reorgTypeFlagsWithSQLMode`: the type flags used while a DDL
-    /// reorg decodes old rows and materializes their origin defaults.
-    ///
-    /// This is deliberately separate from [`Self::ddl_default_conversion_flags`].
-    /// CREATE/ALTER default admission derives both zero-date bits from the
-    /// session modes and makes truncation fatal; reorg starts from
-    /// `StrictFlags`, warns on truncation only outside strict mode, ignores
-    /// invalid/zero-in dates only when the reorg SQL mode says so, and uses
-    /// the source time-to-YEAR concatenation rule.
+    /// [`tidb_util::misc::reorg_type_flags_with_sql_mode`] of this statement's
+    /// SQL mode.
     #[must_use]
     pub fn reorg_type_flags_with_sql_mode(&self) -> tidb_datatype::ConversionFlags {
         tidb_util::misc::reorg_type_flags_with_sql_mode(self.date_modes(), self.strict)

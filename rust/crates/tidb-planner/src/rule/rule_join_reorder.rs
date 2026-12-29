@@ -1223,9 +1223,17 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
         let mut actual_left = left.clone();
         let mut actual_right = right.clone();
         for (index, edge) in self.info.equal_edges.iter().enumerate() {
-            let [first, second] = edge.get_args() else {
+            let Some((first, second, first_columns, second_columns)) =
+                tidb_planner_core_joinorder::get_eq_edge_args_and_cols(edge)
+            else {
                 continue;
             };
+            // An edge connects two nodes: `expr_from_schema` holds for a side
+            // that reads no column against any schema.
+            tidb_intest::assert(!first_columns.is_empty() && !second_columns.is_empty());
+            if first_columns.is_empty() || second_columns.is_empty() {
+                continue;
+            }
             let Some((_, _, swapped)) = tidb_planner_core_joinorder::align_join_edge_args(
                 first,
                 second,

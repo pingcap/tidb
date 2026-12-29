@@ -290,7 +290,7 @@ pub trait PriorityQueueSource: AnalysisJobContext + Send + Sync {
 
     /// Go `meta.IterAllTables` at `current_ts`, without the tables of memory
     /// and system databases. It calls `visit` serially and keeps no table.
-    fn iter_all_tables(
+    fn iter_user_tables(
         &self,
         current_ts: u64,
         visit: &mut (dyn FnMut(&TableInfo) + Send),
@@ -1012,7 +1012,7 @@ impl AnalysisPriorityQueue {
         let factory = session.job_factory();
         let start = Instant::now();
         let mut table_count = 0;
-        self.source.iter_all_tables(session.current_ts, &mut |table| {
+        self.source.iter_user_tables(session.current_ts, &mut |table| {
             table_count += 1;
             self.push_jobs_for_table(state, &session, factory, table);
         })?;
@@ -2625,7 +2625,7 @@ mod tests {
             Ok(self.inventory()?.current_ts)
         }
 
-        fn iter_all_tables(
+        fn iter_user_tables(
             &self,
             _current_ts: u64,
             visit: &mut (dyn FnMut(&TableInfo) + Send),

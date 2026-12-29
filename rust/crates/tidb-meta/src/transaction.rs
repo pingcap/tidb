@@ -178,16 +178,6 @@ impl RawTransaction for StoreTransaction<'_> {
         self.store.delete(Key::from(key.to_vec())).map_err(|error| MetaError::Storage(error.to_string()))
     }
 
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let end = Vec::from(Key::from(prefix.to_vec()).prefix_next());
-        let mut pairs = Vec::new();
-        self.iterate_range(prefix, &end, &mut |key, value| {
-            pairs.push((key.to_vec(), value.to_vec()));
-            Ok(())
-        })?;
-        Ok(pairs)
-    }
-
     fn iterate_range(&mut self, start: &[u8], end: &[u8], visit: &mut RawRangeVisitor<'_, MetaError>) -> Result<()> {
         let failed = |error: StorageError| MetaError::Storage(error.to_string());
         let (start, end) = (Key::from(start.to_vec()), Key::from(end.to_vec()));

@@ -527,7 +527,7 @@ impl MutateContext for StaticMutateContext {
         }
     }
 
-    /// Go `reorgTypeFlagsWithSQLMode`.
+    /// [`tidb_util::misc::reorg_type_flags_with_sql_mode`] of the job's SQL mode.
     fn reorg_type_flags_with_sql_mode(&self) -> ConversionFlags {
         tidb_util::misc::reorg_type_flags_with_sql_mode(self.date_modes, self.strict)
     }

@@ -384,7 +384,7 @@ mod tests {
             Ok(0)
         }
 
-        fn iter_all_tables(
+        fn iter_user_tables(
             &self,
             _current_ts: u64,
             _visit: &mut (dyn FnMut(&TableInfo) + Send),

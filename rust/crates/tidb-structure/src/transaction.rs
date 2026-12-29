@@ -110,7 +110,15 @@ pub trait RawTransaction {
 
     /// Returns every encoded key/value pair beginning with `prefix`, in byte
     /// order and isolated from later mutation of the transaction.
-    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error>;
+    fn scan_prefix(&mut self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Self::Error> {
+        let end = tidb_kv::Key::from(prefix).prefix_next().into_bytes();
+        let mut entries = Vec::new();
+        self.iterate_range(prefix, &end, &mut |key, value| {
+            entries.push((key.to_vec(), value.to_vec()));
+            Ok(())
+        })?;
+        Ok(entries)
+    }
 
     /// Constructs a reverse iterator over `prefix`, optionally stopping at an
     /// inclusive encoded upper key. Adapters should override this when their

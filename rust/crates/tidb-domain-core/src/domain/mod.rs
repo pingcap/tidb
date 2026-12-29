@@ -3219,7 +3219,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
         Ok(start_ts)
     }
 
-    fn iter_all_tables(
+    fn iter_user_tables(
         &self,
         current_ts: u64,
         visit: &mut (dyn FnMut(&tidb_model::TableInfo) + Send),

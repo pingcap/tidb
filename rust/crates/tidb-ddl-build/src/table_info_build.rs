@@ -2602,8 +2602,23 @@ fn stage_column_default(
                     _ => MysqlError::unknown("a DEFAULT this node cannot evaluate"),
                 },
             )?;
-            tidb_expr::eval_expression_once(&rewritten, context.get_expr_ctx().get_eval_ctx())
-                .map_err(|_| MysqlError::unknown("a DEFAULT this node cannot evaluate"))
+            let eval_ctx = context.get_expr_ctx().get_eval_ctx();
+            let value = tidb_expr::eval_expression_once(&rewritten, eval_ctx)
+                .map_err(|_| MysqlError::unknown("a DEFAULT this node cannot evaluate"))?;
+            // Go `GetTimeValue` reads a signed literal as an integer first:
+            // `-0.4` is 0, the zero date.
+            if !(field_type.code().is_type_time() && matches!(expr, Expr::Unary(..))) {
+                return Ok(value);
+            }
+            let zone = eval_ctx.time_zone();
+            let conversion =
+                tidb_datatype::ConversionContext::without_warnings(eval_ctx.type_ctx_flags(), &zone);
+            match value.convert_to_in_context(&FieldType::new(FieldTypeCode::LongLong), &conversion, &zone) {
+                Ok(converted) if converted.error.is_none() => Ok(converted.value),
+                _ => Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[name.into()]),
+                )),
+            }
         },
     )
     .map_err(default_admission_error)?;
