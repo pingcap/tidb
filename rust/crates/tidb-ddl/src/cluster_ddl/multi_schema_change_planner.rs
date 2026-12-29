@@ -219,10 +219,10 @@ impl MultiSchemaPlanner {
     }
 
     /// Go `prepare`.
-    pub(super) fn prepare(&mut self, specs: &[AlterTableAction]) -> Result<(), DdlPlanError> {
+    pub(super) fn prepare(&mut self, specs: &[AlterTableAction], checks_enabled: bool) -> Result<(), DdlPlanError> {
         self.bind_specs(specs)?;
         self.build_graph(specs)?;
-        self.check_capabilities(specs)
+        self.check_capabilities(specs, checks_enabled)
     }
 
     fn bind_specs(&mut self, specs: &[AlterTableAction]) -> Result<(), DdlPlanError> {
@@ -533,9 +533,9 @@ impl MultiSchemaPlanner {
         Ok(())
     }
 
-    fn check_capabilities(&self, specs: &[AlterTableAction]) -> Result<(), DdlPlanError> {
+    fn check_capabilities(&self, specs: &[AlterTableAction], checks_enabled: bool) -> Result<(), DdlPlanError> {
         for spec in specs {
-            self.check_spec_capability(spec)?;
+            self.check_spec_capability(spec, checks_enabled)?;
         }
         for edge in &self.edges {
             let (from, to) = (&specs[edge.from], &specs[edge.to]);
@@ -577,9 +577,8 @@ impl MultiSchemaPlanner {
     /// Go `checkSpecCapability`: only dispatch clauses whose builders collect
     /// every job through [`MultiSchemaBuildCtx`]. An unsupported clause must
     /// never submit a standalone job during compilation.
-    fn check_spec_capability(&self, spec: &AlterTableAction) -> Result<(), DdlPlanError> {
+    fn check_spec_capability(&self, spec: &AlterTableAction, checks_enabled: bool) -> Result<(), DdlPlanError> {
         let unsupported = |action: ActionType| Err(run_multi_schema_changes(&action.to_string()));
-        let checks_enabled = tidb_vardef::ENABLE_CHECK_CONSTRAINT.load(Ordering::SeqCst);
         match spec {
             AlterTableAction::AddColumn { .. }
             | AlterTableAction::DropColumn { .. }
@@ -1128,7 +1127,7 @@ mod tests {
             let (mut p, specs) = bind(&orig, sql);
             p.build_graph(&specs).unwrap();
             assert_eq!(edges(&p), [(0, 1, MscEdgeKind::CreateBeforeUse)], "{sql}");
-            p.check_capabilities(&specs).unwrap();
+            p.check_capabilities(&specs, false).unwrap();
         }
         for sql in [
             "add c int not null, add primary key(c) clustered",
@@ -1140,7 +1139,7 @@ mod tests {
         ] {
             let (mut p, specs) = bind(&orig, sql);
             p.build_graph(&specs).unwrap();
-            let error = message(p.check_capabilities(&specs).unwrap_err());
+            let error = message(p.check_capabilities(&specs, false).unwrap_err());
             assert!(error.starts_with("Unsupported multi schema change for "), "{sql}: {error}");
         }
         for (sql, action) in [
@@ -1159,7 +1158,7 @@ mod tests {
             let (mut p, specs) = bind(&orig, sql);
             p.build_graph(&specs).unwrap();
             assert_eq!(
-                message(p.check_capabilities(&specs).unwrap_err()),
+                message(p.check_capabilities(&specs, false).unwrap_err()),
                 format!("Unsupported multi schema change for {action}"),
                 "{sql}"
             );
@@ -1173,12 +1172,12 @@ mod tests {
         }));
         let (hash, specs) = bind(&hashed, "add c int, add partition partitions 2");
         assert_eq!(
-            message(hash.check_capabilities(&specs).unwrap_err()),
+            message(hash.check_capabilities(&specs, false).unwrap_err()),
             "Unsupported multi schema change for alter table reorganize partition"
         );
         let (mut p, specs) = bind(&orig, "rename column b to x, add index ix(x,f), add column f int after x");
         p.build_graph(&specs).unwrap();
-        p.check_capabilities(&specs).unwrap();
+        p.check_capabilities(&specs, false).unwrap();
         let mut got = edges(&p);
         got.sort_by_key(|(from, to, _)| (*from, *to));
         assert_eq!(
@@ -1335,7 +1334,7 @@ mod tests {
                 tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Varchar).with_flen(10);
             let (mut planner, specs) = bind(&table, &format!("add c int, add index j(a({length})), drop index ia"));
             planner.build_graph(&specs).unwrap();
-            planner.check_capabilities(&specs).unwrap();
+            planner.check_capabilities(&specs, false).unwrap();
             planner.project_index(
                 &IndexArg {
                     index_name: CiString::new("j"),

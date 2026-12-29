@@ -351,7 +351,9 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     let splits = tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
-    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(&opener, CONTROL_PLANE_TIMEOUT)
+    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(
+        &opener, CONTROL_PLANE_TIMEOUT, &process.options.users.global_vars().vardef(),
+    )
         .map_err(engine_error)?;
     // Go `getStoreBootstrapVersionWithCache`.
     let upgrade_store =

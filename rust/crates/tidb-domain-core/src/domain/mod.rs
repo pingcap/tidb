@@ -1331,7 +1331,7 @@ impl Domain {
                     stats_lease,
                     session_pool: self.advanced_sys_session_pool(),
                 });
-            tidb_stats_handle_autoanalyze_priorityqueue::AnalysisPriorityQueue::new(source)
+            tidb_stats_handle_autoanalyze_priorityqueue::AnalysisPriorityQueue::new_for_keyspace(source, self.vardef())
         }))
     }
 

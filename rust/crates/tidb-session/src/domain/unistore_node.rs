@@ -541,7 +541,9 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
                 true,
             )
             .map_err(|error| engine(MysqlError::unknown(error)))?;
-            let bootstrap_splits = crate::bootstrap_publish::publish_bootstrap(&opener, IN_PROCESS_TIMEOUT)
+            let bootstrap_splits = crate::bootstrap_publish::publish_bootstrap_for_keyspace(
+                &opener, IN_PROCESS_TIMEOUT, &users.global_vars().vardef(),
+            )
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             crate::bootstrap_publish::log_bootstrap_successful(bootstrap_started);
             crate::upgrade_run::finish_bootstrap(&crate::bootstrap::TxnUpgradeStore::new(
@@ -552,7 +554,7 @@ pub fn unistore_cluster_session_stack_from_for_keyspace(
             bootstrap_splits
         }
         Some(image) => {
-            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, IN_PROCESS_TIMEOUT)
+            crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, IN_PROCESS_TIMEOUT, &users.global_vars().vardef())
                 .map_err(|error| engine(MysqlError::unknown(error)))?;
             image.splits.clone()
         }

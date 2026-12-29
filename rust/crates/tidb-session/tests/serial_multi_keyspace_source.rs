@@ -2785,3 +2785,89 @@ fn affinity_and_auto_analyze_settings_belong_to_the_issuing_tenant() {
         assert_eq!(vars.enable_dist_task_auto_analyze().load(SeqCst), dispatch);
     }
 }
+
+/// The queue is built once. Every event before initialization must see
+/// the current setting of that queue's domain, including after SET GLOBAL.
+#[test]
+fn auto_analyze_gate_reads_each_global_change() {
+    use std::time::Duration;
+    use tidb_session::domain::mock_store::MockTenant;
+    use tidb_stats_handle_autoanalyze_priorityqueue::DdlHandleError;
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let a = MockTenant::open("ks_a", &system, None).unwrap();
+    let b = MockTenant::open("ks_b", &system, None).unwrap();
+    let _node = SharedNode::start();
+    let mut sa = a.new_session().unwrap();
+    let mut sb = b.new_session().unwrap();
+    let qa = a.factory().auto_analyze_priority_queue(Duration::ZERO);
+    let qb = b.factory().auto_analyze_priority_queue(Duration::ZERO);
+    let event = tidb_ddl_notifier::SchemaChangeEvent::new_flashback_cluster_event();
+    for enabled in [false, true, false] {
+        sa.run(&format!("set global tidb_enable_auto_analyze = {}", u8::from(enabled))).unwrap();
+        sb.run(&format!("set global tidb_enable_auto_analyze = {}", u8::from(!enabled))).unwrap();
+        for (queue, retry) in [(&qa, enabled), (&qb, !enabled)] {
+            assert!(!queue.is_initialized());
+            assert_eq!(queue.handle_ddl_event(&event).err(), retry.then_some(DdlHandleError::NotReadyRetryLater));
+        }
+    }
+}
+
+/// A multi-clause ALTER must reject ADD CHECK before it builds any job
+/// when constraints are enabled. A different tenant can still disable them.
+#[test]
+fn multi_clause_check_uses_the_issuing_tenants_setting() {
+    use tidb_session::domain::mock_store::MockTenant;
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let a = MockTenant::open("ks_a", &system, None).unwrap();
+    let b = MockTenant::open("ks_b", &system, None).unwrap();
+    let _node = SharedNode::start();
+    let mut sa = a.new_session().unwrap();
+    let mut sb = b.new_session().unwrap();
+    for session in [&mut sa, &mut sb] {
+        session.run("create table test.t (a int)").unwrap();
+    }
+    sa.run("set global tidb_enable_check_constraint = on").unwrap();
+    sb.run("set global tidb_enable_check_constraint = off").unwrap();
+    let sql = "alter table test.t add column b int, add constraint positive_a check (a > 0)";
+    let (_, message) = refusal(&mut sa, sql).expect("enabled CHECK must reject the entire ALTER");
+    assert!(message.contains("Unsupported multi schema change"), "{message}");
+    sa.run("alter table test.t add column b int").unwrap();
+    sb.run(sql).unwrap();
+    sb.run("select b from test.t").unwrap();
+}
+
+/// A new tenant initializes its own store without publishing its default
+/// over the schema cache size selected by the process's configured keyspace.
+#[test]
+fn opening_a_tenant_preserves_the_process_schema_cache_size() {
+    use std::sync::atomic::Ordering;
+    use tidb_session::domain::mock_store::MockTenant;
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    struct Restore(u64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            tidb_vardef::SCHEMA_CACHE_SIZE.store(self.0, Ordering::Release);
+        }
+    }
+    let _restore = Restore(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire));
+    for (name, size) in [("ks_a", 0), ("ks_b", 4 << 30)] {
+        tidb_vardef::SCHEMA_CACHE_SIZE.store(size, Ordering::Release);
+        let _tenant = MockTenant::open(name, &system, None).unwrap();
+        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), size);
+    }
+}

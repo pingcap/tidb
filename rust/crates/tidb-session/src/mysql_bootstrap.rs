@@ -536,7 +536,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
 
 /// Go `InitTiDBSchemaCacheSize` (`pkg/session/session.go`): the stored
 /// `tidb_schema_cache_size`, written at its default when the store has none,
-/// becomes the process's before any domain loads its schema.
+/// becomes the process's before schema load only for its configured keyspace.
 ///
 /// # Errors
 ///
@@ -544,6 +544,7 @@ pub fn init_ddl_tables<S: tidb_store_driver_txn::transaction::StoreClient>(
 pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreClient>(
     opener: &tidb_store_driver_txn::transaction::TikvStorage<S>,
     timeout: std::time::Duration,
+    vardef: &tidb_vardef::VardefSnapshot,
 ) -> Result<(), String> {
     let mut size = 0;
     let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(opener, timeout);
@@ -560,7 +561,9 @@ pub fn init_tidb_schema_cache_size<S: tidb_store_driver_txn::transaction::StoreC
         Ok(())
     })
     .map_err(|error| error.to_string())?;
-    tidb_vardef::SCHEMA_CACHE_SIZE.store(size, std::sync::atomic::Ordering::Release);
+    if !vardef.is_per_keyspace() {
+        tidb_vardef::SCHEMA_CACHE_SIZE.store(size, std::sync::atomic::Ordering::Release);
+    }
     Ok(())
 }
 
