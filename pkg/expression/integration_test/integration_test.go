@@ -941,6 +941,15 @@ func TestVector(t *testing.T) {
 		"[4.7,4.9,2.6,5.2,7.4] 0.06925",
 		"[1.4,4.5,8.5,7.7,6.2] 0.04973",
 	))
+
+	// The distance to a NULL vector is NULL for every row.
+	tk.MustExec(`CREATE TABLE t2 (id INT PRIMARY KEY, v VECTOR(3));`)
+	tk.MustExec(`INSERT INTO t2 VALUES (1, '[1,0,0]'), (2, '[0,1,0]');`)
+	for _, fn := range []string{"VEC_COSINE_DISTANCE", "VEC_L2_DISTANCE", "VEC_L1_DISTANCE", "VEC_NEGATIVE_INNER_PRODUCT"} {
+		sql := fmt.Sprintf("SELECT id FROM t2 ORDER BY %s(v, NULL) LIMIT 5;", fn)
+		tk.MustQuery(sql).Sort().Check(testkit.Rows("1", "2"))
+		tk.MustQuery("EXPLAIN " + sql)
+	}
 }
 
 func TestVectorOperators(t *testing.T) {

@@ -82,6 +82,11 @@ func InterpretVectorSearchExpr(expr Expression) *VSInfo {
 		return nil
 	}
 
+	// The distance to a NULL vector is NULL, so there is nothing to search for.
+	if vectorConstant.Value.IsNull() {
+		return nil
+	}
+
 	intest.Assert(vectorConstant.Value.Kind() == types.KindVectorFloat32, "internal: expect vectorFloat32 constant, but got %s", vectorConstant.Value.String())
 
 	return &VSInfo{
