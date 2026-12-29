@@ -174,10 +174,12 @@ func (e *baseGroupConcatDistinct4String) AppendFinalResult2Chunk(sctx AggFuncUpd
 	}
 
 	buffer := &bytes.Buffer{}
+	first := true
 	for _, val := range p.valSet.M {
-		if buffer.Len() > 0 {
+		if !first {
 			buffer.WriteString(e.sep)
 		}
+		first = false
 		buffer.WriteString(val)
 		if e.maxLen > 0 && uint64(buffer.Len()) > e.maxLen {
 			err := e.truncatePartialResultIfNeed(sctx, buffer)
