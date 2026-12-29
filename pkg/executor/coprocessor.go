@@ -72,7 +72,11 @@ func NewCoprocessorDAGHandler(sctx sessionctx.Context) *CoprocessorDAGHandler {
 // HandleRequest handles the coprocessor request.
 func (h *CoprocessorDAGHandler) HandleRequest(ctx context.Context, req *coprocessor.Request) (resp *coprocessor.Response) {
 	if req.GetTp() == kv.ReqTypeTiDBKill {
-		if err := consumeRemoteKill(ctx, h.sctx, req.GetData()); err != nil {
+		// The first attempt may already have interrupted the target query.
+		if req.GetContext().GetIsRetryRequest() {
+			return h.buildErrorResponse(errors.NewNoStackError("remote KILL retry is not supported; the first attempt's outcome is unknown"))
+		}
+		if err := handleRemoteKillRequest(ctx, h.sctx, req.GetData()); err != nil {
 			return h.buildErrorResponse(err)
 		}
 		return &coprocessor.Response{}

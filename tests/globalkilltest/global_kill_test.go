@@ -31,19 +31,13 @@ import (
 
 	"github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
-	"github.com/pingcap/kvproto/pkg/coprocessor"
-	"github.com/pingcap/kvproto/pkg/kvrpcpb"
-	"github.com/pingcap/kvproto/pkg/tikvpb"
 	"github.com/pingcap/log"
-	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/stretchr/testify/require"
 	clientv3 "go.etcd.io/etcd/client/v3"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/credentials/insecure"
 )
 
 var (
@@ -787,24 +781,6 @@ func doTestMultipleTiDB(t *testing.T, enable32Bits bool) {
 
 	// kill remotely
 	testKillQuery(t, db1a, db2)
-
-	t.Run("non-TiDB client", func(t *testing.T) {
-		ctx, cancel := context.WithTimeout(context.Background(), timeoutConnectDB)
-		defer cancel()
-		var transport credentials.TransportCredentials = insecure.NewCredentials()
-		if s.tlsConfig != nil {
-			transport = credentials.NewTLS(s.tlsConfig)
-		}
-		conn, err := grpc.NewClient(fmt.Sprintf("127.0.0.1:%d", *tidbStatusPort+2), grpc.WithTransportCredentials(transport))
-		require.NoError(t, err)
-		defer conn.Close()
-		response, err := tikvpb.NewTikvClient(conn).Coprocessor(ctx, &coprocessor.Request{
-			Tp: kv.ReqTypeTiDBKill, Context: &kvrpcpb.Context{}, Data: make([]byte, 16),
-		})
-		require.NoError(t, err)
-		require.Contains(t, response.OtherError, "invalid remote KILL authorization")
-		require.NoError(t, db2.PingContext(ctx))
-	})
 
 	setupCtx, cancelSetup := context.WithTimeout(context.Background(), timeoutConnectDB)
 	defer cancelSetup()

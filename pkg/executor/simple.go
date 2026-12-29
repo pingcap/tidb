@@ -3174,16 +3174,24 @@ func killRemoteConn(ctx context.Context, sctx sessionctx.Context, gcid *globalco
 	if checker == nil || vars.User == nil || (vars.User.AuthUsername == "" && vars.User.AuthHostname == "") {
 		return errors.New("remote KILL requires an authenticated account")
 	}
-	ctx, cancel := context.WithTimeout(ctx, remoteKillTTL*time.Second)
+	keyspaceID, ok := remoteKillKeyspaceID(sctx)
+	if !ok {
+		return errors.New("remote KILL requires a keyspace ID")
+	}
+	ctx, cancel := context.WithTimeout(ctx, remoteKillTimeout)
 	defer cancel()
-	token, err := publishRemoteKill(ctx, sctx, gcid.ServerID, currentKillAuthorization(sctx, gcid.ToConnID(), query))
+	data, err := json.Marshal(remoteKillRequest{
+		Version:       remoteKillRequestVersion,
+		KeyspaceID:    &keyspaceID,
+		Authorization: currentKillAuthorization(sctx, gcid.ToConnID(), query),
+	})
 	if err != nil {
 		return err
 	}
 
 	var builder distsql.RequestBuilder
 	builder.Request.Tp = kv.ReqTypeTiDBKill
-	builder.Request.Data = token
+	builder.Request.Data = data
 	kvReq, err := builder.
 		SetFromSessionVars(sctx.GetDistSQLCtx()).
 		SetFromInfoSchema(sctx.GetInfoSchema()).
