@@ -283,8 +283,15 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 				continue
 			}
 			if headRes.Outcome == pkgOutcomePartialPass {
-				fmt.Fprintf(stdout, "    HEAD skipped %v in ./%s; restricting base run to HEAD-passing tests %v\n",
+				fmt.Fprintf(stdout, "    HEAD skipped %v in ./%s; re-verifying reduced HEAD set %v\n",
 					headRes.SkippedTests, pkg, headRes.PassedTests)
+				rc2, out2, dur2 := runGoTestJSON(wtDir, pkg, headRes.PassedTests, opts.tags, opts.timeout)
+				headRes2 := classifyGoTestJSON(pkg, headRes.PassedTests, rc2, out2, dur2)
+				if rc2 != 0 || headRes2.Outcome != pkgOutcomePass {
+					fmt.Fprintf(stdout, "    reduced HEAD set %v did not pass cleanly (rc=%d outcome=%s); skipping package\n",
+						headRes.PassedTests, rc2, headRes2.Outcome)
+					continue
+				}
 				pkgTests[pkg] = headRes.PassedTests
 			}
 			runnablePkgs = append(runnablePkgs, pkg)
@@ -672,22 +679,34 @@ var predeclaredTypes = map[string]bool{
 	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true, "uintptr": true,
 }
 
-func isTypeConversionCall(call *ast.CallExpr, declaredTypes map[string]bool) bool {
-	if len(call.Args) != 1 {
+func isTypeExpr(expr ast.Expr, declaredTypes, declaredValues map[string]bool) bool {
+	if expr == nil {
 		return false
 	}
-	fun := ast.Unparen(call.Fun)
-	switch x := fun.(type) {
-	case *ast.ArrayType, *ast.StructType, *ast.InterfaceType, *ast.MapType, *ast.ChanType, *ast.FuncType, *ast.StarExpr:
+	expr = ast.Unparen(expr)
+	switch x := expr.(type) {
+	case *ast.ArrayType, *ast.StructType, *ast.InterfaceType, *ast.MapType, *ast.ChanType, *ast.FuncType:
 		return true
+	case *ast.StarExpr:
+		return isTypeExpr(x.X, declaredTypes, declaredValues)
 	case *ast.Ident:
-		return predeclaredTypes[x.Name] || declaredTypes[x.Name]
+		if declaredValues[x.Name] {
+			return false
+		}
+		return declaredTypes[x.Name] || predeclaredTypes[x.Name]
 	default:
 		return false
 	}
 }
 
-func exprHasCall(expr ast.Expr, declaredTypes map[string]bool) bool {
+func isTypeConversionCall(call *ast.CallExpr, declaredTypes, declaredValues map[string]bool) bool {
+	if len(call.Args) != 1 {
+		return false
+	}
+	return isTypeExpr(call.Fun, declaredTypes, declaredValues)
+}
+
+func exprHasCall(expr ast.Expr, declaredTypes, declaredValues map[string]bool) bool {
 	found := false
 	var walk func(ast.Node)
 	walk = func(node ast.Node) {
@@ -703,7 +722,7 @@ func exprHasCall(expr ast.Expr, declaredTypes map[string]bool) bool {
 				// Creating an uncalled closure does not execute its body during init.
 				return false
 			case *ast.CallExpr:
-				if isTypeConversionCall(x, declaredTypes) {
+				if isTypeConversionCall(x, declaredTypes, declaredValues) {
 					walk(x.Args[0])
 					return false
 				}
@@ -790,7 +809,10 @@ func filterTestsReferencingNewFailpoints(
 	}
 
 	fset := token.NewFileSet()
-	declaredTypes := map[string]bool{}
+	// Track declared type and value names per Go package clause (e.g., foo vs foo_test)
+	// so shadowed predeclared names and cross-clause declarations never collide.
+	pkgDeclaredTypes := map[string]map[string]bool{}
+	pkgDeclaredValues := map[string]map[string]bool{}
 	var parsedTestFiles []*ast.File
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
@@ -805,11 +827,39 @@ func filterTestsReferencingNewFailpoints(
 		if parseErr != nil {
 			continue
 		}
+		pkgClause := ""
+		if f.Name != nil {
+			pkgClause = f.Name.Name
+		}
+		if pkgDeclaredTypes[pkgClause] == nil {
+			pkgDeclaredTypes[pkgClause] = map[string]bool{}
+		}
+		if pkgDeclaredValues[pkgClause] == nil {
+			pkgDeclaredValues[pkgClause] = map[string]bool{}
+		}
 		for _, decl := range f.Decls {
-			if gd, ok := decl.(*ast.GenDecl); ok && gd.Tok == token.TYPE {
-				for _, spec := range gd.Specs {
-					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
-						declaredTypes[ts.Name.Name] = true
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name != nil && d.Name.Name != "init" {
+					pkgDeclaredValues[pkgClause][d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				switch d.Tok {
+				case token.TYPE:
+					for _, spec := range d.Specs {
+						if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil {
+							pkgDeclaredTypes[pkgClause][ts.Name.Name] = true
+						}
+					}
+				case token.VAR, token.CONST:
+					for _, spec := range d.Specs {
+						if vs, ok := spec.(*ast.ValueSpec); ok {
+							for _, n := range vs.Names {
+								if n != nil && n.Name != "_" {
+									pkgDeclaredValues[pkgClause][n.Name] = true
+								}
+							}
+						}
 					}
 				}
 			}
@@ -820,6 +870,12 @@ func filterTestsReferencingNewFailpoints(
 	}
 
 	for _, f := range parsedTestFiles {
+		pkgClause := ""
+		if f.Name != nil {
+			pkgClause = f.Name.Name
+		}
+		declaredTypes := pkgDeclaredTypes[pkgClause]
+		declaredValues := pkgDeclaredValues[pkgClause]
 		for _, decl := range f.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
@@ -866,7 +922,7 @@ func filterTestsReferencingNewFailpoints(
 						scanNode(sym, val)
 						// Named package-level var initializers containing calls execute during
 						// package initialization even if no test reads the variable.
-						if d.Tok == token.VAR && sym != initSym && exprHasCall(val, declaredTypes) {
+						if d.Tok == token.VAR && sym != initSym && exprHasCall(val, declaredTypes, declaredValues) {
 							scanNode(initSym, val)
 						}
 					}

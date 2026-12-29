@@ -307,6 +307,37 @@ func TestIndependentInert(t *testing.T) {}
 		t.Fatalf("inert var filter = (rem=%v, skip=%v), want [TestIndependentInert] and empty skip", remInert, skipInert)
 	}
 
+	// Shadowed predeclared type name (func string), dereferenced function pointer (*ptr)(...),
+	// and cross-package-clause name collision (type X in ddl vs func X in ddl_test) must all
+	// be recognized as executable calls.
+	shadowDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(shadowDir, "prod.go"), []byte("package ddl\n\ntype X string\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shadowSrc := `package ddl_test
+
+import "testing"
+
+func string(s string) string { return s }
+func X(fn func()) int { fn(); return 1 }
+
+var (
+	regShadow = string("github.com/pingcap/tidb/pkg/ddl/newInjectPoint")
+	regCross  = X(func() { _ = "github.com/pingcap/tidb/pkg/ddl/newInjectCall" })
+)
+
+func TestUnderShadowedInit(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(shadowDir, "shadow_test.go"), []byte(shadowSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remShadow, skipShadow := filterTestsReferencingNewFailpoints(
+		shadowDir, "pkg/ddl", []string{"TestUnderShadowedInit"}, got, buildTagSet("intest"),
+	)
+	if len(remShadow) != 0 || !reflect.DeepEqual(skipShadow, map[string][]string{"TestUnderShadowedInit": {"pkg/ddl/newInjectCall", "pkg/ddl/newInjectPoint"}}) {
+		t.Fatalf("shadow init filter = (rem=%v, skip=%v), want empty rem and both failpoints skipped", remShadow, skipShadow)
+	}
+
 	// Immediately invoked closure and conversion wrapping a real call MUST promote to <init>.
 	iifeDir := t.TempDir()
 	iifeSrc := `package ddl
@@ -668,5 +699,27 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	code = runCLI(options{repo: repo, base: baseSHA, head: partialHeadSHA, timeout: 30 * time.Second}, &out, &errBuf)
 	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") || !strings.Contains(out.String(), "HEAD skipped [TestSkipOnHeadFailOnBase]") {
 		t.Fatalf("expected FAIL(FAKE-GREEN) restricting base to HEAD-passing tests, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	// 8. Order-dependent test that only passed on HEAD because a skipped sibling ran setup must NOT falsely claim REVERT-RED.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/calc_test.go", strings.Join([]string{
+		"package calc",
+		"import \"testing\"",
+		"var ready bool",
+		"func TestExisting(t *testing.T) {}",
+		"func TestASetupSkip(t *testing.T) { ready = true; t.Skip(\"setup then skip\") }",
+		"func TestBNeedsSetup(t *testing.T) { if !ready { t.Fatal(\"setup omitted\") } }",
+	}, "\n")+"\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "order-dependent test after skipped setup")
+	orderDepSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: orderDepSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 0 || !strings.Contains(out.String(), "VERDICT: SKIP (no selected tests executed on HEAD)") {
+		t.Fatalf("expected SKIP when reduced HEAD set fails without skipped setup test, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
 	}
 }
