@@ -1665,12 +1665,12 @@ func validateCreateMaterializedViewQuery(
 	}
 
 	if sel.Where != nil {
-		// Time-dependent functions can be folded within one statement, but their
-		// results can change between refreshes without producing any MLog rows.
-		currentTimeChecker := &mviewCurrentTimeChecker{}
-		ast.Walk(sel.Where, currentTimeChecker)
-		if currentTimeChecker.hasCurrentTime {
-			return nil, dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
+		// Check the AST before constant folding can hide dependencies on the
+		// current time or session settings missing from the MV definition.
+		checker := &mviewWhereFuncChecker{}
+		ast.Walk(sel.Where, checker)
+		if checker.err != nil {
+			return nil, checker.err
 		}
 		expr, timeDependent, err := buildMViewSingleTableExpr(sctx, baseTableName, fromAlias, baseTableInfo, sel.Where)
 		if err != nil {
@@ -1909,27 +1909,35 @@ func resolveMViewColumnName(col *ast.ColumnName, baseTableName *ast.TableName, f
 	return colName, nil
 }
 
-type mviewCurrentTimeChecker struct {
-	hasCurrentTime bool
+type mviewWhereFuncChecker struct {
+	err error
 }
 
-func (c *mviewCurrentTimeChecker) Enter(node ast.Node) bool {
+func (c *mviewWhereFuncChecker) Enter(node ast.Node) bool {
 	if fn, ok := node.(*ast.FuncCallExpr); ok {
 		switch fn.FnName.L {
+		case ast.Week:
+			// WEEK(date) reads the executing session's default_week_format.
+			if len(fn.Args) == 1 {
+				c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack("WEEK() requires an explicit mode in the CREATE MATERIALIZED VIEW WHERE clause")
+			}
+		case ast.UnixTimestamp:
+			if len(fn.Args) != 0 {
+				return false
+			}
+			fallthrough
 		case ast.Now, ast.CurrentTimestamp, ast.LocalTime, ast.LocalTimestamp,
 			ast.Curdate, ast.CurrentDate, ast.UTCDate,
 			ast.Curtime, ast.CurrentTime, ast.UTCTime, ast.UTCTimestamp, ast.Sysdate,
 			ast.TiDBCurrentTso, ast.TiDBBoundedStaleness:
-			c.hasCurrentTime = true
-		case ast.UnixTimestamp:
-			c.hasCurrentTime = len(fn.Args) == 0
+			c.err = dbterror.ErrGeneralUnsupportedDDL.GenWithStack("CREATE MATERIALIZED VIEW WHERE clause must be deterministic")
 		}
 	}
-	return c.hasCurrentTime
+	return c.err != nil
 }
 
-func (c *mviewCurrentTimeChecker) Leave(ast.Node) bool {
-	return !c.hasCurrentTime
+func (c *mviewWhereFuncChecker) Leave(ast.Node) bool {
+	return c.err == nil
 }
 
 func collectColumnNamesInExpr(expr ast.ExprNode) []*ast.ColumnName {

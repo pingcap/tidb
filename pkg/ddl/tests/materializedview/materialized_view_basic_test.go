@@ -82,6 +82,29 @@ func TestCreateMaterializedViewValidationCoverage(t *testing.T) {
 	err = tk.ExecToErr("create materialized view mv_rand (a, cnt) as select a, count(1) from t_mv_validation where rand() > 0 group by a")
 	require.ErrorContains(t, err, "WHERE clause must be deterministic")
 
+	t.Run("WEEK requires an explicit mode", func(t *testing.T) {
+		tk := newMViewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set default_week_format = 3")
+		tk.MustExec("create table t_mv_week (g int not null, d date not null)")
+		tk.MustExec("create materialized view log on t_mv_week (g, d)")
+		tk.MustExec("insert into t_mv_week values (1, '2023-01-01')")
+
+		for i, predicate := range []string{"week(d) = 52", "WEEK('2023-01-01') = 52", "if(1, 1, week(d)) = 1"} {
+			t.Run(predicate, func(t *testing.T) {
+				err := tk.ExecToErr(fmt.Sprintf("create materialized view mv_week_%d (g, cnt) refresh fast as select g, count(*) from t_mv_week where %s group by g", i, predicate))
+				require.ErrorContains(t, err, "WEEK() requires an explicit mode")
+			})
+		}
+
+		tk.MustExec("create materialized view mv_week (g, cnt) refresh fast as select g, count(*) from t_mv_week where week(d, 3) = 52 group by g")
+		tk.MustQuery("select * from mv_week").Check(testkit.Rows("1 1"))
+		tk.MustExec("set default_week_format = 0")
+		tk.MustExec("insert into t_mv_week values (1, '2023-01-01')")
+		tk.MustExec("refresh materialized view mv_week fast")
+		tk.MustQuery("select * from mv_week").Check(testkit.Rows("1 2"))
+	})
+
 	// COUNT(column) is supported when the required COUNT(*)/COUNT(1) is also present.
 	tk.MustExec("create materialized view mv_count_column (a, cnt_b, cnt) as select a, count(b), count(1) from t_mv_validation group by a")
 	tk.MustQuery("select a, cnt_b, cnt from mv_count_column order by a").Check(testkit.Rows("1 2 2", "2 1 1"))
