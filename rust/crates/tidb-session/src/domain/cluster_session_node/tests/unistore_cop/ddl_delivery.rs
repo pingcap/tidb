@@ -390,11 +390,11 @@ fn a_conflict_on_the_global_id_key_is_not_an_attempt() {
         let ctx = tidb_gocontext::Context::background();
         let value = other.snapshot_get(&key, &ctx).unwrap().value.unwrap();
         let next = std::str::from_utf8(&value).unwrap().parse::<i64>().unwrap() + 1;
-        let other = tidb_store_driver_txn::cluster_table_storage::SessionTransaction::begin(
-            Arc::new(opener.clone()),
+        let other = tidb_store_driver_txn::cluster_table_storage::SessionTransaction::new(
+            opener.begin().unwrap(),
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .unwrap();
+            false,
+        );
         other
             .commit_with(
                 &tidb_store_driver_txn::cluster_storage::MutationBuffer::new(),

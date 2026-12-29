@@ -1153,6 +1153,7 @@ impl<'s> ClusterServerSession<'s> {
     /// the locking read's lock). A row the session already filed for the
     /// same error is not filed twice.
     fn record_statement_failure(&mut self, error: MysqlError) -> MysqlError {
+        self.node.txn.change_pending_to_invalid();
         self.session.close_context_of_prepared_stmt();
         self.session
             .record_ddl_failure(error.code, error.message.clone(), error.identity);
@@ -2131,6 +2132,7 @@ impl<'s> ClusterServerSession<'s> {
         record_failure: bool,
     ) -> Result<WriteOutcome, MysqlError> {
         self.node.txn.events_mut().on_stmt_end();
+        self.node.txn.change_pending_to_invalid();
         match &executed {
             Ok(outcome) => {
                 self.session.count_executed_statement();

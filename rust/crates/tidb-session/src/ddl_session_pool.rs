@@ -672,10 +672,6 @@ struct StepTransactions {
     binding: Option<(u64, tidb_store_driver_txn::cluster_storage::NativeMemDb)>,
 }
 
-fn outside_the_step() -> String {
-    "a DDL step session commits only with its step".to_owned()
-}
-
 impl ClusterTransactions for StepTransactions {
     /// Go `session.GetStore`: a DDL step retains its session's store.
     fn kv_storage(&self) -> Arc<dyn tidb_kv::kv_storage::Storage> { self.inner.kv_storage() }
@@ -711,31 +707,30 @@ impl ClusterTransactions for StepTransactions {
         self.inner.open_max_ts_snapshot(resource_group)
     }
 
-    fn prepare_autocommit_txn(
+    /// Every transaction of the step's session is the step's.
+    fn prepare_ts_future(
         &self,
+        _future: tidb_domain_core::cluster_transactions::TsFuture,
         _resource_group: &str,
         _pessimistic: bool,
-        _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
-        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String> {
-        Err(outside_the_step())
-    }
-
-    fn begin(
-        &self,
-        _pessimistic: bool,
-        _resource_group: &str,
-        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
-    ) -> Result<Box<dyn tidb_store_driver_txn::open_transaction::OpenClusterTransaction>, tidb_kv::storage::StorageError> {
-        Ok(Box::new(StepTransaction {
+    ) -> Box<dyn tidb_domain_core::cluster_transactions::TxnFuture> {
+        Box::new(StepTransaction {
             inner: Arc::clone(&self.inner),
             start_ts: self.start_ts,
             binding: self.binding.clone(),
             opened_at: std::time::Instant::now(),
-        }))
+        })
     }
+}
 
+impl tidb_domain_core::cluster_transactions::TxnFuture for StepTransaction {
+    fn wait(
+        self: Box<Self>,
+        _options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
+    ) -> Result<Box<dyn tidb_store_driver_txn::open_transaction::OpenClusterTransaction>, tidb_kv::storage::StorageError> {
+        Ok(self)
+    }
 }
 
 /// The step's transaction as one session statement sees it.

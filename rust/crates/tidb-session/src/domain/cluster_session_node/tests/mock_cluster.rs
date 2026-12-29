@@ -11,7 +11,7 @@
 //! publication, a snapshot taken twice.
 
 use super::super::transactions::{
-    PendingClusterSnapshot, PendingClusterTransaction,
+    PendingClusterSnapshot, TsFuture, TxnFuture,
 };
 use super::super::*;
 use std::collections::BTreeMap;
@@ -83,17 +83,9 @@ pub(super) struct MockCluster {
     /// spent no timestamp. Counted apart from `opened` so a pin can say
     /// which branch a statement took, not merely that it read once.
     pub(super) opened_at_max_ts: AtomicUsize,
-    /// Explicit transactions opened by `BEGIN`.
-    pub(super) begun: AtomicUsize,
-    /// Explicit transactions opened specifically in pessimistic mode.
-    pub(super) pessimistic_begun: AtomicUsize,
     /// Session wait settings observed at the lock boundary.
     /// The `lockWaitTime` of every `LockCtx` a lock was asked with.
     pub(super) lock_waits: Mutex<Vec<i64>>,
-    /// One-shot failure for the next explicit transaction open. DDL subscriber
-    /// tests use it after catalog publication to model a restricted-session
-    /// statistics failure.
-    pub(super) fail_next_begin: AtomicBool,
     /// Makes this many pessimistic lock attempts report a newer read timestamp.
     pub(super) retry_pessimistic_locks: AtomicUsize,
     /// One-shot statement-scoped failure for the next pessimistic lock
@@ -367,20 +359,18 @@ struct MockPendingSnapshot {
     failure: Option<String>,
 }
 
-/// The mock's autocommit write transaction between statement start and its
-/// first use, carrying the mode the node decided for the attempt.
+/// The mock's transaction between the request of its timestamp and its
+/// activation.
 struct MockPendingTransaction {
     start_ts: u64,
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     cluster: Arc<MockCluster>,
     pessimistic: bool,
-    commit_hook: Option<CommitHook>,
 }
 
-impl PendingClusterTransaction for MockPendingTransaction {
-    /// The autocommit statement's implicit transaction turns valid: that is
-    /// the statement opening its read, which `opened` counts.
-    fn wait(self: Box<Self>) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
+impl TxnFuture for MockPendingTransaction {
+    /// The transaction turns valid, which `opened` counts.
+    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
         self.cluster.opened.fetch_add(1, Ordering::AcqRel);
         Ok(Box::new(MockSessionTransaction {
             start_ts: self.start_ts,
@@ -389,7 +379,7 @@ impl PendingClusterTransaction for MockPendingTransaction {
             cluster: self.cluster,
             max_ts: false,
             pessimistic: self.pessimistic,
-            commit_hook: self.commit_hook,
+            commit_hook: options.commit_hook,
         }))
     }
 }
@@ -516,19 +506,18 @@ impl ClusterTransactions for MockTransactions {
             cluster: Arc::clone(&self.0),
             // The shortcut's marker, not a timestamp. A statement that took it
             // and then tried to write must fail closed, exactly as
-            // `TikvStorage::begin_at` makes it.
+            // `TikvStorage::begin_with_options` makes it.
             start_ts: u64::MAX,
         }))
     }
 
-    fn prepare_autocommit_txn(
+    fn prepare_ts_future(
         &self,
+        _future: TsFuture,
         resource_group: &str,
         pessimistic: bool,
-        _low_resolution: bool,
         _pipelined: Option<tikv_client::PipelinedTxnOptions>,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn PendingClusterTransaction>, String> {
+    ) -> Box<dyn TxnFuture> {
         self.0.record_resource_group(resource_group);
         // The mock's timestamp is taken now, as the real opener dispatches
         // its PD request now; the transaction opens when first needed. Its
@@ -541,38 +530,12 @@ impl ClusterTransactions for MockTransactions {
         {
             self.0.commit_from_another_session();
         }
-        Ok(Box::new(MockPendingTransaction {
+        Box::new(MockPendingTransaction {
             start_ts,
             data,
             cluster: Arc::clone(&self.0),
             pessimistic,
-            commit_hook: options.commit_hook,
-        }))
-    }
-
-    fn begin(
-        &self,
-        pessimistic: bool,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
-        self.0.record_resource_group(resource_group);
-        self.0.begun.fetch_add(1, Ordering::AcqRel);
-        if self.0.fail_next_begin.swap(false, Ordering::AcqRel) {
-            return Err(StorageError::Backend("mock transaction begin failed".to_owned()));
-        }
-        if pessimistic {
-            self.0.pessimistic_begun.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(Box::new(MockSessionTransaction {
-            start_ts: self.0.timestamp(),
-            opened_at: std::time::Instant::now(),
-            data: self.0.snapshot(),
-            cluster: Arc::clone(&self.0),
-            max_ts: false,
-            pessimistic,
-            commit_hook: options.commit_hook,
-        }))
+        })
     }
 }
 

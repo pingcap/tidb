@@ -5103,7 +5103,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
     let options = || tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars);
     // Go's step transaction: begun first, its MemDB the step session's.
     let step_txn = || {
-        let txn = domain.transactions.begin(false, "", options()).unwrap();
+        let txn = begin(domain, options());
         let buffer = MutationBuffer::new();
         txn.bind_mutation_buffer(&buffer);
         (txn.start_ts(), txn, buffer)
@@ -5203,14 +5203,7 @@ fn a_step_sessions_statements_all_commit_with_the_step_as_go() {
     let pool = Arc::new(crate::ddl_session_pool::NodeDdlSessionPool::default());
     pool.bind(&stack.factory);
     let domain = &stack.factory;
-    let txn = domain
-        .transactions
-        .begin(
-            false,
-            "",
-            tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars),
-        )
-        .unwrap();
+    let txn = begin(domain, tidb_domain_core::session_transaction::restricted_transaction_options(&domain.global_vars));
     let start_ts = txn.start_ts();
     let buffer = MutationBuffer::new();
     txn.bind_mutation_buffer(&buffer);
@@ -6088,4 +6081,13 @@ fn only_a_users_dml_is_pessimistic_under_pessimistic_auto_commit() {
 
     stack.rpc.set_send_hook(None);
     assert_eq!(displayed(rows(&mut session, "SELECT id, v FROM auto_mode ORDER BY id")), [["1", "2"], ["2", "3"], ["3", "4"]]);
+}
+
+/// A begun transaction of the domain's store.
+fn begin(
+    domain: &Domain,
+    options: tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions,
+) -> Box<dyn tidb_store_driver_txn::open_transaction::OpenClusterTransaction> {
+    let future = tidb_domain_core::cluster_transactions::TsFuture::Oracle { low_resolution: false };
+    domain.transactions.prepare_ts_future(future, "", false, None).wait(options).unwrap()
 }

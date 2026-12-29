@@ -58,11 +58,7 @@ pub type TransactionOpener = Box<
 /// Go `newOracleFuture` with `PrepareTSFuture`'s `txnFuture`: requests the
 /// start timestamp, returning the opener that waits for it and begins the
 /// transaction, pipelined with the given options (Go `txnFuture.pipelined`).
-/// It is lent the pending transaction's options, so a transaction that never
-/// asks for a timestamp never copies them.
-pub type OracleFuture = Box<
-    dyn FnOnce(Option<tikv_client::PipelinedTxnOptions>, &SessionTransactionOptions) -> TransactionOpener + Send,
->;
+pub type OracleFuture = Box<dyn FnOnce(Option<tikv_client::PipelinedTxnOptions>) -> TransactionOpener + Send>;
 
 /// Go `sessiontxn.ConstantFuture(ts)`: the opener of a transaction valid at
 /// `ts` without a timestamp request -- the autocommit point get's read-only
@@ -372,7 +368,7 @@ impl Shared {
                 state.opener = Some(Opener::Future(Box::new(|_| Err(StorageError::Backend("mock get timestamp fail".to_owned())))));
                 return;
             }
-            state.opener = Some(Opener::Future(oracle(pipelined(), &state.options)));
+            state.opener = Some(Opener::Future(oracle(pipelined())));
         }
     }
 
@@ -459,13 +455,12 @@ impl LazyClusterTransaction {
         Self::entered(false, Pending { opener: Some(Opener::Future(opener)), ..Pending::new(options, None) })
     }
 
-    /// Go `EnterNewTxnBeforeStmt`: an autocommit statement's implicit
-    /// transaction entered UNPREPARED (no timestamp requested); the
-    /// provider's warm-up requests one (`oracle`), an optimistic provider's
-    /// plan advice may replace it by a constant (`constant`), and activation
-    /// prepares one if neither ran.
+    /// Go `EnterNewTxnBeforeStmt`: a transaction entered UNPREPARED (no
+    /// timestamp requested); the provider's warm-up requests one (`oracle`),
+    /// an optimistic autocommit provider's plan advice may replace it by a
+    /// constant (`constant`), and activation prepares one if neither ran.
     #[must_use]
-    pub fn new_unprepared_implicit(
+    pub fn new_unprepared(
         pessimistic: bool,
         options: SessionTransactionOptions,
         buffer: MutationBuffer,
@@ -482,20 +477,6 @@ impl LazyClusterTransaction {
                 ..Pending::new(options, Some(buffer))
             },
         )
-    }
-
-    /// Go `EnterNewTxn(EnterNewTxnBeforeStmt)` for an `autocommit = 0`
-    /// transaction: entered UNPREPARED (`isTxnPrepared` is false until the
-    /// warm-up's `prepareTxn` or the activation requests its timestamp).
-    #[must_use]
-    pub fn new_unprepared(
-        pessimistic: bool,
-        options: SessionTransactionOptions,
-        buffer: MutationBuffer,
-        oracle: OracleFuture,
-        related: Arc<RelatedTableForReadOnly>,
-    ) -> Self {
-        Self::new_unprepared_implicit(pessimistic, options, buffer, oracle, None, related)
     }
 
     /// A snapshot that opens the transaction at its first read and is then

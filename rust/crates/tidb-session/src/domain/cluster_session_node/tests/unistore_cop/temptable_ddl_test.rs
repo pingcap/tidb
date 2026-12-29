@@ -94,21 +94,25 @@ fn create_test_suite() -> Sctx {
 }
 
 fn new_mock_table(name: &str) -> TableInfo {
-    let column = |id: i64, name: &str, tp| {
+    // Go's mock marks no column as the primary key; Rust loads no table whose
+    // handle names none.
+    let column = |id: i64, name: &str, tp, flags| {
+        let mut field_type = tidb_datatype::FieldType::new(tp);
+        field_type.add_flags(flags);
         Some(GoShared::new(ColumnInfo {
             id,
             name: CiString::new(name.to_owned()),
             state: SchemaState::PUBLIC,
             offset: id - 1,
-            field_type: tidb_datatype::FieldType::new(tp),
+            field_type,
             ..ColumnInfo::default()
         }))
     };
     TableInfo {
         name: CiString::new(name.to_owned()),
         columns: GoSharedPointerSlice::from_handles(vec![
-            column(1, "c1", tidb_datatype::FieldTypeCode::LongLong),
-            column(2, "c2", tidb_datatype::FieldTypeCode::Varchar),
+            column(1, "c1", tidb_datatype::FieldTypeCode::LongLong, tidb_datatype::FieldTypeFlags::PRI_KEY),
+            column(2, "c2", tidb_datatype::FieldTypeCode::Varchar, 0),
         ]),
         pk_is_handle: true,
         temp_table_type: tidb_model::TempTableType::LOCAL,

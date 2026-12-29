@@ -1072,7 +1072,7 @@ pub fn get_snapshot_meta(store: &dyn tidb_kv::kv_storage::Storage, ts: u64) -> R
     Ok(SnapshotMeta(std::cell::RefCell::new(snapshot)))
 }
 
-fn snapshot_error(error: tidb_meta::MetaError) -> DdlPlanError {
+pub(crate) fn snapshot_error(error: tidb_meta::MetaError) -> DdlPlanError {
     match error.to_terror() {
         Some(error) => DdlPlanError::Source(error),
         None => DdlPlanError::from_mysql_error(tidb_terror::MysqlError::of_cause(&error)),
@@ -1102,15 +1102,6 @@ impl SnapshotMeta {
     fn auto_ids(&self, schema_id: i64, table_id: i64) -> Result<tidb_model::AutoIdGroup, DdlPlanError> {
         self.read(|meta| meta.auto_ids(schema_id, table_id).get())
     }
-}
-
-/// Go master `meta.GetSchemaDiffCommitTS(m, store, version, startTS)`.
-pub(crate) fn get_schema_diff_commit_ts(
-    store: &dyn tidb_kv::kv_storage::Storage,
-    version: i64,
-    start_ts: u64,
-) -> Result<u64, DdlPlanError> {
-    tidb_meta::transaction::get_schema_diff_commit_ts(store, version, start_ts).map_err(snapshot_error)
 }
 
 fn unknown(message: String) -> DdlPlanError {
@@ -1591,7 +1582,7 @@ fn recover_schema_by_name<S: MetaSnapshot>(
         }) {
             return Err(unknown("flashback database: final drop schema diff is missing or inconsistent".to_owned()));
         }
-        let commit_ts = get_schema_diff_commit_ts(store, schema_version, start_ts).map_err(|error| {
+        let commit_ts = tidb_meta::transaction::get_schema_diff_commit_ts(store, schema_version, start_ts).map_err(snapshot_error).map_err(|error| {
             unknown(format!("flashback database: cannot determine drop commit timestamp: {error}"))
         })?;
         if commit_ts <= job.start_ts {

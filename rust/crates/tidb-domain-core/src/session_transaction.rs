@@ -152,7 +152,6 @@ pub fn options_from_values(
         temporary_tables: None,
         entry_size_limit: 0,
         guarantee_linearizability: true,
-        low_resolution_tso: false,
         backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
         backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
         disable_txn_file: false,

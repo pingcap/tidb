@@ -646,12 +646,12 @@ impl<S: StoreClient> ExecutorStore for RealClusterDdl<S> {
     }
 
     fn open_meta(&self) -> Result<StatementMeta<SnapshotMetaSnapshot>, MysqlError> {
-        let transaction = SessionTransaction::begin(
-            Arc::clone(&self.opener),
-            ddl_transaction_options(),
-        )
-        .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
-        .map_err(cluster_ddl_error)?;
+        let transaction = self
+            .opener
+            .begin()
+            .map_err(crate::real_tikv_ddl::ClusterDdlError::from)
+            .map_err(cluster_ddl_error)?;
+        let transaction = SessionTransaction::new(transaction, ddl_transaction_options(), false);
         let snapshot = SnapshotMetaSnapshot::new(
             transaction
                 .snapshot()

@@ -21,7 +21,7 @@
 //! # The pessimistic explicit transaction
 //!
 //! `BEGIN` under Go's default `tidb_txn_mode = 'pessimistic'` (and `BEGIN
-//! PESSIMISTIC` outright) opens [`SessionTransaction::begin_pessimistic`]:
+//! PESSIMISTIC` outright) opens a pessimistic [`SessionTransaction`]:
 //! after each DML statement the session locks the statement's staged keys
 //! (`OpenClusterTransaction::lock_keys`, Go `handlePessimisticDML`'s
 //! lock step over `KeysNeedToLock`), a conflict rolls the STATEMENT back and
@@ -70,7 +70,7 @@ use tidb_store_driver_txn::cluster_table_storage::{
 };
 use tidb_terror::MysqlError;
 use tidb_store_driver_txn::open_transaction::OpenClusterTransaction;
-use tidb_store_driver_txn::transaction::TikvStorage;
+use tidb_store_driver_txn::transaction::{TikvStorage, TxnOptions};
 use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
@@ -192,50 +192,31 @@ pub trait ClusterTransactions: Send + Sync {
         resource_group: &str,
     ) -> Result<Box<dyn ClusterSnapshot>, String>;
 
-    /// Opens the writable transaction owned by one autocommit UPDATE/DELETE.
-    ///
-    /// The statement reads and publishes through this same transaction.  The
-    /// open is started before DML planning so its timestamp request can
-    /// overlap the CPU work (Go's `txnFuture`), while the transaction itself
-    /// remains statement owned and is handed back to the session at the
-    /// statement boundary. `pessimistic` is Go `decideTxnMode`'s answer for
-    /// this attempt: an autocommit DML runs optimistically unless it is the
-    /// retry of a write conflict (or the non-default `pessimistic-auto-commit`
-    /// config is on).
-    /// `low_resolution` is Go `newOracleFuture`'s `UseLowResolutionTSO`;
-    /// `pipelined` is Go `PrepareTSFuture`'s `usePipelinedDmlOrWarn` with the
-    /// session's `PipelinedDMLConfig` (`tikv.WithPipelinedTxn`).
-    fn prepare_autocommit_txn(
+    /// Go `PrepareTSFuture`: the future of a transaction starting at `future`,
+    /// which `ActivateTxn` waits for. `pessimistic` is Go `decideTxnMode`'s
+    /// answer; `pipelined` is `usePipelinedDmlOrWarn`'s with the session's
+    /// `PipelinedDMLConfig`.
+    fn prepare_ts_future(
         &self,
+        future: TsFuture,
         resource_group: &str,
         pessimistic: bool,
-        low_resolution: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn PendingClusterTransaction>, String>;
+    ) -> Box<dyn TxnFuture>;
+}
 
-    /// Go `StalenessTxnContextProvider.activateStaleTxn`: a read-only
-    /// transaction at the as-of timestamp (`PrepareTSFuture(ConstantFuture(ts))`).
-    fn prepare_stale_read(
-        &self,
-        _ts: u64,
-        _resource_group: &str,
-        _options: SessionTransactionOptions,
-    ) -> Result<Box<dyn PendingClusterTransaction>, String> {
-        Err("stale reads need a cluster store".to_owned())
-    }
-
-    /// Opens the one transaction an explicit `BEGIN` holds until `COMMIT` or
-    /// `ROLLBACK`. `pessimistic` is the session's `tidb_txn_mode` verdict at
-    /// `BEGIN` -- Go's default is pessimistic (`DefTiDBTxnMode`), and the
-    /// pessimistic transaction locks per statement instead of first learning
-    /// of a conflict at `COMMIT`.
-    fn begin(
-        &self,
-        pessimistic: bool,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn OpenClusterTransaction>, StorageError>;
+/// The Go `oracle.Future` a transaction's start timestamp comes from.
+#[derive(Clone, Copy, Debug)]
+pub enum TsFuture {
+    /// Go `newOracleFuture`: the store's oracle, answering its cached
+    /// timestamp when `low_resolution` (`UseLowResolutionTSO`).
+    Oracle {
+        /// `UseLowResolutionTSO`.
+        low_resolution: bool,
+    },
+    /// Go `sessiontxn.ConstantFuture`: a stale read's as-of timestamp, whose
+    /// transaction only reads.
+    Constant(u64),
 }
 
 /// One ordinary autocommit snapshot whose timestamp request is in flight.
@@ -245,16 +226,11 @@ pub trait PendingClusterSnapshot: Send {
     fn wait(self: Box<Self>) -> Result<Box<dyn ClusterSnapshot>, String>;
 }
 
-/// An autocommit write's transaction whose timestamp request is in flight.
-///
-/// Go keeps the `oracle.Future` from `AdviseWarmup` and only waits for it
-/// when the statement first needs its transaction; this is that future for a
-/// statement that will publish. Waiting opens the transaction on the calling
-/// thread (`begin_at` is local state over the shared transport), so no thread
-/// is spawned per statement to do it.
-pub trait PendingClusterTransaction: Send {
-    /// Waits for the timestamp and opens the statement's own transaction.
-    fn wait(self: Box<Self>) -> Result<Box<dyn OpenClusterTransaction>, StorageError>;
+/// Go `txnFuture`: a transaction whose timestamp request is in flight.
+pub trait TxnFuture: Send {
+    /// Go `txnFuture.wait`, then `SetOptionsOnTxnActive`: waits for the
+    /// timestamp and begins the transaction under `options`.
+    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError>;
 }
 
 /// The transaction Go's `ActivateTxn` begins over
@@ -342,7 +318,7 @@ impl OpenClusterTransaction for MaxTsReadTransaction {
 /// takes a fresh timestamp and is correct doing so.
 ///
 /// A statement that read at the max-ts shortcut records `u64::MAX`, which is
-/// not a timestamp; [`TikvStorage::begin_at`] refuses it,
+/// not a timestamp; [`TikvStorage::begin_with_options`] refuses it,
 /// so such a statement fails closed instead of publishing anywhere.
 ///
 /// One reference count, whatever it carries: the statement, its transaction
@@ -496,90 +472,49 @@ where
     }
 }
 
-/// [`PendingClusterTransaction`] over one real opener: the timestamp future
-/// dispatched at statement start, opened as an optimistic or pessimistic
-/// session transaction when first needed.
-struct PendingSessionTransaction<S>
+/// [`TxnFuture`] over one real opener.
+struct StoreTxnFuture<S>
 where
     S: StoreClient,
 {
     opener: Arc<TikvStorage<S>>,
     start_ts: StartTsFuture,
     pessimistic: bool,
-    /// A stale read's transaction opens read-only.
-    read_only: bool,
     /// Go `txnFuture.pipelined` with its `PipelinedDMLConfig`.
     pipelined: Option<tikv_client::PipelinedTxnOptions>,
-    options: SessionTransactionOptions,
 }
 
-/// The future a pending transaction's start timestamp comes from: the
-/// oracle's, or Go `sessiontxn.ConstantFuture` (a stale read's as-of
-/// timestamp).
+/// [`TsFuture`] once requested.
 enum StartTsFuture {
     Oracle(tidb_kv::driver::tikv_store::StoreTimestampFuture),
     Constant(u64),
 }
 
-impl StartTsFuture {
-    fn wait(self) -> Result<u64, String> {
-        match self {
-            Self::Oracle(future) => future.wait(),
-            Self::Constant(ts) => Ok(ts),
-        }
-    }
-}
-
-impl<S> PendingClusterTransaction for PendingSessionTransaction<S>
+impl<S> TxnFuture for StoreTxnFuture<S>
 where
     S: StoreClient + Send + Sync + 'static,
 {
-    fn wait(self: Box<Self>) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
-        let options = self.options;
-        let start_ts = match self.start_ts.wait() {
-            Ok(start_ts) => start_ts,
-            Err(error) => {
-                // Go `txnFuture.wait` (`pkg/session/txn.go:702-713`): a
-                // failed timestamp future is logged and the transaction is
-                // opened on a fresh synchronous timestamp instead of failing
-                // the statement (only unistore propagates the error).
-                tidb_logutil::bg_logger().warn(
-                    "wait tso failed",
-                    &[tidb_log::Field::new(
-                        "error",
-                        tidb_log::Value::Str(error.to_string()),
-                    )],
-                );
-                return if self.pessimistic {
-                    SessionTransaction::begin_pessimistic(self.opener, options)
-                        .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-                        .map_err(classify)
-                } else {
-                    SessionTransaction::begin(self.opener, options)
-                        .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-                        .map_err(classify)
-                };
-            }
+    fn wait(self: Box<Self>, options: SessionTransactionOptions) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
+        let read_only = matches!(self.start_ts, StartTsFuture::Constant(_));
+        let start_ts = match self.start_ts {
+            StartTsFuture::Constant(ts) => Some(ts),
+            StartTsFuture::Oracle(future) => future
+                .wait()
+                // Go falls back to the timestamp `store.Begin` asks for
+                // (only unistore fails the statement here).
+                .inspect_err(|error| {
+                    tidb_logutil::bg_logger().warn(
+                        "wait tso failed",
+                        &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                    );
+                })
+                .ok(),
         };
-        if self.pessimistic {
-            // Go `decideTxnMode`: the retry of a conflicted autocommit DML is
-            // pessimistic, so it waits on the row instead of failing again.
-            SessionTransaction::begin_pessimistic_at(self.opener, start_ts, options)
-                .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-                .map_err(classify)
-        } else if let Some(pipelined) = self.pipelined {
-            SessionTransaction::begin_pipelined_at(self.opener, start_ts, options, pipelined)
-                .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-                .map_err(classify)
-        } else if self.read_only {
-            SessionTransaction::begin_read_only_at(self.opener, start_ts, options)
-                .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-                .map_err(classify)
-        } else {
-            SessionTransaction::begin_at(self.opener, start_ts, options)
-                .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-                .map_err(classify)
-        }
+        let transaction = self
+            .opener
+            .begin_with_options(TxnOptions { start_ts, pipelined: self.pipelined, read_only })
+            .map_err(classify)?;
+        Ok(SessionTransaction::new(transaction, options, self.pessimistic))
     }
 }
 
@@ -655,59 +590,19 @@ where
         )))
     }
 
-    fn prepare_autocommit_txn(
+    fn prepare_ts_future(
         &self,
+        future: TsFuture,
         resource_group: &str,
         pessimistic: bool,
-        low_resolution: bool,
         pipelined: Option<tikv_client::PipelinedTxnOptions>,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn PendingClusterTransaction>, String> {
+    ) -> Box<dyn TxnFuture> {
         let opener = self.opener_for_resource_group(resource_group);
-        let start_ts = opener
-            .prepare_read_only_start_ts(low_resolution)
-            .map_err(|error| error.to_string())?;
-        Ok(Box::new(PendingSessionTransaction {
-            opener,
-            start_ts: StartTsFuture::Oracle(start_ts),
-            pessimistic,
-            read_only: false,
-            pipelined,
-            options,
-        }))
-    }
-
-    fn prepare_stale_read(
-        &self,
-        ts: u64,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn PendingClusterTransaction>, String> {
-        Ok(Box::new(PendingSessionTransaction {
-            opener: self.opener_for_resource_group(resource_group),
-            start_ts: StartTsFuture::Constant(ts),
-            pessimistic: false,
-            read_only: true,
-            pipelined: None,
-            options,
-        }))
-    }
-
-    fn begin(
-        &self,
-        pessimistic: bool,
-        resource_group: &str,
-        options: SessionTransactionOptions,
-    ) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
-        let opener = self.opener_for_resource_group(resource_group);
-        let transaction = if pessimistic {
-            SessionTransaction::begin_pessimistic(opener, options)
-        } else {
-            SessionTransaction::begin(opener, options)
+        let start_ts = match future {
+            TsFuture::Oracle { low_resolution } => StartTsFuture::Oracle(opener.new_oracle_future(low_resolution)),
+            TsFuture::Constant(ts) => StartTsFuture::Constant(ts),
         };
-        transaction
-            .map(|transaction| transaction as Box<dyn OpenClusterTransaction>)
-            .map_err(classify)
+        Box::new(StoreTxnFuture { opener, start_ts, pessimistic, pipelined })
     }
 }
 

@@ -210,26 +210,6 @@ fn table_lock_job(
     job_context: &dyn DdlSessionContext,
     lock: bool,
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    // Go names each table the job touches; an unlock skips a table dropped
-    // since it was locked.
-    let involving = |tables: &[tidb_model::TableLockTpInfo]| {
-        tables
-            .iter()
-            .filter_map(|table| {
-                let database = catalog.schema_by_id(table.schema_id)?;
-                // Go `InfoSchema.TableByID`: a V2 image resolves the table
-                // lazily rather than through `DBInfo.Deprecated.Tables`.
-                let stored = catalog.table_info_by_id(table.table_id)?;
-                let stored = stored.read();
-                let database = database.read().name.lowercase().to_owned();
-                Some(tidb_model::InvolvingSchemaInfo {
-                    database: database.into(),
-                    table: stored.name.lowercase().to_owned().into(),
-                    ..tidb_model::InvolvingSchemaInfo::default()
-                })
-            })
-            .collect::<Vec<_>>()
-    };
     let tables = if lock {
         &args.lock_tables
     } else {
@@ -255,7 +235,7 @@ fn table_lock_job(
     );
     job.schema_id = first.schema_id;
     job.table_id = first.table_id;
-    job.involving_schema_info = GoSharedSlice::from_vec(involving(tables));
+    job.involving_schema_info = GoSharedSlice::from_vec(involving_schema_info(catalog, tables));
     if !lock {
         job.query = String::new().into();
         if args.is_cleanup {
@@ -267,6 +247,30 @@ fn table_lock_job(
         args: JobArgsValue::LockTables(Some(GoShared::new(args))),
         id_allocated: true,
     })
+}
+
+/// Go `involveSchemaInfo` of `LockTables` and `UnlockTables`: the names of the
+/// tables that still exist (an unlock skips one dropped since it was locked).
+pub(crate) fn involving_schema_info(
+    catalog: &SessionExtendedInfoSchema,
+    tables: &[tidb_model::TableLockTpInfo],
+) -> Vec<tidb_model::InvolvingSchemaInfo> {
+    tables
+        .iter()
+        .filter_map(|table| {
+            let database = catalog.schema_by_id(table.schema_id)?;
+            // Go `InfoSchema.TableByID`: a V2 image resolves the table
+            // lazily rather than through `DBInfo.Deprecated.Tables`.
+            let stored = catalog.table_info_by_id(table.table_id)?;
+            let stored = stored.read();
+            let database = database.read().name.lowercase().to_owned();
+            Some(tidb_model::InvolvingSchemaInfo {
+                database: database.into(),
+                table: stored.name.lowercase().to_owned().into(),
+                ..tidb_model::InvolvingSchemaInfo::default()
+            })
+        })
+        .collect()
 }
 
 fn lock_tables_args(

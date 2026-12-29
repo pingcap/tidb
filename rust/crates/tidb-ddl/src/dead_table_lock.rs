@@ -122,8 +122,9 @@ impl<S: StoreClient> DeadTableLockCleaner<S> {
 
     /// One round of the loop: every dead session's locks are released.
     pub(crate) fn clean(&self, alive_servers: &HashSet<String>) {
-        for (session, tables) in get_dead_locked_tables(alive_servers, &self.info_cache.get_latest()) {
-            if let Err(error) = self.clean_dead_table_lock(tables, session) {
+        let info_schema = self.info_cache.get_latest();
+        for (session, tables) in get_dead_locked_tables(alive_servers, &info_schema) {
+            if let Err(error) = self.clean_dead_table_lock(&info_schema, tables, session) {
                 tidb_ddl_logutil::ddl_logger()
                     .info("clean dead table lock failed.", &[crate::worker::zap_error(error)]);
             }
@@ -131,8 +132,15 @@ impl<S: StoreClient> DeadTableLockCleaner<S> {
     }
 
     /// Go `cleanDeadTableLock`: an UNLOCK TABLES job, waited for as
-    /// `doDDLJob2` waits.
-    fn clean_dead_table_lock(&self, unlock_tables: Vec<TableLockTpInfo>, session_info: SessionInfo) -> Result<(), String> {
+    /// `doDDLJob2` waits. Go's job names no table, so `SubmitBatch` refuses it
+    /// and the locks stay (`docs/differences-from-go.md`); this one names them
+    /// as `UnlockTables` does.
+    fn clean_dead_table_lock(
+        &self,
+        info_schema: &SessionExtendedInfoSchema,
+        unlock_tables: Vec<TableLockTpInfo>,
+        session_info: SessionInfo,
+    ) -> Result<(), String> {
         let mut job = tidb_model::Job::default();
         job.version = tidb_model::get_job_ver_in_use();
         job.schema_id = unlock_tables[0].schema_id;
@@ -140,6 +148,9 @@ impl<S: StoreClient> DeadTableLockCleaner<S> {
         job.type_ = ActionType::ACTION_UNLOCK_TABLE;
         job.binlog_info = Some(GoShared::new(tidb_model::HistoryInfo::default()));
         job.trace_info = Some(GoShared::new(tidb_model::TraceInfo::default()));
+        job.involving_schema_info = tidb_goruntime::go_runtime::GoSharedSlice::from_vec(
+            crate::cluster_ddl::table_lock::involving_schema_info(info_schema, &unlock_tables),
+        );
         let args = tidb_model::LockTablesArgs { unlock_tables, session_info, ..Default::default() };
         let mut spec =
             JobSpec { job, args: JobArgsValue::LockTables(Some(GoShared::new(args))), id_allocated: false };

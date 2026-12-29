@@ -43,13 +43,11 @@ impl<S: StoreClient> BackendCtx for MockBackendCtx<S> {
         _: &[bool],
         _: &tidb_model::TableInfo,
     ) -> Result<Vec<Arc<dyn IngestEngine>>> {
-        let transaction = SessionTransaction::begin(
-            self.opener.clone(),
-            tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions::from(
-                tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-            ),
-        )
-        .map_err(|e| Error::Other(e.to_string()))?;
+        let transaction = SessionTransaction::new(
+            self.opener.begin().map_err(|e| Error::Other(e.to_string()))?,
+            tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
+            false,
+        );
         self.buffer.reset();
         transaction.bind_mutation_buffer(&self.buffer);
         *self.transaction.lock().unwrap() = Some(transaction);

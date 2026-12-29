@@ -204,11 +204,62 @@ struct EnteredTxn {
     provider: Box<dyn TxnContextProvider>,
 }
 
-/// Go `PrepareTSFuture`'s `assertTSONotRequest`: a future that requests a
-/// timestamp (not a `ConstantFuture`) of a user session (not `isInternal`).
-fn assert_tso_not_request(internal: bool) {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/assertTSONotRequest").is_some() && !internal {
-        panic!("tso shouldn't be requested");
+/// What the start of a session's transactions takes from the session (Go
+/// `newOracleFuture` and `PrepareTSFuture` read it off `sctx`).
+struct TxnStart {
+    low_resolution: bool,
+    internal: bool,
+    tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
+    last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
+    /// Where the timestamp is published once the transaction is valid.
+    read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
+}
+
+impl TxnStart {
+    fn new(session: &Session, read_ts: tidb_domain_core::cluster_transactions::StatementReadTs) -> Self {
+        Self {
+            low_resolution: session.vars().use_low_resolution_tso(),
+            internal: session.vars().restricted_sql,
+            tso_counters: Arc::clone(session.tso_counters()),
+            last_commit_ts: Arc::clone(&session.last_commit_ts_cell),
+            read_ts,
+        }
+    }
+
+    /// Go `prepareTxnWithOracleTS`: `newOracleFuture`, then `PrepareTSFuture`.
+    fn prepare(
+        &self,
+        transactions: &dyn ClusterTransactions,
+        resource_group: &str,
+        pessimistic: bool,
+        pipelined: Option<tikv_client::PipelinedTxnOptions>,
+    ) -> Box<dyn tidb_domain_core::cluster_transactions::TxnFuture> {
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
+            self.tso_counters.tso_request_count_inc();
+        }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/assertTSONotRequest").is_some() && !self.internal {
+            panic!("tso shouldn't be requested");
+        }
+        let future = tidb_domain_core::cluster_transactions::TsFuture::Oracle { low_resolution: self.low_resolution };
+        transactions.prepare_ts_future(future, resource_group, pessimistic, pipelined)
+    }
+
+    /// Go `ActivateTxn`'s wait for the future, its check of the timestamp and
+    /// `TxnCtx.StartTS`.
+    fn wait(
+        self,
+        future: Box<dyn tidb_domain_core::cluster_transactions::TxnFuture>,
+        options: SessionTransactionOptions,
+    ) -> Result<Box<dyn OpenClusterTransaction>, StorageError> {
+        let begin = tidb_goruntime::time::Instant::now();
+        let transaction = future.wait(options);
+        // Go `txnFuture.wait`.
+        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
+        self.read_ts.record_wait_ts(begin.elapsed());
+        let transaction = transaction?;
+        check_start_ts(transaction.start_ts(), &self.last_commit_ts)?;
+        self.read_ts.record(transaction.start_ts());
+        Ok(transaction)
     }
 }
 
@@ -563,35 +614,22 @@ impl TxnManager {
             }
             EnterNewTxnType::BeforeStmt => {
                 let read_ts = inputs.read_ts.expect("checked by the arm above");
-                let options = Self::implicit_statement_options(session);
                 self.decide_could_retry(session, pessimistic, EnterNewTxnType::BeforeStmt, false);
-                let isolation = session.isolation_for_provider();
-                let low_resolution = session.vars().use_low_resolution_tso();
-                self.enter_implicit(
-                    pessimistic,
-                    &isolation,
-                    low_resolution,
-                    inputs.resource_group,
-                    options,
-                    read_ts.clone(),
-                    Arc::clone(session.tso_counters()),
-                    Arc::clone(&session.last_commit_ts_cell),
-                    session.vars().restricted_sql,
-                    session.enter_related_table_for_read_only(),
-                );
+                self.enter_before_stmt(session, TxnKind::Implicit, pessimistic, inputs.resource_group, read_ts.clone());
                 Ok(())
             }
             EnterNewTxnType::WithReplaceProvider => {
-                let options = Self::implicit_statement_options(session);
+                let options = Self::statement_transaction_options(session);
                 self.enter_stale(true, request.stale_read_ts, inputs.resource_group, options);
                 Ok(())
             }
         }
     }
 
-    /// `SetOptionsOnTxnActive`'s inputs for an autocommit statement's
-    /// implicit transaction.
-    fn implicit_statement_options(session: &Session) -> SessionTransactionOptions {
+    /// Go `SetOptionsOnTxnActive`'s inputs: the validated session values and
+    /// the statement ctx the transaction's requests report through.
+    #[must_use]
+    pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
         session.txn_options_from_vars()
             .with_statement_kv_context(session.statement_kv_context_cell())
             .with_temporary_tables(session.temporary_table_ids())
@@ -617,68 +655,52 @@ impl TxnManager {
         Some(entered.provider.into_txn())
     }
 
-    /// Go `PrepareTxnCtx` -> `EnterNewTxn(EnterNewTxnBeforeStmt)` for a
-    /// statement outside any transaction: the implicit transaction (Go's one
-    /// `LazyTxn`, writable whatever the statement), entered unprepared and
-    /// pessimistic when `decideTxnMode` says so. `AdviseWarmup` requests its
-    /// timestamp (Go `newOracleFuture`, a low-resolution one under
-    /// `tidb_low_resolution_tso`); an optimistic provider's
-    /// `AdviseOptimizeWithPlan` may make it a `MaxUint64` read
-    /// (`forcePrepareConstStartTS`); otherwise its first read, lock or write
-    /// activates it (`ActivateTxn`) and records its start in `read_ts`.
-    /// Fair locking starts per statement, from the pessimistic provider's
-    /// `OnPessimisticStmtStart`.
-    fn enter_implicit(
+    /// Go `PrepareTxnCtx` -> `EnterNewTxn(EnterNewTxnBeforeStmt)`: the
+    /// transaction (Go's one `LazyTxn`, writable whatever the statement) is
+    /// entered unprepared, an autocommit statement's or the `autocommit = 0`
+    /// one, and pessimistic when `decideTxnMode` says so. `AdviseWarmup`
+    /// requests its timestamp (Go `newOracleFuture`); an autocommit
+    /// statement's optimistic provider may make it a `MaxUint64` read instead
+    /// (`AdviseOptimizeWithPlan`'s `forcePrepareConstStartTS`); its first
+    /// read, lock or write activates it (`ActivateTxn`) and records its start
+    /// in `read_ts`. Fair locking starts per statement, from the pessimistic
+    /// provider's `OnPessimisticStmtStart`.
+    fn enter_before_stmt(
         &mut self,
+        session: &Session,
+        kind: TxnKind,
         pessimistic: bool,
-        isolation: &str,
-        low_resolution: bool,
         resource_group: &str,
-        options: SessionTransactionOptions,
         read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
-        tso_counters: Arc<tidb_sessiontxn::failpoint::TsoCounters>,
-        last_commit_ts: Arc<std::sync::atomic::AtomicU64>,
-        internal: bool,
-        related: Arc<crate::lazy_transaction::RelatedTableForReadOnly>,
     ) {
-        let owned_group = tidb_kv::resource_group_name_cow;
+        let constant = (kind == TxnKind::Implicit && !pessimistic).then(|| ConstantFuture {
+            transactions: Arc::clone(&self.transactions),
+            resource_group: tidb_kv::resource_group_name_cow(resource_group),
+            read_ts: read_ts.clone(),
+        });
         let oracle: OracleFuture = {
             let transactions = Arc::clone(&self.transactions);
-            let resource_group = owned_group(resource_group);
-            let read_ts = read_ts.clone();
-            Box::new(move |pipelined, options| {
-                assert_tso_not_request(internal);
-                // Go `prepareTxn`'s `newOracleFuture`.
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
-                    tso_counters.tso_request_count_inc();
-                }
-                let pending = transactions.prepare_autocommit_txn(
-                    &resource_group,
-                    pessimistic,
-                    low_resolution,
-                    pipelined,
-                    options.clone(),
-                );
-                oracle_opener(pending, read_ts, last_commit_ts)
+            let resource_group = tidb_kv::resource_group_name_cow(resource_group);
+            let start = TxnStart::new(session, read_ts);
+            Box::new(move |pipelined| {
+                let future = start.prepare(&*transactions, &resource_group, pessimistic, pipelined);
+                Box::new(move |options| start.wait(future, options.clone()))
             })
         };
-        let constant = (!pessimistic).then(|| ConstantFuture {
-            transactions: Arc::clone(&self.transactions),
-            resource_group: owned_group(resource_group),
-            read_ts,
-        });
-        let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared_implicit(
+        let txn: Box<dyn OpenClusterTransaction> = Box::new(LazyClusterTransaction::new_unprepared(
             pessimistic,
-            options,
+            Self::statement_transaction_options(session),
             self.buffer.clone(),
             oracle,
             constant,
-            related,
+            session.enter_related_table_for_read_only(),
         ));
+        // An autocommit statement ends its implicit transaction before the
+        // next statement enters one.
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
         self.txn = Some(EnteredTxn {
-            kind: TxnKind::Implicit,
-            provider: new_provider_with_request(false, pessimistic, isolation, txn),
+            kind,
+            provider: new_provider_with_request(false, pessimistic, &session.isolation_for_provider(), txn),
         });
     }
 
@@ -693,8 +715,9 @@ impl TxnManager {
         resource_group: &str,
         options: SessionTransactionOptions,
     ) {
-        let pending = self.transactions.prepare_stale_read(ts, resource_group, options.clone());
-        let opener: TransactionOpener = Box::new(move |_options| pending.map_err(StorageError::Backend).and_then(|pending| pending.wait()));
+        let future = tidb_domain_core::cluster_transactions::TsFuture::Constant(ts);
+        let future = self.transactions.prepare_ts_future(future, resource_group, false, None);
+        let opener: TransactionOpener = Box::new(move |options| future.wait(options.clone()));
         let txn: Box<dyn OpenClusterTransaction> =
             Box::new(LazyClusterTransaction::new_implicit_read(options, opener));
         debug_assert!(self.txn.is_none(), "a transaction entered over another");
@@ -804,14 +827,6 @@ impl TxnManager {
         }
     }
 
-    /// Go `SetOptionsOnTxnActive`'s inputs: the validated session values and
-    /// the statement ctx the transaction's requests report through.
-    #[must_use]
-    pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
-        Self::implicit_statement_options(session)
-            .with_low_resolution_tso(session.vars().use_low_resolution_tso())
-    }
-
     /// Go `PrepareTxnCtx` for `autocommit = 0`: enters the transaction when the
     /// statement about to run needs one and none is entered.
     pub fn enter_if_autocommit_off(
@@ -848,47 +863,29 @@ impl TxnManager {
             return;
         }
         self.decide_could_retry(session, pessimistic, EnterNewTxnType::BeforeStmt, true);
-        let transactions = Arc::clone(&self.transactions);
-        let current_tso = session.current_tso().clone();
-        let observer = session.transaction_observer();
-        let resource_group = resource_group.to_owned();
-        let counters = Arc::clone(session.tso_counters());
-        let last_commit_ts = Arc::clone(&session.last_commit_ts_cell);
-        let phase_durations = session.phase_durations();
-        let opener: TransactionOpener = Box::new(move |options| {
-            let begin = tidb_goruntime::time::Instant::now();
-            let transaction = transactions.begin(pessimistic, &resource_group, options.clone());
-            // Go `txnFuture.wait`.
-            tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
-            phase_durations.set_duration_wait_ts(begin.elapsed());
-            let transaction = transaction?;
-            check_start_ts(transaction.start_ts(), &last_commit_ts)?;
-            current_tso.publish(transaction.start_ts());
-            if let Some(observer) = observer {
-                observer.activated(transaction.start_ts());
-            }
-            Ok(transaction)
-        });
-        // Go `prepareTxn`'s future is the warm-up's (or the activation's);
-        // until then the transaction is not prepared.
-        let internal = session.vars().restricted_sql;
-        let oracle: OracleFuture = Box::new(move |_pipelined, _options| {
-            assert_tso_not_request(internal);
-            // Go `prepareTxn`'s `newOracleFuture`.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
-                counters.tso_request_count_inc();
-            }
-            opener
-        });
-        let isolation = session.isolation_for_provider();
-        self.set_explicit(Box::new(LazyClusterTransaction::new_unprepared(
-            pessimistic,
-            Self::statement_transaction_options(session),
-            self.buffer.clone(),
-            oracle,
-            session.enter_related_table_for_read_only(),
-        )), pessimistic, &isolation);
+        self.enter_before_stmt(session, TxnKind::Explicit, pessimistic, resource_group, Self::txn_read_ts(session));
         self.pin_schema(session, schema_version);
+    }
+
+    /// Where the start timestamp of a transaction over several statements is
+    /// published.
+    fn txn_read_ts(session: &Session) -> tidb_domain_core::cluster_transactions::StatementReadTs {
+        tidb_domain_core::cluster_transactions::StatementReadTs::new(
+            session.current_tso().clone(),
+            session.transaction_observer(),
+            Some(session.phase_durations()),
+        )
+    }
+
+    /// Go `LazyTxn.changeToInvalid` of a pending transaction, which
+    /// `finishStmt` ("dispose the pending start ts") and `rollbackOnError`
+    /// come to: a statement that did not activate the `autocommit = 0`
+    /// transaction leaves none, so the next one enters its own.
+    pub(crate) fn change_pending_to_invalid(&mut self) {
+        if self.explicit().is_some_and(|txn| txn.start_ts_if_active().is_none()) {
+            self.txn = None;
+            self.pin = None;
+        }
     }
 
     /// The transaction reads this catalog version until it ends; the pin is
@@ -921,28 +918,13 @@ impl TxnManager {
             return Ok(());
         }
         self.decide_could_retry(session, pessimistic, EnterNewTxnType::WithBeginStmt, true);
-        // Go `prepareTxn`'s `newOracleFuture`.
-        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/sessiontxn/isolation/requestTsoFromPD").is_some() {
-            session.tso_counters().tso_request_count_inc();
-        }
         let related = session.enter_related_table_for_read_only();
         related.before_activate();
-        let begin = tidb_goruntime::time::Instant::now();
-        let transaction = self.transactions.begin(
-            pessimistic,
-            resource_group,
-            Self::statement_transaction_options(session),
-        );
-        // Go `txnFuture.wait`.
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
-        session.phase_durations().set_duration_wait_ts(begin.elapsed());
-        let transaction = transaction.map_err(MysqlError::from)?;
-        check_start_ts(transaction.start_ts(), &session.last_commit_ts_cell).map_err(MysqlError::from)?;
+        let start = TxnStart::new(session, Self::txn_read_ts(session));
+        let future = start.prepare(&*self.transactions, resource_group, pessimistic, None);
+        let transaction =
+            start.wait(future, Self::statement_transaction_options(session)).map_err(MysqlError::from)?;
         transaction.bind_mutation_buffer(&self.buffer);
-        session.current_tso().publish(transaction.start_ts());
-        if let Some(observer) = session.transaction_observer() {
-            observer.activated(transaction.start_ts());
-        }
         related.check_activated().map_err(|error| error.to_mysql_error())?;
         self.set_explicit(transaction, pessimistic, &session.isolation_for_provider());
         self.pin_schema(session, schema_version);
@@ -1629,26 +1611,6 @@ impl Drop for CachedTableRenewLease {
     fn drop(&mut self) {
         self.exits.clear();
     }
-}
-
-/// The opener of a transaction pending on Go's oracle future: waits for the
-/// timestamp and records the statement's start in `read_ts`.
-fn oracle_opener(
-    pending: Result<Box<dyn tidb_domain_core::cluster_transactions::PendingClusterTransaction>, String>,
-    read_ts: tidb_domain_core::cluster_transactions::StatementReadTs,
-    last_commit_ts: std::sync::Arc<std::sync::atomic::AtomicU64>,
-) -> TransactionOpener {
-    Box::new(move |_options| {
-        let begin = tidb_goruntime::time::Instant::now();
-        let transaction = pending.map_err(StorageError::Backend).and_then(|pending| pending.wait());
-        // Go `txnFuture.wait`.
-        tidb_failpoint::eval("github.com/pingcap/tidb/pkg/session/txnFutureWait");
-        read_ts.record_wait_ts(begin.elapsed());
-        let transaction = transaction?;
-        check_start_ts(transaction.start_ts(), &last_commit_ts)?;
-        read_ts.record(transaction.start_ts());
-        Ok(transaction)
-    })
 }
 
 /// Go `ActivateTxn`: "verify start_ts is later than any previous commit_ts

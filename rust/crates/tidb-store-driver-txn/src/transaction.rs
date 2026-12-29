@@ -23,7 +23,7 @@ mod coordinator;
 
 pub use coordinator::{
     CommitProtocol, ProductionTransaction, TikvStorage, TikvTxn,
-    SnapshotGetResult, StoreClient,
+    SnapshotGetResult, StoreClient, TxnOptions,
 };
 
 /// TiDB facade over the native optimistic and pessimistic transaction owner.

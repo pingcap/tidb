@@ -76,9 +76,6 @@ pub struct SessionTransactionOptions {
     /// a timestamp before prewrite; off, the transaction is causally
     /// consistent only (`KVTxn.SetCausalConsistency(true)`).
     pub guarantee_linearizability: bool,
-    /// Go `newOracleFuture`'s `UseLowResolutionTSO`: the transaction's start
-    /// timestamp is the oracle's cached one.
-    pub low_resolution_tso: bool,
     /// Go `SessionVars.KVVars` (`txn.SetVars`): `tidb_backoff_lock_fast`
     /// and `tidb_backoff_weight`, which scale the client's backoffs.
     pub backoff_lock_fast: i32,
@@ -308,13 +305,6 @@ impl SessionTransactionOptions {
         self
     }
 
-    /// Go `newOracleFuture`'s `UseLowResolutionTSO`.
-    #[must_use]
-    pub fn with_low_resolution_tso(mut self, low_resolution: bool) -> Self {
-        self.low_resolution_tso = low_resolution;
-        self
-    }
-
     /// The session's `KVVars` kill half; see [`KvKillSignal`].
     #[must_use]
     pub fn with_kill_signal(mut self, kill_signal: KvKillSignal) -> Self {
@@ -408,7 +398,6 @@ impl From<CommitProtocol> for SessionTransactionOptions {
             temporary_tables: None,
             entry_size_limit: 0,
             guarantee_linearizability: true,
-            low_resolution_tso: false,
             backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
             backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
             disable_txn_file: false,

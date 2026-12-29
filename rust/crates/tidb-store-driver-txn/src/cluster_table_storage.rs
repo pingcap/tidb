@@ -223,7 +223,7 @@ impl StatementSnapshot {
         opener: Arc<TikvStorage<S>>,
         low_resolution: bool,
     ) -> Result<PreparedStatementSnapshot<S>, tidb_kv::Error> {
-        let start_ts = opener.prepare_read_only_start_ts(low_resolution)?;
+        let start_ts = opener.new_oracle_future(low_resolution);
         Ok(PreparedStatementSnapshot {
             opener,
             start_ts,
@@ -588,80 +588,15 @@ impl<S: StoreClient> fmt::Debug for SessionTransaction<S> {
 }
 
 impl<S: StoreClient> SessionTransaction<S> {
-    /// Opens the transaction `BEGIN` holds, spending exactly one PD timestamp.
-    ///
-    /// The native buffer validates actual writes against configured byte limits.
-    pub fn begin(
-        opener: Arc<TikvStorage<S>>,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Box<Self>, tidb_kv::Error> {
-        let options = options.into();
-        Ok(Self::opened(opener.begin_with_oracle(options.low_resolution_tso)?, options, false))
-    }
-
-    /// [`Self::begin`] at a timestamp already obtained by
-    /// [`TikvStorage::prepare_read_only_start_ts`], so the
-    /// PD round trip can overlap the statement's own planning (Go's
-    /// `txnFuture`: the timestamp request is dispatched at warm-up and waited
-    /// for at first use).
-    pub fn begin_at(
-        opener: Arc<TikvStorage<S>>,
-        start_ts: u64,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Box<Self>, tidb_kv::Error> {
-        Ok(Self::opened(opener.begin_at(start_ts)?, options.into(), false))
-    }
-
-    /// [`Self::begin_at`] as Go's pipelined transaction (`txnFuture.wait`
-    /// with `tikv.WithPipelinedTxn`): its MemDB flushes while it runs.
-    pub fn begin_pipelined_at(
-        opener: Arc<TikvStorage<S>>,
-        start_ts: u64,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-        pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<Box<Self>, tidb_kv::Error> {
-        Ok(Self::opened(opener.begin_pipelined_at(start_ts, pipelined)?, options.into(), false))
-    }
-
-    /// [`Self::begin_at`] for an autocommit read's implicit transaction: the
-    /// native transaction is read-only (Go's optimistic `KVTxn` that never
-    /// writes), so ending it sends nothing.
-    pub fn begin_read_only_at(
-        opener: Arc<TikvStorage<S>>,
-        start_ts: u64,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Box<Self>, tidb_kv::Error> {
-        Ok(Self::opened(opener.begin_read_only_at(start_ts)?, options.into(), false))
-    }
-
-    /// [`Self::begin_pessimistic`] at a timestamp already obtained by
-    /// [`TikvStorage::prepare_read_only_start_ts`].
-    pub fn begin_pessimistic_at(
-        opener: Arc<TikvStorage<S>>,
-        start_ts: u64,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Box<Self>, tidb_kv::Error> {
-        Ok(Self::opened(opener.begin_at(start_ts)?, options.into(), true))
-    }
-
-    /// Opens the pessimistic transaction `BEGIN` holds under Go's default
-    /// `tidb_txn_mode = 'pessimistic'`: the same one-timestamp transaction,
-    /// which additionally serves the statement-lock protocol
-    /// ([`Self::lock_keys`]) and commits with pessimistic constraints.
-    pub fn begin_pessimistic(
-        opener: Arc<TikvStorage<S>>,
-        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
-    ) -> Result<Box<Self>, tidb_kv::Error> {
-        let options = options.into();
-        Ok(Self::opened(opener.begin_with_oracle(options.low_resolution_tso)?, options, true))
-    }
-
-    /// The session's transaction over a begun store transaction.
-    fn opened(
+    /// The session's transaction over a begun store transaction, under the
+    /// session's options (Go `SetOptionsOnTxnActive`). A pessimistic one also
+    /// serves the statement locks ([`Self::lock_keys`]).
+    pub fn new(
         mut transaction: Box<TikvTxn<S>>,
-        options: crate::session_commit_protocol::SessionTransactionOptions,
+        options: impl Into<crate::session_commit_protocol::SessionTransactionOptions>,
         pessimistic: bool,
     ) -> Box<Self> {
+        let options = options.into();
         options.apply(&mut transaction);
         let start_ts = transaction.start_ts();
         // Go's pessimistic providers' `onTxnActiveFunc`: only a pessimistic

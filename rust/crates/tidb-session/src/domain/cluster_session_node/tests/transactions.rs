@@ -453,13 +453,11 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
         .node_conn()
         .execute_write("INSERT INTO t (id, v) VALUES (1, 10)")
         .expect("seed");
-    let autocommit_snapshots = cluster.opened.load(Ordering::Acquire);
-
     session
         .node_conn()
         .control_transaction("BEGIN")
         .expect("begin");
-    assert_eq!(cluster.begun.load(Ordering::Acquire), 1);
+    let opened = cluster.opened.load(Ordering::Acquire);
     assert_eq!(rows(&mut session, "SELECT v FROM t").len(), 1);
     assert_eq!(rows(&mut session, "SELECT v FROM t").len(), 1);
     session
@@ -467,10 +465,9 @@ fn an_explicit_transaction_holds_one_transaction_for_every_statement() {
         .execute_write("UPDATE t SET v = 11 WHERE id = 1")
         .expect("update");
     // Not one of those statements opened a transaction of its own.
-    assert_eq!(cluster.begun.load(Ordering::Acquire), 1);
     assert_eq!(
         cluster.opened.load(Ordering::Acquire),
-        autocommit_snapshots,
+        opened,
         "a statement inside BEGIN must not take a timestamp of its own"
     );
     session
@@ -846,7 +843,6 @@ fn autocommit_takes_a_fresh_timestamp_and_does_not_conflict() {
         rows(&mut first, "SELECT v FROM t WHERE id = 1"),
         vec![vec![Datum::Int(50)]]
     );
-    assert_eq!(cluster.begun.load(Ordering::Acquire), 0);
 }
 
 #[test]

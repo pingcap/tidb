@@ -183,6 +183,7 @@ impl StatementLifecycle<'_> {
         // drop under a statement mid-flight. Dropped with the scope.
         self.txn.pin_statement_schema(self.follower.schema_version());
         let outcome = self.run_bound_statement(shape, resource_group, notify_executor_breakpoint, is_dml, &mut run);
+        self.txn.change_pending_to_invalid();
         self.txn.unpin_statement_schema();
         outcome
     }
@@ -849,6 +850,7 @@ impl StatementLifecycle<'_> {
             .retry_info()
             .write()
             .clean();
+        self.txn.change_pending_to_invalid();
         self.publish_buffer_metrics();
         result
     }

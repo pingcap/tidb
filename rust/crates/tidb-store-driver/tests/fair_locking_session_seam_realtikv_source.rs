@@ -34,7 +34,6 @@
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use tidb_tablecodec::table_key::{encode_row_key_with_handle, RecordHandle};
@@ -71,11 +70,10 @@ fn a_promoted_session_transaction_locks_fairly_when_the_switch_is_on() {
     let authority =
         ProductionReadProcessAuthority::connect([pd_address()], RPC_TIMEOUT, |_| Ok(()))
             .expect("connect one real read/write authority");
-    let opener = Arc::new(authority.transaction_opener());
+    let opener = authority.transaction_opener();
 
     let transaction =
-        SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
-            .expect("a pessimistic transaction begins");
+        SessionTransaction::new(opener.begin().expect("a transaction begins"), bootstrap_commit_protocol(), true);
     transaction.start_fair_locking().expect("fair locking starts");
 
     transaction
@@ -96,11 +94,10 @@ fn a_promoted_session_transaction_stays_in_normal_mode_when_the_switch_is_off() 
     let authority =
         ProductionReadProcessAuthority::connect([pd_address()], RPC_TIMEOUT, |_| Ok(()))
             .expect("connect one real read/write authority");
-    let opener = Arc::new(authority.transaction_opener());
+    let opener = authority.transaction_opener();
 
     let transaction =
-        SessionTransaction::begin_pessimistic(opener, bootstrap_commit_protocol())
-            .expect("a pessimistic transaction begins");
+        SessionTransaction::new(opener.begin().expect("a transaction begins"), bootstrap_commit_protocol(), true);
     transaction
         .lock_keys(&mut new_lock_ctx(&transaction), &[row_key(2).into()], Default::default())
         .expect("the first locking statement promotes the lazy pessimistic state");

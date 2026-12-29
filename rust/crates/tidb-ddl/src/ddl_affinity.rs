@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::cluster_ddl::recover_table::{get_schema_diff_commit_ts, get_snapshot_meta, SnapshotMeta};
+use crate::cluster_ddl::recover_table::{get_snapshot_meta, snapshot_error, SnapshotMeta};
 use tidb_ddl_build::plan_error::DdlPlanError;
 use tidb_ddl_label::LabelCodec;
 use tidb_domain_affinity::{AffinityGroupKeyRange, AffinityGroups, PdHttpError};
@@ -842,7 +842,7 @@ fn dropped_schema_before_commit_meta(
             job.id
         )));
     }
-    let commit_ts = get_schema_diff_commit_ts(store, version, current_meta.start_ts())?;
+    let commit_ts = tidb_meta::transaction::get_schema_diff_commit_ts(store, version, current_meta.start_ts()).map_err(snapshot_error)?;
     if commit_ts <= 1 || commit_ts <= job.start_ts {
         return Err(unknown(format!(
             "invalid commit timestamp {commit_ts} for dropped database job {}",

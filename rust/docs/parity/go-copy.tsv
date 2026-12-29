@@ -874,6 +874,7 @@ type	tidb-datatype::ScalarStringValue tidb-executor-aggfuncs::MaxMinKind	11	read
 type	tidb-datatype::TimezoneParts tidb-datatype::TimezoneSuffix	5	read: different types with alike fields
 type	tidb-ddl-label::RegionLabel tikv-client-rs::RegionLabel	4	read: different types with alike fields
 type	tidb-ddl-label::Rule tikv-client-rs::LabelRule	5	read: different types with alike fields
+type	tidb-ddl::SubmitLoop tidb-ddl::SubmitOptions	4	Go has both: JobSubmitter holds the fields that addBatchDDLJobs2Table hands to jobsubmit.SubmitOptions
 type	tidb-distsql::PagingConfig tidb-kv::Paging	4	read: different types with alike fields
 type	tidb-domain-affinity::AffinityGroup tikv-client-rs::AffinityGroup	5	read: different types with alike fields
 type	tidb-domain-affinity::AffinityGroupState tikv-client-rs::AffinityGroupState	4	read: different types with alike fields

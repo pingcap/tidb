@@ -137,7 +137,6 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             temporary_tables: None,
             entry_size_limit: 0,
             guarantee_linearizability: true,
-            low_resolution_tso: false,
             write_level: tidb_kv::TxnWriteLevel::default(),
             backoff_lock_fast: tikv_client::kv::DEF_BACKOFF_LOCK_FAST,
             backoff_weight: tikv_client::kv::DEF_BACKOFF_WEIGHT,
@@ -150,9 +149,8 @@ fn session_activation_retains_options_after_timestamp_future_failure() {
             commit_hook: None,
         };
         let pending = transactions
-            .prepare_autocommit_txn("default", pessimistic, false, None, options)
-            .unwrap();
-        let transaction = pending.wait().unwrap();
+            .prepare_ts_future(TsFuture::Oracle { low_resolution: false }, "default", pessimistic, None);
+        let transaction = pending.wait(options).unwrap();
         assert!(!fail.load(Ordering::Acquire));
         let buffer = MutationBuffer::new();
         transaction.bind_mutation_buffer(&buffer);

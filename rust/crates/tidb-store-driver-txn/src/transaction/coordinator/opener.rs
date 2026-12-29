@@ -48,6 +48,17 @@ pub struct TikvStorage<S: tikv_client::PdClient = PdRpcClient> {
     pd_client: Arc<tidb_kv::pd_client::CodecPdClient>,
 }
 
+/// client-go `TxnOptions`.
+#[derive(Default)]
+pub struct TxnOptions {
+    /// `tikv.WithStartTS`; without it the store's oracle is asked for one.
+    pub start_ts: Option<u64>,
+    /// `tikv.WithPipelinedTxn`.
+    pub pipelined: Option<tikv_client::PipelinedTxnOptions>,
+    /// The transaction never writes, so ending it sends nothing.
+    pub read_only: bool,
+}
+
 impl<S: tikv_client::PdClient> Clone for TikvStorage<S> {
     fn clone(&self) -> Self {
         Self {
@@ -167,109 +178,37 @@ where
 
     /// Opens a transaction.
     pub fn begin(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        self.begin_with_options(None, false, None)
-    }
-
-    /// [`Self::begin`] at a start timestamp from the oracle Go's
-    /// `newOracleFuture` picks: the cached low-resolution one when
-    /// `low_resolution`.
-    pub fn begin_with_oracle(
-        &self,
-        low_resolution: bool,
-    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        if !low_resolution {
-            return self.begin();
-        }
-        let start_ts = self
-            .store
-            .get_low_resolution_timestamp_async()
-            .wait()
-            .map_err(tidb_kv::Error::from)?;
-        self.begin_with_options(Some(start_ts), false, None)
-    }
-
-    /// Opens a writable transaction at a timestamp that has ALREADY been spent
-    /// — the one the statement's own read is at — spending none of its own.
-    ///
-    /// This is what makes an implicit single-statement transaction a single
-    /// transaction. Go allocates one timestamp for an autocommit DML and uses
-    /// it for both halves: `pkg/sessiontxn/isolation/optimistic.go:45-46` points
-    /// `getStmtReadTSFunc` *and* `getStmtForUpdateTSFunc` at `getTxnStartTS`,
-    /// and client-go's `2pc.go` sets the committer's `startTS: txn.StartTS()`,
-    /// which `prewrite.go` sends as `StartVersion`. Prewriting at a LATER
-    /// timestamp than the read is not a slower version of the same thing: it is
-    /// silent lost-update, because TiKV's conflict check compares a key's
-    /// latest `commit_ts` against the *prewriting* transaction's `start_ts`, so
-    /// a commit landing between the read and a fresh write timestamp is not a
-    /// conflict TiKV can see and the stale value overwrites it with no error.
-    ///
-    /// `u64::MAX` is refused. It is not a timestamp — it is the direct MaxTS
-    /// snapshot reader's marker for "the latest committed version", correct
-    /// only for a read that never writes. Refusing it here is
-    /// what makes "a max-ts read must not publish" a property of the only
-    /// function that can turn a read timestamp into a write one, rather than a
-    /// comment somewhere upstream.
-    pub fn begin_at(
-        &self,
-        start_ts: u64,
-    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        if start_ts == u64::MAX {
-            return Err(tidb_kv::Error::from(
-                "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
-                 read version, not a start timestamp a write may carry"
-                    .to_owned(),
-            ));
-        }
-        self.begin_with_options(Some(start_ts), false, None)
-    }
-
-    /// Go `txnFuture.wait` with `tikv.WithPipelinedTxn`: [`Self::begin_at`]
-    /// as a pipelined transaction.
-    pub fn begin_pipelined_at(
-        &self,
-        start_ts: u64,
-        pipelined: tikv_client::PipelinedTxnOptions,
-    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        self.begin_with_options(Some(start_ts), false, Some(pipelined))
+        self.begin_with_options(TxnOptions::default())
     }
 
     /// Opens a transaction that may only read.
     ///
     /// The native snapshot option enforces read-only access.
     pub fn begin_read_only(&self) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        self.begin_with_options(None, true, None)
+        self.begin_with_options(TxnOptions { read_only: true, ..TxnOptions::default() })
     }
 
-    /// Dispatches an ordinary autocommit transaction's timestamp request
-    /// without opening a worker-local transaction.
-    ///
-    /// Go stores the corresponding `oracle.Future` during transaction warmup
-    /// (`sessiontxn/isolation/base.go`: `GetStore().GetOracle()
-    /// .GetTimestampAsync`); a statement that never reaches storage can drop
-    /// it without activating a transaction.
-    ///
-    /// `low_resolution` is Go `newOracleFuture`'s `UseLowResolutionTSO`
-    /// branch: `GetLowResolutionTimestampAsync`.
-    pub fn prepare_read_only_start_ts(
-        &self,
-        low_resolution: bool,
-    ) -> Result<tidb_kv::driver::tikv_store::StoreTimestampFuture, tidb_kv::Error> {
-        Ok(if low_resolution {
+    /// Go `newOracleFuture`: requests a start timestamp without opening a
+    /// transaction, from the oracle's cache when `low_resolution`
+    /// (`UseLowResolutionTSO`). A statement that never reaches the store
+    /// drops it.
+    pub fn new_oracle_future(&self, low_resolution: bool) -> tidb_kv::driver::tikv_store::StoreTimestampFuture {
+        if low_resolution {
             self.store.get_low_resolution_timestamp_async()
         } else {
             self.store.get_timestamp_async()
-        })
+        }
     }
 
     /// Opens a read-only transaction at a timestamp already obtained by
-    /// [`Self::prepare_read_only_start_ts`].
+    /// [`Self::new_oracle_future`].
     ///
     /// The native snapshot option enforces read-only access.
     pub fn begin_read_only_at(
         &self,
         start_ts: u64,
     ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
-        self.begin_with_options(Some(start_ts), true, None)
+        self.begin_with_options(TxnOptions { start_ts: Some(start_ts), read_only: true, ..TxnOptions::default() })
     }
 
     /// Reads one point key at `u64::MAX` without activating a transaction.
@@ -306,16 +245,21 @@ where
         TikvTxn::max_ts_snapshot(&self.store, options, self.resource_group_name.as_deref())
     }
 
-    /// Go `tikvStore.Begin(opts...)`: `KVStore.Begin` under its options
-    /// (`tikv.WithStartTS`, a pipelined transaction), then `NewTiKVTxn`. A
-    /// `start_ts` of `None` spends one timestamp from the store's oracle;
-    /// `Some` uses the supplied one and spends none.
-    fn begin_with_options(
-        &self,
-        start_ts: Option<u64>,
-        read_only: bool,
-        pipelined: Option<tikv_client::PipelinedTxnOptions>,
-    ) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
+    /// Go `tikvStore.Begin(opts...)`: client-go `KVStore.Begin` under its
+    /// options, then `NewTiKVTxn`.
+    ///
+    /// `u64::MAX` is refused for a transaction that may write: it is the
+    /// version of the latest committed data, and a write prewritten at it
+    /// could conflict with nothing.
+    pub fn begin_with_options(&self, options: TxnOptions) -> Result<Box<TikvTxn<S>>, tidb_kv::Error> {
+        let TxnOptions { start_ts, pipelined, read_only } = options;
+        if start_ts == Some(u64::MAX) && !read_only {
+            return Err(tidb_kv::Error::from(
+                "refusing to publish at the max-ts read marker: u64::MAX is the latest-committed \
+                 read version, not a start timestamp a write may carry"
+                    .to_owned(),
+            ));
+        }
         let start_ts = match start_ts {
             Some(start_ts) => start_ts,
             // Go `KVStore.Begin`: `getTimestampWithRetry` on a

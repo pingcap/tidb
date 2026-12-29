@@ -91,11 +91,11 @@ mod transaction_buffer_tests {
         )
         .unwrap();
 
-        let transaction = SessionTransaction::begin(
-            Arc::new(opener.clone()),
+        let transaction = SessionTransaction::new(
+            opener.begin().unwrap(),
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .unwrap();
+            false,
+        );
         let buffer = MutationBuffer::new();
         transaction.bind_mutation_buffer(&buffer);
         buffer
@@ -135,11 +135,11 @@ mod transaction_buffer_tests {
             }
         }
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let mut transaction = SessionTransaction::begin(
-            Arc::new(opener),
+        let mut transaction = SessionTransaction::new(
+            opener.begin().unwrap(),
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .unwrap();
+            false,
+        );
         let checked = Arc::new(CheckedTables::default());
         transaction.set_schema_lease_checker(checked.clone());
         let buffer = MutationBuffer::new();
@@ -167,11 +167,11 @@ mod transaction_buffer_tests {
     #[test]
     fn restricted_session_commit_keeps_locks_when_attaching_an_empty_sql_handle() {
         let (_pd, opener) = in_process_write_stack().unwrap();
-        let transaction = SessionTransaction::begin_pessimistic(
-            Arc::new(opener.clone()),
+        let transaction = SessionTransaction::new(
+            opener.begin().unwrap(),
             tidb_store_driver_txn::session_commit_protocol::bootstrap_commit_protocol(),
-        )
-        .unwrap();
+            true,
+        );
         let key = b"locked".to_vec();
         transaction
             .lock_keys(

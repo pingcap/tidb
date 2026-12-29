@@ -1571,7 +1571,7 @@ where
     F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
     Cleanup: FnOnce(),
 {
-    let transaction = SessionTransaction::begin_pessimistic(Arc::clone(opener), ddl_transaction_options())?;
+    let transaction = SessionTransaction::new(TikvStorage::begin(opener)?, ddl_transaction_options(), true);
     let buffer = MutationBuffer::new();
     let mut cleanup = None;
     // Go `ddlSe`: the job insert is the submitting session's statement in
@@ -1765,10 +1765,11 @@ fn run_step_transaction<S: StoreClient>(
     // Go `prepareTxn`: the step's transaction carries the job's resource
     // group tagger, published once the step has loaded the job.
     let step_kv_context = tidb_kv::StatementKvContextCell::default();
-    let transaction = SessionTransaction::begin(
-        Arc::clone(opener),
+    let transaction = SessionTransaction::new(
+        TikvStorage::begin(opener)?,
         ddl_transaction_options().with_statement_kv_context(step_kv_context.clone()),
-    )?;
+        false,
+    );
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockRunJobTime", |val| {
         if val.bool() {
             tidb_goruntime::proc::sleep(Duration::from_millis(tidb_go_rand::int31n(500) as u64));
