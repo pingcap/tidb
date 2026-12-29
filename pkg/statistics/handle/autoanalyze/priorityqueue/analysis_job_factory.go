@@ -254,6 +254,11 @@ func (*AnalysisJobFactory) CheckIndexesNeedAnalyze(tblInfo *model.TableInfo, tbl
 	indexIDs := make(map[int64]struct{}, len(tblInfo.Indices))
 	// Check if missing index stats.
 	for _, idx := range tblInfo.Indices {
+		// Auto analyze doesn't handle special global indexes.
+		// It can't be analyzed by partition, so the statement would fail.
+		if util.IsSpecialGlobalIndex(idx, tblInfo) {
+			continue
+		}
 		if idxStats := tblStats.GetIdx(idx.ID); idxStats == nil && !tblStats.ColAndIdxExistenceMap.HasAnalyzed(idx.ID, true) && idx.State == model.StatePublic {
 			// Columnar index doesn't have stats currently.
 			if idx.IsColumnarIndex() {

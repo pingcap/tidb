@@ -216,6 +216,70 @@ func TestCreateNonPartitionedTableAnalysisJobUsesRequestedStatsVersion(t *testin
 	require.True(t, nonPartitionedJob.NeedVersionRewriteWarn)
 }
 
+func TestCreateStaticPartitionAnalysisJobSkipsSpecialGlobalIndex(t *testing.T) {
+	specialGlobalIndex := &model.IndexInfo{
+		ID:      1,
+		Name:    ast.NewCIStr("g_prefix"),
+		State:   model.StatePublic,
+		Global:  true,
+		Columns: []*model.IndexColumn{{Offset: 0, Length: 10}},
+	}
+	localIndex := &model.IndexInfo{
+		ID:    2,
+		Name:  ast.NewCIStr("l_index"),
+		State: model.StatePublic,
+	}
+	partitionStats := &statistics.Table{
+		HistColl: *statistics.NewHistCollWithColsAndIdxs(
+			2,
+			statistics.AutoAnalyzeMinCnt+1,
+			0,
+			nil,
+			nil,
+		),
+		ColAndIdxExistenceMap: statistics.NewColAndIndexExistenceMap(1, 0),
+		LastAnalyzeVersion:    1,
+	}
+	partitionStats.ColAndIdxExistenceMap.InsertCol(1, true)
+
+	tests := []struct {
+		name    string
+		indices []*model.IndexInfo
+		want    map[int64]struct{}
+	}{
+		{
+			name:    "Test special global index before local index",
+			indices: []*model.IndexInfo{specialGlobalIndex, localIndex},
+			want:    map[int64]struct{}{2: {}},
+		},
+		{
+			name:    "Test only special global index",
+			indices: []*model.IndexInfo{specialGlobalIndex},
+			want:    nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tblInfo := &model.TableInfo{
+				ID:      1,
+				Columns: []*model.ColumnInfo{{ID: 1}},
+				Indices: tt.indices,
+			}
+			factory := priorityqueue.NewAnalysisJobFactory(mock.NewContext(), 0.5, 0)
+			job := factory.CreateStaticPartitionAnalysisJob(tblInfo, 2, partitionStats)
+			if tt.want == nil {
+				require.Nil(t, job)
+				return
+			}
+
+			staticJob, ok := job.(*priorityqueue.StaticPartitionedTableAnalysisJob)
+			require.True(t, ok)
+			require.Equal(t, tt.want, staticJob.IndexIDs)
+		})
+	}
+}
+
 func TestCalculateIndicatorsForPartitions(t *testing.T) {
 	// 2024-01-01 10:00:00
 	currentTime := time.Date(2024, 1, 1, 10, 0, 0, 0, time.UTC)
