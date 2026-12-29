@@ -29,6 +29,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -175,11 +176,12 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 
 	diffArgs := append([]string{"diff", "-U0", baseSHA + ".." + headSHA, "--"}, plan.prodAll...)
 	prodDiff, diffErr := gitOutput(repoAbs, diffArgs...)
-	var newFailpoints []string
+	var newFailpoints []failpointRef
 	if diffErr == nil {
 		candidates := detectAddedFailpointsInDiff(prodDiff)
-		newFailpoints = filterTrulyNewFailpoints(repoAbs, baseSHA, plan.prodRestore, candidates)
+		newFailpoints = filterTrulyNewFailpoints(repoAbs, baseSHA, candidates)
 	}
+	newFailpointLabels := formatFailpointRefs(newFailpoints)
 
 	wtDir, err := os.MkdirTemp("", "revert-red-*")
 	if err != nil {
@@ -213,21 +215,33 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 			}
 		}
 	}
-	// Exclude packages whose test files reference newly added production failpoints (including via helpers or constants),
-	// after applying --pkgs so out-of-scope packages never affect the verdict.
-	skippedNewFPPkgs := map[string][]string{}
+	// Exclude only selected tests that depend on newly added production failpoints
+	// (directly or via helpers/constants/vars/TestMain/init), keeping independent
+	// sibling tests eligible for execution.
+	skippedNewFPTests := map[string][]string{}
 	if len(newFailpoints) > 0 {
-		for pkg := range pkgTests {
-			if matched := pkgTestFilesReferenceFailpoints(filepath.Join(wtDir, filepath.FromSlash(pkg)), newFailpoints); len(matched) > 0 {
-				skippedNewFPPkgs[pkg] = matched
+		for _, pkg := range sortedKeys(pkgTests) {
+			remaining, skipped := filterTestsReferencingNewFailpoints(
+				filepath.Join(wtDir, filepath.FromSlash(pkg)),
+				pkg,
+				pkgTests[pkg],
+				newFailpoints,
+				activeTags,
+			)
+			for testName, fps := range skipped {
+				skippedNewFPTests[pkg+":"+testName] = fps
+			}
+			if len(remaining) == 0 {
 				delete(pkgTests, pkg)
+			} else {
+				pkgTests[pkg] = remaining
 			}
 		}
 	}
 	if len(pkgTests) == 0 {
-		if len(skippedNewFPPkgs) > 0 {
-			fmt.Fprintf(stdout, "VERDICT: %s (NEW-FAILPOINT: package tests reference newly added failpoints: %v)\n",
-				verdictSkip, skippedNewFPPkgs)
+		if len(skippedNewFPTests) > 0 {
+			fmt.Fprintf(stdout, "VERDICT: %s (NEW-FAILPOINT: selected tests reference newly added failpoints: %v)\n",
+				verdictSkip, skippedNewFPTests)
 			return 0
 		}
 		fmt.Fprintf(stdout, "VERDICT: %s (no runnable changed Test* functions; build_tag_skipped=%v)\n",
@@ -238,9 +252,9 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	pkgs := sortedKeys(pkgTests)
 	fmt.Fprintf(stdout, "=== Revert-Red Check: %s..%s ===\n", shortSHA(baseSHA), shortSHA(headSHA))
 	fmt.Fprintf(stdout, "Production files to revert: restore=%d remove=%d | New failpoints: %s\n",
-		len(plan.prodRestore), len(plan.prodRemove), formatListOrNone(newFailpoints))
-	if len(skippedNewFPPkgs) > 0 {
-		fmt.Fprintf(stdout, "Skipped packages referencing new failpoints: %v\n", skippedNewFPPkgs)
+		len(plan.prodRestore), len(plan.prodRemove), formatListOrNone(newFailpointLabels))
+	if len(skippedNewFPTests) > 0 {
+		fmt.Fprintf(stdout, "Skipped tests referencing new failpoints: %v\n", skippedNewFPTests)
 	}
 
 	if opts.enableFailpoint {
@@ -324,7 +338,7 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		}
 	}
 
-	v := evaluateVerdict(results, newFailpoints, sortedKeys(skippedNewFPPkgs))
+	v := evaluateVerdict(results, newFailpointLabels, sortedKeys(skippedNewFPTests))
 	if v.Detail != "" {
 		fmt.Fprintf(stdout, "VERDICT: %s (%s: %s)\n", v.Kind, v.Reason, v.Detail)
 	} else {
@@ -442,20 +456,77 @@ func parseHunkChanges(diff string) hunkChanges {
 	return hc
 }
 
-func detectAddedFailpointsInDiff(prodDiff string) []string {
-	added := map[string]bool{}
-	removed := map[string]bool{}
+type failpointRef struct {
+	pkg  string
+	name string
+}
+
+func (f failpointRef) String() string {
+	if f.pkg == "" || f.pkg == "." {
+		return f.name
+	}
+	return f.pkg + "/" + f.name
+}
+
+func formatFailpointRefs(refs []failpointRef) []string {
+	out := make([]string, 0, len(refs))
+	for _, r := range refs {
+		out = append(out, r.String())
+	}
+	return out
+}
+
+func parseDiffHeaderPkg(line, prefix string) (string, bool) {
+	if !strings.HasPrefix(line, prefix) {
+		return "", false
+	}
+	p := strings.TrimSpace(strings.TrimPrefix(line, prefix))
+	if p == "/dev/null" {
+		return "", false
+	}
+	if strings.HasPrefix(p, "\"") {
+		if unq, err := strconv.Unquote(p); err == nil {
+			p = unq
+		}
+	}
+	if strings.HasPrefix(p, "a/") || strings.HasPrefix(p, "b/") {
+		p = p[2:]
+	}
+	return path.Dir(p), true
+}
+
+func detectAddedFailpointsInDiff(prodDiff string) []failpointRef {
+	added := map[failpointRef]bool{}
+	removed := map[failpointRef]bool{}
+	oldPkg := "."
+	newPkg := "."
 	for _, line := range strings.Split(prodDiff, "\n") {
+		if strings.HasPrefix(line, "--- ") {
+			if p, ok := parseDiffHeaderPkg(line, "--- "); ok {
+				oldPkg = p
+			} else {
+				oldPkg = "."
+			}
+			continue
+		}
+		if strings.HasPrefix(line, "+++ ") {
+			if p, ok := parseDiffHeaderPkg(line, "+++ "); ok {
+				newPkg = p
+			} else {
+				newPkg = "."
+			}
+			continue
+		}
 		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++") {
 			for _, m := range reFailpoint.FindAllStringSubmatch(line, -1) {
 				if len(m) >= 2 {
-					added[m[1]] = true
+					added[failpointRef{pkg: newPkg, name: m[1]}] = true
 				}
 			}
 		} else if strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "---") {
 			for _, m := range reFailpoint.FindAllStringSubmatch(line, -1) {
 				if len(m) >= 2 {
-					removed[m[1]] = true
+					removed[failpointRef{pkg: oldPkg, name: m[1]}] = true
 				}
 			}
 		}
@@ -463,26 +534,54 @@ func detectAddedFailpointsInDiff(prodDiff string) []string {
 	for fp := range removed {
 		delete(added, fp)
 	}
-	return sortedKeysBool(added)
+	out := make([]failpointRef, 0, len(added))
+	for fp := range added {
+		out = append(out, fp)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].pkg != out[j].pkg {
+			return out[i].pkg < out[j].pkg
+		}
+		return out[i].name < out[j].name
+	})
+	return out
 }
 
-func filterTrulyNewFailpoints(repo, baseSHA string, baseProdFiles, candidates []string) []string {
+func filterTrulyNewFailpoints(repo, baseSHA string, candidates []failpointRef) []failpointRef {
 	if len(candidates) == 0 {
 		return nil
 	}
-	existing := map[string]bool{}
-	for _, path := range baseProdFiles {
-		content, err := gitOutput(repo, "show", baseSHA+":"+path)
+	pkgs := map[string]bool{}
+	for _, c := range candidates {
+		pkgs[c.pkg] = true
+	}
+	existing := map[failpointRef]bool{}
+	for _, pkgDir := range sortedKeysBool(pkgs) {
+		lsArgs := []string{"ls-tree", "-z", "--name-only", baseSHA}
+		if pkgDir != "" && pkgDir != "." {
+			lsArgs = append(lsArgs, "--", pkgDir+"/")
+		}
+		raw, err := gitOutputRaw(repo, lsArgs...)
 		if err != nil {
 			continue
 		}
-		for _, m := range reFailpoint.FindAllStringSubmatch(content, -1) {
-			if len(m) >= 2 {
-				existing[m[1]] = true
+		for _, tok := range bytes.Split(raw, []byte{0}) {
+			filePath := string(tok)
+			if filePath == "" || !strings.HasSuffix(filePath, ".go") || strings.HasSuffix(filePath, "_test.go") {
+				continue
+			}
+			content, showErr := gitOutput(repo, "show", baseSHA+":"+filePath)
+			if showErr != nil {
+				continue
+			}
+			for _, m := range reFailpoint.FindAllStringSubmatch(content, -1) {
+				if len(m) >= 2 {
+					existing[failpointRef{pkg: pkgDir, name: m[1]}] = true
+				}
 			}
 		}
 	}
-	trulyNew := make([]string, 0, len(candidates))
+	trulyNew := make([]failpointRef, 0, len(candidates))
 	for _, fp := range candidates {
 		if !existing[fp] {
 			trulyNew = append(trulyNew, fp)
@@ -566,43 +665,171 @@ func fileMatchesBuildConstraints(src []byte, activeTags map[string]bool) bool {
 	return evalTags(activeTags)
 }
 
-func pkgTestFilesReferenceFailpoints(pkgDir string, newFailpoints []string) []string {
-	if len(newFailpoints) == 0 {
-		return nil
+func literalMatchesFailpoint(val, testPkg string, fp failpointRef) bool {
+	if strings.Contains(val, "/") {
+		if fp.pkg == "" || fp.pkg == "." {
+			return strings.HasSuffix(val, "/"+fp.name)
+		}
+		qualified := fp.pkg + "/" + fp.name
+		return val == qualified || strings.HasSuffix(val, "/"+qualified)
+	}
+	return testPkg == fp.pkg && val == fp.name
+}
+
+// filterTestsReferencingNewFailpoints excludes only selected tests that depend
+// on any newly added failpoint (directly or transitively via package-local
+// helpers, methods, constants, vars, init(), or TestMain).
+func filterTestsReferencingNewFailpoints(
+	pkgDir, testPkg string,
+	tests []string,
+	newFailpoints []failpointRef,
+	activeTags map[string]bool,
+) ([]string, map[string][]string) {
+	if len(newFailpoints) == 0 || len(tests) == 0 {
+		return tests, nil
 	}
 	entries, err := os.ReadDir(pkgDir)
 	if err != nil {
-		return nil
+		return tests, nil
 	}
-	matched := map[string]bool{}
+
+	const initSym = "<init>"
+	directFPs := map[string]map[string]bool{}
+	refs := map[string]map[string]bool{}
+	addDirectFP := func(sym, label string) {
+		if directFPs[sym] == nil {
+			directFPs[sym] = map[string]bool{}
+		}
+		directFPs[sym][label] = true
+	}
+	addRef := func(sym, target string) {
+		if target == "" || target == "_" || target == sym {
+			return
+		}
+		if refs[sym] == nil {
+			refs[sym] = map[string]bool{}
+		}
+		refs[sym][target] = true
+	}
+	scanNode := func(sym string, node ast.Node) {
+		if node == nil {
+			return
+		}
+		ast.Inspect(node, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.BasicLit:
+				if x.Kind != token.STRING {
+					return true
+				}
+				val, unqErr := strconv.Unquote(x.Value)
+				if unqErr != nil {
+					return true
+				}
+				for _, fp := range newFailpoints {
+					if literalMatchesFailpoint(val, testPkg, fp) {
+						addDirectFP(sym, fp.String())
+					}
+				}
+			case *ast.Ident:
+				addRef(sym, x.Name)
+			}
+			return true
+		})
+	}
+
 	fset := token.NewFileSet()
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), "_test.go") {
 			continue
 		}
 		fullPath := filepath.Join(pkgDir, entry.Name())
-		f, parseErr := parser.ParseFile(fset, fullPath, nil, 0)
+		src, readErr := os.ReadFile(fullPath)
+		if readErr != nil || !fileMatchesBuildConstraints(src, activeTags) {
+			continue
+		}
+		f, parseErr := parser.ParseFile(fset, fullPath, src, 0)
 		if parseErr != nil {
 			continue
 		}
-		ast.Inspect(f, func(n ast.Node) bool {
-			lit, ok := n.(*ast.BasicLit)
-			if !ok || lit.Kind != token.STRING {
-				return true
-			}
-			val, unqErr := strconv.Unquote(lit.Value)
-			if unqErr != nil {
-				return true
-			}
-			for _, fp := range newFailpoints {
-				if val == fp || strings.HasSuffix(val, "/"+fp) {
-					matched[fp] = true
+		for _, decl := range f.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Name == nil {
+					continue
+				}
+				sym := d.Name.Name
+				if d.Recv == nil && sym == "init" {
+					sym = initSym
+				}
+				scanNode(sym, d.Body)
+			case *ast.GenDecl:
+				if d.Tok != token.CONST && d.Tok != token.VAR {
+					continue
+				}
+				for _, spec := range d.Specs {
+					vs, ok := spec.(*ast.ValueSpec)
+					if !ok {
+						continue
+					}
+					for i, name := range vs.Names {
+						sym := name.Name
+						if sym == "_" {
+							sym = initSym
+						}
+						if i < len(vs.Values) {
+							scanNode(sym, vs.Values[i])
+						} else if len(vs.Values) == 1 {
+							scanNode(sym, vs.Values[0])
+						}
+					}
 				}
 			}
-			return true
-		})
+		}
 	}
-	return sortedKeysBool(matched)
+
+	reachableFPs := func(start string) []string {
+		visited := map[string]bool{start: true}
+		queue := []string{start}
+		found := map[string]bool{}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			for fp := range directFPs[cur] {
+				found[fp] = true
+			}
+			for nxt := range refs[cur] {
+				if !visited[nxt] {
+					visited[nxt] = true
+					queue = append(queue, nxt)
+				}
+			}
+		}
+		return sortedKeysBool(found)
+	}
+
+	// If package init() or TestMain references a new failpoint, every test in the package depends on it.
+	pkgWideFPs := map[string]bool{}
+	for _, root := range []string{initSym, "TestMain"} {
+		for _, fp := range reachableFPs(root) {
+			pkgWideFPs[fp] = true
+		}
+	}
+	pkgWideList := sortedKeysBool(pkgWideFPs)
+
+	remaining := make([]string, 0, len(tests))
+	skipped := map[string][]string{}
+	for _, testName := range tests {
+		if len(pkgWideList) > 0 {
+			skipped[testName] = pkgWideList
+			continue
+		}
+		if matched := reachableFPs(testName); len(matched) > 0 {
+			skipped[testName] = matched
+			continue
+		}
+		remaining = append(remaining, testName)
+	}
+	return remaining, skipped
 }
 
 func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map[string]bool) ([]string, bool, error) {

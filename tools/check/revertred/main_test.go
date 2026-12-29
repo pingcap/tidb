@@ -183,34 +183,57 @@ func TestBuildConstraintEvaluation(t *testing.T) {
 
 func TestDetectNewFailpoints(t *testing.T) {
 	diff := strings.Join([]string{
+		"--- a/pkg/ddl/job_worker.go",
 		"+++ b/pkg/ddl/job_worker.go",
 		`+	failpoint.Inject("newInjectPoint", func() {})`,
 		`+	failpoint.InjectCall("newInjectCall", job)`,
 		`-	failpoint.Inject("editedExisting", func() { old() })`,
 		`+	failpoint.Inject("editedExisting", func() { updated() })`,
 		`-	failpoint.Inject("removedPoint", func() {})`,
+		`-	failpoint.Inject("sharedFP", func() {})`,
+		"--- a/pkg/dxf/planner.go",
+		"+++ b/pkg/dxf/planner.go",
+		`+	failpoint.Inject("sharedFP", func() {})`,
 	}, "\n")
 	got := detectAddedFailpointsInDiff(diff)
-	want := []string{"newInjectCall", "newInjectPoint"}
+	want := []failpointRef{
+		{pkg: "pkg/ddl", name: "newInjectCall"},
+		{pkg: "pkg/ddl", name: "newInjectPoint"},
+		{pkg: "pkg/dxf", name: "sharedFP"},
+	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("detectAddedFailpointsInDiff = %v, want %v", got, want)
+		t.Fatalf("detectAddedFailpointsInDiff = %+v, want %+v", got, want)
 	}
 
-	// Package-level test scan must detect failpoint references in helpers and package-level constants.
+	// Per-test dependency filtering must skip tests referencing a new failpoint
+	// via helpers/constants while keeping independent sibling tests eligible,
+	// even if an unused helper in the package contains the literal.
 	dir := t.TempDir()
 	helperPath := filepath.Join(dir, "helper_test.go")
-	helperSrc := `package sample
+	helperSrc := `package ddl
+
+import "testing"
 
 const fpName = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint"
 
 func enableHelper() string { return fpName }
+func unusedHelper() string { return "github.com/pingcap/tidb/pkg/ddl/newInjectCall" }
+
+func TestUsesHelper(t *testing.T) { _ = enableHelper() }
+func TestIndependent(t *testing.T) {}
 `
 	if err := os.WriteFile(helperPath, []byte(helperSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	matched := pkgTestFilesReferenceFailpoints(dir, got)
-	if !reflect.DeepEqual(matched, []string{"newInjectPoint"}) {
-		t.Fatalf("pkgTestFilesReferenceFailpoints = %v, want [newInjectPoint]", matched)
+	remaining, skipped := filterTestsReferencingNewFailpoints(
+		dir, "pkg/ddl", []string{"TestUsesHelper", "TestIndependent"}, got, buildTagSet("intest"),
+	)
+	if !reflect.DeepEqual(remaining, []string{"TestIndependent"}) {
+		t.Fatalf("remaining = %v, want [TestIndependent]", remaining)
+	}
+	wantSkipped := map[string][]string{"TestUsesHelper": {"pkg/ddl/newInjectPoint"}}
+	if !reflect.DeepEqual(skipped, wantSkipped) {
+		t.Fatalf("skipped = %v, want %v", skipped, wantSkipped)
 	}
 }
 
@@ -496,5 +519,40 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	code = runCLI(options{repo: repo, base: baseSHA, head: fpOtherSHA, pkgs: "calc", timeout: 30 * time.Second}, &out, &errBuf)
 	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") {
 		t.Fatalf("expected FAIL(FAKE-GREEN) when --pkgs=calc excludes submod's new failpoint, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	// 5. Unused helper referencing a new failpoint must NOT exclude an independent weak test in the same package.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/café.go", "package calc\n\n// failpoint.Inject(\"onlyInUnusedHelper\", func() {})\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc unusedHelper() string { return \"onlyInUnusedHelper\" }\nfunc TestExisting(t *testing.T) {}\nfunc TestWeak(t *testing.T) { if Add(2, 0) != 2 { t.Fatal(\"fail\") } }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "unused helper with new failpoint")
+	unusedHelperSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseSHA, head: unusedHelperSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") {
+		t.Fatalf("expected FAIL(FAKE-GREEN) when only unused helper references new failpoint, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
+	}
+
+	// 6. Failpoint already defined in an UNCHANGED base production file in the same package must NOT be classified as new.
+	mustGit("checkout", "-q", baseSHA)
+	mustWrite("calc/unchanged_fp.go", "package calc\n\n// failpoint.Inject(\"alreadyInBasePkg\", func() {})\n")
+	mustGit("add", "calc/unchanged_fp.go")
+	mustGit("commit", "-q", "-m", "base with unchanged failpoint file")
+	baseWithFPSHA := mustGit("rev-parse", "HEAD")
+
+	mustWrite("calc/café.go", "package calc\n\n// failpoint.Inject(\"alreadyInBasePkg\", func() {})\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestWeakWithExistingFP(t *testing.T) { _ = \"alreadyInBasePkg\"; if Add(2, 0) != 2 { t.Fatal(\"fail\") } }\n")
+	mustGit("add", ".")
+	mustGit("commit", "-q", "-m", "reuse existing pkg failpoint in changed file")
+	reuseFPSHA := mustGit("rev-parse", "HEAD")
+
+	out.Reset()
+	errBuf.Reset()
+	code = runCLI(options{repo: repo, base: baseWithFPSHA, head: reuseFPSHA, timeout: 30 * time.Second}, &out, &errBuf)
+	if code != 1 || !strings.Contains(out.String(), "VERDICT: FAIL (FAKE-GREEN") {
+		t.Fatalf("expected FAIL(FAKE-GREEN) when failpoint already exists in unchanged base file, got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
 	}
 }
