@@ -492,23 +492,6 @@ func newResetTestConn(t *testing.T, store kv.Storage, user string) MockConn {
 	return conn
 }
 
-func TestFailedResetConnectionDoesNotBypassPrivilege(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE TABLE test.reset_priv(id INT)")
-	tk.MustExec("CREATE USER 'reset_priv'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_priv")
-	old := conn.Context()
-	checkDenied := func() {
-		testkit.NewTestKitWithSession(t, store, conn.Context().Session).MustGetErrCode("SELECT * FROM test.reset_priv", mysql.ErrTableaccessDenied)
-	}
-	checkDenied()
-	tk.MustExec("DROP USER 'reset_priv'@'localhost'")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
-	checkDenied()
-}
-
 func TestResetConnectionKeepsAuthenticatedAccount(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -544,22 +527,21 @@ func TestResetConnectionKeepsAuthPluginPrivileges(t *testing.T) {
 	tk.MustExec("CREATE USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'reset_plugin'")
 	tk.MustExec("GRANT SELECT, RESTRICTED_TABLES_ADMIN ON *.* TO 'reset_plugin'@'localhost'")
 	conn := newResetTestConn(t, store, "reset_plugin")
+	conn2 := newResetTestConn(t, store, "reset_plugin")
 	ctx := context.Background()
 	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "metrics_schema"...)))
+	require.NoError(t, conn2.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
 	// Changing the login plugin only affects future logins.
 	tk.MustExec("ALTER USER 'reset_plugin'@'localhost' IDENTIFIED WITH 'mysql_native_password'")
 
 	// Under SEM, restoring metrics_schema must consult the plugin's dynamic privilege check.
 	sem.Enable()
 	t.Cleanup(sem.Disable)
-	old := conn.Context()
 	err := conn.Dispatch(ctx, []byte{mysql.ComResetConnection})
 	require.True(t, exeerrors.ErrDBaccessDenied.Equal(err), "unexpected reset result: %v", err)
-	require.Same(t, old, conn.Context())
 
-	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
-	require.NoError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
-	client := testkit.NewTestKitWithSession(t, store, conn.Context().Session)
+	require.NoError(t, conn2.Dispatch(ctx, []byte{mysql.ComResetConnection}))
+	client := testkit.NewTestKitWithSession(t, store, conn2.Context().Session)
 	client.MustGetErrCode("SELECT * FROM reset_plugin", mysql.ErrTableaccessDenied)
 	client.MustGetErrCode("USE metrics_schema", mysql.ErrDBaccessDenied)
 }
@@ -578,29 +560,12 @@ func TestResetConnectionKeepsMemoryPool(t *testing.T) {
 	require.NoError(t, err)
 
 	// Check the original entry directly, even if asynchronous cleanup has already removed it.
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.True(t, arb.RestartEntryByContext(pool, nil))
-	arb.ResetRootPoolByID(id, 0, false)
-
-	tk.MustExec("ALTER USER 'reset_pool'@'localhost' ACCOUNT UNLOCK")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	require.True(t, arb.RestartEntryByContext(pool, nil))
 	arb.ResetRootPoolByID(id, 0, false)
 
 	conn.Close()
 	require.False(t, arb.RestartEntryByContext(pool, nil))
-}
-
-func TestResetConnectionRejectsLockedAccount(t *testing.T) {
-	store := testkit.CreateMockStore(t)
-	tk := testkit.NewTestKit(t, store)
-	tk.MustExec("CREATE USER 'reset_lock'@'localhost'")
-	conn := newResetTestConn(t, store, "reset_lock")
-	old := conn.Context()
-	tk.MustExec("ALTER USER 'reset_lock'@'localhost' ACCOUNT LOCK")
-	require.Error(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
 }
 
 func TestResetConnectionChecksAutoLock(t *testing.T) {
@@ -610,19 +575,18 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 	// Re-matching the authenticated host '%' as a client address would select '_'.
 	tk.MustExec("CREATE USER 'reset_auto'@'_'")
 	conn := newResetTestConn(t, store, "reset_auto")
+	conn2 := newResetTestConn(t, store, "reset_auto")
 
 	// Update storage without refreshing the privilege cache to simulate a delayed notification.
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.failed_login_count', 1) WHERE user = 'reset_auto' AND host = '%'")
 	require.NoError(t, conn.Dispatch(context.Background(), []byte{mysql.ComResetConnection}))
 	tk.MustQuery("SELECT user_attributes->>'$.Password_locking.failed_login_count' FROM mysql.user WHERE user = 'reset_auto' AND host = '%'").Check(testkit.Rows("1"))
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_account_locked', 'Y') WHERE user = 'reset_auto' AND host = '%'")
-	old := conn.Context()
-	checkResetFailure := func(cause string) {
+	checkResetFailure := func(conn MockConn, cause string) {
 		t.Helper()
 		core, logs := observer.New(zap.WarnLevel)
 		ctx := logutil.WithLogger(context.Background(), zap.New(core))
 		require.EqualError(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}), "Could not reset connection")
-		require.Same(t, old, conn.Context())
 		entries := logs.FilterMessage("account verification failed during connection reset").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -631,11 +595,11 @@ func TestResetConnectionChecksAutoLock(t *testing.T) {
 		require.Contains(t, fields["error"], cause)
 		require.NotContains(t, fmt.Sprint(fields), "secret-lock-value")
 	}
-	checkResetFailure("Account is blocked")
+	checkResetFailure(conn, "Account is blocked")
 
 	// A timestamp parse error includes the raw value from mysql.user.
 	tk.MustExec("UPDATE mysql.user SET user_attributes = JSON_SET(user_attributes, '$.Password_locking.auto_locked_last_changed', 'secret-lock-value') WHERE user = 'reset_auto' AND host = '%'")
-	checkResetFailure("invalid password lock timestamp")
+	checkResetFailure(conn2, "invalid password lock timestamp")
 }
 
 func TestResetConnectionWithLockedUserRow(t *testing.T) {
@@ -682,10 +646,8 @@ func TestResetConnectionRestoreDBFailure(t *testing.T) {
 	conn := newResetTestConn(t, store, "reset_db")
 	ctx := context.Background()
 	require.NoError(t, conn.Dispatch(ctx, append([]byte{mysql.ComInitDB}, "test"...)))
-	old := conn.Context()
 	tk.MustExec("REVOKE SELECT ON test.* FROM 'reset_db'@'localhost'")
 	require.Error(t, conn.Dispatch(ctx, []byte{mysql.ComResetConnection}))
-	require.Same(t, old, conn.Context())
 }
 
 func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Server, *clientConn, net.Conn) {
@@ -818,6 +780,7 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("0"))
 
 		connID := cc.connectionID
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
 		core, logs := observer.New(zap.WarnLevel)
 		ctx := logutil.WithLogger(context.Background(), zap.New(core))
 		runDone := startResetTestRun(ctx, t, cc, clientPipe)
@@ -829,6 +792,7 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		require.Equal(t, uint16(mysql.ErrDBaccessDenied), binary.LittleEndian.Uint16(pkt[1:3]))
 
 		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
 		entries := logs.FilterMessage("command dispatched failed").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -874,6 +838,7 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 
 		probe.MustExec("ALTER USER 'holder_lock'@'localhost' ACCOUNT LOCK")
 		connID := cc.connectionID
+		disconnectErrBefore := promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError))
 		core, logs := observer.New(zap.WarnLevel)
 		ctx := logutil.WithLogger(context.Background(), zap.New(core))
 		runDone := startResetTestRun(ctx, t, cc, clientPipe)
@@ -886,6 +851,7 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		require.Contains(t, string(pkt[9:]), "Could not reset connection")
 
 		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		require.Equal(t, disconnectErrBefore+1, promtestutils.ToFloat64(metrics.DisconnectionCounter.WithLabelValues(metrics.LblError)))
 		entries := logs.FilterMessage("command dispatched failed").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()

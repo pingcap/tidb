@@ -1380,6 +1380,7 @@ func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, sta
 	terror.Log(err1)
 	if cmdType == mysql.ComResetConnection {
 		cc.addQueryMetrics(cmdType, startTime, err)
+		server_metrics.DisconnectByClientWithError.Inc()
 		// Connection pools send COM_RESET_CONNECTION to clear session state
 		// before reuse—on return (mysql-connector-python, node-mysql2 with
 		// resetOnRelease, Rust mysql_async, MariaDB Connector/J with
@@ -2896,7 +2897,9 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Keep the old session until both account and database restoration succeed.
+	// Keep the old session until the new one is fully initialized so handleDispatchError
+	// can still log, record metrics, and send the error before closing the connection
+	// (and defer cc.Close() cleans up the old session).
 	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
 		return err
