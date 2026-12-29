@@ -77,8 +77,29 @@ Rolling back the DDL transaction does not undo changes a step has made in PD.
 Affinity groups follow two rules:
 
 - Groups that the new metadata replaces stay until the job commits as done.
-  TRUNCATE TABLE and ALTER TABLE ... AFFINITY delete the old groups in the
-  done-job branch of `transitOneJobStep`.
+  `ALTER TABLE ... AFFINITY` deletes the old groups in the done-job branch of
+  `transitOneJobStep`. `DROP TABLE` (including materialized views and logs),
+  `DROP DATABASE`, `TRUNCATE TABLE`, `TRUNCATE PARTITION`, and materialized view
+  out-of-place cutover defer deletion until `GCWorker.doGCAffinityGroups` runs
+  after the GC safe point. Single-table jobs rebuild group IDs from the finished
+  job's table and partition metadata. `DROP DATABASE` records tri-state
+  `HasAffinityTables` (`*bool`) alongside `AllDroppedTableIDs`: explicitly
+  `false` skips PD affinity listing altogether, while `true` and `nil` (for
+  example after an older DDL owner re-encodes `DropSchemaArgs` without the
+  flag) list the PD affinity groups of the current keyspace via
+  `affinity.GetGroupsByPrefix` (older PD ignores the prefix and returns all
+  groups), filter locally by keyspace and `AllDroppedTableIDs`, and keep
+  `mysql.gc_delete_range` rows pending on transient PD errors so later GC
+  passes retry and delete every retired group. During a rolling upgrade,
+  `transitOneJobStep` falls back to post-commit deletion (scoped strictly to
+  the table and partition IDs retired by that job) only when the server
+  topology shows a serving TiDB server without `gc_affinity_groups`. An
+  unknown topology (a lookup error or no complete eligible server set) keeps
+  the groups for GC so `RECOVER` and `FLASHBACK` retain the groups and their
+  PD balance policies; if an older GC leader consumes `mysql.gc_delete_range`
+  rows first (for example after handover to an older DDL owner, an unknown
+  topology, or a timed-out fallback cleanup), unused retired groups may remain
+  in PD.
 - When a CREATE TABLE, materialized view shadow creation, batch create,
   TRUNCATE TABLE, TRUNCATE PARTITION, or ALTER TABLE ... AFFINITY job ends
   cancelled, `deleteAffinityGroupsOfCancelledJob` runs before cancellation commits. It

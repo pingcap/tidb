@@ -765,11 +765,10 @@ func (w *worker) transitOneJobStep(
 			if err := w.checkBeforeCommit(); err != nil {
 				return 0, err
 			}
-			if job.Type == model.ActionTruncateTable {
-				cleanupTruncateTableAffinityGroupsAfterCommit(jobCtx, job)
-			case model.ActionAlterTableAffinity:
+			if job.Type == model.ActionAlterTableAffinity {
 				cleanupAlterTableAffinityGroupsAfterCommit(jobCtx, job)
 			}
+			cleanupRetiredAffinityGroupsForMixedCluster(jobCtx, job)
 			job.State = model.JobStateSynced
 		}
 		// Inject the failpoint to prevent the progress of index creation.
