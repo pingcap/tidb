@@ -772,14 +772,12 @@ func waitForRunDone(t *testing.T, runDone <-chan struct{}) {
 	}
 }
 
-func requireConnClosedWithoutReply(t *testing.T, srv *Server, connID uint64, clientPipe net.Conn, runDone <-chan struct{}) {
+func requireConnClosedAndRemoved(t *testing.T, srv *Server, connID uint64, clientPipe net.Conn, runDone <-chan struct{}) {
 	t.Helper()
 	if err := clientPipe.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil && errors.Cause(err) != io.ErrClosedPipe {
 		require.NoError(t, err)
 	}
-	buf := make([]byte, 1)
-	n, err := clientPipe.Read(buf)
-	require.Zero(t, n, "expected no MySQL packet before connection close")
+	_, err := clientPipe.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.EOF)
 	waitForRunDone(t, runDone)
 	srv.rwlock.RLock()
@@ -825,7 +823,12 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		runDone := startResetTestRun(ctx, t, cc, clientPipe)
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 
-		requireConnClosedWithoutReply(t, srv, connID, clientPipe, runDone)
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrDBaccessDenied), binary.LittleEndian.Uint16(pkt[1:3]))
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
 		entries := logs.FilterMessage("command dispatched failed").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -876,7 +879,13 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		runDone := startResetTestRun(ctx, t, cc, clientPipe)
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 
-		requireConnClosedWithoutReply(t, srv, connID, clientPipe, runDone)
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "Could not reset connection")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
 		entries := logs.FilterMessage("command dispatched failed").All()
 		require.Len(t, entries, 1)
 		fields := entries[0].ContextMap()
@@ -922,7 +931,13 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 
-		requireConnClosedWithoutReply(t, srv, connID, clientPipe, runDone)
+		pkt := readMySQLPacket(t, clientPipe)
+		require.GreaterOrEqual(t, len(pkt), 9)
+		require.Equal(t, mysql.ErrHeader, pkt[0])
+		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
+		require.Contains(t, string(pkt[9:]), "Could not reset connection")
+
+		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
 
 		probe.MustExec("INSERT INTO repro3.t VALUES (2, 20)")
 	})

@@ -1317,17 +1317,6 @@ func (cc *clientConn) handleReadCommandError(ctx context.Context, err error, sta
 	server_metrics.DisconnectByClientWithError.Inc()
 }
 
-// closeConnError asks handleDispatchError to log and record metrics for the
-// wrapped error, then close the client connection without sending a MySQL ERR
-// packet.
-type closeConnError struct {
-	err error
-}
-
-func (e closeConnError) Error() string { return e.err.Error() }
-func (e closeConnError) Unwrap() error { return e.err }
-func (e closeConnError) Cause() error  { return e.err }
-
 // Keep cold dispatch-error audit, metrics, logging, and reply handling out of clientConn.Run's stack frame.
 //
 //go:noinline
@@ -1344,11 +1333,6 @@ func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, sta
 	} else if terror.ErrCritical.Equal(err) {
 		metrics.CriticalErrorCounter.Add(1)
 		logutil.Logger(ctx).Fatal("critical error, stop the server", zap.Error(err))
-	}
-	var closeErr closeConnError
-	if goerr.As(err, &closeErr) {
-		closeConn = true
-		err = closeErr.err
 	}
 	var txnMode string
 	if ctx := cc.getCtx(); ctx != nil {
@@ -1392,12 +1376,14 @@ func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, sta
 			)
 		}
 	}
-	if closeConn {
-		cc.addQueryMetrics(cmdType, startTime, err)
-		return true
-	}
 	err1 := cc.writeError(ctx, err)
 	terror.Log(err1)
+	if cmdType == mysql.ComResetConnection {
+		cc.addQueryMetrics(cmdType, startTime, err)
+		// Close the connection after sending the error so cc.Close() releases
+		// the retained session's transaction, locks, and other state cleanly.
+		return true
+	}
 	return false
 }
 
@@ -2882,43 +2868,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	return cc.handleCommonConnectionReset(ctx)
 }
 
-// handleResetConnection replaces the session on COM_RESET_CONNECTION.
-//
-// Unlike MySQL (which resets the active session in place), TiDB creates a new
-// session that re-verifies the account and re-runs USE <db> after resetting
-// roles to defaults, so reset can fail with account errors or error 1044/1049.
-//
-// On failure, we close the connection without sending a MySQL ERR packet
-// instead of returning an error:
-//   - Keeping the connection open leaves the retained session's active
-//     transactions, row/table/advisory locks, prepared statements, temp tables,
-//     and other state alive when a pool reuses the socket (e.g.,
-//     mysql-connector-python returns it to the pool in finally), while
-//     maintaining a separate in-place copy of session.Close() is fragile.
-//   - Most pools that reset on return (node-mysql2, mysql_async, MariaDB
-//     Connector/J) discard on any error/EOF, and mysql-connector-python
-//     detects the closed socket via is_connected() ping on the next
-//     get_connection() and reconnects.
-//   - The clearest advantage of closing without an ERR packet is checkout-time
-//     reset in .NET MySqlConnector (GetSessionAsync / TryResetConnectionAsync):
-//     a 1044 ERR packet propagates MySqlException out of OpenAsync(), whereas
-//     closing directly raises IOException/SocketException, which
-//     TryResetConnectionAsync catches so the pool silently discards the old
-//     session and opens a fresh one transparently.
-//   - Likewise, generic disconnect classifiers (e.g., HikariCP checking
-//     SQLSTATE 08xxx or SQLAlchemy checking codes like 2006/2013 when reset is
-//     explicitly invoked) immediately evict on EOF (2013 / 08S01) instead of
-//     treating 1044/42000 as a non-fatal SQL error.
-//
-// Closing directly lets defer cc.Close() run the single canonical
-// oldCtx.Close() cleanup path while TiDB logs/metrics still record the root
-// cause.
-func (cc *clientConn) handleResetConnection(ctx context.Context) (err error) {
-	defer func() {
-		if err != nil {
-			err = closeConnError{err: err}
-		}
-	}()
+func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	oldResourceGroup := cc.currentResourceGroupName()
 	oldCtx := cc.getCtx()
 	if oldCtx == nil || oldCtx.GetSessionVars().User == nil {
@@ -2930,7 +2880,7 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) (err error) {
 		return err
 	}
 	// Keep the old session until both account and database restoration succeed.
-	if err = tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
+	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
 		tidbCtx.CloseForReset()
 		return err
 	}
