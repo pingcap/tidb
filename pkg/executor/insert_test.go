@@ -23,6 +23,7 @@ import (
 
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/executor"
+	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/meta/autoid"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/table"
@@ -817,6 +818,46 @@ func TestInsertDuplicateToGeneratedColumns(t *testing.T) {
 		tk.MustExec(fmt.Sprintf("set @@tidb_enable_fast_table_check = %v", enabled))
 		tk.MustExec("admin check table ttime;")
 	}
+
+	t.Run("OnDuplicateGeneratedDefaultAndPlainInsert", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("SET time_zone = '+00:00'")
+
+		// Case 1: generated column declared after the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec("SET timestamp = 1577836800")
+		tk.MustExec(`CREATE TABLE t_gen_default_after (
+			id INT PRIMARY KEY,
+			ts DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+			g INT AS (YEAR(ts)) STORED
+		)`)
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1)")
+		tk.MustExec("SET timestamp = 1704067200")
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, ts, g FROM t_gen_default_after").Check(testkit.Rows("1 2020-01-01 00:00:00 2020"))
+		tk.MustExec("INSERT INTO t_gen_default_after(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT(g)")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, ts, g FROM t_gen_default_after").Check(testkit.Rows("1 2020-01-01 00:00:00 2020"))
+		tk.MustGetDBError("INSERT INTO t_gen_default_after(id) VALUES (1)", kv.ErrKeyExists)
+
+		// Case 2: generated column declared before the ON UPDATE CURRENT_TIMESTAMP column.
+		tk.MustExec("SET timestamp = 1577836800")
+		tk.MustExec(`CREATE TABLE t_gen_default_before (
+			id INT PRIMARY KEY,
+			g INT AS (YEAR(ts)) STORED,
+			ts DATETIME DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+		)`)
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1)")
+		tk.MustExec("SET timestamp = 1704067200")
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, g, ts FROM t_gen_default_before").Check(testkit.Rows("1 2020 2020-01-01 00:00:00"))
+		tk.MustExec("INSERT INTO t_gen_default_before(id) VALUES (1) ON DUPLICATE KEY UPDATE g = DEFAULT(g)")
+		require.Equal(t, uint64(0), tk.Session().AffectedRows())
+		tk.MustQuery("SELECT id, g, ts FROM t_gen_default_before").Check(testkit.Rows("1 2020 2020-01-01 00:00:00"))
+		tk.MustGetDBError("INSERT INTO t_gen_default_before(id) VALUES (1)", kv.ErrKeyExists)
+	})
 }
 
 func TestInsertNullIntoNotNullGenerated(t *testing.T) {
