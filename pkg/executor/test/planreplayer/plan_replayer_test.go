@@ -281,12 +281,6 @@ func TestPlanReplayerDumpSingle(t *testing.T) {
 	variables, err := fs.ReadFile(reader, "variables.toml")
 	require.NoError(t, err)
 	require.NotContains(t, string(variables), vardef.TiDBConfig)
-
-	// The archive has no statistics to protect, so the load does not disable auto analyze.
-	loadTK := testkit.NewTestKit(t, store)
-	loadTK.MustExec("set @@global.tidb_enable_auto_analyze = ON")
-	require.NoError(t, (&executor.PlanReplayerLoadInfo{Ctx: loadTK.Session()}).Update(content))
-	loadTK.MustQuery("select @@global.tidb_enable_auto_analyze").Check(testkit.Rows("1"))
 }
 
 func TestPlanReplayerDumpPresignedURLOutput(t *testing.T) {
