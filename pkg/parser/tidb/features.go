@@ -44,6 +44,8 @@ const (
 	FeatureIDAutoPreSplit = "auto_presplit"
 	// FeatureIDAffinity is the `Affinity` feature.
 	FeatureIDAffinity = "affinity"
+	// FeatureIDAffinityPolicy gates ALTER TABLE statements that set a balance policy.
+	FeatureIDAffinityPolicy = "affinity_policy"
 	// FeatureIDSplitRegion is the `region split` feature.
 	FeatureIDSplitRegion = "region_split"
 )
@@ -60,6 +62,7 @@ var featureIDs = map[string]struct{}{
 	FeatureIDPreSplit:       {},
 	FeatureIDAutoPreSplit:   {},
 	FeatureIDAffinity:       {},
+	FeatureIDAffinityPolicy: {},
 	FeatureIDSplitRegion:    {},
 }
 

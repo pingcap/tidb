@@ -371,6 +371,7 @@ func TestString(t *testing.T) {
 		{ActionAlterTablePartitionPlacement, "alter table partition placement"},
 		{ActionAlterNoCacheTable, "alter table nocache"},
 		{ActionAlterTableAffinity, "alter table affinity"},
+		{ActionAlterTableAffinityPolicy, "alter table affinity policy"},
 		{ActionAlterTableSoftDeleteInfo, "alter soft delete info"},
 		{ActionModifySchemaSoftDeleteAndActiveActive, "modify schema soft delete and active active"},
 	}

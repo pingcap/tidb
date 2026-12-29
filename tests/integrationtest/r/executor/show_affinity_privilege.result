@@ -8,26 +8,26 @@ partition p1 values less than maxvalue
 );
 create user nopriv;
 show affinity;
-Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count
-pub_db	part_t	p0	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
-pub_db	part_t	p1	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
-secret_db	secret_t	NULL	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
+Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count	Balance_policy
+pub_db	part_t	p0	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
+pub_db	part_t	p1	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
+secret_db	secret_t	NULL	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
 show databases like '%_db';
 Database (%_db)
 show affinity;
-Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count
+Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count	Balance_policy
 grant select on pub_db.part_t to nopriv;
 show affinity;
-Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count
-pub_db	part_t	p0	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
-pub_db	part_t	p1	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
+Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count	Balance_policy
+pub_db	part_t	p0	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
+pub_db	part_t	p1	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
 show affinity like 'part%';
-Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count
-pub_db	part_t	p0	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
-pub_db	part_t	p1	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>
+Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count	Balance_policy
+pub_db	part_t	p0	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
+pub_db	part_t	p1	<leader_store_id>	<voter_store_ids>	<status>	<region_count>	<affinity_region_count>	<balance_policy>
 revoke select on pub_db.part_t from nopriv;
 show affinity;
-Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count
+Db_name	Table_name	Partition_name	Leader_store_id	Voter_store_ids	Status	Region_count	Affinity_region_count	Balance_policy
 drop user nopriv;
 drop database secret_db;
 drop database pub_db;
