@@ -2857,17 +2857,26 @@ fn opening_a_tenant_preserves_the_process_schema_cache_size() {
         return;
     }
     let _modes = ProcessModes::set(tidb_keyspace::SYSTEM, tidb_config_deploymode::get(), false);
-    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
-    struct Restore(u64);
+    struct Restore(u64, String);
     impl Drop for Restore {
         fn drop(&mut self) {
             tidb_vardef::SCHEMA_CACHE_SIZE.store(self.0, Ordering::Release);
+            *tidb_vardef::SCHEMA_CACHE_SIZE_ORIGIN_TEXT.lock().unwrap() = std::mem::take(&mut self.1);
         }
     }
-    let _restore = Restore(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire));
-    for (name, size) in [("ks_a", 0), ("ks_b", 4 << 30)] {
-        tidb_vardef::SCHEMA_CACHE_SIZE.store(size, Ordering::Release);
+    let _restore = Restore(
+        tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire),
+        tidb_vardef::SCHEMA_CACHE_SIZE_ORIGIN_TEXT.lock().unwrap().clone(),
+    );
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let mut session = system.new_session().unwrap();
+    for (name, size) in [("ks_a", 0_u64), ("ks_b", 4 << 30)] {
+        // A direct store changes only the atomic. A SYSTEM cache rebuild
+        // can then restore its own setting, even without a tenant opening.
+        session.run(&format!("set global tidb_schema_cache_size = {size}")).unwrap();
+        system.factory().global_vars().rebuild_sys_var_cache().unwrap();
+        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), size, "SYSTEM reload");
         let _tenant = MockTenant::open(name, &system, None).unwrap();
-        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), size);
+        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), size, "opening {name}");
     }
 }
