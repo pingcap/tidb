@@ -20,7 +20,9 @@
 
 use super::*;
 use crate::foreign_key::WithForeignKeyTrigger;
+use crate::insert_common::get_pessimistic_lazy_check_mode;
 use std::cell::RefCell;
+use tidb_table::tables::{DupKeyCheckMode, UpdateRecordOpt};
 
 pub(crate) struct UpdateRecords<'a> {
     fk: &'a RefCell<WithForeignKeyTrigger>,
@@ -99,6 +101,9 @@ impl<'a> UpdateRecords<'a> {
             return Ok(UpdateOutcome::Unchanged);
         }
         if let TableEntry::Kv(kv) = entry {
+            // Go `checkColumnFunc`: "Rebase auto increment id if the field is
+            // changed."
+            kv.rebase_changed_auto_ids(old, new, ctx).map_err(kv_write_error)?;
             // Go `updateRecord` step 4: only the generated assignments the
             // statement's ordered list carries.
             let listed = crate::driver::write_cast::update_generated_offsets(
@@ -172,12 +177,11 @@ impl<'a> UpdateRecords<'a> {
         }
         let result = match entry {
             TableEntry::Kv(kv) => {
-                let handle = id;
                 // The write is staged: a conflict that IGNORE turns into a
                 // warning leaves nothing behind, so no key is probed first.
-                // Every write caller retains the complete writable preimage.
                 crate::with_statement_store_ref(ctx, kv, |table, store| {
-                    table.update_row_with_old_context(store, handle, Some(old), new, ctx)
+                    let opt = update_record_opt(store.is_pipelined(), ignore, ctx);
+                    table.update_row(store, id, old, new, opt, ctx)
                 })
                 .map_err(kv_write_error)
             }
@@ -205,13 +209,13 @@ impl<'a> UpdateRecords<'a> {
             let logged = if handle_changed {
                 mlog.remove_record(&*store, old, ctx).and_then(|()| {
                     let had_removed_conflict = mlog.take_removed_conflict();
-                    mlog.add_record(&*store, new, true, had_removed_conflict, false, ctx)
+                    mlog.add_record(&*store, new, true, had_removed_conflict, ctx)
                 })
             } else {
                 mlog.update_record(&*store, old, new, &|offset| match (old.get(offset), new.get(offset)) {
                     (Some(old), Some(new)) => !equal_datum_as_binary(old, new).unwrap_or(false),
                     (old, new) => old.is_some() != new.is_some(),
-                }, false, ctx)
+                }, ctx)
             };
             logged.map_err(kv_write_error)?;
         }
@@ -236,6 +240,25 @@ impl<'a> UpdateRecords<'a> {
         ctx.add_updated_rows(1);
         Ok(UpdateOutcome::Changed)
     }
+}
+
+/// Go `optimizeDupKeyCheckForUpdate`: bulk DML checks its keys lazily, IGNORE
+/// in place (its caller must see the error at once), and a pessimistic
+/// transaction leaves the check to the lock.
+fn optimize_dup_key_check_for_update(is_pipelined: bool, ignore: bool, ctx: &crate::StmtContext) -> DupKeyCheckMode {
+    if is_pipelined || (!ignore && ctx.pessimistic_transaction()) {
+        DupKeyCheckMode::Lazy
+    } else {
+        DupKeyCheckMode::InPlace
+    }
+}
+
+/// The options Go `updateRecord` writes a row with.
+pub(crate) fn update_record_opt(is_pipelined: bool, ignore: bool, ctx: &crate::StmtContext) -> UpdateRecordOpt {
+    UpdateRecordOpt::new()
+        .with_dup_key_check(optimize_dup_key_check_for_update(is_pipelined, ignore, ctx))
+        .with_pessimistic_lazy_dup_key_check(get_pessimistic_lazy_check_mode(ctx))
+        .with_skip_write_untouched_indices(!ctx.writes_untouched_indices())
 }
 
 /// Go `Datum.Compare` with the binary collator, which decides whether a

@@ -93,6 +93,12 @@ Rules for performance work:
 - When a version 2 hash join cannot read a spilled build partition back,
   `startProbeJoinWorkers` drops the error and the join ends without that partition's rows.
   Rust fails the statement.
+- `INSERT INTO t (_tidb_rowid, a) SELECT ...` fails with 1105 "runtime error: index out of
+  range [2] with length 2". Rust inserts the rows with their row IDs.
+- During a partition reorganization two rows may share a `_tidb_rowid`, and an UPDATE or
+  DELETE of one must leave the other's copy in the new partition alone. `dataEqRec` tells them
+  apart by the stored columns only, so a row that differs just in an omitted NULL column loses
+  its copy. Rust compares the missing column too.
 - `GREATEST(d, e)` with an impossible date in `d` (stored under `ALLOW_INVALID_DATES`) and
   NULL in `e` fails with 1292: `vecEvalTime` converts the row's left-over value too. Rust
   answers NULL, as Go does with `tidb_enable_vectorized_expression = 0`.

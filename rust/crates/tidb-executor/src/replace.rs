@@ -20,10 +20,8 @@ use tidb_driver_error::DriverError;
 use crate::batch_checker::ToBeCheckedRow;
 use crate::driver::batch_dml::BatchDml;
 use crate::driver::{kv_write_error, DmlSourceCursor};
-use crate::insert_common::{
-    insert_rows, insert_rows_from_select, DupKeyCheckMode, InsertCommon,
-    InsertValues,
-};
+use crate::insert_common::{insert_rows, insert_rows_from_select, InsertCommon, InsertValues};
+use tidb_table::tables::DupKeyCheckMode;
 
 /// Go `ReplaceExec`.
 pub(crate) struct ReplaceExec<'v, 'a> {

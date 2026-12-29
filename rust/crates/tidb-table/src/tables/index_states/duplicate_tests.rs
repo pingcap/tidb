@@ -93,8 +93,7 @@ impl Fixture {
             &zone,
             None,
             false,
-            false,
-            false,
+            crate::tables::CreateIdxOpt::new(),
             false,
         );
         match written {

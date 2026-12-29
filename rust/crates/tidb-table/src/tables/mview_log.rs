@@ -184,7 +184,6 @@ impl MLogTable {
         row: &[Datum],
         is_update: bool,
         had_removed_conflict: bool,
-        lazy_dup_check: bool,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
         let dml_type = match self.source_stmt {
@@ -199,7 +198,7 @@ impl MLogTable {
             }
             MLogSourceStmt::Delete => MLogDMLType::Insert,
         };
-        self.write_mlog_row(store, row, dml_type, MLOG_NEW_ROW_MARKER, lazy_dup_check, ctx)
+        self.write_mlog_row(store, row, dml_type, MLOG_NEW_ROW_MARKER, ctx)
     }
 
     /// Go `mlogTable.UpdateRecord` after the base `UpdateRecord` (the
@@ -215,14 +214,13 @@ impl MLogTable {
         old: &[Datum],
         new: &[Datum],
         touched: &dyn Fn(usize) -> bool,
-        lazy_dup_check: bool,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
         if !self.tracked_base_offsets.iter().any(|offset| touched(*offset)) {
             return Ok(());
         }
-        self.write_mlog_row(store, old, MLogDMLType::Update, MLOG_OLD_ROW_MARKER, lazy_dup_check, ctx)?;
-        self.write_mlog_row(store, new, MLogDMLType::Update, MLOG_NEW_ROW_MARKER, lazy_dup_check, ctx)
+        self.write_mlog_row(store, old, MLogDMLType::Update, MLOG_OLD_ROW_MARKER, ctx)?;
+        self.write_mlog_row(store, new, MLogDMLType::Update, MLOG_NEW_ROW_MARKER, ctx)
     }
 
     /// Go `mlogTable.RemoveRecord` after the base `RemoveRecord` succeeded.
@@ -246,7 +244,7 @@ impl MLogTable {
             // side of an update.
             MLogDMLType::Update
         };
-        self.write_mlog_row(store, row, dml_type, MLOG_OLD_ROW_MARKER, false, ctx)
+        self.write_mlog_row(store, row, dml_type, MLOG_OLD_ROW_MARKER, ctx)
     }
 
     /// Go `mlogTable.writeMLogRow`: the tracked columns of `base_row`, the
@@ -258,7 +256,6 @@ impl MLogTable {
         base_row: &[Datum],
         dml_type: MLogDMLType,
         old_new: i64,
-        lazy_dup_check: bool,
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
         if let Some(message) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/mockMLogWriteError") {
@@ -289,7 +286,13 @@ impl MLogTable {
         });
         let added = self
             .mlog
-            .insert_row_with_row_id_checked_without_primary_duplicate_check(store, &mlog_row, None, 0, ctx, lazy_dup_check)
+            .add_record(
+                store,
+                &mlog_row,
+                None,
+                super::AddRecordOpt::new().with_dup_key_check(super::DupKeyCheckMode::Skip),
+                ctx,
+            )
             .map(|_| ());
         if let (Some(alloc), Some((base, max))) = (reserved, saved) {
             alloc

@@ -32,7 +32,9 @@ use tidb_planner::plan_builder::update::WRITE_ROW_ID_REFUSED;
 use tidb_table::tables::auto_increment::get_auto_record_id;
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
-use tidb_table::tables::{index_entries, TableCommon, TableHandle};
+use tidb_table::tables::{
+    index_entries, AddRecordOpt, DupKeyCheckMode, PessimisticLazyDupKeyCheckMode, TableCommon, TableHandle,
+};
 use tidb_terror::MysqlError;
 use tidb_variable::mem_quota;
 
@@ -61,18 +63,13 @@ pub(crate) trait InsertCommon<'a> {
     fn exec(&mut self, rows: &[Vec<Datum>]) -> Result<(), DriverError>;
 }
 
-/// Go `table.DupKeyCheckMode`, as an insert asks for it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DupKeyCheckMode {
-    /// The keys are looked up while the row is written.
-    InPlace,
-    /// [`Self::InPlace`], where one read has shown that no record key of the
-    /// batch exists.
-    InPlaceRecordKeyAbsent,
-    /// The check waits for the pessimistic lock or the prewrite.
-    Lazy,
-    /// The rows were checked before, their foreign keys included.
-    Skip,
+/// Go `getPessimisticLazyCheckMode`.
+pub(crate) fn get_pessimistic_lazy_check_mode(ctx: &StmtContext) -> PessimisticLazyDupKeyCheckMode {
+    if ctx.pessimistic_check_in_prewrite() {
+        PessimisticLazyDupKeyCheckMode::InPrewrite
+    } else {
+        PessimisticLazyDupKeyCheckMode::InAcquireLock
+    }
 }
 
 /// The AUTO_INCREMENT column's place among the visible columns and in the
@@ -495,8 +492,9 @@ impl<'a> InsertValues<'a> {
             }
             return self.adjust_auto_random_datum(value, offset);
         }
-        // Go `adjustImplicitRowID` of a written `_tidb_rowid`: the row's
-        // writer takes the handle off the row ([`Self::written_row_id`]).
+        if has_value && self.layout.extra_handle_offset == Some(offset) {
+            return self.adjust_implicit_row_id(value);
+        }
         if !has_value {
             *value = match self.get_col_default_value(offset) {
                 Ok(value) => value,
@@ -774,11 +772,22 @@ impl<'a> InsertValues<'a> {
         Ok(())
     }
 
-    /// Go `adjustImplicitRowID`'s reading of a written `_tidb_rowid`: the
-    /// handle the statement asked for, or `None` for "allocate one". A zero is
-    /// a handle only under `NO_AUTO_VALUE_ON_ZERO`.
-    fn written_row_id(&self, value: &Datum) -> Option<i64> {
-        (!self.is_auto_null(value)).then(|| value.get_int64())
+    /// Go `InsertValues.adjustImplicitRowID` of a written `_tidb_rowid`: the
+    /// table's counter moves past it, and NULL -- or zero, unless
+    /// `NO_AUTO_VALUE_ON_ZERO` -- takes the next one.
+    fn adjust_implicit_row_id(&self, value: &mut Datum) -> Result<(), DriverError> {
+        let table = &self.layout.table;
+        let row_id = if self.is_auto_null(value) {
+            table.alloc_handle(Some(self.ctx)).map_err(kv_write_error)?
+        } else {
+            let row_id = value.get_int64();
+            if row_id != 0 {
+                table.rebase_implicit_row_id(row_id, Some(self.ctx)).map_err(kv_write_error)?;
+            }
+            row_id
+        };
+        *value = Datum::Int(row_id);
+        Ok(())
     }
 
     /// Go `recordWriteCPUWork(e.writeStats, e.Table, rows)`.
@@ -803,22 +812,21 @@ impl<'a> InsertValues<'a> {
     /// next rows' ids as one batch.
     pub(crate) fn add_records(&mut self, rows: &[Vec<Datum>]) -> Result<(), DriverError> {
         let ctx = self.ctx;
-        let mut dup_key_check = self.optimize_dup_key_check_for_normal_insert();
+        let dup_key_check = self.optimize_dup_key_check_for_normal_insert();
         // One read of a clustered table's record keys instead of one per row.
+        let mut keys_checked = false;
         if dup_key_check == DupKeyCheckMode::InPlace && self.layout.extra_handle_offset.is_none() {
             let absent = self
                 .layout
                 .table
                 .all_clustered_insert_keys_absent(crate::statement_store_ref(ctx), rows, ctx)
                 .map_err(kv_write_error)?;
-            if absent == Some(true) {
-                dup_key_check = DupKeyCheckMode::InPlaceRecordKeyAbsent;
-            }
+            keys_checked = absent == Some(true);
         }
         let size_hint_step = usize::try_from(ctx.shard_allocate_step()).unwrap_or(usize::MAX).max(1);
         for (i, row) in rows.iter().enumerate() {
             let size_hint = if i % size_hint_step == 0 { size_hint_step.min(rows.len() - i) } else { 0 };
-            self.add_record_with_auto_id_hint(row, size_hint as u64, dup_key_check)?;
+            self.add_record_with_auto_id_hint(row, size_hint as u64, dup_key_check, keys_checked)?;
             self.copied_rows += 1;
         }
         Ok(())
@@ -826,24 +834,26 @@ impl<'a> InsertValues<'a> {
 
     /// Go `InsertValues.addRecord`.
     pub(crate) fn add_record(&mut self, row: &[Datum], dup_key_check: DupKeyCheckMode) -> Result<(), DriverError> {
-        self.add_record_with_auto_id_hint(row, 0, dup_key_check)
+        self.add_record_with_auto_id_hint(row, 0, dup_key_check, false)
     }
 
     /// Go `InsertValues.addRecordWithAutoIDHint`, and the wrappers of its
     /// table: the partitions the statement names, a partition being exchanged
-    /// and the materialized view log.
+    /// and the materialized view log. `keys_checked`: one read has shown that
+    /// no key of the batch exists, so the table does not look again.
     fn add_record_with_auto_id_hint(
         &mut self,
         row: &[Datum],
         reserve_auto_id: u64,
         dup_key_check: DupKeyCheckMode,
+        keys_checked: bool,
     ) -> Result<(), DriverError> {
         let ctx = self.ctx;
         let layout = self.layout;
         let table = &*layout.table;
         let store = crate::statement_store_ref(ctx);
         let (row, extra_handle) = self.layout.split_extra_handle(row);
-        let row_id = extra_handle.and_then(|handle| self.written_row_id(handle));
+        let row_id = extra_handle.map(Datum::get_int64);
         // Go `mlogTable.AddRecord`: the REPLACE marker is consumed before the
         // base add, so a failed add cannot leak it to a later row.
         let mlog = self.mlogs.get(&layout.database, &layout.table_name);
@@ -855,23 +865,14 @@ impl<'a> InsertValues<'a> {
         if let Some(check) = &self.exchange_check {
             check.check_constraint_for_exchange_partition(table, row, ctx)?;
         }
-        let lazy = dup_key_check == DupKeyCheckMode::Lazy;
-        if dup_key_check == DupKeyCheckMode::InPlaceRecordKeyAbsent {
-            table.insert_row_with_row_id_checked_without_primary_duplicate_check(
-                store,
-                row,
-                row_id,
-                reserve_auto_id,
-                ctx,
-                lazy,
-            )
-        } else {
-            table.insert_row_with_row_id_checked(store, row, row_id, reserve_auto_id, ctx, lazy)
-        }
-        .map_err(kv_write_error)?;
+        let opt = AddRecordOpt::new()
+            .with_reserve_auto_id_hint(reserve_auto_id)
+            .with_dup_key_check(if keys_checked { DupKeyCheckMode::Skip } else { dup_key_check })
+            .with_pessimistic_lazy_dup_key_check(get_pessimistic_lazy_check_mode(ctx));
+        table.add_record(store, row, row_id, opt, ctx).map_err(kv_write_error)?;
         if let Some(mlog) = mlog {
             mlog.borrow_mut()
-                .add_record(store, row, false, had_removed_conflict, lazy, ctx)
+                .add_record(store, row, false, had_removed_conflict, ctx)
                 .map_err(kv_write_error)?;
         }
         ctx.add_affected_rows(1);

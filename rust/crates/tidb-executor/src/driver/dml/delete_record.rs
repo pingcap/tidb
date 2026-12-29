@@ -68,7 +68,7 @@ impl<'a> DeleteRecords<'a> {
         match catalog.get_in(database, name) {
             Some(TableEntry::Kv(kv)) => {
                 let handle = id;
-                crate::with_statement_store_ref(ctx, kv, |table, store| table.delete_row_with_old_context(store, handle, old, ctx))
+                crate::with_statement_store_ref(ctx, kv, |table, store| table.remove_record(store, handle, old, ctx))
                     .map_err(|error| kv_read_error("row delete failed", error))?;
                 // Go `mlogTable.RemoveRecord`: the removed row's MV log row.
                 if let Some(mlog) = self.mlogs.and_then(|mlogs| mlogs.get(database, name)) {

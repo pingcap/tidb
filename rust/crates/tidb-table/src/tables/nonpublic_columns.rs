@@ -358,7 +358,8 @@ impl TableCommon {
     }
 
     /// The row `RemoveRecord` removes: the public row extended with what the
-    /// record holds for each non-public column (Go `DeletableCols`).
+    /// record holds for each non-public column (Go `DeletableCols`), `None`
+    /// when `old` carries them all.
     pub(crate) fn delete_write_row(
         &self,
         store: &dyn TableStorage,
@@ -367,7 +368,7 @@ impl TableCommon {
         old: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
-        if !self.has_nonpublic_columns() {
+        if !self.has_nonpublic_columns() || old.len() > self.public_columns.len() {
             return Ok(None);
         }
         let zone = ctx.session_zone();

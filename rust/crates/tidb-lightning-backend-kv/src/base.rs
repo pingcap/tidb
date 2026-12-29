@@ -8,7 +8,7 @@ use tidb_lightning_backend_encode::EncodingConfig;
 use tidb_lightning_verification::KvPair;
 use tidb_model::ColumnInfo;
 use tidb_table::column::Column;
-use tidb_table::tables::TableCommon;
+use tidb_table::tables::{AddRecordOpt, DupKeyCheckMode, TableCommon};
 use tidb_terror::TerrorError;
 
 use crate::allocator::{AllocatorType, PanickingAllocators};
@@ -165,11 +165,11 @@ impl BaseKVEncoder {
     pub fn record_to_kv(&mut self, record: &[Datum], record_id: Option<i64>, row_id: i64) -> Result<Vec<KvPair>, EncodeError> {
         let columns = self.columns.len();
         self.table
-            .add_record_with_record_id(
-                &mut self.session.mem_buf.clone(),
+            .add_record(
+                &self.session.mem_buf.clone(),
                 &record[..columns],
                 record_id,
-                true,
+                AddRecordOpt::new().with_dup_key_check(DupKeyCheckMode::Skip),
                 &self.session.ctx,
             )
             .map_err(|error| mysql_error(error.into_mysql_error()))?;
