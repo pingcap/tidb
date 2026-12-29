@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/pingcap/kvproto/pkg/kvrpcpb"
+	"github.com/pingcap/kvproto/pkg/meta_storagepb"
 	rmpb "github.com/pingcap/kvproto/pkg/resource_manager"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/parser/ast"
@@ -34,6 +35,7 @@ import (
 	"github.com/tikv/client-go/v2/txnkv/transaction"
 	"github.com/tikv/client-go/v2/util"
 	pd "github.com/tikv/pd/client"
+	"github.com/tikv/pd/client/opt"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 )
 
@@ -299,18 +301,20 @@ type countingGroupProvider struct {
 	lookups atomic.Int32
 }
 
-func (p *countingGroupProvider) GetResourceGroup(ctx context.Context, name string, opts ...pd.GetResourceGroupOption) (*rmpb.ResourceGroup, error) {
-	p.lookups.Add(1)
-	return p.ResourceGroupProvider.GetResourceGroup(ctx, name, opts...)
+func (p *countingGroupProvider) Get(ctx context.Context, key []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+	if strings.HasPrefix(string(key), string(pd.GroupSettingsPathPrefixBytes(0))) {
+		p.lookups.Add(1)
+	}
+	return p.ResourceGroupProvider.Get(ctx, key, opts...)
 }
 
 func newCountingGroupController(t *testing.T) (*rmclient.ResourceGroupsController, *countingGroupProvider) {
 	t.Helper()
-	base, ok := infosync.NewMockResourceManagerClient(0).(rmclient.ResourceGroupProvider)
-	require.True(t, ok)
-	provider := &countingGroupProvider{ResourceGroupProvider: base}
+	provider := &countingGroupProvider{ResourceGroupProvider: infosync.NewMockResourceManagerClient(0)}
 	controller, err := rmclient.NewResourceGroupController(t.Context(), 1, provider, nil, 0)
 	require.NoError(t, err)
+	controller.Start(t.Context())
+	t.Cleanup(func() { require.NoError(t, controller.Stop()) })
 	return controller, provider
 }
 

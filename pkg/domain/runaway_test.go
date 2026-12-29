@@ -15,6 +15,7 @@
 package domain
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"testing"
@@ -31,7 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikvrpc"
 	pd "github.com/tikv/pd/client"
-	pderr "github.com/tikv/pd/client/errs"
 	"github.com/tikv/pd/client/opt"
 	rmclient "github.com/tikv/pd/client/resource_group/controller"
 	"google.golang.org/grpc/codes"
@@ -45,29 +45,30 @@ type resourceGroupProviderStub struct {
 	controllerConfig *rmclient.Config
 }
 
-func newResourceGroupProviderStub(t *testing.T, resourceGroup *rmpb.ResourceGroup, resourceErr error) *resourceGroupProviderStub {
-	t.Helper()
-	baseProvider, ok := infosync.NewMockResourceManagerClient(0).(rmclient.ResourceGroupProvider)
-	require.True(t, ok)
+func newUnavailableResourceGroupProvider() *resourceGroupProviderStub {
 	return &resourceGroupProviderStub{
-		ResourceGroupProvider: baseProvider,
-		resourceGroup:         resourceGroup,
-		resourceErr:           resourceErr,
+		ResourceGroupProvider: infosync.NewMockResourceManagerClient(0),
+		resourceErr:           status.Error(codes.Unavailable, "resource group metadata unavailable"),
 	}
-}
-
-// GetResourceGroup returns both the mocked resource group and the mocked error.
-// This lets the test verify whether the controller uses the degraded fallback
-// only for the editions that enable it.
-func (s *resourceGroupProviderStub) GetResourceGroup(context.Context, string, ...pd.GetResourceGroupOption) (*rmpb.ResourceGroup, error) {
-	return s.resourceGroup, s.resourceErr
 }
 
 func (s *resourceGroupProviderStub) Get(ctx context.Context, key []byte, opts ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
-	if s.controllerConfig == nil {
+	var value []byte
+	var err error
+	switch {
+	case bytes.HasPrefix(key, pd.GroupSettingsPathPrefixBytes(0)):
+		if s.resourceErr != nil {
+			return nil, s.resourceErr
+		}
+		if s.resourceGroup == nil {
+			return s.ResourceGroupProvider.Get(ctx, key, opts...)
+		}
+		value, err = s.resourceGroup.Marshal()
+	case bytes.Equal(key, pd.ControllerConfigPathPrefixBytes) && s.controllerConfig != nil:
+		value, err = json.Marshal(s.controllerConfig)
+	default:
 		return s.ResourceGroupProvider.Get(ctx, key, opts...)
 	}
-	value, err := json.Marshal(s.controllerConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -113,15 +114,6 @@ func requireDegradedResourceGroup(t *testing.T, group *rmpb.ResourceGroup, name 
 	require.EqualValues(t, defaultDegradedRUBurstLimit, group.RUSettings.RU.Settings.BurstLimit)
 }
 
-func newTransientGetResourceGroupErr(name string) error {
-	err := status.Error(codes.Unavailable, "resource manager unavailable")
-	return &pderr.ErrClientGetResourceGroup{
-		ResourceGroupName: name,
-		Cause:             err.Error(),
-		Err:               err,
-	}
-}
-
 func restoreResourceGroupControllerTestState(t *testing.T) {
 	t.Helper()
 	restoreConfig := config.RestoreFunc()
@@ -160,7 +152,7 @@ func TestStarterDegradedResourceGroup(t *testing.T) {
 			conf.StarterParams.EnableRGFallback = true
 		})
 
-		provider := newResourceGroupProviderStub(t, nil, newTransientGetResourceGroupErr("test-group"))
+		provider := newUnavailableResourceGroupProvider()
 		controller := newStarterControllerForTest(t, provider)
 		group, err := controller.GetResourceGroup("test-group")
 		require.NoError(t, err)
@@ -173,7 +165,7 @@ func TestStarterDegradedResourceGroup(t *testing.T) {
 			conf.StarterParams.EnableRGFallback = true
 		})
 
-		provider := newResourceGroupProviderStub(t, nil, newTransientGetResourceGroupErr("test-group"))
+		provider := newUnavailableResourceGroupProvider()
 		controller := newStarterControllerForTest(t, provider)
 		group, err := controller.GetResourceGroup("test-group")
 		require.NoError(t, err)
@@ -194,8 +186,10 @@ func TestResourceGroupsControllerOptions(t *testing.T) {
 
 	newController := func(t *testing.T) *rmclient.ResourceGroupsController {
 		t.Helper()
-		provider := newResourceGroupProviderStub(t, nil, nil)
-		provider.controllerConfig = rmclient.DefaultConfig()
+		provider := &resourceGroupProviderStub{
+			ResourceGroupProvider: infosync.NewMockResourceManagerClient(0),
+			controllerConfig:      rmclient.DefaultConfig(),
+		}
 		provider.controllerConfig.WaitRetryInterval = rmclient.NewDuration(250 * time.Millisecond)
 		provider.controllerConfig.WaitRetryTimes = 4
 		provider.controllerConfig.LTBTokenRPCMaxDelay = rmclient.NewDuration(time.Second)
@@ -261,7 +255,7 @@ func TestStarterRunawaySwitchGroup(t *testing.T) {
 	config.UpdateGlobal(func(conf *config.Config) {
 		conf.StarterParams.EnableRGFallback = true
 	})
-	provider := newResourceGroupProviderStub(t, nil, newTransientGetResourceGroupErr("target-switch-group"))
+	provider := newUnavailableResourceGroupProvider()
 	controller := newStarterControllerForTest(t, provider)
 	manager := runaway.NewRunawayManager(controller, "127.0.0.1:4000", nil, make(chan struct{}), nil, nil)
 	t.Cleanup(manager.Stop)

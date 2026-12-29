@@ -19,6 +19,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"strings"
 	"sync"
 
 	"github.com/golang/protobuf/proto"
@@ -37,8 +38,14 @@ type mockResourceManagerClient struct {
 	eventCh    chan *metastorage.WatchResponse
 }
 
-// NewMockResourceManagerClient return a mock ResourceManagerClient for test usage.
-func NewMockResourceManagerClient(keyspaceID uint32) pd.ResourceManagerClient {
+// MockResourceManagerClient exposes the same groups through the RM and MetaStorage APIs.
+type MockResourceManagerClient interface {
+	pd.ResourceManagerClient
+	metastorage.Client
+}
+
+// NewMockResourceManagerClient returns a mock resource manager for the given keyspace.
+func NewMockResourceManagerClient(keyspaceID uint32) MockResourceManagerClient {
 	mockMgr := &mockResourceManagerClient{
 		keyspaceID: keyspaceID,
 		groups:     make(map[string]*rmpb.ResourceGroup),
@@ -148,8 +155,27 @@ func (*mockResourceManagerClient) LoadResourceGroups(context.Context) ([]*rmpb.R
 	return nil, 0, nil
 }
 
-func (*mockResourceManagerClient) Get(context.Context, []byte, ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
-	return &meta_storagepb.GetResponse{Header: &meta_storagepb.ResponseHeader{}}, nil
+func (m *mockResourceManagerClient) Get(_ context.Context, key []byte, _ ...opt.MetaStorageOption) (*meta_storagepb.GetResponse, error) {
+	resp := &meta_storagepb.GetResponse{Header: &meta_storagepb.ResponseHeader{}}
+	// Only the keyspace-specific prefix includes a trailing slash.
+	prefix := strings.TrimSuffix(string(pd.GroupSettingsPathPrefixBytes(m.keyspaceID)), "/") + "/"
+	name, ok := strings.CutPrefix(string(key), prefix)
+	if !ok || name == "" {
+		return resp, nil
+	}
+	m.RLock()
+	defer m.RUnlock()
+	group := m.groups[name]
+	if group == nil {
+		return resp, nil
+	}
+	value, err := proto.Marshal(group)
+	if err != nil {
+		return nil, err
+	}
+	resp.Kvs = []*meta_storagepb.KeyValue{{Key: key, Value: value}}
+	resp.Count = 1
+	return resp, nil
 }
 
 func (*mockResourceManagerClient) Put(context.Context, []byte, []byte, ...opt.MetaStorageOption) (*meta_storagepb.PutResponse, error) {
