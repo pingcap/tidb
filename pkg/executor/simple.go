@@ -1128,6 +1128,9 @@ func (e *SimpleExec) executeCreateUser(ctx context.Context, s *ast.CreateUserStm
 		if s.CommentOrAttributeOption.Type == ast.UserCommentType {
 			userAttributes = append(userAttributes, fmt.Sprintf("\"metadata\": {\"comment\": \"%s\"}", s.CommentOrAttributeOption.Value))
 		} else if s.CommentOrAttributeOption.Type == ast.UserAttributeType {
+			if err := checkUserAttributeIsJSONObject(s.CommentOrAttributeOption.Value); err != nil {
+				return err
+			}
 			userAttributes = append(userAttributes, fmt.Sprintf("\"metadata\": %s", s.CommentOrAttributeOption.Value))
 		}
 	}
@@ -1734,6 +1737,20 @@ func authenticatedUserNameAndHost(user *auth.UserIdentity) (username string, hos
 	return user.Username, user.Hostname
 }
 
+// checkUserAttributeIsJSONObject checks that the ATTRIBUTE value of CREATE/ALTER USER
+// is a JSON object, as MySQL requires. Other JSON types would replace the whole
+// "metadata" object, including the user comment, when merged into user_attributes.
+func checkUserAttributeIsJSONObject(attribute string) error {
+	bj, err := types.ParseBinaryJSONFromString(attribute)
+	if err != nil {
+		return err
+	}
+	if bj.TypeCode != types.JSONTypeCodeObject {
+		return exeerrors.ErrInvalidUserAttributeJSON.GenWithStackByArgs()
+	}
+	return nil
+}
+
 func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt) error {
 	disableSandBoxMode := false
 	var err error
@@ -2148,6 +2165,9 @@ func (e *SimpleExec) executeAlterUser(ctx context.Context, s *ast.AlterUserStmt)
 			if s.CommentOrAttributeOption.Type == ast.UserCommentType {
 				newAttributes = append(newAttributes, fmt.Sprintf(`"metadata": {"comment": "%s"}`, s.CommentOrAttributeOption.Value))
 			} else {
+				if err := checkUserAttributeIsJSONObject(s.CommentOrAttributeOption.Value); err != nil {
+					return err
+				}
 				newAttributes = append(newAttributes, fmt.Sprintf(`"metadata": %s`, s.CommentOrAttributeOption.Value))
 			}
 		}

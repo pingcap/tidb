@@ -78,6 +78,7 @@ var (
 	ErrForeignKeyCascadeDepthExceeded = dbterror.ClassExecutor.NewStd(mysql.ErrForeignKeyCascadeDepthExceeded)
 	ErrPasswordExpireAnonymousUser    = dbterror.ClassExecutor.NewStd(mysql.ErrPasswordExpireAnonymousUser)
 	ErrMustChangePassword             = dbterror.ClassExecutor.NewStd(mysql.ErrMustChangePassword)
+	ErrInvalidUserAttributeJSON       = dbterror.ClassExecutor.NewStd(mysql.ErrInvalidUserAttributeJSON)
 
 	// Dual-password (MySQL 8.0 RETAIN CURRENT PASSWORD / DISCARD OLD PASSWORD) errors.
 	ErrSecondPasswordCannotBeEmpty            = dbterror.ClassExecutor.NewStd(mysql.ErrSecondPasswordCannotBeEmpty)

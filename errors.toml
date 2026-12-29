@@ -1936,6 +1936,11 @@ error = '''
 Dynamic privilege '%s' is not registered with the server.
 '''
 
+["executor:3982"]
+error = '''
+The user attribute must be a valid JSON object
+'''
+
 ["executor:8003"]
 error = '''
 TiDB admin check table failed.

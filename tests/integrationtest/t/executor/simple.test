@@ -439,6 +439,17 @@ ALTER USER testuser1 COMMENT '';
 SELECT attribute FROM information_schema.user_attributes WHERE user = 'testuser1';
 ALTER USER testuser1 ATTRIBUTE '{"comment": null}';
 SELECT attribute FROM information_schema.user_attributes WHERE user = 'testuser1';
+## The attribute must be a JSON object, and a rejected statement keeps the existing attribute.
+-- error 3982
+ALTER USER testuser1 ATTRIBUTE '[]';
+-- error 3982
+ALTER USER testuser1 DISCARD OLD PASSWORD ATTRIBUTE '[]';
+-- error 3982
+ALTER USER testuser1 ATTRIBUTE '"abc"';
+-- error 3982
+CREATE USER testuser3 ATTRIBUTE '[]';
+SELECT attribute FROM information_schema.user_attributes WHERE user = 'testuser1';
+SELECT count(*) FROM mysql.user WHERE user = 'testuser3';
 
 ## Users without elevated privileges can only see their own row in information_schema.user_attributes.
 ## (MySQL 8.0.22+), and cannot read mysql.user directly.
