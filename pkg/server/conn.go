@@ -1320,31 +1320,6 @@ func (cc *clientConn) handleReadCommandError(ctx context.Context, err error, sta
 // closeConnError asks handleDispatchError to log and record metrics for the
 // wrapped error, then close the client connection without sending a MySQL ERR
 // packet.
-//
-// In MySQL, COM_RESET_CONNECTION resets session state in place and avoids the
-// session-replacement failure modes TiDB can hit (such as account verification
-// failures or error 1044/1049 while restoring the current database after roles
-// reset to defaults). If TiDB kept the connection open on failure, active
-// transactions, locks, and session state would remain on the reused socket.
-//
-// Common connection pool behavior on COM_RESET_CONNECTION failure:
-//   - HikariCP (ProxyConnection.checkException) only evicts on SQLSTATE 08xxx
-//     or allowlisted codes, and SQLAlchemy (mysql is_disconnect) only treats
-//     disconnect codes such as 2006/2013 as broken sockets; a 1044/42000 ERR
-//     packet does not trigger immediate eviction, whereas EOF (2013 / 08S01)
-//     does.
-//   - .NET MySqlConnector (ServerSession.TryResetConnectionAsync) catches
-//     IOException/SocketException and silently replaces the session, whereas
-//     a MySQL ERR packet propagates out of OpenAsync().
-//   - node-mysql2 (resetOnRelease), Rust mysql_async, MariaDB Connector/J
-//     (useResetConnection), and PHP mysqli discard connections on error/EOF.
-//   - mysql-connector-python returns the connection to the pool on error, and
-//     its next get_connection() ping (is_connected()) detects the closed
-//     socket and reconnects.
-//
-// Dropping the socket after logging and recording metrics ensures pools evict
-// or reconnect promptly and lets defer cc.Close() run the canonical session
-// cleanup path. Operators can inspect TiDB server logs for the root cause.
 type closeConnError struct {
 	err error
 }
@@ -2907,11 +2882,36 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	return cc.handleCommonConnectionReset(ctx)
 }
 
+// handleResetConnection replaces the session on COM_RESET_CONNECTION.
+//
+// Unlike MySQL (which resets the active session in place), TiDB creates a new
+// session that re-verifies the account and re-runs USE <db> after resetting
+// roles to defaults, so reset can fail with account errors or error 1044/1049.
+//
+// On failure, we close the connection without sending a MySQL ERR packet
+// instead of returning an error:
+//   - Keeping the connection open leaves the retained session's active
+//     transactions, row/table/advisory locks, prepared statements, temp tables,
+//     and other state alive when a pool reuses the socket (e.g.,
+//     mysql-connector-python returns it to the pool in finally), while
+//     maintaining a separate in-place copy of session.Close() is fragile.
+//   - Sending a SQL-level ERR packet (e.g., 1044/42000 or 1105/HY000) before
+//     closing tells drivers the socket is still healthy rather than broken:
+//     HikariCP (which checks SQLSTATE 08xxx) and SQLAlchemy (which checks
+//     disconnect codes like 2006/2013) do not immediately evict on 1044/42000
+//     and may keep a closed socket in the pool, and .NET MySqlConnector lets
+//     MySqlException propagate out of OpenAsync() instead of silently
+//     replacing the session as it does on IOException/SocketException.
+//   - Closing directly makes clients observe EOF (2013 / 08S01 / IOException),
+//     so pools immediately evict (HikariCP, SQLAlchemy, node-mysql2,
+//     mysql_async, MariaDB Connector/J, mysqli), transparently replace (.NET
+//     MySqlConnector), or reconnect on the next is_connected() ping
+//     (mysql-connector-python), while defer cc.Close() runs the single
+//     canonical oldCtx.Close() cleanup path and TiDB logs/metrics still record
+//     the root cause.
 func (cc *clientConn) handleResetConnection(ctx context.Context) (err error) {
 	defer func() {
 		if err != nil {
-			// Close the connection without sending an ERR packet so pools evict
-			// or reconnect instead of reusing a retained session; see closeConnError.
 			err = closeConnError{err: err}
 		}
 	}()
