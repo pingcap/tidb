@@ -965,13 +965,16 @@ func TestForceTableSplitRange(t *testing.T) {
 	require.Equal(t, []uint64{1, 5}, createdStores)
 	require.Len(t, addCalls, 2)
 	addContexts := make([]context.Context, 0, 2)
+	addedStores := make([]uint64, 0, 2)
 	for range 2 {
 		call := <-addCalls
 		require.Equal(t, wantRange, call.keyRange)
 		require.Equal(t, uint64(3600), call.ttl)
 		require.NoError(t, call.ctx.Err())
 		addContexts = append(addContexts, call.ctx)
+		addedStores = append(addedStores, call.storeID)
 	}
+	require.ElementsMatch(t, []uint64{1, 5}, addedStores)
 	// Removal must reload concurrency: both calls meet at the barrier above.
 	local.WorkerConcurrency.Store(2)
 	lease.close(ctx)
@@ -989,6 +992,56 @@ func TestForceTableSplitRange(t *testing.T) {
 		removedStores = append(removedStores, call.storeID)
 	}
 	require.ElementsMatch(t, []uint64{1, 5}, removedStores)
+}
+
+func TestPartitionRangeLeaseRenewal(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		start := time.Now()
+		var adds []*sst.AddPartitionRangeRequest
+		var renewedAfter time.Duration
+		var removed bool
+		releaseRenewal := make(chan struct{})
+		client := &mockPartitionRangeClient{
+			add: func(ctx context.Context, req *sst.AddPartitionRangeRequest) error {
+				adds = append(adds, req)
+				if len(adds) == 2 {
+					renewedAfter = time.Since(start)
+					<-ctx.Done()
+					<-releaseRenewal
+					return ctx.Err()
+				}
+				return nil
+			},
+			remove: func(context.Context, *sst.RemovePartitionRangeRequest) error {
+				removed = true
+				return nil
+			},
+		}
+		factory := &mockImportClientFactory{
+			stores:         []*metapb.Store{{Id: 1, StatusAddress: "tikv-1"}},
+			createClientFn: func(*metapb.Store) sst.ImportSSTClient { return client },
+		}
+		keyRange := &sst.Range{Start: []byte("a"), End: []byte("z")}
+		lease := startPartitionRangeLease(ctx, factory, atomic2.NewInt32(1), keyRange, factory.stores)
+		time.Sleep(12 * time.Minute)
+		synctest.Wait()
+
+		// After cancellation, removal must wait for the in-flight renewal RPC to return.
+		go lease.close(ctx)
+		synctest.Wait()
+		removedWhileRenewing := removed
+		close(releaseRenewal)
+		synctest.Wait()
+
+		require.Len(t, adds, 2)
+		require.Equal(t, 12*time.Minute, renewedAfter)
+		require.Equal(t, keyRange, adds[1].Range)
+		require.Equal(t, uint64(3600), adds[1].TtlSeconds)
+		require.False(t, removedWhileRenewing)
+		require.True(t, removed)
+	})
 }
 
 func TestUnsafeImportAndResetTS(t *testing.T) {
