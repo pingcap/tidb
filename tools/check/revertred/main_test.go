@@ -378,6 +378,26 @@ func TestUnderIIFE(t *testing.T) {}
 	if len(remIIFE) != 0 || !reflect.DeepEqual(skipIIFE, map[string][]string{"TestUnderIIFE": {"pkg/ddl/newInjectPoint"}}) {
 		t.Fatalf("iife var filter = (rem=%v, skip=%v), want empty rem and skipped TestUnderIIFE", remIIFE, skipIIFE)
 	}
+
+	// Qualified external selector call/conversion (e.g. pkg.HandlerFunc(...)) is
+	// intentionally treated conservatively as an executable init call in AST-only mode.
+	qualDir := t.TempDir()
+	qualSrc := `package ddl
+
+import "testing"
+
+var qual = ext.HandlerFunc(func() { _ = "github.com/pingcap/tidb/pkg/ddl/newInjectPoint" })
+func TestUnderQual(t *testing.T) {}
+`
+	if err := os.WriteFile(filepath.Join(qualDir, "qual_test.go"), []byte(qualSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remQual, skipQual := filterTestsReferencingNewFailpoints(
+		qualDir, "pkg/ddl", []string{"TestUnderQual"}, got, buildTagSet("intest"),
+	)
+	if len(remQual) != 0 || !reflect.DeepEqual(skipQual, map[string][]string{"TestUnderQual": {"pkg/ddl/newInjectPoint"}}) {
+		t.Fatalf("qualified var filter = (rem=%v, skip=%v), want empty rem and skipped TestUnderQual", remQual, skipQual)
+	}
 }
 
 func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {

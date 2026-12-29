@@ -706,6 +706,11 @@ func isTypeConversionCall(call *ast.CallExpr, declaredTypes, declaredValues map[
 	return isTypeExpr(call.Fun, declaredTypes, declaredValues)
 }
 
+// exprHasCall reports whether expr contains an executable function call during
+// package initialization. Uncalled closure literals and package-local/predeclared
+// type conversions are treated as inert; qualified external conversions (e.g.,
+// pkg.HandlerFunc(...)) are conservatively treated as calls because revertred
+// stays AST-only without loading external package type information.
 func exprHasCall(expr ast.Expr, declaredTypes, declaredValues map[string]bool) bool {
 	found := false
 	var walk func(ast.Node)
