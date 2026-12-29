@@ -1348,6 +1348,31 @@ func TestDML(t *testing.T) {
 		tk.MustQuery(`select * from thash`).Sort().Check(r)
 		tk.MustQuery(`select * from trange`).Sort().Check(r)
 	}
+
+	// issue:75072, each alias has its own PARTITION () set
+	for _, pk := range []string{"", ", primary key (p) clustered"} {
+		tk.MustExec("create table tset (p int, v int" + pk + ") partition by hash(p) partitions 3")
+		tk.MustExec("insert into tset values (0, 10), (1, 20), (2, 30)")
+		join := "update tset partition (p0) a join tset partition (p1) b on a.p + 1 = b.p set "
+		tk.MustExec("begin")
+		tk.MustExec(join + "a.v = 11, b.v = 22")
+		require.Equal(t, uint64(2), tk.Session().AffectedRows())
+		tk.MustQuery("select * from tset").Sort().Check(testkit.Rows("0 11", "1 22", "2 30"))
+		tk.MustExec("rollback")
+		tk.MustExec(join + "a.v = 12")
+		tk.MustExec(join + "b.v = 23")
+		tk.MustExec("update tset a join tset partition (p1) b on a.p = b.p + 1 set a.v = 31")
+		tk.MustExec("update tset partition (p0) set v = 13 where p + 1 in (select p from tset partition (p1))")
+		tk.MustQuery("select * from tset").Sort().Check(testkit.Rows("0 13", "1 23", "2 31"))
+
+		// A row can't be moved out of the PARTITION () set of the alias it's updated through.
+		tk.MustContainErrMsg(join+"a.p = 4", "[table:1748]")
+		tk.MustContainErrMsg(join+"b.p = 3", "[table:1748]")
+		tk.MustExec(join + "a.p = 3")
+		tk.MustQuery("select * from tset").Sort().Check(testkit.Rows("1 23", "2 31", "3 13"))
+		tk.MustContainErrMsg("update tset partition (p0) set p = 4 where p = 3", "[table:1748]")
+		tk.MustExec("drop table tset")
+	}
 }
 
 func TestUnion(t *testing.T) {

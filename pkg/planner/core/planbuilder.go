@@ -288,6 +288,8 @@ type PlanBuilder struct {
 
 	// SelectLock need this information to locate the lock on partitions.
 	partitionedTable []table.PartitionedTable
+	// updatePartitionedTables maps the first handle column of each data source in UPDATE to its partitioned table.
+	updatePartitionedTables map[int64]table.PartitionedTable
 	// buildingViewStack is used to check whether there is a recursive view.
 	buildingViewStack map[schemaTableKey]struct{}
 	// ignoreTruncateErrForViewPredicateFolding narrows truncate relaxation to

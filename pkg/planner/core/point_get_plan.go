@@ -1280,7 +1280,6 @@ func buildPointUpdatePlan(ctx base.PlanContext, pointPlan base.PhysicalPlan, dbN
 		pt := t.(table.PartitionedTable)
 		nodeW := resolve.NewNodeWWithCtx(updateStmt.TableRefs.TableRefs, resolveCtx)
 		updateTableList := ExtractTableList(nodeW, true)
-		updatePlan.PartitionedTable = make([]table.PartitionedTable, 0, len(updateTableList))
 		for _, updateTable := range updateTableList {
 			if len(updateTable.PartitionNames) > 0 {
 				pids := make(map[int64]struct{}, len(updateTable.PartitionNames))
@@ -1293,7 +1292,7 @@ func buildPointUpdatePlan(ctx base.PlanContext, pointPlan base.PhysicalPlan, dbN
 				}
 				pt = tables.NewPartitionTableWithGivenSets(pt, pids)
 			}
-			updatePlan.PartitionedTable = append(updatePlan.PartitionedTable, pt)
+			updatePlan.TblColPosInfos[0].PartitionedTable = pt
 		}
 	}
 	err := updatePlan.BuildOnUpdateFKTriggers(ctx, is, updatePlan.TblID2Table)
