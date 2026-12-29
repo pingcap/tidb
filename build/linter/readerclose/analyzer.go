@@ -607,7 +607,17 @@ func closureMayBeCalled(c ssa.Value, depth int) bool {
 func enqueueMatchingClosureSlot(origStore *ssa.Store, depth int, enqueue func(ssa.Value)) {
 	switch a := origStore.Addr.(type) {
 	case *ssa.Alloc:
-		enqueue(a)
+		isInvalid := func(read ssa.Instruction) bool {
+			isOverwrite := func(instr ssa.Instruction) bool {
+				st, ok := instr.(*ssa.Store)
+				return ok && st != origStore && st.Addr == a && !valueMustEqual(st.Val, origStore.Val, map[ssa.Value]bool{})
+			}
+			if _, isDefer := read.(*ssa.Defer); isDefer {
+				return useInvalidatedBeforeDeferRun(origStore, read, isOverwrite)
+			}
+			return useInvalidatedByStoreOrder(origStore, read, isOverwrite)
+		}
+		enqueueValidAddrLoads(a, depth, isInvalid, enqueue)
 	case *ssa.FieldAddr:
 		enqueueStructFieldReads(a.X, a.Field, origStore, nil, depth, enqueue, map[ssa.Value]int{})
 	case *ssa.IndexAddr:
@@ -756,6 +766,37 @@ func valueMayAlias(v, target ssa.Value, seen map[ssa.Value]bool) bool {
 	return false
 }
 
+// valueMustEqual reports whether every runtime value of v is proven to equal
+// target (requiring all edges of a Phi to match rather than any single edge).
+func valueMustEqual(v, target ssa.Value, onPath map[ssa.Value]bool) bool {
+	if v == nil || target == nil {
+		return false
+	}
+	if v == target {
+		return true
+	}
+	if onPath[v] {
+		return false
+	}
+	onPath[v] = true
+	defer delete(onPath, v)
+	switch x := v.(type) {
+	case *ssa.ChangeType:
+		return valueMustEqual(x.X, target, onPath)
+	case *ssa.Phi:
+		if len(x.Edges) == 0 {
+			return false
+		}
+		for _, e := range x.Edges {
+			if !valueMustEqual(e, target, onPath) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 func sameSlotPointerLoad(a, b ssa.Value) bool {
 	if valueMayAlias(a, b, map[ssa.Value]bool{}) {
 		return true
@@ -777,7 +818,7 @@ func sameSlotPointerLoad(a, b ssa.Value) bool {
 			if !ok {
 				return false
 			}
-			if valueMayAlias(st.Val, a, map[ssa.Value]bool{}) || valueMayAlias(st.Val, b, map[ssa.Value]bool{}) {
+			if valueMustEqual(st.Val, a, map[ssa.Value]bool{}) || valueMustEqual(st.Val, b, map[ssa.Value]bool{}) {
 				return false
 			}
 			if valueMayAlias(st.Addr, xa.X, map[ssa.Value]bool{}) {
@@ -796,7 +837,7 @@ func sameSlotPointerLoad(a, b ssa.Value) bool {
 			if !ok {
 				return false
 			}
-			if valueMayAlias(st.Val, a, map[ssa.Value]bool{}) || valueMayAlias(st.Val, b, map[ssa.Value]bool{}) {
+			if valueMustEqual(st.Val, a, map[ssa.Value]bool{}) || valueMustEqual(st.Val, b, map[ssa.Value]bool{}) {
 				return false
 			}
 			ia, ok := st.Addr.(*ssa.IndexAddr)
@@ -1664,7 +1705,12 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 				enqueue(ins)
 			case *ssa.Call:
 				if isMethodRecv(&ins.Call, cur) {
-					enqueueCallResults(ins, enqueue, true, nil)
+					if callee := ins.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 && depth < maxDepth && len(callee.Params) > 0 {
+						subFlows := paramFlowsToReturns(callee.Params[0], depth+1, nil)
+						enqueueCallResults(ins, enqueue, false, subFlows)
+					} else {
+						enqueueCallResults(ins, enqueue, true, nil)
+					}
 				} else if isPassedAsArg(&ins.Call, cur) {
 					var subAllowed map[int]bool
 					if callee := ins.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 && depth < maxDepth {

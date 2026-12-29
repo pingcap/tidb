@@ -1061,3 +1061,61 @@ func goodCallbackForwardAfterUnrelatedWrite(ctx context.Context, s Storage) erro
 	defer (*forwardAfterUnrelatedWrite(&c.fn))()
 	return nil
 }
+
+func badCapturedClosureVarReassigned(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_captured_var_reassigned.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	f := func() { _ = r.Close() }
+	_ = func() { _ = f }
+	f = func() {}
+	defer f()
+	return nil
+}
+
+func runConditionalReassignAddrBox(p *addrBox, other bool) {
+	saved := p.addr
+	noop := func() {}
+	next := saved
+	if other {
+		next = &noop
+	}
+	p.addr = next
+	*p.addr = func() {}
+	(*saved)()
+}
+
+func goodCallbackConditionalReassignAddrBox(ctx context.Context, s Storage, other bool) error {
+	r, err := s.Open(ctx, "cb_cond_reassign.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer runConditionalReassignAddrBox(&p, other)
+	return nil
+}
+
+type cbMethodFunc func()
+
+func (p *cbMethodFunc) identity() *cbMethodFunc { return p }
+
+func methodIdentityCB(p *cbMethodFunc) *cbMethodFunc {
+	return p.identity()
+}
+
+func replaceViaMethodIdentityAndForward(p *cbMethodFunc) *cbMethodFunc {
+	*methodIdentityCB(p) = func() {}
+	return p
+}
+
+func badCallbackReplacedViaMethodIdentity(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_method_id_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn cbMethodFunc }{fn: cbMethodFunc(func() { _ = r.Close() })}
+	defer (*replaceViaMethodIdentityAndForward(&c.fn))()
+	return nil
+}
