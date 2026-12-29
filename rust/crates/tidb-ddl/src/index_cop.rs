@@ -71,7 +71,7 @@ pub fn new_reorg_cop_context(
         ErrorLevel::Warn => Level::Warn,
         ErrorLevel::Ignore => Level::Ignore,
     };
-    let push_down_flags = tidb_sessionctx::statement_pushdown::push_down_flags_with_type_flags_and_err_levels(
+    let push_down_flags = tidb_stmtctx::statement_pushdown::push_down_flags_with_type_flags_and_err_levels(
         eval.type_flags(),
         LevelMap::strict().with_level(ErrGroup::DividedByZero, division_by_zero),
     );

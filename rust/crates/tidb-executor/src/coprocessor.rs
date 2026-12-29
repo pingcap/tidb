@@ -420,9 +420,8 @@ pub fn required_columns(table: &PbMemTable) -> HashSet<String> {
 /// Go `CoprocessorDAGHandler` over its session (`h.sctx`).
 pub trait CoprocessorDagHandler: crate::show::exec::ShowExec + crate::compiler::CompilerSession {
     /// Go `CoprocessorDAGHandler.HandleRequest` for a cluster memory-table
-    /// `plan` (`PBPlanBuilder.Build` of `dag`): the request's zone is the
-    /// statement's (Go `InitFromPBFlagAndTz`), and its rows come from this
-    /// node's tables.
+    /// `plan` (`PBPlanBuilder.Build` of `dag`): the request's flags and zone
+    /// are the statement's, and its rows come from this node's tables.
     ///
     /// # Errors
     ///
@@ -434,7 +433,8 @@ pub trait CoprocessorDagHandler: crate::show::exec::ShowExec + crate::compiler::
         registry: Option<&tidb_sessmgr::ProcessRegistry>,
         zone: &tidb_datatype::SessionTimeZone,
     ) -> Result<tidb_proto::tipb::SelectResponse, String> {
-        let ctx = crate::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false).with_time_zone(zone.clone());
+        let ctx = crate::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false)
+            .init_from_pb_flag_and_tz(dag.flags.unwrap_or(0), zone.clone());
         let viewer = crate::show::exec::ShowExec::viewer_state(self);
         let response = crate::compiler::CompilerSession::with_staged_catalog(self, |catalog| {
             Ok(viewer.handle_cop_plan(&ctx, catalog, registry, dag, plan))

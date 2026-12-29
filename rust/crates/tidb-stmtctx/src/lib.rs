@@ -21,6 +21,7 @@ use tidb_jemalloc as _;
 
 pub mod masking_diagnostics;
 pub mod process_plan;
+pub mod statement_pushdown;
 pub mod used_stats;
 
 pub use process_plan::{BriefPlanSource, PlanRenderer, PlanSource, ProcessPlanInfo, RunawayRuleKillAction, StoredPlan};

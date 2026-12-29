@@ -157,7 +157,8 @@ impl PeerService {
             .map_err(|e| e.to_string())?,
         );
         // Go `core.NewPBPlanBuilder(sctx, is, req.Ranges).Build(executors)`.
-        let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(zone.clone());
+        let ctx = tidb_sessionctx::StmtContext::for_query()
+            .init_from_pb_flag_and_tz(dag.flags.unwrap_or(0), zone.clone());
         let plan = tidb_executor::coprocessor::PBPlanBuilder::new(&ctx, &request.ranges)
             .build(&dag.executors)?;
         let result = match &plan.node {
@@ -1289,6 +1290,31 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    /// Go `CoprocessorDAGHandler.buildDAGExecutor`'s `InitFromPBFlagAndTz`:
+    /// the node evaluates under the sending statement's flags, so a strict
+    /// INSERT ... SELECT fails where a SELECT only warns.
+    #[test]
+    fn a_cluster_request_runs_under_its_statements_flags() {
+        let mut session = Session::new();
+        let processes = ProcessRegistry::default();
+        session.attach_process(
+            7,
+            processes.register(7, "root".into(), "127.0.0.1:1".into(), "test".into(), None),
+        );
+        let _served = serve_own_status_port(&mut session, processes, |session| {
+            session.set_process_privilege(true)
+        });
+        session.set_process_privilege(true);
+        session.run("CREATE TABLE test.ids (id BIGINT)").unwrap();
+        for (predicate, refusal) in [("ID / 0 > 1", "Division by 0"), ("ID > CONCAT(ID, 'x')", "Truncated incorrect DOUBLE value: '7x'")] {
+            let select = format!("SELECT ID FROM information_schema.CLUSTER_PROCESSLIST WHERE {predicate}");
+            session.run(&select).unwrap();
+            let error = session.run(&format!("INSERT INTO test.ids {select}")).unwrap_err();
+            assert!(error.to_string().contains(refusal), "{predicate}: {error}");
+            session.run(&format!("INSERT IGNORE INTO test.ids {select}")).unwrap();
+        }
     }
 
     /// Go `TableReaderExecutor` on the `kv.TiDB` store, as a Go tidb-server

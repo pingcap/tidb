@@ -42,7 +42,7 @@ const DEFAULT_DIST_SQL_SCAN_CONCURRENCY: u64 =
 
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
-use crate::statement_pushdown::{push_down_flags, PushDownFlagsInput, StatementKind};
+use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, push_down_flags, PushDownFlagsInput, StatementKind};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_spill_storage::SpillStorage;
 
@@ -2756,6 +2756,9 @@ pub struct StmtContextData {
     string_type_flags: tidb_datatype::ConversionFlags,
     /// DDL workers use reorganization flags independently of statement class.
     reorg: bool,
+    /// The type flags of a request another node sent
+    /// ([`StmtContext::init_from_pb_flag_and_tz`]).
+    pb_type_flags: Option<tidb_datatype::ConversionFlags>,
     current_db: Option<Arc<str>>,
     /// Go `SessionVars.User`.
     user: Option<Arc<tidb_parser::auth::UserIdentity>>,
@@ -4446,6 +4449,7 @@ statement_context_fields! {
             ignore_err: ignore_err,
             string_type_flags: tidb_datatype::ConversionFlags::default(),
             reorg: false,
+            pb_type_flags: None,
             current_db: None,
             table_lock_context: None,
             connection_id: None,
@@ -7270,6 +7274,33 @@ impl StmtContext {
         self
     }
 
+    /// Go `StatementContext.InitFromPBFlagAndTz`: the statement kind, error
+    /// levels, type flags and zone of the request another node sent.
+    #[must_use]
+    pub fn init_from_pb_flag_and_tz(mut self, flags: u64, time_zone: tidb_datatype::SessionTimeZone) -> Self {
+        let statement = init_from_pb_flags(flags, tidb_errctx::LevelMap::strict());
+        self.statement_class = match statement.statement_kind() {
+            StatementKind::Insert => StatementClass::Insert,
+            StatementKind::UpdateOrDelete => StatementClass::Delete,
+            StatementKind::Select => StatementClass::Select,
+            StatementKind::None => StatementClass::Other,
+        };
+        self.division_by_zero = match statement.err_levels[tidb_errctx::ErrGroup::DividedByZero] {
+            tidb_errctx::Level::Error => ErrorLevel::Error,
+            tidb_errctx::Level::Warn => ErrorLevel::Warn,
+            tidb_errctx::Level::Ignore => ErrorLevel::Ignore,
+        };
+        self.truncate = if statement.type_flags.ignore_truncate_err() {
+            ErrorLevel::Ignore
+        } else if statement.type_flags.truncate_as_warning() {
+            ErrorLevel::Warn
+        } else {
+            ErrorLevel::Error
+        };
+        self.pb_type_flags = Some(statement.type_flags);
+        self.with_time_zone(time_zone)
+    }
+
     /// The session's observation of this statement, which the statement's
     /// executors register with Top SQL through
     /// ([`StatementHooks::register_top_profiling`]).
@@ -9070,6 +9101,9 @@ impl Columns for StmtContext {
     }
 
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
+        if let Some(flags) = self.pb_type_flags {
+            return flags;
+        }
         if self.reorg {
             return self.reorg_type_flags_with_sql_mode();
         }

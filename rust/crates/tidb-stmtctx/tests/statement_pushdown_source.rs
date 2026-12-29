@@ -19,7 +19,7 @@ use tidb_jemalloc as _;
 
 use tidb_datatype::{ConversionFlags, STRICT_FLAGS};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
-use tidb_sessionctx::statement_pushdown::{
+use tidb_stmtctx::statement_pushdown::{
     init_from_pb_flags, push_down_flags, push_down_flags_with_type_flags_and_err_levels,
     PushDownFlagsInput, StatementKind,
 };
@@ -279,7 +279,7 @@ fn init_from_pb_flags_reads_tikv_short_circuit_expression() {
     let flag = tidb_model::flags::FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION;
     assert_eq!(flag, 1 << 12);
     assert_eq!(flag, tidb_model::flags::FLAG_ENABLE_TIKV_SHORT_CIRCUIT_EXPRESSION);
-    let decode = |flags| tidb_sessionctx::statement_pushdown::init_from_pb_flags(flags, LevelMap::strict());
+    let decode = |flags| tidb_stmtctx::statement_pushdown::init_from_pb_flags(flags, LevelMap::strict());
     assert!(!decode(0).enable_tikv_short_circuit_expression);
     assert!(decode(flag).enable_tikv_short_circuit_expression);
 }
