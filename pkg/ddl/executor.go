@@ -6392,7 +6392,7 @@ func (e *executor) createForeignKey(bctx *multiSchemaBuildCtx, ctx sessionctx.Co
 		return err
 	}
 	var localPlanner *multiSchemaPlanner
-	if model.FindIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
+	if model.FindPublicIndexByColumnsForForeignKey(t.Meta(), t.Meta().Indices, fkInfo.Cols...) == nil {
 		// A standalone foreign key and its supporting index must commit together.
 		if bctx == nil {
 			localPlanner = newMultiSchemaPlanner(t.Meta())

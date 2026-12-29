@@ -18,6 +18,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -455,4 +456,374 @@ func TestFix59705(t *testing.T) {
 	tk.MustExec("alter table child change column pid_test pid int")
 	tk.MustQuery("select * from information_schema.key_column_usage;")
 	tk.MustQuery("show create table child").Check(testkit.Rows("child CREATE TABLE `child` (\n  `id` int(11) DEFAULT NULL,\n  `pid` int(11) DEFAULT NULL,\n  KEY `fk_1` (`pid`),\n  CONSTRAINT `fk_1` FOREIGN KEY (`pid`) REFERENCES `parent` (`pid`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+}
+
+func TestForeignKeyCheckIgnoreNonPublicDroppingIndex(t *testing.T) {
+	t.Run("child drop index restrict", func(t *testing.T) {
+		store := testkit.CreateMockStoreWithSchemaLease(t, testLease)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("set @@foreign_key_checks=1")
+		tk2.MustExec("use test")
+
+		tk.MustExec("create table p (id int primary key)")
+		tk.MustExec("create table c (id int primary key, pid int, ts int, key fk_old(pid), key pid_ts(pid, ts), constraint fk foreign key (pid) references p(id))")
+		tk.MustExec("insert into p values (1), (2), (3), (4), (5)")
+		tk.MustExec("insert into c values (20, 2, 0), (30, 3, 0)")
+
+		var (
+			sawDeleteOnly       atomic.Bool
+			sawDeleteReorg      atomic.Bool
+			insertErrs          []error
+			explainPlan         string
+			deleteNewErr        error
+			updateNewErr        error
+			deleteOldErr        error
+			deleteReorgErr      error
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionDropIndex || job.TableName != "c" {
+				return
+			}
+			switch job.SchemaState {
+			case model.StateDeleteOnly:
+				sawDeleteOnly.Store(true)
+				if _, err := tk2.Exec("insert into c values (10, 1, 0)"); err != nil {
+					insertErrs = append(insertErrs, err)
+				}
+				if _, err := tk2.Exec("insert into c values (40, 4, 0)"); err != nil {
+					insertErrs = append(insertErrs, err)
+				}
+				if rs, err := tk2.Exec("explain delete from p where id = 1"); err == nil {
+					rows := tk2.ResultSetToResult(rs, "explain delete").Rows()
+					var b strings.Builder
+					for _, row := range rows {
+						for _, col := range row {
+							b.WriteString(col.(string))
+							b.WriteByte(' ')
+						}
+					}
+					explainPlan = b.String()
+				}
+				deleteNewErr = tk2.ExecToErr("delete from p where id = 1")
+				updateNewErr = tk2.ExecToErr("update p set id = 44 where id = 4")
+				deleteOldErr = tk2.ExecToErr("delete from p where id = 2")
+			case model.StateDeleteReorganization:
+				sawDeleteReorg.Store(true)
+				if _, err := tk2.Exec("insert into c values (50, 5, 0)"); err != nil {
+					insertErrs = append(insertErrs, err)
+				}
+				deleteReorgErr = tk2.ExecToErr("delete from p where id = 5")
+			}
+		})
+
+		tk.MustExec("alter table c drop index fk_old")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+		require.True(t, sawDeleteOnly.Load())
+		require.True(t, sawDeleteReorg.Load())
+		require.Empty(t, insertErrs)
+		require.Contains(t, explainPlan, "pid_ts")
+		require.NotContains(t, explainPlan, "fk_old")
+		require.ErrorContains(t, deleteNewErr, "1451")
+		require.ErrorContains(t, updateNewErr, "1451")
+		require.ErrorContains(t, deleteOldErr, "1451")
+		require.ErrorContains(t, deleteReorgErr, "1451")
+		tk.MustQuery("select c.* from c left join p on p.id = c.pid where p.id is null order by c.id").Check(testkit.Rows())
+		tk.MustExec("admin check table c")
+		tk.MustExec("admin check table p")
+	})
+
+	t.Run("child drop index cascade and set null", func(t *testing.T) {
+		store := testkit.CreateMockStoreWithSchemaLease(t, testLease)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("set @@foreign_key_checks=1")
+		tk2.MustExec("use test")
+
+		tk.MustExec("create table p_cas (id int primary key)")
+		tk.MustExec("create table c_cas (id int primary key, pid int, ts int, key fk_old(pid), key pid_ts(pid, ts), constraint fk_cas foreign key (pid) references p_cas(id) on delete cascade on update set null)")
+		tk.MustExec("insert into p_cas values (1), (2)")
+
+		var (
+			sawDeleteOnly atomic.Bool
+			opErrs        []error
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionDropIndex || job.TableName != "c_cas" || job.SchemaState != model.StateDeleteOnly {
+				return
+			}
+			sawDeleteOnly.Store(true)
+			for _, sql := range []string{
+				"insert into c_cas values (10, 1, 0)",
+				"insert into c_cas values (20, 2, 0)",
+				"delete from p_cas where id = 1",
+				"update p_cas set id = 22 where id = 2",
+			} {
+				if _, err := tk2.Exec(sql); err != nil {
+					opErrs = append(opErrs, err)
+				}
+			}
+		})
+
+		tk.MustExec("alter table c_cas drop index fk_old")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+		require.True(t, sawDeleteOnly.Load())
+		require.Empty(t, opErrs)
+		tk.MustQuery("select id, pid from c_cas order by id").Check(testkit.Rows("20 <nil>"))
+		tk.MustExec("admin check table c_cas")
+	})
+
+	t.Run("parent drop index", func(t *testing.T) {
+		store := testkit.CreateMockStoreWithSchemaLease(t, testLease)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("set @@foreign_key_checks=1")
+		tk2.MustExec("use test")
+
+		tk.MustExec("create table p_idx (id int primary key, a int, b int, key idx_old(a), key idx_new(a, b))")
+		tk.MustExec("create table c_idx (id int primary key, pa int, key idx_pa(pa), constraint fk_p foreign key (pa) references p_idx(a))")
+
+		var (
+			sawDeleteOnly atomic.Bool
+			insertParent  error
+			insertValid   error
+			insertInvalid error
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type != model.ActionDropIndex || job.TableName != "p_idx" || job.SchemaState != model.StateDeleteOnly {
+				return
+			}
+			sawDeleteOnly.Store(true)
+			insertParent = tk2.ExecToErr("insert into p_idx values (1, 100, 0)")
+			insertValid = tk2.ExecToErr("insert into c_idx values (10, 100)")
+			insertInvalid = tk2.ExecToErr("insert into c_idx values (20, 999)")
+		})
+
+		tk.MustExec("alter table p_idx drop index idx_old")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+		require.True(t, sawDeleteOnly.Load())
+		require.NoError(t, insertParent)
+		require.NoError(t, insertValid)
+		require.ErrorContains(t, insertInvalid, "1452")
+		tk.MustQuery("select id, pa from c_idx order by id").Check(testkit.Rows("10 100"))
+		tk.MustExec("admin check table p_idx")
+		tk.MustExec("admin check table c_idx")
+	})
+
+	t.Run("add foreign key auto index write only and write reorg fallback", func(t *testing.T) {
+		store := testkit.CreateMockStoreWithSchemaLease(t, testLease)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("set @@foreign_key_checks=1")
+		tk2.MustExec("use test")
+
+		tk.MustExec("create table p_add (id int primary key)")
+		tk.MustExec("create table c_add (id int primary key, pid int)")
+		tk.MustExec("insert into p_add values (1), (2), (3)")
+		tk.MustExec("insert into c_add values (10, 1)")
+
+		var (
+			sawWriteOnly      atomic.Bool
+			sawWriteReorg     atomic.Bool
+			deleteRefWOErr    error
+			deleteFreeWOErr   error
+			deleteRefReorgErr error
+			deleteFreeReorg   error
+		)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.TableName != "c_add" {
+				return
+			}
+			var fkState model.SchemaState
+			switch {
+			case job.Type == model.ActionAddForeignKey:
+				fkState = job.SchemaState
+			case job.Type == model.ActionMultiSchemaChange && job.MultiSchemaInfo != nil:
+				for _, sub := range job.MultiSchemaInfo.SubJobs {
+					if sub.Type == model.ActionAddForeignKey {
+						fkState = sub.SchemaState
+						break
+					}
+				}
+			default:
+				return
+			}
+			switch fkState {
+			case model.StateWriteOnly:
+				if sawWriteOnly.CompareAndSwap(false, true) {
+					deleteRefWOErr = tk2.ExecToErr("delete from p_add where id = 1")
+					deleteFreeWOErr = tk2.ExecToErr("delete from p_add where id = 2")
+				}
+			case model.StateWriteReorganization:
+				if sawWriteReorg.CompareAndSwap(false, true) {
+					deleteRefReorgErr = tk2.ExecToErr("delete from p_add where id = 1")
+					deleteFreeReorg = tk2.ExecToErr("delete from p_add where id = 3")
+				}
+			}
+		})
+
+		tk.MustExec("alter table c_add add constraint fk_add foreign key (pid) references p_add(id)")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+		require.True(t, sawWriteOnly.Load())
+		require.True(t, sawWriteReorg.Load())
+		require.ErrorContains(t, deleteRefWOErr, "1451")
+		require.NoError(t, deleteFreeWOErr)
+		require.ErrorContains(t, deleteRefReorgErr, "1451")
+		require.NoError(t, deleteFreeReorg)
+	})
+
+	t.Run("ddl validation ignores non-public dropping indexes", func(t *testing.T) {
+		store := testkit.CreateMockStoreWithSchemaLease(t, testLease)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("set @@global.tidb_enable_foreign_key=1")
+		tk.MustExec("set @@foreign_key_checks=1")
+		tk.MustExec("use test")
+		tk2 := testkit.NewTestKit(t, store)
+		tk2.MustExec("set @@foreign_key_checks=1")
+		tk2.MustExec("use test")
+		tk3 := testkit.NewTestKit(t, store)
+		tk3.MustExec("set @@foreign_key_checks=1")
+		tk3.MustExec("use test")
+
+		tk.MustExec("create table p (id int primary key)")
+		tk.MustExec("create table c_ddl (id int primary key, pid int, key idx1(pid), key idx2(pid), constraint fk_ddl foreign key (pid) references p(id))")
+		tk.MustExec("create table p_ddl (id int primary key, a int, key idx_a(a))")
+		tk.MustExec("create table c_existing (id int primary key, pa int, key idx_pa(pa))")
+		tk.MustExec("create table c_auto (id int primary key, pid int, key idx_old(pid))")
+
+		var (
+			submittedDropIdx2 atomic.Bool
+			submittedPDDL     atomic.Bool
+			sawCDDLWriteOnly  atomic.Bool
+			sawPDDLDeleteOnly atomic.Bool
+			sawCAutoDelOnly   atomic.Bool
+			checkDropIdx2     atomic.Bool
+			checkPDDL         atomic.Bool
+		)
+		dropIdx2Submitted := make(chan struct{}, 1)
+		dropIdx2ErrCh := make(chan error, 1)
+		createBadErrCh := make(chan error, 1)
+		alterExistingErrCh := make(chan error, 1)
+		pDDLSubmitted := make(chan struct{}, 2)
+
+		runAsync := func(kit *testkit.TestKit, sql string, errCh chan<- error) {
+			go func() {
+				errCh <- kit.ExecToErr(sql)
+			}()
+		}
+
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+			if checkDropIdx2.Load() {
+				submittedDropIdx2.Store(true)
+				select {
+				case dropIdx2Submitted <- struct{}{}:
+				default:
+				}
+			}
+			if checkPDDL.Load() {
+				submittedPDDL.Store(true)
+				select {
+				case pDDLSubmitted <- struct{}{}:
+				default:
+				}
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionDropIndex && job.TableName == "c_ddl" && job.SchemaState == model.StateWriteOnly {
+				if sawCDDLWriteOnly.CompareAndSwap(false, true) {
+					checkDropIdx2.Store(true)
+					runAsync(tk2, "alter table c_ddl drop index idx2", dropIdx2ErrCh)
+					select {
+					case <-dropIdx2Submitted:
+					case err := <-dropIdx2ErrCh:
+						dropIdx2ErrCh <- err
+					case <-time.After(10 * time.Second):
+					}
+					checkDropIdx2.Store(false)
+				}
+			}
+			if job.Type == model.ActionDropIndex && job.TableName == "p_ddl" && job.SchemaState == model.StateDeleteOnly {
+				if sawPDDLDeleteOnly.CompareAndSwap(false, true) {
+					checkPDDL.Store(true)
+					runAsync(tk2, "create table c_bad (id int primary key, pa int, foreign key (pa) references p_ddl(a))", createBadErrCh)
+					select {
+					case <-pDDLSubmitted:
+					case err := <-createBadErrCh:
+						createBadErrCh <- err
+					case <-time.After(10 * time.Second):
+					}
+					runAsync(tk3, "alter table c_existing add foreign key (pa) references p_ddl(a)", alterExistingErrCh)
+					select {
+					case <-pDDLSubmitted:
+					case err := <-alterExistingErrCh:
+						alterExistingErrCh <- err
+					case <-time.After(10 * time.Second):
+					}
+					checkPDDL.Store(false)
+				}
+			}
+		})
+
+		tk.MustExec("alter table c_ddl drop index idx1")
+		require.True(t, sawCDDLWriteOnly.Load())
+		require.False(t, submittedDropIdx2.Load())
+		require.ErrorContains(t, <-dropIdx2ErrCh, "[ddl:1553]")
+
+		tk.MustExec("alter table p_ddl drop index idx_a")
+		require.True(t, sawPDDLDeleteOnly.Load())
+		require.False(t, submittedPDDL.Load())
+		require.ErrorContains(t, <-createBadErrCh, "[schema:1822]")
+		require.ErrorContains(t, <-alterExistingErrCh, "[schema:1822]")
+
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+		submittedAuto := make(chan struct{}, 1)
+		addFKErrCh := make(chan error, 1)
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+			if sawCAutoDelOnly.Load() {
+				select {
+				case submittedAuto <- struct{}{}:
+				default:
+				}
+			}
+		})
+		testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+			if job.Type == model.ActionDropIndex && job.TableName == "c_auto" && job.SchemaState == model.StateDeleteOnly {
+				if sawCAutoDelOnly.CompareAndSwap(false, true) {
+					go func() {
+						addFKErrCh <- tk2.ExecToErr("alter table c_auto add constraint fk_auto foreign key (pid) references p(id)")
+					}()
+					select {
+					case <-submittedAuto:
+					case err := <-addFKErrCh:
+						addFKErrCh <- err
+					case <-time.After(10 * time.Second):
+					}
+				}
+			}
+		})
+
+		tk.MustExec("alter table c_auto drop index idx_old")
+		require.True(t, sawCAutoDelOnly.Load())
+		require.NoError(t, <-addFKErrCh)
+		tk.MustQuery("show index from c_auto").CheckAt([]int{2}, testkit.Rows("PRIMARY", "fk_auto"))
+		tk.MustQuery("select constraint_name from information_schema.referential_constraints where constraint_schema='test' and table_name='c_auto'").Check(testkit.Rows("fk_auto"))
+	})
 }

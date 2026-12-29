@@ -510,7 +510,7 @@ func buildFKCheckOnModifyChildTable(ctx base.PlanContext, is infoschema.InfoSche
 		}
 		return nil, err
 	}
-	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, failedErr)
+	fkCheck, err := buildFKCheck(ctx, referTable, fk.RefCols, false, failedErr)
 	if err != nil {
 		return nil, err
 	}
@@ -808,7 +808,7 @@ func checkLatestFKTableModeIsNormal(ctx base.PlanContext, schemaName ast.CIStr, 
 
 func buildFKCheckForReferredFK(ctx base.PlanContext, childTable table.Table, fk *model.FKInfo, referredFK *model.ReferredFKInfo) (*FKCheck, error) {
 	failedErr := plannererrors.ErrRowIsReferenced2.GenWithStackByArgs(fk.String(referredFK.ChildSchema.L, referredFK.ChildTable.L))
-	fkCheck, err := buildFKCheck(ctx, childTable, fk.Cols, failedErr)
+	fkCheck, err := buildFKCheck(ctx, childTable, fk.Cols, fk.State != model.StatePublic, failedErr)
 	if err != nil {
 		return nil, err
 	}
@@ -817,7 +817,7 @@ func buildFKCheckForReferredFK(ctx base.PlanContext, childTable table.Table, fk 
 	return fkCheck, nil
 }
 
-func buildFKCheck(ctx base.PlanContext, tbl table.Table, cols []ast.CIStr, failedErr error) (*FKCheck, error) {
+func buildFKCheck(ctx base.PlanContext, tbl table.Table, cols []ast.CIStr, allowWriteReorg bool, failedErr error) (*FKCheck, error) {
 	tblInfo := tbl.Meta()
 	if tblInfo.PKIsHandle && len(cols) == 1 {
 		refColInfo := model.FindColumnInfo(tblInfo.Columns, cols[0].L)
@@ -831,7 +831,12 @@ func buildFKCheck(ctx base.PlanContext, tbl table.Table, cols []ast.CIStr, faile
 		}
 	}
 
-	referTbIdxInfo := model.FindIndexByColumnsForForeignKey(tblInfo, tblInfo.Indices, cols...)
+	var referTbIdxInfo *model.IndexInfo
+	if allowWriteReorg {
+		referTbIdxInfo = model.FindPublicOrWriteReorgIndexByColumnsForForeignKey(tblInfo, tblInfo.Indices, cols...)
+	} else {
+		referTbIdxInfo = model.FindPublicIndexByColumnsForForeignKey(tblInfo, tblInfo.Indices, cols...)
+	}
 	if referTbIdxInfo == nil {
 		return nil, failedErr
 	}
@@ -877,7 +882,7 @@ func buildFKCascade(ctx base.PlanContext, tp FKCascadeType, referredFK *model.Re
 			return fkCascade, nil
 		}
 	}
-	indexForFK := model.FindIndexByColumnsForForeignKey(childTable.Meta(), childTable.Meta().Indices, fk.Cols...)
+	indexForFK := model.FindPublicIndexByColumnsForForeignKey(childTable.Meta(), childTable.Meta().Indices, fk.Cols...)
 	if indexForFK == nil {
 		return nil, errors.Errorf("Missing index for '%s' foreign key columns in the table '%s'", fk.Name, childTable.Meta().Name)
 	}
