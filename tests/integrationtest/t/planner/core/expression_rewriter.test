@@ -223,8 +223,27 @@ INSERT INTO dst_inv VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM v_i
 SELECT * FROM dst_inv;
 -- error 1242
 INSERT INTO dst_inv VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM v_inv);
+-- error 1054
+INSERT INTO dst VALUES (2, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM v);
+SELECT * FROM dst WHERE id = 2;
+-- error 1054
+INSERT INTO dst_inv VALUES (2, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM v_inv);
+SELECT * FROM dst_inv WHERE id = 2;
+-- error 1054
+INSERT INTO dst VALUES (3, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM v) + (SELECT missing_col FROM v);
+SELECT * FROM dst WHERE id = 3;
+INSERT INTO dst VALUES (4, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM v WHERE x > dst.id);
+SELECT * FROM dst;
+-- error 1242
+INSERT INTO dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM v WHERE x > dst.id);
+SELECT * FROM dst;
+CREATE TABLE src2(x INT);
+INSERT INTO src2 VALUES (1);
+-- error 1052
+INSERT INTO dst VALUES (5, 0) ON DUPLICATE KEY UPDATE a = (SELECT x FROM v, src2);
+SELECT * FROM dst WHERE id = 5;
 DROP VIEW IF EXISTS v, v_inv;
-DROP TABLE IF EXISTS src, dst, dst_inv;
+DROP TABLE IF EXISTS src, dst, dst_inv, src2;
 
 # TestConvertIfNullToCast
 DROP TABLE if exists t1;
