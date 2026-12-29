@@ -332,7 +332,7 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 				ast.NewCIStr(job.SchemaName), tblInfo, effectiveTblInfo, job.MultiSchemaInfo, job); err != nil {
 				// Roll back staged changes from the restored pre-batch states.
 				jobCtx.stepOutcome = discardStepOutcome(err, func(restored, _ *model.Job) {
-					startMultiSchemaRollback(restored, toTError(err))
+					markMultiSchemaRollingback(restored, toTError(err))
 				})
 				return 0, err
 			}
@@ -452,10 +452,10 @@ func handleRevertibleException(job *model.Job, subJob *model.SubJob, err *terror
 	if subJob.IsNormal() {
 		return
 	}
-	startMultiSchemaRollback(job, err)
+	markMultiSchemaRollingback(job, err)
 }
 
-func startMultiSchemaRollback(job *model.Job, err *terror.Error) {
+func markMultiSchemaRollingback(job *model.Job, err *terror.Error) {
 	job.State = model.JobStateRollingback
 	job.Error = err
 	// Flush the cancelling state and cancelled state to sub-jobs.
