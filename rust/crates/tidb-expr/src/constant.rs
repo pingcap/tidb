@@ -165,6 +165,11 @@ impl Constant {
             let order = usize::try_from(marker.order)
                 .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
             let value = ctx.param_value(order)?;
+            // An integer's inferred type is an integer: neither NULL nor
+            // hybrid, so its value is its `EvalInt`.
+            if target == EvalType::Int && matches!(value, Datum::Int(_) | Datum::UInt(_)) {
+                return Ok(Datum::Int(value.get_int64()));
+            }
             (std::borrow::Cow::Owned(tidb_datatype::infer_param_type_from_datum(&value)), value)
         } else {
             let field = self.get_type(ctx)?;
