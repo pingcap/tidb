@@ -689,19 +689,18 @@ fn evaluate_subquery(
             eval_ctx: register(physical),
         });
     }
-    // Go executor.EvalSubqueryFirstRow prevents evaluated constants from
-    // surviving into a later EXECUTE with a different snapshot.
-    if parts.use_plan_cache {
-        ctx.set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
-    }
-    // Go `EvalSubqueryFirstRow`'s deferred `PreprocessSubQueries++` and
-    // `DurationPreprocessSubQuery += time.Since(begin)`, error or not.
     let begin_evaluation = tidb_goruntime::time::Instant::now();
     // Go `EvalSubqueryFirstRow`'s region: the subquery's executors run
     // under it.
     let region = tidb_tracing::start_thread_region_ex("executor.EvalSubQuery");
     let evaluated = run(&mut physical, catalog, ctx);
     region.end();
+    // Go `EvalSubqueryFirstRow`'s deferred function, which runs after the
+    // evaluation, error or not: the row is a constant no later EXECUTE may
+    // reuse.
+    if parts.use_plan_cache {
+        ctx.set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
+    }
     ctx.phase_durations()
         .add_preprocess_sub_query(begin_evaluation.elapsed());
     let (row, has_row) = evaluated.map_err(driver_error_to_plan)?;
@@ -1504,8 +1503,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
     ///
     /// When the catalog is unavailable.
     fn plan_cache_catalog(&self) -> Result<PlanCacheCatalog<'_>, DriverError>;
-    /// A statement context for a non-DML statement.
-    fn non_prepared_statement_context(&self) -> StmtContext;
+    /// The context a non-prepared plan-cache miss plans `statement` under.
+    fn non_prepared_statement_context(&self, statement: &Stmt) -> StmtContext;
     /// The context a prepared EXECUTE's plan-cache miss plans `statement`
     /// under.
     fn prepared_miss_statement_context(&self, statement: &Stmt) -> StmtContext;
@@ -1716,7 +1715,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         // as the PREPARE path does, then reacquire the catalog.
         let planner_context = match non_prepared {
             Some(always_warn) => {
-                let ctx = self.non_prepared_statement_context().with_non_prepared_plan_cache();
+                let ctx = self.non_prepared_statement_context(statement).with_non_prepared_plan_cache();
                 if always_warn { ctx.with_always_warn_skip_plan_cache() } else { ctx }
             }
             None => self.prepared_miss_statement_context(statement),

@@ -1,0 +1,44 @@
+## a_prepared_write_plans_under_its_own_modifiers
+create table s (b varchar(10))
+insert into s values ('12abc')
+create table t (a int primary key, c int)
+insert into t values (1, 1)
+set @one = 1
+prepare i from 'insert ignore into t values (?, (select cast(b as signed) from s))'
+set @two = 2
+execute i using @two
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '12abc';Warning|1105|skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable
+select * from t
+=> ROWS 1|1;2|12
+prepare i2 from 'insert into t values (?, (select cast(b as signed) from s))'
+set @three = 3
+execute i2 using @three
+=> ERR 1292 Truncated incorrect INTEGER value: '12abc'
+prepare u from 'update ignore t set c = (select cast(b as signed) from s) + 1 where a = ?'
+execute u using @one
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '12abc';Warning|1105|skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable
+select * from t
+=> ROWS 1|13;2|12
+prepare u2 from 'update t set c = (select cast(b as signed) from s) + 2 where a = ?'
+execute u2 using @one
+=> ERR 1292 Truncated incorrect INTEGER value: '12abc'
+prepare d from 'delete ignore from t where a = ? and c > (select cast(b as signed) from s)'
+execute d using @one
+show warnings
+=> ROWS Warning|1292|Truncated incorrect INTEGER value: '12abc';Warning|1105|skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable
+select * from t
+=> ROWS 2|12
+prepare d2 from 'delete from t where a = ? and c < (select cast(b as signed) from s)'
+execute d2 using @one
+=> ERR 1292 Truncated incorrect INTEGER value: '12abc'
+prepare z from 'insert into t values (?, (select 1 / 0 from s))'
+execute z using @three
+=> ERR 1365 Division by 0
+prepare z2 from 'insert ignore into t values (?, (select 1 / 0 from s))'
+execute z2 using @three
+show warnings
+=> ROWS Warning|1365|Division by 0;Warning|1105|skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable
+select * from t
+=> ROWS 2|12;3|NULL

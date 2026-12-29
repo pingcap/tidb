@@ -323,21 +323,12 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         Session::with_extra_limit(self, statement)
     }
 
-    fn non_prepared_statement_context(&self) -> tidb_sessionctx::StmtContext {
-        tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false)
+    fn non_prepared_statement_context(&self, statement: &tidb_ast::Stmt) -> tidb_sessionctx::StmtContext {
+        self.reset_compiled_stmt_ctx(statement)
     }
 
     fn prepared_miss_statement_context(&self, statement: &tidb_ast::Stmt) -> tidb_sessionctx::StmtContext {
-        use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
-        let ctx = match statement {
-            tidb_ast::Stmt::Query(_) => self.statement_context_for_stmt(statement, false),
-            tidb_ast::Stmt::Dml(dml)
-                if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)) =>
-            {
-                self.statement_context_for_update_read(false)
-            }
-            _ => self.statement_context(true),
-        };
+        let ctx = self.reset_compiled_stmt_ctx(statement);
         // Go `generateNewPlan` -> `Optimize`'s `CheckPrivilege` over the
         // miss's own build, and its `CheckTableMode` over the prepared
         // statement's tables (which also keeps `TryFastPlan` off a table not

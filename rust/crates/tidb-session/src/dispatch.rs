@@ -2127,16 +2127,22 @@ impl Session {
     /// Go `ResetContextOfStmt` and the plan's privilege check: the context a
     /// write or a query compiles and executes under.
     fn exec_stmt_ctx(&mut self, stmt: &Stmt) -> Result<tidb_sessionctx::StmtContext, DriverError> {
-        let ctx = match stmt {
+        let ctx = self.reset_compiled_stmt_ctx(stmt);
+        self.with_plan_privilege_check(ctx, stmt)
+    }
+
+    /// Go `ResetContextOfStmt`'s arms of the statements a plan is compiled
+    /// for; an EXECUTE takes the arm of its prepared statement.
+    pub(crate) fn reset_compiled_stmt_ctx(&self, stmt: &Stmt) -> tidb_sessionctx::StmtContext {
+        match stmt {
             Stmt::Dml(dml) => match dml.as_ref() {
                 DmlStmt::Insert(insert) => self.reset_insert_stmt_ctx(insert, stmt),
                 DmlStmt::Update(update) => self.reset_update_stmt_ctx(update, stmt),
                 DmlStmt::Delete(delete) => self.reset_delete_stmt_ctx(delete, stmt),
-                _ => unreachable!("a compiled DML statement"),
+                _ => self.statement_context(true),
             },
             _ => self.statement_context_for_stmt(stmt, false),
-        };
-        self.with_plan_privilege_check(ctx, stmt)
+        }
     }
 
     /// Go `Compiler.Compile` for a write or a query: its final plan over the
