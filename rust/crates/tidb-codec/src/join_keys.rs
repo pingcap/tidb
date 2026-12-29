@@ -258,7 +258,7 @@ impl JoinKeyColumns {
         nulls: &mut Vec<bool>,
         keys: &mut SerializedJoinKeys,
     ) -> Result<(), CodecError> {
-        self.serialize_impl::<true, false>(source, used_rows, filter, Some(nulls), keys)
+        self.serialize_keys::<true, false>(source, used_rows, filter, Some(nulls), keys)
     }
 
     /// Go `SerializeKeys` with FNV-1/64 accumulated during encoding.
@@ -272,7 +272,7 @@ impl JoinKeyColumns {
         nulls: &mut Vec<bool>,
         keys: &mut SerializedJoinKeys,
     ) -> Result<(), CodecError> {
-        self.serialize_impl::<true, true>(source, used_rows, filter, Some(nulls), keys)
+        self.serialize_keys::<true, true>(source, used_rows, filter, Some(nulls), keys)
     }
 
     /// Go `SerializeKeys` when `hasNullableKey` is false.
@@ -287,7 +287,7 @@ impl JoinKeyColumns {
         filter: Option<&[bool]>,
         keys: &mut SerializedJoinKeys,
     ) -> Result<(), CodecError> {
-        self.serialize_impl::<false, false>(source, used_rows, filter, None, keys)
+        self.serialize_keys::<false, false>(source, used_rows, filter, None, keys)
     }
 
     /// `serialize_without_nulls` with FNV-1/64 accumulated during encoding.
@@ -299,10 +299,26 @@ impl JoinKeyColumns {
         filter: Option<&[bool]>,
         keys: &mut SerializedJoinKeys,
     ) -> Result<(), CodecError> {
-        self.serialize_impl::<false, true>(source, used_rows, filter, None, keys)
+        self.serialize_keys::<false, true>(source, used_rows, filter, None, keys)
     }
 
-    fn serialize_impl<const TRACK_NULLS: bool, const COLLECT_HASHES: bool>(
+    /// Go `SerializeKeys`.
+    fn serialize_keys<const TRACK_NULLS: bool, const COLLECT_HASHES: bool>(
+        &self,
+        source: &Chunk,
+        used_rows: &[usize],
+        filter: Option<&[bool]>,
+        nulls: Option<&mut Vec<bool>>,
+        keys: &mut SerializedJoinKeys,
+    ) -> Result<(), CodecError> {
+        self.pre_alloc_for_serialized_key_buffer::<TRACK_NULLS, COLLECT_HASHES>(
+            source, used_rows, filter, nulls, keys,
+        )?;
+        self.serialize_keys_impl::<COLLECT_HASHES>(source, keys)
+    }
+
+    /// Go `preAllocForSerializedKeyBuffer`: the NULL rows and every key's size.
+    fn pre_alloc_for_serialized_key_buffer<const TRACK_NULLS: bool, const COLLECT_HASHES: bool>(
         &self,
         source: &Chunk,
         used_rows: &[usize],
@@ -331,8 +347,7 @@ impl JoinKeyColumns {
         }
         keys.reset(used_rows.len(), COLLECT_HASHES);
 
-        // Go preAllocForSerializedKeyBuffer dispatches once per column.
-        // Typed decoders run without a raw backing guard: they may acquire
+        // The type is dispatched on once per column. Typed decoders run without a raw backing guard: they may acquire
         // their own read view, including for shallow-shared storage.
         for ((&column, field_type), &mode) in self.indices.iter().zip(&self.types).zip(&self.modes)
         {
@@ -458,7 +473,15 @@ impl JoinKeyColumns {
                     .map(|(logical, &physical)| (logical, physical)),
             );
         }
-        keys.allocate()?;
+        keys.allocate()
+    }
+
+    /// Go `serializeKeysImpl`.
+    fn serialize_keys_impl<const COLLECT_HASHES: bool>(
+        &self,
+        source: &Chunk,
+        keys: &mut SerializedJoinKeys,
+    ) -> Result<(), CodecError> {
         for ((&column, field_type), &mode) in self.indices.iter().zip(&self.types).zip(&self.modes)
         {
             with_column(source, column, |column| {

@@ -1955,16 +1955,9 @@ impl PbBuiltin {
         row: Row<'_>,
     ) -> Result<Datum, EvalError> {
         let args = &function.args;
-        let typed_argument = |index: usize, domain: EvalType| {
-            let arg = args
-                .get(index)
-                .ok_or(EvalError::Unsupported("missing protobuf builtin argument"))?;
-            eval_numeric_row(arg, ctx, row, domain)
-        };
-        let condition = |index: usize| -> Result<Option<bool>, EvalError> {
-            let value = typed_argument(index, EvalType::Int)?;
-            Ok(crate::arg_eval_type::eval_int(&value)?.map(|value| value != 0))
-        };
+        let typed_argument =
+            |index: usize, domain: EvalType| eval_argument(args, index, ctx, row, domain);
+        let condition = |index: usize| eval_condition(args, index, ctx, row);
         match self.kernel {
             Kernel::Case(domain) => {
                 let (pairs, remainder) = args.as_chunks::<2>();
@@ -2014,23 +2007,7 @@ impl PbBuiltin {
                 }
                 Ok(Datum::Null)
             }
-            Kernel::Logic(op) => {
-                let left = condition(0)?;
-                if (op == BinaryOp::LogicAnd && left == Some(false))
-                    || (op == BinaryOp::LogicOr && left == Some(true))
-                {
-                    return Ok(Datum::Int(i64::from(left.unwrap())));
-                }
-                let right = condition(1)?;
-                Ok(match (op, left, right) {
-                    (BinaryOp::LogicAnd, _, Some(false)) => Datum::Int(0),
-                    (BinaryOp::LogicOr, _, Some(true)) => Datum::Int(1),
-                    (_, None, _) | (_, _, None) => Datum::Null,
-                    // Go `builtinLogicXorSig`: true when exactly one is.
-                    (BinaryOp::LogicXor, Some(left), Some(right)) => Datum::Int(i64::from(left != right)),
-                    (_, _, Some(value)) => Datum::Int(i64::from(value)),
-                })
-            }
+            Kernel::Logic(op) => self.eval_logic(function, op, ctx, row),
             Kernel::IntegerMultiply { unsigned } => {
                 if args.len() != 2 {
                     return Err(EvalError::Unsupported("protobuf multiply arity"));
@@ -2052,109 +2029,16 @@ impl PbBuiltin {
                     _ => Ok(Datum::Null),
                 }
             }
-            Kernel::Binary(op, domain) => {
-                if args.len() != 2 {
-                    return Err(EvalError::Unsupported("protobuf binary builtin arity"));
-                }
-                let left = eval_numeric_row(&args[0], ctx, row, domain)?;
-                // Go `builtinArithmeticPlusRealSig` and `builtinArithmeticModRealSig`
-                // read both operands before the NULL check; the other
-                // signatures return on a NULL left.
-                let reads_both =
-                    domain == EvalType::Real && matches!(op, BinaryOp::Plus | BinaryOp::Mod);
-                if left.is_null() && !reads_both {
-                    return Ok(Datum::Null);
-                }
-                let right = eval_numeric_row(&args[1], ctx, row, domain)?;
-                if left.is_null() || right.is_null() {
-                    return Ok(Datum::Null);
-                }
-                eval_arithmetic(function, op, domain, ctx, &left, &right)
-            }
+            Kernel::Binary(op, domain) => self.eval_binary(function, op, domain, ctx, row),
             Kernel::Unary(op) => super::builtin_op_vec::unary_row(function, op, ctx, row),
             Kernel::Compare(op, domain) => eval_comparison(function, op, domain, ctx, row),
-            Kernel::In(domain) => {
-                let Some(first) = args.first() else {
-                    return Err(EvalError::Unsupported("protobuf IN arity"));
-                };
-                let left = eval_numeric_row(first, ctx, row, domain)?;
-                if left.is_null() {
-                    return Ok(Datum::Null);
-                }
-                let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
-                let mut has_null = cache.is_some_and(|cache| cache.has_null);
-                let candidates: Vec<_> = if let Some(cache) = cache.filter(|cache| !cache.is_empty()) {
-                    let collator = tidb_datatype::get_collator(function.derived_collation().name());
-                    if cache.contains(&left, domain, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
-                    cache.non_const_args.iter().map(|index| &args[*index]).collect()
-                } else { args[1..].iter().collect() };
-                let compare = CompareFunc::of(domain, function.derived_collation());
-                for candidate in candidates {
-                    let right = eval_numeric_row(candidate, ctx, row, domain)?;
-                    if right.is_null() {
-                        has_null = true;
-                        continue;
-                    }
-                    if compare.compare_values(first, candidate, &left, &right)?.is_eq() {
-                        return Ok(Datum::Int(1));
-                    }
-                }
-                Ok(if has_null { Datum::Null } else { Datum::Int(0) })
-            }
-            Kernel::Conv => {
-                if args.len() != 3 {
-                    return Err(EvalError::Unsupported("protobuf CONV arity"));
-                }
-                // Go evaluates the two bases before the ordinary text argument.
-                let from = typed_argument(1, EvalType::Int)?;
-                if from.is_null() {
-                    return Ok(Datum::Null);
-                }
-                let to = typed_argument(2, EvalType::Int)?;
-                if to.is_null() {
-                    return Ok(Datum::Null);
-                }
-                let text = match conv_bit_literal(&args[0], ctx, row)? {
-                    Some(literal) => literal,
-                    None => typed_argument(0, EvalType::String)?,
-                };
-                crate::math_fn::conv(&[text, from, to])
-            }
+            Kernel::In(domain) => self.eval_in(function, domain, ctx, row),
+            Kernel::Conv => self.eval_conv(function, ctx, row),
             Kernel::Like => function.eval_like(ctx, row, false),
             Kernel::Ilike => function.eval_like(ctx, row, true),
             Kernel::Row(eval) | Kernel::RowAndValues { row: eval, .. } => eval(function, ctx, row),
-            Kernel::DateArithmetic { subtract } => {
-                if args.len() != 3 {
-                    return Err(EvalError::Unsupported("protobuf date arithmetic arity"));
-                }
-                // Go evaluates the unit before the date and interval.
-                let unit = eval_numeric_row(&args[2], ctx, row, EvalType::String)?;
-                let Some(unit) = crate::arg_eval_type::eval_string(&unit)? else {
-                    return Ok(Datum::Null);
-                };
-                let unit = std::str::from_utf8(&unit)
-                    .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
-                super::builtin_time_vec::eval_date_arithmetic(function, unit, subtract, ctx, row)
-            }
-            Kernel::Cast { source, target, .. } => {
-                if args.len() != 1 {
-                    return Err(EvalError::Unsupported("protobuf cast arity"));
-                }
-                if source == EvalType::String
-                    && matches!(target, EvalType::Real | EvalType::Decimal)
-                    && crate::builtin::is_binary_literal(&args[0])
-                {
-                    return eval_numeric_row(&args[0], ctx, row, target);
-                }
-                // Go `builtinCastStringAsStringSig.evalString`: `EvalString`
-                // of an ENUM or SET is its name, whatever `EnumSetAsIntFlag`.
-                let value = if function.pb_code() == ScalarFuncSig::CastStringAsString {
-                    args[0].eval_string(ctx, row)?
-                } else {
-                    eval_numeric_row(&args[0], ctx, row, source)?
-                };
-                self.cast_value(function, value, ctx)
-            }
+            Kernel::DateArithmetic { subtract } => self.eval_date_arithmetic(function, subtract, ctx, row),
+            Kernel::Cast { source, target, .. } => self.eval_cast(function, source, target, ctx, row),
             Kernel::Method(_)
                 if matches!(
                     self.signature,
@@ -2164,84 +2048,296 @@ impl PbBuiltin {
                 field_row(function, ctx, row)
             }
             Kernel::Regexp => function.eval_regexp_like(ctx, row),
-            Kernel::RegexpFamily(name) if args.len() <= 6 => {
-                if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {
-                    return Ok(result);
-                }
-                let mut values: [Cow<'_, Datum>; 6] =
-                    std::array::from_fn(|_| Cow::Borrowed(&Datum::Null));
-                let values = &mut values[..args.len()];
-                for (slot, arg) in values.iter_mut().zip(args) {
-                    let literal = match arg {
-                        Expression::Constant(constant) => constant.literal_value(),
-                        _ => None,
-                    };
-                    let value = match literal {
-                        // These literal kinds can be read directly. Decimal
-                        // and hybrid values need the ordinary evaluation rules.
-                        Some(
-                            value @ (Datum::Null | Datum::String(_) | Datum::Bytes(_)
-                            | Datum::Int(_) | Datum::UInt(_)),
-                        ) => Cow::Borrowed(value),
-                        _ => Cow::Owned(arg.eval_arg(ctx, row)?),
-                    };
-                    if value.is_null() {
-                        return Ok(Datum::Null);
-                    }
-                    *slot = value;
-                }
-                function.eval_regexp_family(name, values, ctx)
-            }
+            Kernel::RegexpFamily(name) if args.len() <= 6 => self.eval_regexp_family_row(function, name, ctx, row),
             Kernel::Json if matches!(self.signature, ScalarFuncSig::JsonKeysSig | ScalarFuncSig::JsonKeys2ArgsSig) => {
                 crate::builtin_ext::json::json_keys_row(args, ctx, row, &function.extra.get_or_init().json_path_cache)
             }
-            kernel => {
-                if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {
-                    return Ok(result);
-                }
-                let mut values = Vec::with_capacity(args.len());
-                for (index, arg) in args.iter().enumerate() {
-                    if !self.reads_argument(&values, index) {
-                        values.push(unread_argument(arg));
-                        continue;
-                    }
-                    let value = signature_argument(arg.eval_arg(ctx, row)?);
-                    let null = value.is_null();
-                    // The root tier's evaluators read a NULL argument
-                    // themselves: Go `builtinConcatWSSig` skips a NULL member
-                    // and `builtinWeekWithModeSig` reads a NULL mode as 0.
-                    if null && !matches!(kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_)) {
-                        return Ok(Datum::Null);
-                    }
-                    values.push(value);
-                    if null && self.null_ends_arguments(function, index) {
-                        values.extend(args[index + 1..].iter().map(unread_argument));
-                        break;
-                    }
-                }
-                let result = self.eval_values(function, values, ctx)?;
-                match self.signature {
-                    ScalarFuncSig::Left | ScalarFuncSig::LeftUtf8 | ScalarFuncSig::Right
-                    | ScalarFuncSig::RightUtf8 | ScalarFuncSig::Substring2Args
-                    | ScalarFuncSig::Substring2ArgsUtf8 | ScalarFuncSig::Substring3Args
-                    | ScalarFuncSig::Substring3ArgsUtf8 | ScalarFuncSig::SubstringIndex => {
-                        // Go ScalarFunction.Eval calls SetString with the
-                        // return type's collation for all these signatures.
-                        let collation = string_return_collation(function);
-                        Ok(match result {
-                            Datum::Bytes(bytes) => Datum::new_collation_string_datum(bytes, collation),
-                            Datum::String(string) if string.collation() != collation => {
-                                Datum::new_collation_string_datum(string.into_bytes(), collation)
-                            }
-                            result => result,
-                        })
-                    }
-                    _ => Ok(result),
-                }
+            _ => self.eval_values_row(function, ctx, row),
+        }
+    }
+
+    /// Go `builtinLogic{And,Or,Xor}Sig.evalInt`.
+    fn eval_logic(
+        self,
+        function: &ScalarFunction,
+        op: BinaryOp,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let left = eval_condition(&function.args, 0, ctx, row)?;
+        if (op == BinaryOp::LogicAnd && left == Some(false))
+            || (op == BinaryOp::LogicOr && left == Some(true))
+        {
+            return Ok(Datum::Int(i64::from(left.unwrap())));
+        }
+        let right = eval_condition(&function.args, 1, ctx, row)?;
+        Ok(match (op, left, right) {
+            (BinaryOp::LogicAnd, _, Some(false)) => Datum::Int(0),
+            (BinaryOp::LogicOr, _, Some(true)) => Datum::Int(1),
+            (_, None, _) | (_, _, None) => Datum::Null,
+            // Go `builtinLogicXorSig`: true when exactly one is.
+            (BinaryOp::LogicXor, Some(left), Some(right)) => Datum::Int(i64::from(left != right)),
+            (_, _, Some(value)) => Datum::Int(i64::from(value)),
+        })
+    }
+
+    /// Go `builtinArithmetic*Sig`.
+    fn eval_binary(
+        self,
+        function: &ScalarFunction,
+        op: BinaryOp,
+        domain: EvalType,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        if args.len() != 2 {
+            return Err(EvalError::Unsupported("protobuf binary builtin arity"));
+        }
+        let left = eval_numeric_row(&args[0], ctx, row, domain)?;
+        // Go `builtinArithmeticPlusRealSig` and `builtinArithmeticModRealSig`
+        // read both operands before the NULL check; the other
+        // signatures return on a NULL left.
+        let reads_both =
+            domain == EvalType::Real && matches!(op, BinaryOp::Plus | BinaryOp::Mod);
+        if left.is_null() && !reads_both {
+            return Ok(Datum::Null);
+        }
+        let right = eval_numeric_row(&args[1], ctx, row, domain)?;
+        if left.is_null() || right.is_null() {
+            return Ok(Datum::Null);
+        }
+        eval_arithmetic(function, op, domain, ctx, &left, &right)
+    }
+
+    /// Go `builtinIn*Sig.evalInt`.
+    fn eval_in(
+        self,
+        function: &ScalarFunction,
+        domain: EvalType,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        let Some(first) = args.first() else {
+            return Err(EvalError::Unsupported("protobuf IN arity"));
+        };
+        let left = eval_numeric_row(first, ctx, row, domain)?;
+        if left.is_null() {
+            return Ok(Datum::Null);
+        }
+        let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
+        let mut has_null = cache.is_some_and(|cache| cache.has_null);
+        let candidates: Vec<_> = if let Some(cache) = cache.filter(|cache| !cache.is_empty()) {
+            let collator = tidb_datatype::get_collator(function.derived_collation().name());
+            if cache.contains(&left, domain, collator, crate::wrap_cast::type_of(first).is_unsigned())? { return Ok(Datum::Int(1)); }
+            cache.non_const_args.iter().map(|index| &args[*index]).collect()
+        } else { args[1..].iter().collect() };
+        let compare = CompareFunc::of(domain, function.derived_collation());
+        for candidate in candidates {
+            let right = eval_numeric_row(candidate, ctx, row, domain)?;
+            if right.is_null() {
+                has_null = true;
+                continue;
             }
+            if compare.compare_values(first, candidate, &left, &right)?.is_eq() {
+                return Ok(Datum::Int(1));
+            }
+        }
+        Ok(if has_null { Datum::Null } else { Datum::Int(0) })
+    }
+
+    /// Go `builtinConvSig.evalString`.
+    fn eval_conv(
+        self,
+        function: &ScalarFunction,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        if args.len() != 3 {
+            return Err(EvalError::Unsupported("protobuf CONV arity"));
+        }
+        // Go evaluates the two bases before the ordinary text argument.
+        let from = eval_argument(&function.args, 1, ctx, row, EvalType::Int)?;
+        if from.is_null() {
+            return Ok(Datum::Null);
+        }
+        let to = eval_argument(&function.args, 2, ctx, row, EvalType::Int)?;
+        if to.is_null() {
+            return Ok(Datum::Null);
+        }
+        let text = match conv_bit_literal(&args[0], ctx, row)? {
+            Some(literal) => literal,
+            None => eval_argument(&function.args, 0, ctx, row, EvalType::String)?,
+        };
+        crate::math_fn::conv(&[text, from, to])
+    }
+
+    /// Go `builtinAddSubDateAsStringSig` and its siblings.
+    fn eval_date_arithmetic(
+        self,
+        function: &ScalarFunction,
+        subtract: bool,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        if args.len() != 3 {
+            return Err(EvalError::Unsupported("protobuf date arithmetic arity"));
+        }
+        // Go evaluates the unit before the date and interval.
+        let unit = eval_numeric_row(&args[2], ctx, row, EvalType::String)?;
+        let Some(unit) = crate::arg_eval_type::eval_string(&unit)? else {
+            return Ok(Datum::Null);
+        };
+        let unit = std::str::from_utf8(&unit)
+            .map_err(|_| EvalError::Unsupported("invalid date interval unit"))?;
+        super::builtin_time_vec::eval_date_arithmetic(function, unit, subtract, ctx, row)
+    }
+
+    /// Go `builtinCast*Sig`.
+    fn eval_cast(
+        self,
+        function: &ScalarFunction,
+        source: EvalType,
+        target: EvalType,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        if args.len() != 1 {
+            return Err(EvalError::Unsupported("protobuf cast arity"));
+        }
+        if source == EvalType::String
+            && matches!(target, EvalType::Real | EvalType::Decimal)
+            && crate::builtin::is_binary_literal(&args[0])
+        {
+            return eval_numeric_row(&args[0], ctx, row, target);
+        }
+        // Go `builtinCastStringAsStringSig.evalString`: `EvalString`
+        // of an ENUM or SET is its name, whatever `EnumSetAsIntFlag`.
+        let value = if function.pb_code() == ScalarFuncSig::CastStringAsString {
+            args[0].eval_string(ctx, row)?
+        } else {
+            eval_numeric_row(&args[0], ctx, row, source)?
+        };
+        self.cast_value(function, value, ctx)
+    }
+
+    /// Go `builtinRegexp{Substr,InStr,Replace}FuncSig`.
+    fn eval_regexp_family_row(
+        self,
+        function: &ScalarFunction,
+        name: &'static str,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {
+            return Ok(result);
+        }
+        let mut values: [Cow<'_, Datum>; 6] =
+            std::array::from_fn(|_| Cow::Borrowed(&Datum::Null));
+        let values = &mut values[..args.len()];
+        for (slot, arg) in values.iter_mut().zip(args) {
+            let literal = match arg {
+                Expression::Constant(constant) => constant.literal_value(),
+                _ => None,
+            };
+            let value = match literal {
+                // These literal kinds can be read directly. Decimal
+                // and hybrid values need the ordinary evaluation rules.
+                Some(
+                    value @ (Datum::Null | Datum::String(_) | Datum::Bytes(_)
+                    | Datum::Int(_) | Datum::UInt(_)),
+                ) => Cow::Borrowed(value),
+                _ => Cow::Owned(arg.eval_arg(ctx, row)?),
+            };
+            if value.is_null() {
+                return Ok(Datum::Null);
+            }
+            *slot = value;
+        }
+        function.eval_regexp_family(name, values, ctx)
+    }
+
+    /// Every signature that reads its arguments' values and no more.
+    fn eval_values_row(
+        self,
+        function: &ScalarFunction,
+        ctx: &dyn Columns,
+        row: Row<'_>,
+    ) -> Result<Datum, EvalError> {
+        let args = &function.args;
+        if let Some(result) = self.eval_borrowed_string(function, ctx, row)? {
+            return Ok(result);
+        }
+        let mut values = Vec::with_capacity(args.len());
+        for (index, arg) in args.iter().enumerate() {
+            if !self.reads_argument(&values, index) {
+                values.push(unread_argument(arg));
+                continue;
+            }
+            let value = signature_argument(arg.eval_arg(ctx, row)?);
+            let null = value.is_null();
+            // The root tier's evaluators read a NULL argument
+            // themselves: Go `builtinConcatWSSig` skips a NULL member
+            // and `builtinWeekWithModeSig` reads a NULL mode as 0.
+            if null && !matches!(self.kernel, Kernel::Json | Kernel::Values(_) | Kernel::Method(_)) {
+                return Ok(Datum::Null);
+            }
+            values.push(value);
+            if null && self.null_ends_arguments(function, index) {
+                values.extend(args[index + 1..].iter().map(unread_argument));
+                break;
+            }
+        }
+        let result = self.eval_values(function, values, ctx)?;
+        match self.signature {
+            ScalarFuncSig::Left | ScalarFuncSig::LeftUtf8 | ScalarFuncSig::Right
+            | ScalarFuncSig::RightUtf8 | ScalarFuncSig::Substring2Args
+            | ScalarFuncSig::Substring2ArgsUtf8 | ScalarFuncSig::Substring3Args
+            | ScalarFuncSig::Substring3ArgsUtf8 | ScalarFuncSig::SubstringIndex => {
+                // Go ScalarFunction.Eval calls SetString with the
+                // return type's collation for all these signatures.
+                let collation = string_return_collation(function);
+                Ok(match result {
+                    Datum::Bytes(bytes) => Datum::new_collation_string_datum(bytes, collation),
+                    Datum::String(string) if string.collation() != collation => {
+                        Datum::new_collation_string_datum(string.into_bytes(), collation)
+                    }
+                    result => result,
+                })
+            }
+            _ => Ok(result),
         }
     }
 }
+
+fn eval_argument(
+    args: &[Expression],
+    index: usize,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+    domain: EvalType,
+) -> Result<Datum, EvalError> {
+    let arg = args
+        .get(index)
+        .ok_or(EvalError::Unsupported("missing protobuf builtin argument"))?;
+    eval_numeric_row(arg, ctx, row, domain)
+}
+
+fn eval_condition(
+    args: &[Expression],
+    index: usize,
+    ctx: &dyn Columns,
+    row: Row<'_>,
+) -> Result<Option<bool>, EvalError> {
+    let value = eval_argument(args, index, ctx, row, EvalType::Int)?;
+    Ok(crate::arg_eval_type::eval_int(&value)?.map(|value| value != 0))
+}
+
 
 fn cast_types(sig: ScalarFuncSig) -> Option<(EvalType, EvalType)> {
     use ScalarFuncSig::*;

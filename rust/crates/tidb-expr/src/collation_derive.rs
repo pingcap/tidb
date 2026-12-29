@@ -555,14 +555,13 @@ pub(crate) fn derive_collation_with_arg_tps(
     arg_tps: &[EvalType],
     connection: (&str, &str),
 ) -> Result<ExprCollation, EvalError> {
+    let derive = |ret_type: EvalType, args: &[Expression]| {
+        check_and_derive_collation_from_exprs_with_connection(func_name, ret_type, args, connection)
+    };
     match func_name {
         // Aggregate over ALL arguments, string in / string out.
         "concat" | "concat_ws" | "lower" | "lcase" | "reverse" | "upper" | "ucase" | "quote"
-        | "soundex" | "coalesce" | "greatest" | "least" => {
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name, ret_type, args, connection,
-            )
-        }
+        | "soundex" | "coalesce" | "greatest" | "least" => derive(ret_type, args),
         // Only the first argument decides. `ltrim_with`/`rtrim_with` are
         // `TRIM(LEADING|TRAILING r FROM s)`, Go's `ast.Trim` with a direction.
         "left" | "right" | "repeat" | "trim" | "ltrim" | "rtrim" | "ltrim_with" | "rtrim_with"
@@ -570,73 +569,30 @@ pub(crate) fn derive_collation_with_arg_tps(
         | "mask_full" | "mask_null"
             if !args.is_empty() =>
         {
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name,
-                ret_type,
-                &args[..1],
-                connection,
-            )
+            derive(ret_type, &args[..1])
         }
         // `INSERT(str, pos, len, newstr)` and `MASK_PARTIAL`: arguments 0
         // and 3.
-        "insert_func" | "mask_partial" if args.len() == 4 => check_and_derive_collation_from_exprs_with_connection(
-            func_name,
-            ret_type,
-            &[args[0].clone(), args[3].clone()],
-            connection,
-        ),
+        "insert_func" | "mask_partial" if args.len() == 4 => derive(ret_type, &[args[0].clone(), args[3].clone()]),
         // `LPAD(str, len, padstr)` / `RPAD`: arguments 0 and 2.
-        "lpad" | "rpad" if args.len() == 3 => {
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name,
-                ret_type,
-                &[args[0].clone(), args[2].clone()],
-                connection,
-            )
-        }
+        "lpad" | "rpad" if args.len() == 3 => derive(ret_type, &[args[0].clone(), args[2].clone()]),
         // `ELT`/`EXPORT_SET`/`MAKE_SET`: every argument but the first.
-        "elt" | "export_set" | "make_set" if !args.is_empty() => {
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name,
-                ret_type,
-                &args[1..],
-                connection,
-            )
-        }
+        "elt" | "export_set" | "make_set" if !args.is_empty() => derive(ret_type, &args[1..]),
         // Int-returning, but the comparison itself needs a collation.
-        "find_in_set" | "regexp" => check_and_derive_collation_from_exprs_with_connection(
-            func_name,
-            EvalType::Int,
-            args,
-            connection,
-        ),
+        "find_in_set" | "regexp" => derive(EvalType::Int, args),
         // `FIELD(needle, a, b, ...)` aggregates over EVERY argument when the
         // declared argument type is string.
         "field" if !args.is_empty() => {
             if arg_tps.first() == Some(&EvalType::String) {
-                return check_and_derive_collation_from_exprs_with_connection(
-                    func_name, ret_type, args, connection,
-                );
+                return derive(ret_type, args);
             }
             Ok(default_collation(ret_type, connection))
         }
         // `REGEXP_REPLACE(expr, pat, repl, ...)`: the first three arguments.
-        "regexp_replace" if args.len() >= 3 => {
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name,
-                ret_type,
-                &args[..3],
-                connection,
-            )
-        }
+        "regexp_replace" if args.len() >= 3 => derive(ret_type, &args[..3]),
         "locate" | "instr" | "position" | "regexp_substr" if args.len() >= 2 =>
         {
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name,
-                ret_type,
-                &args[..2],
-                connection,
-            )
+            derive(ret_type, &args[..2])
         }
         // Comparison: aggregate when the declared argument type is string,
         // then report the RESULT as a NUMERIC/ASCII int (the aggregated
@@ -644,12 +600,7 @@ pub(crate) fn derive_collation_with_arg_tps(
         // reads it from).
         "ge" | "le" | "gt" | "lt" | "eq" | "ne" | "nulleq" | "strcmp" => {
             if arg_tps.first() == Some(&EvalType::String) {
-                let mut ec = check_and_derive_collation_from_exprs_with_connection(
-                    func_name,
-                    EvalType::Int,
-                    args,
-                    connection,
-                )?;
+                let mut ec = derive(EvalType::Int, args)?;
                 ec.coer = Coercibility::NUMERIC;
                 ec.repe = Repertoire::ASCII;
                 return Ok(ec);
@@ -665,27 +616,13 @@ pub(crate) fn derive_collation_with_arg_tps(
                 .filter(|(index, _)| index % 2 == 1 || index + 1 == args.len())
                 .map(|(_, arg)| arg.clone())
                 .collect::<Vec<_>>();
-            check_and_derive_collation_from_exprs_with_connection(
-                func_name, ret_type, &values, connection,
-            )
+            derive(ret_type, &values)
         }
         // `IF(cond, a, b)` aggregates the two branches; `IFNULL(a, b)` both.
-        "if" if args.len() == 3 => check_and_derive_collation_from_exprs_with_connection(
-            func_name,
-            ret_type,
-            &[args[1].clone(), args[2].clone()],
-            connection,
-        ),
-        "ifnull" if args.len() == 2 => check_and_derive_collation_from_exprs_with_connection(
-            func_name, ret_type, args, connection,
-        ),
+        "if" if args.len() == 3 => derive(ret_type, &[args[1].clone(), args[2].clone()]),
+        "ifnull" if args.len() == 2 => derive(ret_type, args),
         "like" | "ilike" | "regexp_like" | "regexp_instr" if args.len() >= 2 => {
-            let mut ec = check_and_derive_collation_from_exprs_with_connection(
-                func_name,
-                EvalType::Int,
-                &args[..2],
-                connection,
-            )?;
+            let mut ec = derive(EvalType::Int, &args[..2])?;
             ec.coer = Coercibility::NUMERIC;
             ec.repe = Repertoire::ASCII;
             Ok(ec)
@@ -718,12 +655,7 @@ pub(crate) fn derive_collation_with_arg_tps(
         }
         "in" if !args.is_empty() => {
             if ret_type_of(&args[0]).eval_type() == EvalType::String {
-                return check_and_derive_collation_from_exprs_with_connection(
-                    func_name,
-                    EvalType::Int,
-                    args,
-                    connection,
-                );
+                return derive(EvalType::Int, args);
             }
             Ok(default_collation(ret_type, connection))
         }
