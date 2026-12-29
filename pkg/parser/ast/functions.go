@@ -417,7 +417,14 @@ func (n *FuncCallExpr) Restore(ctx *format.RestoreCtx) error {
 		ctx.WriteName(n.Schema.O)
 		ctx.WritePlain(".")
 	}
-	if n.Tp == FuncCallExprTypeGeneric {
+	isGeneric := n.Tp == FuncCallExprTypeGeneric
+	if n.FnName.L == SetVal && len(n.Args) > 0 {
+		// The keyword syntax requires a table name and a numeric literal.
+		// Generic calls must stay quoted when restoring view definitions.
+		_, isSequenceName := n.Args[0].(*TableNameExpr)
+		isGeneric = isGeneric || !isSequenceName
+	}
+	if isGeneric {
 		ctx.WriteName(n.FnName.O)
 	} else {
 		ctx.WriteKeyWord(n.FnName.O)
