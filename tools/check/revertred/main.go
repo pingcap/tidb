@@ -765,6 +765,9 @@ func filterTestsReferencingNewFailpoints(
 	}
 
 	const initSym = "<init>"
+	symKey := func(pkgClause, name string) string {
+		return pkgClause + ":" + name
+	}
 	directFPs := map[string]map[string]bool{}
 	refs := map[string]map[string]bool{}
 	addDirectFP := func(sym, label string) {
@@ -782,7 +785,7 @@ func filterTestsReferencingNewFailpoints(
 		}
 		refs[sym][target] = true
 	}
-	scanNode := func(sym string, node ast.Node) {
+	scanNode := func(pkgClause, sym string, node ast.Node) {
 		if node == nil {
 			return
 		}
@@ -802,7 +805,9 @@ func filterTestsReferencingNewFailpoints(
 					}
 				}
 			case *ast.Ident:
-				addRef(sym, x.Name)
+				if x.Name != "" && x.Name != "_" {
+					addRef(sym, symKey(pkgClause, x.Name))
+				}
 			}
 			return true
 		})
@@ -869,11 +874,14 @@ func filterTestsReferencingNewFailpoints(
 		}
 	}
 
+	testPkgClauses := map[string][]string{}
+	activeClauses := map[string]bool{}
 	for _, f := range parsedTestFiles {
 		pkgClause := ""
 		if f.Name != nil {
 			pkgClause = f.Name.Name
 		}
+		activeClauses[pkgClause] = true
 		declaredTypes := pkgDeclaredTypes[pkgClause]
 		declaredValues := pkgDeclaredValues[pkgClause]
 		for _, decl := range f.Decls {
@@ -882,11 +890,15 @@ func filterTestsReferencingNewFailpoints(
 				if d.Name == nil {
 					continue
 				}
-				sym := d.Name.Name
-				if d.Recv == nil && sym == "init" {
-					sym = initSym
+				name := d.Name.Name
+				if d.Recv == nil && name == "init" {
+					scanNode(pkgClause, symKey(pkgClause, initSym), d.Body)
+					continue
 				}
-				scanNode(sym, d.Body)
+				if d.Recv == nil && strings.HasPrefix(name, "Test") {
+					testPkgClauses[name] = append(testPkgClauses[name], pkgClause)
+				}
+				scanNode(pkgClause, symKey(pkgClause, name), d.Body)
 			case *ast.GenDecl:
 				if d.Tok != token.CONST && d.Tok != token.VAR {
 					continue
@@ -906,10 +918,6 @@ func filterTestsReferencingNewFailpoints(
 						}
 					}
 					for i, name := range vs.Names {
-						sym := name.Name
-						if sym == "_" {
-							sym = initSym
-						}
 						var val ast.Expr
 						if i < len(vals) {
 							val = vals[i]
@@ -919,11 +927,15 @@ func filterTestsReferencingNewFailpoints(
 						if val == nil {
 							continue
 						}
-						scanNode(sym, val)
+						if name.Name == "_" {
+							scanNode(pkgClause, symKey(pkgClause, initSym), val)
+							continue
+						}
+						scanNode(pkgClause, symKey(pkgClause, name.Name), val)
 						// Named package-level var initializers containing calls execute during
 						// package initialization even if no test reads the variable.
-						if d.Tok == token.VAR && sym != initSym && exprHasCall(val, declaredTypes, declaredValues) {
-							scanNode(initSym, val)
+						if d.Tok == token.VAR && exprHasCall(val, declaredTypes, declaredValues) {
+							scanNode(pkgClause, symKey(pkgClause, initSym), val)
 						}
 					}
 				}
@@ -951,11 +963,14 @@ func filterTestsReferencingNewFailpoints(
 		return sortedKeysBool(found)
 	}
 
-	// If package init() or TestMain references a new failpoint, every test in the package depends on it.
+	// If any active package clause's init() or TestMain references a new failpoint,
+	// every test in the package binary depends on it.
 	pkgWideFPs := map[string]bool{}
-	for _, root := range []string{initSym, "TestMain"} {
-		for _, fp := range reachableFPs(root) {
-			pkgWideFPs[fp] = true
+	for pkgClause := range activeClauses {
+		for _, root := range []string{initSym, "TestMain"} {
+			for _, fp := range reachableFPs(symKey(pkgClause, root)) {
+				pkgWideFPs[fp] = true
+			}
 		}
 	}
 	pkgWideList := sortedKeysBool(pkgWideFPs)
@@ -967,8 +982,14 @@ func filterTestsReferencingNewFailpoints(
 			skipped[testName] = pkgWideList
 			continue
 		}
-		if matched := reachableFPs(testName); len(matched) > 0 {
-			skipped[testName] = matched
+		matchedSet := map[string]bool{}
+		for _, pkgClause := range testPkgClauses[testName] {
+			for _, fp := range reachableFPs(symKey(pkgClause, testName)) {
+				matchedSet[fp] = true
+			}
+		}
+		if len(matchedSet) > 0 {
+			skipped[testName] = sortedKeysBool(matchedSet)
 			continue
 		}
 		remaining = append(remaining, testName)

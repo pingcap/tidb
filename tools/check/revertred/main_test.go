@@ -338,6 +338,28 @@ func TestUnderShadowedInit(t *testing.T) {}
 		t.Fatalf("shadow init filter = (rem=%v, skip=%v), want empty rem and both failpoints skipped", remShadow, skipShadow)
 	}
 
+	// Same-named helpers in separate package clauses (p vs p_test) must not bleed
+	// failpoint dependencies across clauses.
+	clauseDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(clauseDir, "internal_test.go"), []byte(`package ddl
+func helper() string { return "github.com/pingcap/tidb/pkg/ddl/newInjectPoint" }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(clauseDir, "external_test.go"), []byte(`package ddl_test
+import "testing"
+func helper() string { return "unrelated" }
+func TestExternalWeak(t *testing.T) { _ = helper() }
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	remClause, skipClause := filterTestsReferencingNewFailpoints(
+		clauseDir, "pkg/ddl", []string{"TestExternalWeak"}, got, buildTagSet("intest"),
+	)
+	if !reflect.DeepEqual(remClause, []string{"TestExternalWeak"}) || len(skipClause) != 0 {
+		t.Fatalf("cross-clause filter = (rem=%v, skip=%v), want [TestExternalWeak] and empty skip", remClause, skipClause)
+	}
+
 	// Immediately invoked closure and conversion wrapping a real call MUST promote to <init>.
 	iifeDir := t.TempDir()
 	iifeSrc := `package ddl
