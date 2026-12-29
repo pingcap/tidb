@@ -521,3 +521,29 @@ func TestUnionScanVirtualColumnUpdateLimit(t *testing.T) {
 		"2 10 11 99",
 	))
 }
+
+func TestUnionScanVirtualColumnExtraSorting(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec(`create table tp (
+		id int primary key,
+		a int,
+		g int as (a + 1) virtual,
+		key idx_g (g)
+	) partition by range (id) (
+		partition p0 values less than (10),
+		partition p1 values less than (20)
+	)`)
+	tk.MustExec("insert into tp (id, a) values (1, 5)")
+	tk.MustExec("begin")
+	// The handle order of the uncommitted rows disagrees with the order of
+	// their generated column values, so the uncommitted rows must be sorted
+	// by their evaluated sort key before they are merged.
+	tk.MustExec("insert into tp (id, a) values (2, 10), (3, 3)")
+	tk.MustQuery("select id, a, g from tp order by g desc limit 1").
+		Check(testkit.Rows("2 10 11"))
+	tk.MustQuery("select id, a, g from tp order by g asc limit 1").
+		Check(testkit.Rows("3 3 4"))
+	tk.MustExec("commit")
+}

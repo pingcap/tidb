@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"runtime/trace"
+	"slices"
 
 	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -55,6 +56,13 @@ type UnionScanExec struct {
 	// virtualColumnIndex records all the indices of virtual columns and sort them in definition
 	// to make sure we can compute the virtual column in right order.
 	virtualColumnIndex []int
+	// addedRowsFilled indicates that the rows returned by addedRowsIter already
+	// have their virtual generated columns evaluated.
+	addedRowsFilled bool
+	// rowFromAddedRows records whether the row returned by the last getOneRow
+	// call comes from the dirty table, whose virtual generated columns are
+	// already evaluated.
+	rowFromAddedRows bool
 
 	// cacheTable not nil means it's reading from cached table.
 	cacheTable kv.MemBuffer
@@ -111,6 +119,7 @@ func (us *UnionScanExec) open(ctx context.Context) error {
 
 	us.memBuf = mb
 	us.memBufSnap = mb.SnapshotGetter()
+	us.addedRowsFilled = false
 
 	// 1. select without virtual columns
 	// 2. build virtual columns and select with virtual columns
@@ -132,6 +141,15 @@ func (us *UnionScanExec) open(ctx context.Context) error {
 		return err
 	}
 	us.snapshotChunkBuffer = exec.TryNewCacheChunk(us)
+	if len(us.virtualColumnIndex) > 0 && us.keepOrder && us.needExtraSorting {
+		// The mem readers sort the uncommitted rows before their virtual
+		// generated columns are evaluated, so the order among them can be
+		// wrong when the sort key is a virtual column. Evaluate the virtual
+		// columns first and sort the rows again.
+		if err := us.fillAndSortAddedRows(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -154,26 +172,14 @@ func (us *UnionScanExec) Next(ctx context.Context, req *chunk.Chunk) error {
 		if row == nil {
 			return nil
 		}
-		mutableRow.SetDatums(row...)
-
-		sctx := us.Ctx()
-		for _, idx := range us.virtualColumnIndex {
-			datum, err := us.Schema().Columns[idx].EvalVirtualColumn(sctx.GetExprCtx().GetEvalCtx(), mutableRow.ToRow())
-			if err != nil {
+		// The virtual generated columns of the rows read from the membuffer are
+		// already evaluated when they are fetched.
+		if !us.rowFromAddedRows {
+			if err := us.fillVirtualColumns(row); err != nil {
 				return err
 			}
-			// Because the expression might return different type from
-			// the generated column, we should wrap a CAST on the result.
-			castDatum, err := table.CastValue(us.Ctx(), datum, us.columns[idx], false, true)
-			if err != nil {
-				return err
-			}
-			// Handle the bad null error.
-			if (mysql.HasNotNullFlag(us.columns[idx].GetFlag()) || mysql.HasPreventNullInsertFlag(us.columns[idx].GetFlag())) && castDatum.IsNull() {
-				castDatum = table.GetZeroValue(us.columns[idx])
-			}
-			mutableRow.SetDatum(idx, castDatum)
 		}
+		mutableRow.SetDatums(row...)
 
 		matched, _, err := expression.EvalBool(us.Ctx().GetExprCtx().GetEvalCtx(), us.conditionsWithVirCol, mutableRow.ToRow())
 		if err != nil {
@@ -200,6 +206,62 @@ func (us *UnionScanExec) fillVirtualColumns(row []types.Datum) error {
 		row[idx] = datum
 	}
 	return nil
+}
+
+// fillAndSortAddedRows materializes the uncommitted rows, evaluates their
+// virtual generated columns and sorts them again. The mem readers sort the
+// rows before the virtual columns are evaluated, so the order among the
+// uncommitted rows can be wrong when the sort key is a virtual column.
+func (us *UnionScanExec) fillAndSortAddedRows() error {
+	rows, err := us.collectAddedRows()
+	if err != nil {
+		return err
+	}
+	if err := us.sortAddedRows(rows); err != nil {
+		return err
+	}
+	us.addedRowsIter = &defaultRowsIter{data: rows}
+	us.addedRowsFilled = true
+	return nil
+}
+
+// collectAddedRows reads all the uncommitted rows and evaluates their virtual
+// generated columns.
+func (us *UnionScanExec) collectAddedRows() ([][]types.Datum, error) {
+	var rows [][]types.Datum
+	row, err := us.nextFilledAddedRow()
+	for row != nil && err == nil {
+		rows = append(rows, row)
+		row, err = us.nextFilledAddedRow()
+	}
+	us.addedRowsIter.Close()
+	return rows, err
+}
+
+// nextFilledAddedRow returns the next uncommitted row with its virtual
+// generated columns evaluated, or nil when there is no more row.
+func (us *UnionScanExec) nextFilledAddedRow() ([]types.Datum, error) {
+	row, err := us.addedRowsIter.Next()
+	if err != nil || row == nil {
+		return nil, err
+	}
+	err = us.fillVirtualColumns(row)
+	return row, err
+}
+
+// sortAddedRows sorts the uncommitted rows with the same comparator that is
+// used to merge them with the snapshot rows.
+func (us *UnionScanExec) sortAddedRows(rows [][]types.Datum) error {
+	sctx := us.Ctx().GetSessionVars().StmtCtx
+	var sortErr error
+	slices.SortFunc(rows, func(a, b []types.Datum) int {
+		ret, err := us.compare(sctx, a, b)
+		if err != nil && sortErr == nil {
+			sortErr = err
+		}
+		return ret
+	})
+	return sortErr
 }
 
 // evalVirtualColumn evaluates one virtual generated column of the row.
@@ -258,14 +320,6 @@ func (us *UnionScanExec) getOneRow(ctx context.Context) ([]types.Datum, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The rows read from the membuffer don't have the virtual generated columns
-	// evaluated yet. They must be filled in before comparing with the snapshot
-	// rows, otherwise the uncommitted rows are merged with a NULL sort key.
-	if addedRow != nil && len(us.virtualColumnIndex) > 0 {
-		if err := us.fillVirtualColumns(addedRow); err != nil {
-			return nil, err
-		}
-	}
 
 	var row []types.Datum
 	var isSnapshotRow bool
@@ -275,7 +329,8 @@ func (us *UnionScanExec) getOneRow(ctx context.Context) ([]types.Datum, error) {
 	} else if snapshotRow == nil {
 		row = addedRow
 	} else {
-		isSnapshotRowInt, err := us.compare(us.Ctx().GetSessionVars().StmtCtx, snapshotRow, addedRow)
+		sctx := us.Ctx().GetSessionVars().StmtCtx
+		isSnapshotRowInt, err := us.compare(sctx, snapshotRow, addedRow)
 		if err != nil {
 			return nil, err
 		}
@@ -295,6 +350,7 @@ func (us *UnionScanExec) getOneRow(ctx context.Context) ([]types.Datum, error) {
 	} else {
 		us.cursor4AddRows = nil
 	}
+	us.rowFromAddedRows = !isSnapshotRow
 	return row, nil
 }
 
@@ -345,6 +401,17 @@ func (us *UnionScanExec) getAddedRow() ([]types.Datum, error) {
 		us.cursor4AddRows, err = us.addedRowsIter.Next()
 		if err != nil {
 			return nil, err
+		}
+		// The rows read from the membuffer don't have the virtual generated
+		// columns evaluated yet. They must be filled in before they are
+		// compared with the snapshot rows, otherwise the uncommitted rows are
+		// merged with a NULL sort key. Every row is evaluated only once here,
+		// the cursor keeps it until it is consumed.
+		needFill := !us.addedRowsFilled && len(us.virtualColumnIndex) > 0
+		if us.cursor4AddRows != nil && needFill {
+			if err := us.fillVirtualColumns(us.cursor4AddRows); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return us.cursor4AddRows, nil
