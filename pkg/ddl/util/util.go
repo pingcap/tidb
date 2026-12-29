@@ -49,8 +49,8 @@ import (
 const (
 	deleteRangesTable            = `gc_delete_range`
 	doneDeleteRangesTable        = `gc_delete_range_done`
-	loadDeleteRangeSQL          = `SELECT HIGH_PRIORITY job_id, element_id, start_key, end_key FROM mysql.%n WHERE ts < %?`
-	loadDeleteRangesAfterJobSQL = `SELECT HIGH_PRIORITY job_id, start_key, end_key FROM mysql.%n WHERE job_id > %?`
+	loadDeleteRangeSQL           = `SELECT HIGH_PRIORITY job_id, element_id, start_key, end_key FROM mysql.%n WHERE ts < %?`
+	loadDeleteRangesAfterJobSQL  = `SELECT HIGH_PRIORITY job_id, start_key, end_key FROM mysql.%n WHERE job_id > %?`
 	recordDoneDeletedRangeSQL    = `INSERT IGNORE INTO mysql.gc_delete_range_done SELECT * FROM mysql.gc_delete_range WHERE job_id = %? AND element_id = %?`
 	completeDeleteRangeSQL       = `DELETE FROM mysql.gc_delete_range WHERE job_id = %? AND element_id = %?`
 	completeDeleteMultiRangesSQL = `DELETE FROM mysql.gc_delete_range WHERE job_id = %?`
@@ -204,9 +204,9 @@ func RemoveMultiFromGCDeleteRange(ctx context.Context, sctx sessionctx.Context, 
 }
 
 type deleteRangeRow struct {
-	jobID    int64
 	startKey kv.Key
 	endKey   kv.Key
+	jobID    int64
 }
 
 func queryDeleteRangeRowsAfterJob(ctx context.Context, sctx sessionctx.Context, table string, dropJobID int64) ([]deleteRangeRow, error) {
