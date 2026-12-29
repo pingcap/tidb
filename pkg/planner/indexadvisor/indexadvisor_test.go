@@ -636,4 +636,24 @@ func TestIndexAdvisorCreateIndexStmt(t *testing.T) {
 	require.Len(t, results, 1)
 	ddl := results[0][7].(string)
 	require.Equal(t, "CREATE INDEX idx_a ON t(a);", ddl)
+
+	// A truncated index name keeps its suffix and never splits a multi-byte character,
+	// so the generated statement stays executable.
+	recommendAndCreate := func(table, col, expectedIndexName string) {
+		results := tk.MustQuery(fmt.Sprintf("recommend index run for 'select %s from %s where %s=1' with max_index_columns=1", col, table, col)).Rows()
+		require.Len(t, results, 1)
+		require.Equal(t, expectedIndexName, results[0][2])
+		tk.MustExec(results[0][7].(string))
+	}
+	longCol := strings.Repeat("a", 61)
+	tk.MustExec(fmt.Sprintf("create table t1 (%s int, b int, index idx_%s(b))", longCol, strings.Repeat("a", 60)))
+	recommendAndCreate("t1", longCol, "idx_"+strings.Repeat("a", 58)+"_0")
+	multiByteCol := strings.Repeat("a", 59) + "中"
+	tk.MustExec(fmt.Sprintf("create table t2 (%s int, b int)", multiByteCol))
+	recommendAndCreate("t2", multiByteCol, "idx_"+multiByteCol)
+	tk.MustExec(fmt.Sprintf("create table t3 (%s int, b int, index idx_%s(b))", multiByteCol, multiByteCol))
+	recommendAndCreate("t3", multiByteCol, "idx_"+strings.Repeat("a", 58)+"_0")
+	multiByteCol = strings.Repeat("a", 60) + "中"
+	tk.MustExec(fmt.Sprintf("create table t4 (%s int, b int)", multiByteCol))
+	recommendAndCreate("t4", multiByteCol, "idx_"+strings.Repeat("a", 60))
 }
