@@ -260,6 +260,8 @@ mod mview;
 mod model;
 #[path = "stmt/placement.rs"]
 mod placement;
+#[path = "stmt/affinity_table_group.rs"]
+mod affinity_table_group;
 mod procedure;
 #[path = "stmt/query.rs"]
 mod query;
@@ -343,6 +345,9 @@ pub use mview::{
     CANCEL_MATERIALIZED_VIEW_REFRESH_JOB_COMMAND,
 };
 use tidb_parser_opcode::Op;
+pub use affinity_table_group::{
+    CreateAffinityTableGroupStmt, DropAffinityTableGroupStmt, RepairAffinityTableGroupStmt,
+};
 pub use placement::{
     AlterPlacementPolicyStmt, CreatePlacementPolicyStmt, DropPlacementPolicyStmt, PlacementOption,
     PlacementRestoreMode,

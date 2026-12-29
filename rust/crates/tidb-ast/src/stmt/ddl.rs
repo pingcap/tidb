@@ -249,6 +249,10 @@ pub enum DdlStmt {
     },
     /// A `DROP PLACEMENT POLICY [IF EXISTS] name` statement.
     DropPlacementPolicy(Box<crate::DropPlacementPolicyStmt>),
+    /// `CREATE AFFINITY TABLE GROUP`.
+    CreateAffinityTableGroup(Box<crate::CreateAffinityTableGroupStmt>),
+    /// `DROP AFFINITY TABLE GROUP`.
+    DropAffinityTableGroup(Box<crate::DropAffinityTableGroupStmt>),
     /// A `DROP RESOURCE GROUP [IF EXISTS] name` statement.
     DropResourceGroup(Box<crate::DropResourceGroupStmt>),
     /// A `CREATE RESOURCE GROUP [IF NOT EXISTS] name option [, option ...]` statement.
@@ -534,6 +538,8 @@ impl DdlStmt {
                     statement.restore_into(out);
                 }
             }
+            Self::CreateAffinityTableGroup(statement) => statement.restore_into(out, context),
+            Self::DropAffinityTableGroup(statement) => statement.restore_into(out, context),
             Self::DropResourceGroup(statement) => statement.restore_into(out),
             Self::CreateResourceGroup(statement) => statement.restore_into(out),
             Self::AlterResourceGroup(statement) => statement.restore_into(out),
@@ -978,6 +984,18 @@ impl crate::Visitable for DdlStmt {
                 }
                 let _ = field_0;
             }
+            Self::CreateAffinityTableGroup(field_0) => {
+                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropAffinityTableGroup(field_0) => {
+                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
             Self::DropResourceGroup(field_0) => {
                 if !crate::Visitable::accept(field_0.as_mut(), visitor) {
                     return false;
@@ -1205,6 +1223,18 @@ impl crate::Visitable for DdlStmt {
                 let _ = name;
             }
             Self::DropPlacementPolicy(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::CreateAffinityTableGroup(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::DropAffinityTableGroup(field_0) => {
                 if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
                     return false;
                 }

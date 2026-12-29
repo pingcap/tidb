@@ -179,6 +179,8 @@ pub enum TableOption {
     /// (`none`, `table`, or `partition`) belongs to its later DDL layer, not
     /// to the shared parser production.
     Affinity(String),
+    /// `AFFINITY TABLE GROUP [=] group`.
+    AffinityTableGroup(String),
 }
 
 impl TableOption {
@@ -339,6 +341,13 @@ impl TableOption {
                     push_table_option_string(out, "AFFINITY", v)
                 })
             }
+            Self::AffinityTableGroup(v) => crate::affinity_table_group::restore_in_special_comment(
+                out,
+                context,
+                v,
+                crate::affinity_table_group::OPTION_COMMENT_TERMINATOR,
+                |out| push_table_option_name(out, "AFFINITY TABLE GROUP", v),
+            ),
         }
     }
 }
@@ -540,6 +549,9 @@ impl crate::Visitable for TableOption {
             Self::Affinity(field_0) => {
                 let _ = field_0;
             }
+            Self::AffinityTableGroup(field_0) => {
+                let _ = field_0;
+            }
         }
         visitor.leave(self)
     }
@@ -717,6 +729,9 @@ impl crate::Visitable for TableOption {
                 let _ = field_0;
             }
             Self::Affinity(field_0) => {
+                let _ = field_0;
+            }
+            Self::AffinityTableGroup(field_0) => {
                 let _ = field_0;
             }
         }

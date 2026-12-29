@@ -45,6 +45,7 @@ mod load_data;
 mod masking;
 mod misc;
 mod mview;
+mod affinity_table_group;
 mod placement;
 mod prec;
 mod privilege;
@@ -1452,6 +1453,14 @@ impl<'sql> Parser<'sql> {
     /// Whether the statement ends here.
     fn at_statement_end(&self) -> bool {
         self.at_eof() || self.is_op(";")
+    }
+
+    /// Whether the current token is the unquoted identifier `word`.
+    fn at_bare_word(&self, word: &str) -> bool {
+        let token = self.peek();
+        token.kind == TokenKind::Ident
+            && token.text.eq_ignore_ascii_case(word)
+            && !matches!(self.source.as_bytes().get(token.offset), Some(b'`' | b'"'))
     }
 
     /// Go yacc's `yylex.AppendError(yylex.Errorf(msg))` in a grammar action:

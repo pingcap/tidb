@@ -2232,6 +2232,13 @@ pub fn check_unsupported_table_options(options: &[TableOption]) -> Result<(), My
                         .gen_with_stack_by_args(&[(engine.clone()).to_string().into()]),
                 ));
             }
+            // TODO: remove this case when DDL handles the AFFINITY TABLE GROUP option.
+            TableOption::AffinityTableGroup(_) => {
+                return Err(MysqlError::from_terror(
+                    &tidb_plannererrors::ERR_NOT_SUPPORTED_YET
+                        .gen_with_stack_by_args(&["AFFINITY TABLE GROUP".into()]),
+                ));
+            }
             _ => {}
         }
     }

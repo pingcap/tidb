@@ -997,6 +997,9 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> Plan
         | T::Profile
         | T::TableNextRowId
         | T::ReplicaStatus
+        | T::AffinityTableGroups
+        | T::AffinityTableGroupStatus
+        | T::CreateAffinityTableGroup
         | T::Imports => untyped(&[]),
     }
 }

@@ -315,6 +315,8 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::FULL) && self.is_kw_at(1, kw::PROCESSLIST) {
             full = true;
             (ShowStmtType::ProcessList, 2, false, false)
+        } else if self.is_kw(kw::AFFINITY) && self.is_kw_at(1, kw::TABLE) {
+            return self.parse_show_affinity_table_group().map(Some);
         } else if self.is_kw(kw::AFFINITY) {
             (ShowStmtType::Affinity, 1, false, true)
         } else {
@@ -547,6 +549,11 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::GROUP)?;
             let mut show = show_stmt(ShowStmtType::CreateResourceGroup);
             show.resource_group_name = self.parse_resource_group_name()?;
+            show
+        } else if self.is_kw(kw::AFFINITY) {
+            self.expect_affinity_table_group()?;
+            let mut show = show_stmt(ShowStmtType::CreateAffinityTableGroup);
+            show.affinity_table_group_name = self.parse_identifier()?;
             show
         } else if self.is_kw(kw::MATERIALIZED) {
             // Go `SHOW CREATE MATERIALIZED VIEW [LOG ON] TableName`.

@@ -188,6 +188,11 @@ impl<'sql> Parser<'sql> {
             }
             kw::REVOKE => Ok(admin(self.parse_revoke_stmt()?)),
             // Go's repair and lock-cleanup statements are DDL nodes.
+            kw::ADMIN if self.is_kw_at(1, kw::REPAIR) && self.is_kw_at(2, kw::AFFINITY) => {
+                Ok(admin(AdminStmt::RepairAffinityTableGroup(Box::new(
+                    self.parse_repair_affinity_table_group_stmt()?,
+                ))))
+            }
             kw::ADMIN if self.is_kw_at(1, kw::REPAIR) => {
                 Ok(ddl(DdlStmt::RepairTable(Box::new(self.parse_repair_table()?))))
             }
@@ -280,6 +285,11 @@ impl<'sql> Parser<'sql> {
             kw::MASKING if self.is_kw_at(2, kw::POLICY) => {
                 return Ok(ddl(self.parse_create_masking_policy_stmt()?));
             }
+            kw::AFFINITY => {
+                return Ok(ddl(DdlStmt::CreateAffinityTableGroup(Box::new(
+                    self.parse_create_affinity_table_group_stmt()?,
+                ))));
+            }
             kw::PLACEMENT if self.is_kw_at(2, kw::POLICY) => return Ok(ddl(DdlStmt::CreatePlacementPolicy(Box::new(self.parse_create_placement_policy_stmt()?)))),
             kw::OR if self.is_kw_at(2, kw::REPLACE) => {
                 return match self.peek_n(3).keyword {
@@ -363,6 +373,9 @@ impl<'sql> Parser<'sql> {
             kw::MATERIALIZED if self.names_materialized_view() => {
                 Ok(ddl(self.parse_materialized_view_ddl_statement()?))
             }
+            kw::AFFINITY => Ok(ddl(DdlStmt::DropAffinityTableGroup(Box::new(
+                self.parse_drop_affinity_table_group_stmt()?,
+            )))),
             kw::PLACEMENT if self.is_kw_at(2, kw::POLICY) => {
                 Ok(ddl(DdlStmt::DropPlacementPolicy(Box::new(self.parse_drop_placement_policy_stmt()?))))
             }
@@ -735,6 +748,7 @@ const STATEMENT_HEADS: &[&[tidb_lexer::KeywordId]] = &[
     &[kw::CANCEL, kw::MATERIALIZED, kw::VIEW],
     &[kw::CANCEL, kw::TRAFFIC, kw::JOBS],
     &[kw::COMPARE, kw::MATERIALIZED, kw::VIEW],
+    &[kw::CREATE, kw::AFFINITY, kw::TABLE, kw::GROUP],
     &[kw::CREATE, kw::BINDING],
     &[kw::CREATE, kw::COLUMNAR, kw::INDEX],
     &[kw::CREATE, kw::DATABASE],
@@ -763,6 +777,7 @@ const STATEMENT_HEADS: &[&[tidb_lexer::KeywordId]] = &[
     &[kw::CREATE, kw::VIEW],
     &[kw::DEALLOCATE, kw::PREPARE],
     &[kw::DISTRIBUTE, kw::TABLE],
+    &[kw::DROP, kw::AFFINITY, kw::TABLE, kw::GROUP],
     &[kw::DROP, kw::BINDING],
     &[kw::DROP, kw::DATABASE],
     &[kw::DROP, kw::GLOBAL, kw::BINDING],

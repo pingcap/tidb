@@ -112,6 +112,7 @@ fn admin_plan_has_result_schema(admin: &tidb_ast::AdminStmt) -> bool {
         | AdminStmt::Reload(_)
         | AdminStmt::SetBdrRole(_)
         | AdminStmt::UnsetBdrRole
+        | AdminStmt::RepairAffinityTableGroup(_)
         | AdminStmt::AlterDdlJobs(_)
         | AdminStmt::Plugins { .. }
         | AdminStmt::BindingControl(_)

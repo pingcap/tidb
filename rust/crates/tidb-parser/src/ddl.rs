@@ -770,9 +770,7 @@ impl<'sql> Parser<'sql> {
         if self.peek().kind != TokenKind::Ident {
             return Err(self.err_here("expected AFFINITY_POLICY"));
         }
-        let token = self.peek();
-        let named = token.text.eq_ignore_ascii_case("AFFINITY_POLICY")
-            && !matches!(self.source.as_bytes().get(token.offset), Some(b'`' | b'"'));
+        let named = self.at_bare_word("AFFINITY_POLICY");
         self.advance();
         self.accept_eq();
         let policy = self.parse_table_option_string("AFFINITY_POLICY")?;

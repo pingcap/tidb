@@ -245,6 +245,11 @@ impl<'sql> Parser<'sql> {
                 TableOption::TtlJobInterval(value)
             }
             kw::AUTOEXTEND_SIZE => TableOption::AutoextendSize(self.table_option_name()?),
+            kw::AFFINITY if self.is_kw_at(1, kw::TABLE) => {
+                self.expect_affinity_table_group()?;
+                self.accept_eq();
+                TableOption::AffinityTableGroup(self.parse_string_name()?)
+            }
             kw::AFFINITY => TableOption::Affinity(self.table_option_name()?),
             kw::PAGE_CHECKSUM => TableOption::PageChecksum(self.table_option_number()?),
             kw::PAGE_COMPRESSED => TableOption::PageCompressed(self.table_option_number()?),

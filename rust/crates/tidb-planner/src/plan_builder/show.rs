@@ -34,6 +34,7 @@ use super::PlanBuilder;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::sort::LogicalSort;
+use crate::calc_found_rows::not_supported_yet;
 use crate::common_plans::{Plan, ShowNextRowID};
 use tidb_planner_core_operator_logicalop::show_ddl_jobs::LogicalShowDDLJobs;
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalShow, ShowContents};
@@ -116,6 +117,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let (schema_l, table_l) = table_names(show);
 
         match show.tp {
+            // TODO: replace this case when the affinity table group SHOW
+            // statements are implemented.
+            T::AffinityTableGroups => return Err(not_supported_yet("SHOW AFFINITY TABLE GROUPS")),
+            T::AffinityTableGroupStatus => return Err(not_supported_yet("SHOW AFFINITY TABLE GROUP STATUS")),
+            T::CreateAffinityTableGroup => return Err(not_supported_yet("SHOW CREATE AFFINITY TABLE GROUP")),
             T::Databases | T::Variables | T::Tables | T::MaterializedViews | T::MaterializedViewLogs
             | T::Columns | T::TableStatus | T::Collation | T::Affinity => {
                 if matches!(show.tp, T::Tables | T::TableStatus | T::MaterializedViews | T::MaterializedViewLogs)

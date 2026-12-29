@@ -325,6 +325,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             | AdminStmt::AlterInstance(_)
             | AdminStmt::AlterRange(_)
             | AdminStmt::DropProcedure(_)
+            | AdminStmt::RepairAffinityTableGroup(_)
             // Go master: `buildSimple` for `CancelMaterializedViewJobStmt`.
             | AdminStmt::CancelMaterializedViewJob(_) => return self.build_simple(stmt),
             AdminStmt::RefreshMaterializedView(refresh) => return self.build_refresh_materialized_view(refresh),
@@ -362,6 +363,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         specific("RELOAD"),
                     ),
                 },
+                // TODO: replace this case when ADMIN REPAIR AFFINITY TABLE
+                // GROUP is implemented as a synchronous admin command.
+                AdminStmt::RepairAffinityTableGroup(_) => {
+                    return Err(crate::calc_found_rows::not_supported_yet("ADMIN REPAIR AFFINITY TABLE GROUP"));
+                }
                 AdminStmt::DropStats(drop) => self.require_insert_and_select_priv(drop.tables.iter()),
                 AdminStmt::Grant(grant) => {
                     self.collect_visit_info_from_grant(
@@ -1466,6 +1472,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 false,
                 specific("SUPER or PLACEMENT_ADMIN"),
             ),
+            DdlStmt::CreateAffinityTableGroup(_) | DdlStmt::DropAffinityTableGroup(_) => self
+                .append_dynamic_visit_info(
+                    &["AFFINITY_TABLE_GROUP_ADMIN"],
+                    false,
+                    specific("SUPER or AFFINITY_TABLE_GROUP_ADMIN"),
+                ),
             DdlStmt::CreateResourceGroup(_)
             | DdlStmt::AlterResourceGroup(_)
             | DdlStmt::DropResourceGroup(_) => self.append_dynamic_visit_info(

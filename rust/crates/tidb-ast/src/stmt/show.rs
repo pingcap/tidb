@@ -99,6 +99,9 @@ pub enum ShowStmtType {
     Distributions,
     DistributionJobs,
     Affinity,
+    AffinityTableGroups,
+    AffinityTableGroupStatus,
+    CreateAffinityTableGroup,
 }
 
 /// Go `ast.ShowStmt`.
@@ -122,6 +125,9 @@ pub struct ShowStmt {
     pub index_name: String,
     /// Go `ResourceGroupName`.
     pub resource_group_name: String,
+    /// Go `AffinityTableGroupName`, for SHOW AFFINITY TABLE GROUP STATUS and
+    /// SHOW CREATE AFFINITY TABLE GROUP.
+    pub affinity_table_group_name: String,
     /// Go `Flag`, parsed modifiers such as FULL.
     pub flag: i64,
     /// Go `Full`.
@@ -199,6 +205,7 @@ impl ShowStmt {
             column: None,
             index_name: String::new(),
             resource_group_name: String::new(),
+            affinity_table_group_name: String::new(),
             flag: 0,
             full: false,
             user: None,
@@ -318,6 +325,15 @@ impl ShowStmt {
             T::CreateResourceGroup => {
                 out.push_str("CREATE RESOURCE GROUP ");
                 out.push_str(&back_quote(&self.resource_group_name));
+            }
+            T::CreateAffinityTableGroup => {
+                out.push_str("CREATE AFFINITY TABLE GROUP ");
+                out.push_str(&back_quote(&self.affinity_table_group_name));
+            }
+            T::AffinityTableGroupStatus => {
+                out.push_str("AFFINITY TABLE GROUP STATUS ");
+                out.push_str(&back_quote(&self.affinity_table_group_name));
+                self.restore_like_or_where(out, context);
             }
             T::CreateUser => {
                 out.push_str("CREATE USER ");
@@ -562,6 +578,7 @@ impl ShowStmt {
                     T::SessionStates => out.push_str("SESSION_STATES"),
                     T::ReplicaStatus => out.push_str("REPLICA STATUS"),
                     T::Affinity => out.push_str("AFFINITY"),
+                    T::AffinityTableGroups => out.push_str("AFFINITY TABLE GROUPS"),
                     // Go: "Unknown ShowStmt type".
                     _ => {}
                 }
