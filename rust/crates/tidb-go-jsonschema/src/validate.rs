@@ -1,14 +1,14 @@
 //! Go `validation_state.go` and the `ValidateKeyword` of every keyword.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Map, Value as Json};
 
 use crate::reference::{References, Scope};
-use crate::schema::{Keyword, Schema, SchemaType};
+use crate::schema::{Child, Items, Keyword, PatternSchema, Schema, SchemaType};
 use crate::RuntimeError;
 
 pub(crate) type Validation = Result<(), RuntimeError>;
@@ -281,57 +281,19 @@ impl Keyword {
             Self::AllOf(schemas) => return all_of(schemas, state, data),
             Self::AnyOf(schemas) => return any_of(schemas, state, data),
             Self::OneOf(schemas) => return one_of(schemas, state, data),
-            Self::Not(schema) => {
-                let valid = Cell::new(true);
-                let mut sub_state = State { valid: &valid, ..state.sub_state() };
-                schema.validate(&mut sub_state, data)?;
-                !valid.get()
-            }
-            Self::PatternProperties(patterns) => {
-                for (key, value) in data.as_object().into_iter().flatten() {
-                    for pattern in patterns {
-                        if !pattern.re.is_match(key) {
-                            continue;
-                        }
-                        state.set_evaluated_name(key);
-                        let valid = Cell::new(true);
-                        let mut sub_state = State { valid: &valid, ..state.sub_state() };
-                        let schema = pattern.schema.as_ref();
-                        validate_child(schema, &mut sub_state, Instance::Value(value))?;
-                        if valid.get() {
-                            state.update_evaluated(&sub_state);
-                        } else {
-                            state.add_error();
-                        }
-                    }
-                }
-                true
-            }
+            Self::Not(schema) => return not(schema, state, data),
+            Self::PatternProperties(patterns) => return pattern_properties(patterns, state, data),
             Self::Required(names) => data
                 .as_object()
                 .is_none_or(|object| names.iter().all(|name| object.contains_key(name))),
-            Self::PropertyNames(schema) => {
-                for (key, value) in data.as_object().into_iter().flatten() {
-                    schema.validate(&mut state.sub_state(), Instance::Name(key, value))?;
-                }
-                true
-            }
+            Self::PropertyNames(schema) => return property_names(schema, state, data),
             Self::MaxProperties(limit) => {
                 data.as_object().is_none_or(|object| length(object.len()) <= *limit)
             }
             Self::MinProperties(limit) => {
                 data.as_object().is_none_or(|object| length(object.len()) >= *limit)
             }
-            Self::DependentSchemas(schemas) => {
-                if let Some(object) = data.as_object() {
-                    for (name, schema) in schemas {
-                        if object.contains_key(name) {
-                            validate_child(schema.as_ref(), &mut state.sub_state(), data)?;
-                        }
-                    }
-                }
-                true
-            }
+            Self::DependentSchemas(schemas) => return dependent_schemas(schemas, state, data),
             // Go tests `obj[name] == nil`: a null member counts as missing.
             Self::DependentRequired(required) => data.as_object().is_none_or(|object| {
                 let present = |name: &String| object.get(name).is_some_and(|v| !v.is_null());
@@ -339,19 +301,7 @@ impl Keyword {
                     !present(name) || dependencies.iter().all(present)
                 })
             }),
-            Self::Items(items) => {
-                let elements = data.as_array().unwrap_or_default();
-                let mut sub_state = state.sub_state();
-                for (index, element) in elements.iter().enumerate() {
-                    let schema = items.schemas.get(if items.single { 0 } else { index });
-                    let Some(schema) = schema else { break };
-                    sub_state.clear();
-                    validate_child(schema.as_ref(), &mut sub_state, Instance::Value(element))?;
-                    sub_state.last_evaluated_index = length(index);
-                    state.update_evaluated(&sub_state);
-                }
-                true
-            }
+            Self::Items(schemas) => return items(schemas, state, data),
             Self::MaxItems(limit) => {
                 data.as_array().is_none_or(|elements| length(elements.len()) <= *limit)
             }
@@ -363,22 +313,7 @@ impl Keyword {
                     !elements[..index].iter().any(|earlier| deep_equal(earlier, element))
                 })
             }),
-            Self::Contains(schema) => {
-                let Some(elements) = data.as_array() else { return Ok(()) };
-                let mut matched = 0;
-                let valid = Cell::new(true);
-                let mut sub_state = State { valid: &valid, ..state.sub_state() };
-                for element in elements {
-                    sub_state.clear();
-                    valid.set(true);
-                    schema.validate(&mut sub_state, Instance::Value(element))?;
-                    matched += i64::from(valid.get());
-                }
-                if matched > 0 {
-                    state.contained = Some(matched);
-                }
-                matched > 0
-            }
+            Self::Contains(schema) => return contains(schema, state, data),
             Self::MaxContains(limit) => match (data.as_array(), state.contained) {
                 (Some(_), Some(contained)) => contained <= *limit,
                 _ => true,
@@ -411,81 +346,184 @@ impl Keyword {
                 true
             }
             Self::Format(format) => data.as_str().is_none_or(|text| format.is_valid(text)),
-            Self::Properties(schemas) => {
-                let Some(object) = data.as_object() else { return Ok(()) };
-                let valid = Cell::new(true);
-                let mut sub_state = State { valid: &valid, ..state.sub_state() };
-                for (name, schema) in schemas {
-                    let Some((key, value)) = object.get_key_value(name) else { continue };
-                    state.set_evaluated_name(key);
-                    sub_state.clear();
-                    valid.set(true);
-                    validate_child(schema.as_ref(), &mut sub_state, Instance::Value(value))?;
-                    if valid.get() {
-                        state.update_evaluated(&sub_state);
-                    } else {
-                        state.add_error();
-                    }
-                }
-                true
-            }
-            Self::AdditionalProperties(schema) => {
-                let mut sub_state = state.cleared_sub_state();
-                for (key, value) in data.as_object().into_iter().flatten() {
-                    if state.is_evaluated_name(key) {
-                        continue;
-                    }
-                    if schema.kind == SchemaType::False {
-                        state.add_error();
-                        break;
-                    }
-                    state.set_evaluated_name(key);
-                    sub_state.clear();
-                    schema.validate(&mut sub_state, Instance::Value(value))?;
-                    state.update_evaluated(&sub_state);
-                }
-                true
-            }
-            Self::AdditionalItems(schema) => {
-                let elements = data.as_array().unwrap_or_default();
-                if state.last_evaluated_index < 0 {
-                    return Ok(());
-                }
-                let first = usize::try_from(state.last_evaluated_index).unwrap_or(0) + 1;
-                for (index, element) in elements.iter().enumerate().skip(first) {
-                    if schema.kind == SchemaType::False {
-                        state.add_error();
-                        break;
-                    }
-                    let mut sub_state = state.cleared_sub_state();
-                    sub_state.last_evaluated_index = length(index);
-                    schema.validate(&mut sub_state, Instance::Value(element))?;
-                    state.update_evaluated(&sub_state);
-                }
-                true
-            }
-            Self::UnevaluatedProperties(schema) => {
-                let mut sub_state = state.cleared_sub_state();
-                for (key, value) in data.as_object().into_iter().flatten() {
-                    if !state.is_evaluated_name(key) {
-                        schema.validate(&mut sub_state, Instance::Value(value))?;
-                    }
-                }
-                true
-            }
-            Self::UnevaluatedItems(schema) => {
-                let first = usize::try_from(state.last_evaluated_index + 1).unwrap_or(0);
-                for element in data.as_array().unwrap_or_default().iter().skip(first) {
-                    schema.validate(&mut state.cleared_sub_state(), Instance::Value(element))?;
-                }
-                true
-            }
+            Self::Properties(schemas) => return properties(schemas, state, data),
+            Self::AdditionalProperties(schema) => return additional_properties(schema, state, data),
+            Self::AdditionalItems(schema) => return additional_items(schema, state, data),
+            Self::UnevaluatedProperties(schema) => return unevaluated_properties(schema, state, data),
+            Self::UnevaluatedItems(schema) => return unevaluated_items(schema, state, data),
         };
         if !valid {
             state.add_error();
         }
         Ok(())
     }
+}
+
+/// Go `Not.ValidateKeyword`.
+fn not<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let valid = Cell::new(true);
+    let mut sub_state = State { valid: &valid, ..state.sub_state() };
+    schema.validate(&mut sub_state, data)?;
+    if valid.get() {
+        state.add_error();
+    }
+    Ok(())
+}
+
+/// Go `PatternProperties.ValidateKeyword`.
+fn pattern_properties<'d>(patterns: &[PatternSchema], state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    for (key, value) in data.as_object().into_iter().flatten() {
+        for pattern in patterns {
+            if !pattern.re.is_match(key) {
+                continue;
+            }
+            state.set_evaluated_name(key);
+            let valid = Cell::new(true);
+            let mut sub_state = State { valid: &valid, ..state.sub_state() };
+            let schema = pattern.schema.as_ref();
+            validate_child(schema, &mut sub_state, Instance::Value(value))?;
+            if valid.get() {
+                state.update_evaluated(&sub_state);
+            } else {
+                state.add_error();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go `PropertyNames.ValidateKeyword`.
+fn property_names<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    for (key, value) in data.as_object().into_iter().flatten() {
+        schema.validate(&mut state.sub_state(), Instance::Name(key, value))?;
+    }
+    Ok(())
+}
+
+/// Go `DependentSchemas.ValidateKeyword`.
+fn dependent_schemas<'d>(schemas: &BTreeMap<String, Child>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    if let Some(object) = data.as_object() {
+        for (name, schema) in schemas {
+            if object.contains_key(name) {
+                validate_child(schema.as_ref(), &mut state.sub_state(), data)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Go `Items.ValidateKeyword`.
+fn items<'d>(items: &Items, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let elements = data.as_array().unwrap_or_default();
+    let mut sub_state = state.sub_state();
+    for (index, element) in elements.iter().enumerate() {
+        let schema = items.schemas.get(if items.single { 0 } else { index });
+        let Some(schema) = schema else { break };
+        sub_state.clear();
+        validate_child(schema.as_ref(), &mut sub_state, Instance::Value(element))?;
+        sub_state.last_evaluated_index = length(index);
+        state.update_evaluated(&sub_state);
+    }
+    Ok(())
+}
+
+/// Go `Contains.ValidateKeyword`.
+fn contains<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let Some(elements) = data.as_array() else { return Ok(()) };
+    let mut matched = 0;
+    let valid = Cell::new(true);
+    let mut sub_state = State { valid: &valid, ..state.sub_state() };
+    for element in elements {
+        sub_state.clear();
+        valid.set(true);
+        schema.validate(&mut sub_state, Instance::Value(element))?;
+        matched += i64::from(valid.get());
+    }
+    if matched > 0 {
+        state.contained = Some(matched);
+    } else {
+        state.add_error();
+    }
+    Ok(())
+}
+
+/// Go `Properties.ValidateKeyword`.
+fn properties<'d>(schemas: &BTreeMap<String, Child>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let Some(object) = data.as_object() else { return Ok(()) };
+    let valid = Cell::new(true);
+    let mut sub_state = State { valid: &valid, ..state.sub_state() };
+    for (name, schema) in schemas {
+        let Some((key, value)) = object.get_key_value(name) else { continue };
+        state.set_evaluated_name(key);
+        sub_state.clear();
+        valid.set(true);
+        validate_child(schema.as_ref(), &mut sub_state, Instance::Value(value))?;
+        if valid.get() {
+            state.update_evaluated(&sub_state);
+        } else {
+            state.add_error();
+        }
+    }
+    Ok(())
+}
+
+/// Go `AdditionalProperties.ValidateKeyword`.
+fn additional_properties<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let mut sub_state = state.cleared_sub_state();
+    for (key, value) in data.as_object().into_iter().flatten() {
+        if state.is_evaluated_name(key) {
+            continue;
+        }
+        if schema.kind == SchemaType::False {
+            state.add_error();
+            break;
+        }
+        state.set_evaluated_name(key);
+        sub_state.clear();
+        schema.validate(&mut sub_state, Instance::Value(value))?;
+        state.update_evaluated(&sub_state);
+    }
+    Ok(())
+}
+
+/// Go `AdditionalItems.ValidateKeyword`.
+fn additional_items<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let elements = data.as_array().unwrap_or_default();
+    if state.last_evaluated_index < 0 {
+        return Ok(());
+    }
+    let first = usize::try_from(state.last_evaluated_index).unwrap_or(0) + 1;
+    for (index, element) in elements.iter().enumerate().skip(first) {
+        if schema.kind == SchemaType::False {
+            state.add_error();
+            break;
+        }
+        let mut sub_state = state.cleared_sub_state();
+        sub_state.last_evaluated_index = length(index);
+        schema.validate(&mut sub_state, Instance::Value(element))?;
+        state.update_evaluated(&sub_state);
+    }
+    Ok(())
+}
+
+/// Go `UnevaluatedProperties.ValidateKeyword`.
+fn unevaluated_properties<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let mut sub_state = state.cleared_sub_state();
+    for (key, value) in data.as_object().into_iter().flatten() {
+        if !state.is_evaluated_name(key) {
+            schema.validate(&mut sub_state, Instance::Value(value))?;
+        }
+    }
+    Ok(())
+}
+
+/// Go `UnevaluatedItems.ValidateKeyword`.
+fn unevaluated_items<'d>(schema: &Arc<Schema>, state: &mut State<'d, '_>, data: Instance<'d>) -> Validation {
+    let first = usize::try_from(state.last_evaluated_index + 1).unwrap_or(0);
+    for element in data.as_array().unwrap_or_default().iter().skip(first) {
+        schema.validate(&mut state.cleared_sub_state(), Instance::Value(element))?;
+    }
+    Ok(())
 }
 
 fn length(count: usize) -> i64 {
