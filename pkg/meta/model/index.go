@@ -247,7 +247,6 @@ type IndexInfo struct {
 	Columns             []*IndexColumn     `json:"idx_cols"` // Index columns.
 	State               SchemaState        `json:"state"`
 	BackfillState       BackfillState      `json:"backfill_state"`
-	BackfillRollback    bool               `json:"backfill_rollback,omitempty"`
 	Comment             string             `json:"comment"`                 // Comment
 	Tp                  ast.IndexType      `json:"index_type"`              // Index type: Btree, Hash, Rtree, Vector, Inverted, Fulltext
 	Unique              bool               `json:"is_unique"`               // Whether the index is unique.

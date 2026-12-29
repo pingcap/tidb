@@ -707,9 +707,7 @@ func GenTempIdxKeyByState(indexInfo *model.IndexInfo, indexKey kv.Key) (key, tem
 			tablecodec.IndexKey2TempIndexKey(indexKey)
 			// Transactions in DeleteOnly/WriteOnly commit before the backfill snapshot,
 			// so their temp index writes must not be replayed on merge.
-			// Rollback returns to DeleteOnly after the snapshot, so keep writing
-			// backfill deletes for readers still in WriteReorganization.
-			if (indexInfo.State == model.StateDeleteOnly || indexInfo.State == model.StateWriteOnly) && !indexInfo.BackfillRollback {
+			if indexInfo.State == model.StateDeleteOnly || indexInfo.State == model.StateWriteOnly {
 				return nil, indexKey, tablecodec.TempIndexKeyTypeDelete
 			}
 			return nil, indexKey, tablecodec.TempIndexKeyTypeBackfill
@@ -859,13 +857,12 @@ func FetchDuplicatedHandleForTempIndexKey(ctx context.Context, tempKey kv.Key,
 	return originHandle, tempRawVal, nil
 }
 
-// Double writes update the normal key directly. Backfill covers pre-reorg
-// deletes, but a pre-reorg insert can still be waiting to be backfilled.
+// Double writes update the normal key directly. Only merge readers can
+// rely on the normal key for pre-reorg operations, since a rollback from
+// Running can also leave a 'd' delete without updating the normal key.
 func normalIndexCovers(elem *tablecodec.TempIndexValueElem, readerTempKeyVer byte) bool {
 	return elem.KeyVer == tablecodec.TempIndexKeyTypeMerge ||
-		(elem.KeyVer == tablecodec.TempIndexKeyTypeDelete &&
-			(readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge ||
-				(elem.Delete && readerTempKeyVer == tablecodec.TempIndexKeyTypeBackfill)))
+		(elem.KeyVer == tablecodec.TempIndexKeyTypeDelete && readerTempKeyVer == tablecodec.TempIndexKeyTypeMerge)
 }
 
 func fetchOriginDuplicatedHandle(ctx context.Context, tempKey kv.Key, txn kv.Transaction) (kv.Handle, error) {

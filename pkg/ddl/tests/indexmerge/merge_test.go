@@ -360,6 +360,7 @@ func TestAddIndexMergeDeleteUniqueOnWriteOnly(t *testing.T) {
 		}
 	})
 	tk.MustExec("alter table t add unique index idx(a);")
+	tk.MustQuery("select b from t where a = 1").Check(testkit.Rows("8"))
 	tk.MustExec("admin check table t;")
 }
 

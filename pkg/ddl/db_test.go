@@ -189,10 +189,6 @@ func TestAddExpressionIndexRollback(t *testing.T) {
 		if job.IsRollingback() {
 			if job.SchemaState == model.StateDeleteOnly && !rollbackDeleteOnlySynced && checkErr == nil {
 				rollbackDeleteOnlySynced = true
-				idx := testutil.FindIdxInfo(domain.GetDomain(tk1.Session()), "test", "t1", "expr_idx")
-				if assert.NotNil(t, idx) && idx.BackfillState == model.BackfillStateRunning {
-					assert.True(t, idx.BackfillRollback)
-				}
 				_, checkErr = tk1.Exec("insert into t1 values (8, 8, 8)")
 			}
 			return
