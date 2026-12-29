@@ -1388,8 +1388,7 @@ type SlowQueryExtractor struct {
 	SkipRequest bool
 	TimeRanges  []*TimeRange
 	// Enable is true means the executor should use the time range to locate the slow-log file that need to be parsed.
-	// Enable is false, means the executor should keep the behavior compatible with before, which is only parse the
-	// current slow-log file.
+	// Enable is false, means the executor should parse the current slow-log file and all its rotated files.
 	Enable bool
 	Desc   bool
 	// Limit is a hint for early-exit optimizations when scanning slow log files.
@@ -1564,7 +1563,7 @@ func (e *SlowQueryExtractor) ExplainInfo(pp base.PhysicalPlan) string {
 		return "skip_request: true"
 	}
 	if !e.Enable {
-		return fmt.Sprintf("only search in the current '%v' file", p.SCtx().GetSessionVars().SlowQueryFile)
+		return fmt.Sprintf("search in the current '%v' file and its rotated files", p.SCtx().GetSessionVars().SlowQueryFile)
 	}
 	startTime := e.TimeRanges[0].StartTime.In(p.SCtx().GetSessionVars().StmtCtx.TimeZone())
 	endTime := e.TimeRanges[0].EndTime.In(p.SCtx().GetSessionVars().StmtCtx.TimeZone())
