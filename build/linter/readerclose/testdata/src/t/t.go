@@ -920,3 +920,60 @@ func goodCallbackAddrBoxHelper(ctx context.Context, s Storage) error {
 	defer runAddrBox(&p)
 	return nil
 }
+
+func readOnlyCallbackPtr(_ *func()) {}
+
+func forwardAfterReadOnly(p *func()) *func() {
+	readOnlyCallbackPtr(p)
+	return p
+}
+
+func goodCallbackReadOnlyForward(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_ro_fwd.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	defer (*forwardAfterReadOnly(&c.fn))()
+	return nil
+}
+
+func overwriteAndRunAddrBox(p *addrBox) {
+	*p.addr = func() {}
+	(*p.addr)()
+}
+
+func badCallbackAddrBoxHelperReloadOverwrite(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_addrbox_reload_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer overwriteAndRunAddrBox(&p)
+	return nil
+}
+
+func badCallbackReplacedAfterDeferHelper(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_replaced_after_defer.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer runAddrBox(&p)
+	c.fn = func() {}
+	return nil
+}
+
+func goodDirectDeferEvalBeforeReplace(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_direct_defer_before_replace.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer (*p.addr)()
+	c.fn = func() {}
+	return nil
+}

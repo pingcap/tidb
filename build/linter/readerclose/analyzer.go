@@ -668,6 +668,9 @@ func structSlotOverwritten(base ssa.Value, field int, origStore, readInstr ssa.I
 		}
 		return false
 	}
+	if _, isDefer := readInstr.(*ssa.Defer); isDefer {
+		return useInvalidatedBeforeDeferRun(origStore, readInstr, isOverwrite)
+	}
 	return useInvalidatedByStoreOrder(origStore, readInstr, isOverwrite)
 }
 
@@ -696,7 +699,39 @@ func sliceSlotOverwritten(containers []ssa.Value, idx ssa.Value, origStore, read
 		}
 		return false
 	}
+	if _, isDefer := readInstr.(*ssa.Defer); isDefer {
+		return useInvalidatedBeforeDeferRun(origStore, readInstr, isOverwrite)
+	}
 	return useInvalidatedByStoreOrder(origStore, readInstr, isOverwrite)
+}
+
+// useInvalidatedBeforeDeferRun checks both registration-time invalidation (e.g.,
+// overwritten before defer) and exit-time invalidation (overwritten between defer
+// registration and a reachable Return, where the deferred helper actually executes).
+func useInvalidatedBeforeDeferRun(origStore, deferInstr ssa.Instruction, isOverwrite func(ssa.Instruction) bool) bool {
+	if useInvalidatedByStoreOrder(origStore, deferInstr, isOverwrite) {
+		return true
+	}
+	fn := deferInstr.Parent()
+	if fn == nil {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		for _, instr := range b.Instrs {
+			ret, ok := instr.(*ssa.Return)
+			if !ok {
+				continue
+			}
+			// Only check returns reachable from deferInstr.
+			if useInvalidatedByStoreOrder(deferInstr, ret, func(ssa.Instruction) bool { return false }) {
+				continue
+			}
+			if useInvalidatedByStoreOrder(origStore, ret, isOverwrite) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func valueMayAlias(v, target ssa.Value, seen map[ssa.Value]bool) bool {
@@ -720,10 +755,32 @@ func valueMayAlias(v, target ssa.Value, seen map[ssa.Value]bool) bool {
 	return false
 }
 
-// helperOverwritesParamSlot conservatively reports whether fn may modify *param,
-// either directly via a store through param/phi-alias or indirectly by passing or
-// storing param (or an alias) into another call, closure, channel, or memory slot.
-func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter) bool {
+func sameSlotPointerLoad(a, b ssa.Value) bool {
+	if valueMayAlias(a, b, map[ssa.Value]bool{}) {
+		return true
+	}
+	ua, oka := a.(*ssa.UnOp)
+	ub, okb := b.(*ssa.UnOp)
+	if !oka || !okb || ua.Op != token.MUL || ub.Op != token.MUL {
+		return false
+	}
+	switch xa := ua.X.(type) {
+	case *ssa.FieldAddr:
+		if xb, ok := ub.X.(*ssa.FieldAddr); ok {
+			return xa.Field == xb.Field && valueMayAlias(xa.X, xb.X, map[ssa.Value]bool{})
+		}
+	case *ssa.IndexAddr:
+		if xb, ok := ub.X.(*ssa.IndexAddr); ok {
+			return valueMayAlias(xa.X, xb.X, map[ssa.Value]bool{}) && mapKeysMatch(xa.Index, xb.Index)
+		}
+	}
+	return false
+}
+
+// helperOverwritesParamSlot reports whether fn may modify *param, recursively
+// inspecting same-package callees up to maxDepth and conservatively returning
+// true when a callee body is unavailable or param escapes via store/send/closure.
+func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter, depth int) bool {
 	if fn == nil || param == nil {
 		return false
 	}
@@ -739,8 +796,15 @@ func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter) bool {
 				if valueMayAlias(common.Value, param, map[ssa.Value]bool{}) {
 					return true
 				}
-				for _, arg := range common.Args {
-					if valueMayAlias(arg, param, map[ssa.Value]bool{}) {
+				callee := common.StaticCallee()
+				for i, arg := range common.Args {
+					if !valueMayAlias(arg, param, map[ssa.Value]bool{}) {
+						continue
+					}
+					if callee == nil || len(callee.Blocks) == 0 || depth >= maxDepth || i >= len(callee.Params) {
+						return true
+					}
+					if helperOverwritesParamSlot(callee, callee.Params[i], depth+1) {
 						return true
 					}
 				}
@@ -831,7 +895,7 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 								inv = func(read ssa.Instruction) bool {
 									return useInvalidatedByStoreOrder(nil, read, func(si ssa.Instruction) bool {
 										st, ok := si.(*ssa.Store)
-										return ok && valueMayAlias(st.Addr, ptrLoad, map[ssa.Value]bool{})
+										return ok && sameSlotPointerLoad(st.Addr, ptrLoad)
 									})
 								}
 							}
@@ -846,7 +910,7 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 								inv = func(read ssa.Instruction) bool {
 									return useInvalidatedByStoreOrder(nil, read, func(si ssa.Instruction) bool {
 										st, ok := si.(*ssa.Store)
-										return ok && valueMayAlias(st.Addr, ptrLoad, map[ssa.Value]bool{})
+										return ok && sameSlotPointerLoad(st.Addr, ptrLoad)
 									})
 								}
 							}
@@ -879,7 +943,7 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 						push(param, cur.depth+1, helperInvalid)
 						// If the call returns this unchanged pointer back to the caller without
 						// overwriting *param, propagate it to the corresponding caller-side result.
-						if callIns, ok := x.(*ssa.Call); ok && !helperOverwritesParamSlot(callee, param) {
+						if callIns, ok := x.(*ssa.Call); ok && !helperOverwritesParamSlot(callee, param, cur.depth+1) {
 							if _, isTuple := callIns.Type().(*types.Tuple); !isTuple {
 								if pIdx, matched := returnedUnchangedParam(callee, 0); matched && pIdx == i {
 									push(callIns, cur.depth, cur.isInvalid)
