@@ -571,7 +571,6 @@ pkg/server	rpc_server.go	Error	panic when RPC server handing batch commands
 pkg/server	rpc_server.go	Error	panic when RPC server handing coprocessor stream, send response to stream error
 pkg/server	rpc_server.go	Info	RPC server batch commands receive unknown request
 pkg/server	rpc_server.go	Warn	panic when RPC server handing coprocessor stream
-pkg/server	server.go	Error	Error getting SystemTZ, use default value instead
 pkg/server	server.go	Error	Failed to get UNIX socket peer credentials
 pkg/server	server.go	Error	PROXY protocol failed
 pkg/server	server.go	Error	accept failed
@@ -658,28 +657,8 @@ pkg/statistics/handle/autoanalyze/priorityqueue	job.go	Warn	Fail to get average 
 pkg/statistics/handle/autoanalyze/priorityqueue	job.go	Warn	Fail to get last failed analysis duration
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to add job to priority queue
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to delete job from priority queue
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to initialize priority queue
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to process DML changes
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to process table stats
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to recreate and push job for table
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to refresh last analysis duration
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to requeue must retry jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	DML changes processed
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Fetched all tables
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Last analysis duration refreshed
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Must retry jobs requeued
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Priority queue initialized
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Priority queue stopped
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Start to fetch DML changes of tables
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Start to refresh last analysis durations of jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Start to requeue must retry jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Updating last fetch timestamp
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Priority queue already initialized
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table gets a negative weight
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table info not found during requeueing must retry jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table info not found during updating job
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table info not found for table id
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table stats not found during refreshing last analysis duration
 pkg/statistics/handle/autoanalyze/priorityqueue	queue_ddl_handler.go	Error	Failed to delete table from priority queue
 pkg/statistics/handle/autoanalyze/priorityqueue	queue_ddl_handler.go	Error	Failed to get the job from priority queue
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Debug	Auto analyze jobs submitted successfully
