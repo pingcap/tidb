@@ -3455,14 +3455,6 @@ func (s *session) GetDistSQLCtx() *distsqlctx.DistSQLContext {
 	sc := vars.StmtCtx
 
 	dctx := sc.GetOrInitDistSQLFromCache(func() *distsqlctx.DistSQLContext {
-<<<<<<< HEAD
-		// cross ks session does not have domain.
-=======
-		var queryCopStoreLimiter *kv.QueryCopStoreLimiter
-		if vars.QueryCopStoreLimit > 0 {
-			queryCopStoreLimiter = kv.NewQueryCopStoreLimiter(vars.QueryCopStoreLimit)
-		}
->>>>>>> c49fe0b7615 (executor, session: reuse RUv2 full reports and avoid unnecessary DistSQL setup (#75610))
 		dom := s.GetDomain().(*domain.Domain)
 		reporter := ruConsumptionReporter(dom)
 		// Capture the latest global budget for this context; existing requests keep their budget.
