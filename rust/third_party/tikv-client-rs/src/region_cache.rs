@@ -6624,6 +6624,11 @@ pub(crate) mod test {
         };
         codec.decode_region_error(&mut error).unwrap();
         split.region = error.epoch_not_match.unwrap().current_regions.remove(0);
+        // Match the request plan's cache insertion, including the prefix.
+        assert_eq!(split.region.start_key, b"t1");
+        assert_eq!(split.region.end_key, b"t2");
+        (split.region.start_key, split.region.end_key) =
+            codec.physical_region_range(&split.region.start_key, &split.region.end_key);
 
         let client = Arc::new(MockRetryClient::default());
         let mut neighbour = region(2, vec![], codec.encode_key(b"t1"));

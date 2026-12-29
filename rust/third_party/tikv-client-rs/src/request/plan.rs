@@ -7982,6 +7982,20 @@ mod test {
             [(11, left.clone(), right.clone()), (12, right.clone(), codec.end_key().to_vec())],
             "the cache gets this keyspace's regions with physical keys"
         );
+        // Install the plan's actual output, without re-encoding it in the test.
+        let cache = crate::region_cache::RegionCache::new(Arc::new(
+            crate::region_cache::test::MockRetryClient::default(),
+        ));
+        for replacement in pd_client.epoch_not_match_regions() {
+            assert!(cache.add_region(replacement).await);
+        }
+        let lookup = |physical: Vec<u8>| {
+            cache.get_cached_region_by_key(&physical.into()).map(|hit| hit.id())
+        };
+        assert_eq!(lookup(left.clone()), Some(11));
+        assert_eq!(lookup(right.clone()), Some(12));
+        assert_eq!(lookup(codec.encode_key(b"m")), None);
+        assert_eq!(lookup(codec.end_key().to_vec()), None);
         let Error::RegionError(returned_error) = &returned else {
             panic!("{returned:?}");
         };
