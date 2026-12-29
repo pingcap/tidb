@@ -706,6 +706,13 @@ func (e *HashJoinV2Exec) Close() error {
 		e.hashTableContext.reset()
 	}
 	e.hashTableKept = keep
+	e.hashTableComplete.Store(false)
+	if e.ReuseHashTable {
+		// A Close that returns an error is followed by the Close of the whole statement, with no Open
+		// in between: leave nothing for it to close a second time.
+		e.closeCh = nil
+		e.prepared = false
+	}
 	for _, w := range e.ProbeWorkers {
 		w.joinChkResourceCh = nil
 	}
@@ -737,6 +744,16 @@ func (e *HashJoinV2Exec) Close() error {
 		}
 	}
 	return err
+}
+
+// ReleaseHashTableAfterLastIteration releases the hash table that a join with ReuseHashTable holds
+// for the next iteration, when the recursive CTE has no next iteration. The join stays open; it
+// returns no more rows.
+func (e *HashJoinV2Exec) ReleaseHashTableAfterLastIteration() {
+	// The table is complete once the workers of the join have stopped: nothing reads it anymore.
+	if e.ReuseHashTable && e.hashTableComplete.CompareAndSwap(true, false) && e.hashTableContext != nil {
+		e.hashTableContext.reset()
+	}
 }
 
 // SetKeepHashTableOnClose tells a join with ReuseHashTable whether the next Close ends an iteration of

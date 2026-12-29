@@ -434,6 +434,9 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 	if p.recursiveExec == nil || p.iterInTbl.NumChunks() == 0 {
 		return
 	}
+	// The hash tables kept for the next iteration are not needed once there is none. Release them
+	// here: the recursive part is closed only with the statement, after the outer query has run.
+	defer forEachReusingHashJoin(p.recursiveExec, (*join.HashJoinV2Exec).ReleaseHashTableAfterLastIteration)
 
 	if p.curIter > p.ctx.GetSessionVars().CTEMaxRecursionDepth {
 		return exeerrors.ErrCTEMaxRecursionDepth.GenWithStackByArgs(p.curIter)
@@ -502,11 +505,23 @@ func (p *cteProducer) computeRecursivePart(ctx context.Context) (err error) {
 }
 
 func setKeepHashTableOnClose(e exec.Executor, keep bool) {
+	forEachReusingHashJoin(e, func(hashJoin *join.HashJoinV2Exec) { hashJoin.SetKeepHashTableOnClose(keep) })
+}
+
+// forEachReusingHashJoin calls f for the hash joins under e that keep their hash table between the
+// iterations of a recursive CTE.
+func forEachReusingHashJoin(e exec.Executor, f func(*join.HashJoinV2Exec)) {
 	if hashJoin, ok := e.(*join.HashJoinV2Exec); ok && hashJoin.ReuseHashTable {
-		hashJoin.SetKeepHashTableOnClose(keep)
+		f(hashJoin)
 	}
 	for _, child := range e.AllChildren() {
-		setKeepHashTableOnClose(child, keep)
+		forEachReusingHashJoin(child, f)
+	}
+	// A ShuffleExec closes and opens its data sources itself: they are not among its children.
+	if shuffle, ok := e.(*ShuffleExec); ok {
+		for _, dataSource := range shuffle.dataSources {
+			forEachReusingHashJoin(dataSource, f)
+		}
 	}
 }
 
