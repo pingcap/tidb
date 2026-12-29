@@ -111,6 +111,51 @@ func discardRevertibleSubJobFailure(
 	return 0, err
 }
 
+func stageMultiSchemaSubJob(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+	spec, ok := lookupActionSpec(job.Type)
+	if !ok || spec.mscStep == nil {
+		job.State = model.JobStateCancelled
+		return 0, dbterror.ErrInvalidDDLJob.GenWithStack("unsupported multi-schema action %v", job.Type)
+	}
+	return spec.mscStep(w, jobCtx, job)
+}
+
+// Defer metadata changes to the next runStep.
+func deferToCommit(_ *worker, _ *jobContext, job *model.Job) (int64, error) {
+	job.MarkNonRevertible()
+	return 0, nil
+}
+
+func deferAfterCheck(fn mscPrecheckFunc) actionStepFunc {
+	return func(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+		done, err := fn(w, jobCtx, job)
+		if err != nil {
+			return 0, err
+		}
+		if done {
+			// Finish no-op prechecks and clear JobStateCancelled set before IF EXISTS handling.
+			job.State = model.JobStateDone
+		} else {
+			job.MarkNonRevertible()
+			failpoint.InjectCall("afterMultiSchemaPrecheck", job, &err)
+		}
+		return 0, err
+	}
+}
+
+func stageToWriteReorg(w *worker, jobCtx *jobContext, job *model.Job) (int64, error) {
+	// An older owner may have persisted this state before marking the boundary.
+	if job.SchemaState == model.StateWriteReorganization {
+		job.MarkNonRevertible()
+		return 0, nil
+	}
+	ver, err := getActionSpecs()[job.Type].runStep(w, jobCtx, job)
+	if err == nil && job.SchemaState == model.StateWriteReorganization {
+		job.MarkNonRevertible()
+	}
+	return ver, err
+}
+
 func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int64, err error) {
 	jobCtx.inInnerRunOneJobStep = true
 	jobCtx.deferStorageClassTransitionStaging = false

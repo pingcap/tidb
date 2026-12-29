@@ -201,7 +201,7 @@ func (h *StmtHistory) Count() int {
 
 type session struct {
 	// processInfo is used by ShowProcess(), and should be modified atomically.
-	processInfo atomic.Pointer[sessmgr.ProcessInfo]
+	processInfo sessionProcessInfo
 	txn         LazyTxn
 
 	mu struct {
@@ -211,6 +211,13 @@ type session struct {
 
 	currentCtx  context.Context // only use for runtime.trace, Please NEVER use it.
 	currentPlan base.Plan
+	// Only the session's transaction owner accesses this encoding. Reads can
+	// share a start TS. The commit hook overwrites LastTxnInfo independently.
+	lastTxnInfoBeforeCommit struct {
+		scope   string
+		startTS uint64
+		encoded string
+	}
 
 	// dom is *domain.Domain, use `any` to avoid import cycle.
 	// cross keyspace session doesn't have domain set.
@@ -517,18 +524,16 @@ func (s *session) TxnInfo() *txninfo.TxnInfo {
 		return nil
 	}
 
-	processInfo := s.ShowProcess()
-	if processInfo == nil {
-		// Internal sessions can write user tables without a process-list entry.
-		// Their access set is still needed by database read-only draining.
-		processInfo = &sessmgr.ProcessInfo{}
+	// Transaction scans need only the identity, even when a plan is pending.
+	// Internal sessions without a process-list entry still need their access set.
+	txnInfo.ProcessInfo = &txninfo.ProcessInfo{RelatedTableIDs: make(map[int64]struct{})}
+	s.processInfo.mu.Lock()
+	if pi := s.processInfo.current; pi != nil {
+		txnInfo.ProcessInfo.ConnectionID = pi.ID
+		txnInfo.ProcessInfo.Username = pi.User
+		txnInfo.ProcessInfo.CurrentDB = pi.DB
 	}
-	txnInfo.ProcessInfo = &txninfo.ProcessInfo{
-		ConnectionID:    processInfo.ID,
-		Username:        processInfo.User,
-		CurrentDB:       processInfo.DB,
-		RelatedTableIDs: make(map[int64]struct{}),
-	}
+	s.processInfo.mu.Unlock()
 	s.GetSessionVars().GetRelatedTableForMDL().Range(func(key, _ any) bool {
 		txnInfo.ProcessInfo.RelatedTableIDs[key.(int64)] = struct{}{}
 		return true
@@ -1071,11 +1076,16 @@ func (s *session) RollbackTxn(ctx context.Context) {
 		)
 	}
 
-	s.setLastTxnInfoBeforeTxnEnd()
+	// A forced close can overlap statement finalization. Leave the last
+	// transaction info and its cache to the statement owner in that case.
+	closing := ctx.Value(inCloseSession{}) != nil
+	if !closing {
+		s.setLastTxnInfoBeforeTxnEnd()
+	}
 	if s.txn.Valid() {
 		terror.Log(s.txn.Rollback())
 	}
-	if ctx.Value(inCloseSession{}) == nil {
+	if !closing {
 		s.cleanRetryInfo()
 	}
 	s.txn.changeToInvalid()
@@ -1098,12 +1108,16 @@ func (s *session) setLastTxnInfoBeforeTxnEnd() {
 		return
 	}
 
-	lastTxnInfo, err := json.Marshal(transaction.TxnInfo{
-		TxnScope: txnCtx.TxnScope,
-		StartTS:  txnCtx.StartTS,
-	})
-	terror.Log(err)
-	s.GetSessionVars().LastTxnInfo = string(lastTxnInfo)
+	cached := &s.lastTxnInfoBeforeCommit
+	if cached.startTS != txnCtx.StartTS || cached.scope != txnCtx.TxnScope {
+		data, err := json.Marshal(transaction.TxnInfo{
+			TxnScope: txnCtx.TxnScope,
+			StartTS:  txnCtx.StartTS,
+		})
+		terror.Log(err)
+		cached.startTS, cached.scope, cached.encoded = txnCtx.StartTS, txnCtx.TxnScope, string(data)
+	}
+	s.sessionVars.LastTxnInfo = cached.encoded
 }
 
 func (s *session) GetClient() kv.Client {
@@ -1803,6 +1817,30 @@ func (s *session) ParseSQL(ctx context.Context, sql string, params ...parser.Par
 	return res, warn, err
 }
 
+// Most process updates are superseded without ever being observed. The
+// session may overwrite pending, but a pointer returned by ShowProcess must
+// remain valid after subsequent updates. All fields are protected by mu.
+type sessionProcessInfo struct {
+	mu       sync.Mutex
+	pending  sessmgr.ProcessInfo
+	snapshot plannercore.BriefPlanSnapshot
+	// current is nil, points at pending, or points at an observer-owned copy.
+	current *sessmgr.ProcessInfo
+}
+
+func (p *sessionProcessInfo) publish() *sessmgr.ProcessInfo {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.current == &p.pending {
+		p.current = p.pending.Clone()
+		if len(p.snapshot) > 0 {
+			p.current.BriefBinaryPlan = p.snapshot.Encode()
+			p.snapshot = nil
+		}
+	}
+	return p.current
+}
+
 func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecutionTime uint64) {
 	// If command == mysql.ComSleep, it means the SQL execution is finished. The processinfo is reset to SLEEP.
 	// If the SQL finished and the session is not in transaction, the current start timestamp need to reset to 0.
@@ -1837,13 +1875,13 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		sqlCPUUsages = nil
 	}
 
+	snapshot := plannercore.CaptureBriefPlan(p)
 	pi := sessmgr.ProcessInfo{
 		ID:                    s.sessionVars.ConnectionID,
 		Port:                  s.sessionVars.Port,
 		DB:                    s.sessionVars.CurrentDB,
 		Command:               command,
 		Plan:                  p,
-		BriefBinaryPlan:       plannercore.GetBriefBinaryPlan(p),
 		RedactPlanValues:      p != nil && s.sessionVars.StmtCtx.ReadsMaskedColumn,
 		RuntimeStatsColl:      s.sessionVars.StmtCtx.RuntimeStatsColl,
 		Time:                  t,
@@ -1867,17 +1905,38 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		SessionAlias:          s.sessionVars.SessionAlias,
 		CursorTracker:         s.cursorTracker,
 	}
+	// Bound the uncompressed bytes retained on an idle session.
+	const maxDeferredPlanSize = 4096
+	if len(snapshot) > maxDeferredPlanSize {
+		pi.BriefBinaryPlan = snapshot.Encode()
+		snapshot = nil
+	}
 	if pi.RedactPlanValues {
 		pi.PlanExplainRows = plannercore.GetExplainRowsForPlan(p)
 	}
-	oldPi := s.ShowProcess()
+	_, digest := s.sessionVars.StmtCtx.SQLDigest()
+	pi.Digest = digest.String()
+	// DO NOT reset the currentPlan to nil until this query finishes execution, otherwise reentrant calls
+	// of SetProcessInfo would override Plan and BriefBinaryPlan to nil.
+	if command == mysql.ComSleep {
+		s.currentPlan = nil
+	}
+	if s.sessionVars.User != nil {
+		pi.User = s.sessionVars.User.Username
+		pi.Host = s.sessionVars.User.Hostname
+	}
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	oldPi := info.current
 	if p == nil {
 		// Store the last valid plan when the current plan is nil.
 		// This is for `explain for connection` statement has the ability to query the last valid plan.
-		if oldPi != nil && oldPi.Plan != nil && (len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
+		if oldPi != nil && oldPi.Plan != nil && (len(info.snapshot) > 0 || len(oldPi.BriefBinaryPlan) > 0 || len(oldPi.PlanExplainRows) > 0) {
 			pi.Plan = oldPi.Plan
 			pi.RuntimeStatsColl = oldPi.RuntimeStatsColl
 			pi.BriefBinaryPlan = oldPi.BriefBinaryPlan
+			snapshot = info.snapshot
 			pi.PlanExplainRows = oldPi.PlanExplainRows
 			pi.RedactPlanValues = oldPi.RedactPlanValues
 		}
@@ -1891,18 +1950,9 @@ func (s *session) SetProcessInfo(sql string, t time.Time, command byte, maxExecu
 		// Keep the last expensive txn log time, avoid print too many expensive txn logs.
 		pi.ExpensiveTxnLogTime = oldPi.ExpensiveTxnLogTime
 	}
-	_, digest := s.sessionVars.StmtCtx.SQLDigest()
-	pi.Digest = digest.String()
-	// DO NOT reset the currentPlan to nil until this query finishes execution, otherwise reentrant calls
-	// of SetProcessInfo would override Plan and BriefBinaryPlan to nil.
-	if command == mysql.ComSleep {
-		s.currentPlan = nil
-	}
-	if s.sessionVars.User != nil {
-		pi.User = s.sessionVars.User.Username
-		pi.Host = s.sessionVars.User.Hostname
-	}
-	s.processInfo.Store(&pi)
+	info.pending = pi
+	info.snapshot = snapshot
+	info.current = &info.pending
 }
 
 // ForgetLastStatement drops the statement context and the process info of the last statement, for
@@ -1913,7 +1963,12 @@ func (s *session) ForgetLastStatement() {
 	// past, so the checker would get the process killed.
 	s.sessionVars.StmtCtx = s.sessionVars.InitStatementContext()
 	// SetProcessInfo copies the plan of the old process info when the new statement has none.
-	s.processInfo.Store(nil)
+	info := &s.processInfo
+	info.mu.Lock()
+	info.pending = sessmgr.ProcessInfo{}
+	info.snapshot = nil
+	info.current = nil
+	info.mu.Unlock()
 }
 
 // ShowAsRunning shows sql as the running statement of an internal session until done is called.
@@ -1929,12 +1984,16 @@ func (s *session) ShowAsRunning(sql string) (done func()) {
 
 // UpdateProcessInfo updates the session's process info for the running statement.
 func (s *session) UpdateProcessInfo() {
-	pi := s.ShowProcess()
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	pi := info.current
 	if pi == nil || pi.CurTxnStartTS != 0 {
 		return
 	}
 	// do not modify this two fields in place, see issue: issues/50607
-	shallowCP := pi.Clone()
+	info.pending = *pi
+	shallowCP := &info.pending
 	// Update the current transaction start timestamp.
 	shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StartTS
 	if shallowCP.CurTxnStartTS == 0 {
@@ -1942,7 +2001,7 @@ func (s *session) UpdateProcessInfo() {
 		shallowCP.CurTxnStartTS = s.sessionVars.TxnCtx.StaleReadTs
 	}
 	shallowCP.CurTxnCreateTime = s.sessionVars.TxnCtx.CreateTime
-	s.processInfo.Store(shallowCP)
+	info.current = shallowCP
 }
 
 func (s *session) getOomAlarmVariablesInfo() sessmgr.OOMAlarmVariablesInfo {
@@ -2186,10 +2245,7 @@ func (s *session) getAdvisoryLockOwner() uint64 {
 	if ownerID := s.advisoryLockOwnerID.Load(); ownerID != 0 {
 		return ownerID
 	}
-	ownerID := uint64(0)
-	if processInfo := s.ShowProcess(); processInfo != nil {
-		ownerID = processInfo.ID
-	}
+	ownerID, _, _ := s.ProcessInfoIDAndStmtCtx()
 	if ownerID == 0 {
 		// Keep fallback IDs even and above uint32, outside both GCID formats.
 		// The counter is process-local, so these IDs are not globally unique.
@@ -2756,7 +2812,10 @@ func (s *session) executeStmtImpl(ctx context.Context, stmtNode ast.StmtNode) (r
 	}
 
 	if err != nil {
-		s.rollbackOnError(ctx)
+		// Compilation can execute locking subqueries and abort an explicit transaction.
+		if !sessVars.InTxn() || shouldRollbackTxnOnError(&s.txn, err) {
+			s.RollbackTxn(ctx)
+		}
 
 		// Only print log message when this SQL is from the user.
 		// Mute the warning for internal SQLs.
@@ -3465,6 +3524,10 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 			if cached.Stmt.SchemaVersion == is.SchemaMetaVersion() {
 				newStmt, rebuildErr := s.rebuildFromPrepareCache(ctx, cached, sql)
 				if rebuildErr == nil {
+					if err = plannercore.CheckPreparedPriv(ctx, s, newStmt, is); err != nil {
+						s.rollbackOnError(ctx)
+						return
+					}
 					stmtID = s.sessionVars.GetNextPreparedStmtID()
 					if err = s.sessionVars.AddPreparedStmt(stmtID, newStmt); err != nil {
 						s.rollbackOnError(ctx)
@@ -3485,7 +3548,9 @@ func (s *session) PrepareStmt(sql string) (stmtID uint32, paramCount int, fields
 	prepareExec := executor.NewPrepareExec(s, sql)
 	err = prepareExec.Next(ctx, nil)
 	// Rollback even if err is nil.
-	s.rollbackOnError(ctx)
+	if !s.sessionVars.InTxn() || (err != nil && shouldRollbackTxnOnError(&s.txn, err)) {
+		s.RollbackTxn(ctx)
+	}
 
 	if err != nil {
 		return
@@ -3560,6 +3625,7 @@ func (s *session) rebuildFromPrepareCache(
 		StmtDB:              cached.Stmt.StmtDB,
 		StmtText:            cached.Stmt.StmtText,
 		VisitInfos:          cached.Stmt.VisitInfos,
+		PromotedVisitInfos:  cached.Stmt.PromotedVisitInfos,
 		NormalizedSQL:       cached.Stmt.NormalizedSQL,
 		SQLDigest:           cached.Stmt.SQLDigest,
 		ForUpdateRead:       cached.Stmt.ForUpdateRead,
@@ -5608,8 +5674,32 @@ func (s *session) GetStore() kv.Storage {
 	return s.store
 }
 
+// ProcessInfoTimeAndTimeout returns the same start time and effective timeout
+// in milliseconds as ShowProcess, without publishing or encoding a plan.
+func (s *session) ProcessInfoTimeAndTimeout() (time.Time, uint64) {
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.current == nil {
+		return time.Time{}, 0
+	}
+	return info.current.Time, info.current.MaxExecutionTime
+}
+
 func (s *session) ShowProcess() *sessmgr.ProcessInfo {
-	return s.processInfo.Load()
+	return s.processInfo.publish()
+}
+
+// ProcessInfoIDAndStmtCtx lets connection metadata scans read the current
+// process ID and statement context without publishing or compressing a plan.
+func (s *session) ProcessInfoIDAndStmtCtx() (uint64, *stmtctx.StatementContext, bool) {
+	info := &s.processInfo
+	info.mu.Lock()
+	defer info.mu.Unlock()
+	if info.current == nil {
+		return 0, nil, false
+	}
+	return info.current.ID, info.current.StmtCtx, true
 }
 
 // GetStartTSFromSession returns the startTS in the session `se`

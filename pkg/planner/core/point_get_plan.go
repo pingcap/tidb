@@ -133,6 +133,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = nil
 			}
 		}()
+		needPromotedForShareLockPriv := x.LockInfo.IsForShare() && isForSharePromoted(ctx.GetSessionVars())
 		// Try to convert the `SELECT a, b, c FROM t WHERE (a, b, c) in ((1, 2, 4), (1, 3, 5))` to
 		// `PhysicalUnionAll` which children are `PointGet` if exists an unique key (a, b, c) in table `t`
 		if fp := tryWhereIn2BatchPointGet(ctx, x, node.GetResolveContext()); fp != nil {
@@ -141,22 +142,36 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				return nil
 			}
 			setVisitInfo4Test(visitInfos)
+			if needPromotedForShareLockPriv {
+				visitInfos = append(visitInfos, visitInfo{
+					db:        fp.DBName,
+					table:     fp.TblInfo.Name.L,
+					privilege: mysql.DeletePriv | mysql.UpdatePriv | mysql.LockTablesPriv,
+				})
+			}
 			if checkFastPlanPrivilege(ctx, visitInfos...) != nil {
 				return nil
 			}
 			if metadef.IsMemDB(fp.DBName) {
 				return nil
 			}
-			fp.Lock, fp.LockWaitTime = getLockWaitTime(ctx, x.LockInfo)
+			fp.Lock, fp.LockWaitTime, fp.InShareMode = getPointGetLockInfo(ctx, x.LockInfo)
 			p = fp
 			return
 		}
-		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(x.LockInfo)); fp != nil {
+		if fp := tryPointGetPlan(ctx, x, node.GetResolveContext(), isForUpdateReadSelectLock(ctx, x.LockInfo)); fp != nil {
 			visitInfos, ok := getVisitInfo(userName, hostName, fp.DBName, fp.TblInfo.Name.L, fp.OutputNames(), fp.UnfoldFromWildCard, fp.ColsInWhereClause)
 			if !ok {
 				return nil
 			}
 			setVisitInfo4Test(visitInfos)
+			if needPromotedForShareLockPriv {
+				visitInfos = append(visitInfos, visitInfo{
+					db:        fp.DBName,
+					table:     fp.TblInfo.Name.L,
+					privilege: mysql.DeletePriv | mysql.UpdatePriv | mysql.LockTablesPriv,
+				})
+			}
 			if checkFastPlanPrivilege(ctx, visitInfos...) != nil {
 				return nil
 			}
@@ -170,7 +185,7 @@ func TryFastPlan(ctx base.PlanContext, node *resolve.NodeW) (p base.Plan) {
 				p = tableDual.Init(ctx, &property.StatsInfo{}, 0)
 				return
 			}
-			fp.Lock, fp.LockWaitTime = getLockWaitTime(ctx, x.LockInfo)
+			fp.Lock, fp.LockWaitTime, fp.InShareMode = getPointGetLockInfo(ctx, x.LockInfo)
 			p = fp
 			return
 		}
@@ -222,26 +237,26 @@ func getVisitInfo(user, host, db, tbl string, outputNames types.NameSlice, unfol
 	return res, true
 }
 
-func getLockWaitTime(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock bool, waitTime int64) {
-	if lockInfo != nil {
-		if logicalop.IsSupportedSelectLockType(lockInfo.LockType) {
-			// Locking of rows for update using SELECT FOR UPDATE only applies when autocommit
-			// is disabled (either by beginning transaction with START TRANSACTION or by setting
-			// autocommit to 0. If autocommit is enabled, the rows matching the specification are not locked.
-			// See https://dev.mysql.com/doc/refman/5.7/en/innodb-locking-reads.html
-			sessVars := ctx.GetSessionVars()
-			if sessVars.PessimisticLockEligible() {
-				lock = true
-				waitTime = sessVars.LockWaitTimeout
-				if lockInfo.LockType == ast.SelectLockForUpdateWaitN {
-					waitTime = int64(lockInfo.WaitSec * 1000)
-				} else if lockInfo.LockType == ast.SelectLockForUpdateNoWait || lockInfo.LockType == ast.SelectLockForShareNoWait {
-					waitTime = tikvstore.LockNoWait
-				}
-			}
+func getPointGetLockInfo(ctx base.PlanContext, lockInfo *ast.SelectLockInfo) (lock bool, waitTime int64, inShareMode bool) {
+	sessVars := ctx.GetSessionVars()
+	inShareMode = sessVars.UseSelectForShare(lockInfo)
+	// A locking clause may be ignored, for example on an autocommit read.
+	if lockInfo == nil || !logicalop.IsSupportedSelectLockType(lockInfo.LockType) || !sessVars.PessimisticLockEligible(lockInfo) {
+		return false, 0, inShareMode
+	}
+
+	waitTime = sessVars.LockWaitTimeout
+	switch lockInfo.LockType {
+	case ast.SelectLockForUpdateWaitN:
+		waitTime = int64(lockInfo.WaitSec * 1000)
+	case ast.SelectLockForUpdateNoWait, ast.SelectLockForShareNoWait:
+		waitTime = tikvstore.LockNoWait
+	default:
+		if inShareMode {
+			waitTime = physicalop.SessionLockWaitTimeout
 		}
 	}
-	return
+	return true, waitTime, inShareMode
 }
 
 func newBatchPointGetPlan(
@@ -1331,12 +1346,12 @@ func tryUpdatePointPlan(ctx base.PlanContext, updateStmt *ast.UpdateStmt, resolv
 			return nil
 		}
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			pointGet.Lock, pointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		pointPlan, dbName, tbl, colsInWhereClause = pointGet, pointGet.DBName, pointGet.TblInfo, pointGet.ColsInWhereClause
 	} else if batchPointGet := tryWhereIn2BatchPointGet(ctx, selStmt, resolveCtx); batchPointGet != nil {
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			batchPointGet.Lock, batchPointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		pointPlan, dbName, tbl, colsInWhereClause = batchPointGet, batchPointGet.DBName, batchPointGet.TblInfo, batchPointGet.ColsInWhereClause
 	}
@@ -1527,12 +1542,12 @@ func tryDeletePointPlan(ctx base.PlanContext, delStmt *ast.DeleteStmt, resolveCt
 			return nil
 		}
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			pointGet.Lock, pointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		pointPlan, dbName, tbl, colsInWhereClause = pointGet, pointGet.DBName, pointGet.TblInfo, pointGet.ColsInWhereClause
 	} else if batchPointGet := tryWhereIn2BatchPointGet(ctx, selStmt, resolveCtx); batchPointGet != nil {
 		if ctx.GetSessionVars().TxnCtx.IsPessimistic {
-			batchPointGet.Lock, batchPointGet.LockWaitTime = getLockWaitTime(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
+			batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = getPointGetLockInfo(ctx, &ast.SelectLockInfo{LockType: ast.SelectLockForUpdate})
 		}
 		pointPlan, dbName, tbl, colsInWhereClause = batchPointGet, batchPointGet.DBName, batchPointGet.TblInfo, batchPointGet.ColsInWhereClause
 	}
