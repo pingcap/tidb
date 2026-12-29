@@ -71,6 +71,7 @@ go_test(
         "region_test.go",
         "router_test.go",
         "schema_import_test.go",
+        "schema_import_testkit_test.go",
         "view_import_test.go",
     ],
     data = glob([
@@ -97,6 +98,7 @@ go_test(
         "//pkg/objstore/storeapi",
         "//pkg/parser",
         "//pkg/parser/mysql",
+        "//pkg/testkit",
         "//pkg/testkit/testfailpoint",
         "//pkg/testkit/testsetup",
         "//pkg/types",

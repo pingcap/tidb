@@ -276,7 +276,7 @@ func TestSchemaImporter(t *testing.T) {
 		require.NoError(t, os.WriteFile(path.Join(tempDir, fileName), []byte("create view v as select 1;"), 0o644))
 		mock.ExpectQuery(`information_schema.SCHEMATA`).WillReturnRows(
 			sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("test01").AddRow("test02"))
-		mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE TABLE_SCHEMA = 'test02'$").
+		mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE LOWER\\(TABLE_SCHEMA\\) = 'test02'$").
 			WillReturnError(errors.New("non retryable error"))
 		dbMetas := []*MDDatabaseMeta{
 			{Name: "test01"},
@@ -313,7 +313,7 @@ func TestSchemaImporter(t *testing.T) {
 		}
 		mock.ExpectQuery(`information_schema.SCHEMATA`).WillReturnRows(
 			sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("test01").AddRow("test02"))
-		mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE TABLE_SCHEMA = 'test02'$").
+		mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE LOWER\\(TABLE_SCHEMA\\) = 'test02'$").
 			WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_TYPE"}).
 				AddRow("t", "BASE TABLE").
 				AddRow("v1", "VIEW"))
@@ -340,7 +340,7 @@ func TestSchemaImporter(t *testing.T) {
 			sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("test03"))
 		mock.ExpectQuery("SHOW CREATE TABLE `test03`.`t`").
 			WillReturnRows(sqlmock.NewRows([]string{"Table", "Create Table"}).AddRow("t", "CREATE TABLE `t` (a int);"))
-		mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE TABLE_SCHEMA = 'test03'$").
+		mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE LOWER\\(TABLE_SCHEMA\\) = 'test03'$").
 			WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_TYPE"}).
 				AddRow("t", "BASE TABLE").
 				AddRow("V2", "VIEW"))
@@ -616,7 +616,7 @@ CREATE ALGORITHM=UNDEFINED DEFINER=`+"`root`@`%`"+` SQL SECURITY DEFINER VIEW v2
 		sqlmock.NewRows([]string{"SCHEMA_NAME"}).AddRow("test"))
 	mock.ExpectExec("CREATE TABLE IF NOT EXISTS `test`.`t`").
 		WillReturnResult(sqlmock.NewResult(0, 0))
-	mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE TABLE_SCHEMA = 'test'$").
+	mock.ExpectQuery("^SELECT TABLE_NAME, TABLE_TYPE FROM information_schema\\.TABLES WHERE LOWER\\(TABLE_SCHEMA\\) = 'test'$").
 		WillReturnRows(sqlmock.NewRows([]string{"TABLE_NAME", "TABLE_TYPE"}).
 			AddRow("t", "BASE TABLE"))
 	mock.ExpectExec("CREATE ALGORITHM = UNDEFINED DEFINER = `root`@`%` SQL SECURITY DEFINER VIEW `test`.`v1`").

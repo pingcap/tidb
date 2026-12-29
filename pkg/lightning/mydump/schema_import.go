@@ -440,7 +440,9 @@ func (si *SchemaImporter) isTableExist(ctx context.Context, dbName, tableName st
 
 func (si *SchemaImporter) getExistingObjectTypes(ctx context.Context, dbName string) (map[string]bool, error) {
 	sb := new(strings.Builder)
-	sqlescape.MustFormatSQL(sb, `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA = %?`, dbName)
+	// TABLE_SCHEMA preserves the original case and uses a binary collation, while
+	// downstream object names in the view import plan are case-insensitive.
+	sqlescape.MustFormatSQL(sb, `SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE LOWER(TABLE_SCHEMA) = %?`, strings.ToLower(dbName))
 	rows, err := si.queryStringRows(ctx, sb.String())
 	if err != nil {
 		return nil, err
