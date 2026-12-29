@@ -88,7 +88,6 @@ go_library(
         "//pkg/statistics/handle/autoanalyze/exec",
         "//pkg/statistics/handle/logutil",
         "//pkg/statistics/handle/util",
-        "//pkg/statistics/util",
         "//pkg/store",
         "//pkg/telemetry",
         "//pkg/ttl/ttlworker",

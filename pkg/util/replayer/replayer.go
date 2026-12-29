@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -31,8 +32,16 @@ import (
 )
 
 const (
-	planReplayerDirName = "replayer"
+	planReplayerDirName            = "replayer"
+	planReplayerStatsSafePrefix    = "replayer-v2_"
+	captureReplayerStatsSafePrefix = "capture_normal_replayer-v2_"
 )
+
+// IsCurrentPlanReplayerFile recognizes the filename prefixes used by the current bundle generator.
+func IsCurrentPlanReplayerFile(name string) bool {
+	return strings.HasPrefix(name, planReplayerStatsSafePrefix) ||
+		strings.HasPrefix(name, captureReplayerStatsSafePrefix)
+}
 
 // PlanReplayerTaskKey indicates key of a plan replayer task
 type PlanReplayerTaskKey struct {
@@ -92,9 +101,9 @@ func generatePlanReplayerFileName(isCapture, isContinuesCapture bool) (string, e
 	}
 	key := base64.URLEncoding.EncodeToString(b)
 	if isCapture || isContinuesCapture {
-		return fmt.Sprintf("capture_normal_replayer_%v_%v.zip", key, time), nil
+		return fmt.Sprintf("%s%v_%v.zip", captureReplayerStatsSafePrefix, key, time), nil
 	}
-	return fmt.Sprintf("replayer_%v_%v.zip", key, time), nil
+	return fmt.Sprintf("%s%v_%v.zip", planReplayerStatsSafePrefix, key, time), nil
 }
 
 var (

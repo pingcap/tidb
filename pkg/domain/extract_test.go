@@ -15,8 +15,12 @@
 package domain_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -41,12 +45,41 @@ func TestExtractPlanWithoutHistoryView(t *testing.T) {
 		storage.Close()
 	}()
 
-	_, dom := testkit.CreateMockStoreAndDomain(t)
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := newTestKitWithRoot(t, store)
+	tk.MustExec("set global tidb_enable_stmt_summary = 1")
+	tk.MustExec("create table extract_visible (a int)")
+	tk.MustExec("create table extract_protected (a int)")
+	tk.MustExec("insert into extract_visible values (1)")
+	tk.MustExec("insert into extract_protected values (2)")
+	tk.MustExec("analyze table extract_visible, extract_protected")
+	tk.MustExec("create masking policy p on extract_protected(a) as 0 enable")
+	tk.MustQuery("select * from extract_visible join extract_protected").Check(testkit.Rows("1 0"))
+
 	extractHandler := dom.GetExtractHandle()
-	task := domain.NewExtractPlanTask(time.Now(), time.Now())
+	now := time.Now()
+	task := domain.NewExtractPlanTask(now.Add(-time.Hour), now.Add(time.Hour))
 	task.UseHistoryView = false
-	_, err = extractHandler.ExtractTask(ctx, task)
-	require.NoError(t, err)
+	for _, skipStats := range []bool{false, true} {
+		task.SkipStats = skipStats
+		name, err := extractHandler.ExtractTask(ctx, task)
+		require.NoError(t, err)
+		data, err := storage.ReadFile(ctx, filepath.Join(domain.GetExtractTaskDirName(), name))
+		require.NoError(t, err)
+		archive, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
+		require.NoError(t, err)
+		var statsFiles []string
+		for _, file := range archive.File {
+			if strings.HasPrefix(file.Name, "stats/") {
+				statsFiles = append(statsFiles, file.Name)
+			}
+		}
+		if skipStats {
+			require.Empty(t, statsFiles)
+		} else {
+			require.ElementsMatch(t, []string{"stats/test.extract_visible.json"}, statsFiles)
+		}
+	}
 }
 
 func TestExtractWithoutStmtSummaryPersistedEnabled(t *testing.T) {

@@ -21,9 +21,9 @@ import (
 	"net/http"
 	"path/filepath"
 	"strconv"
-	"strings"
 
 	"github.com/gorilla/mux"
+	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
 	"github.com/pingcap/tidb/pkg/planner/extstore"
 	"github.com/pingcap/tidb/pkg/server/handler"
@@ -53,11 +53,9 @@ func NewPlanReplayerHandler(infoGetter *infosync.InfoSyncer, address string, sta
 func (prh PlanReplayerHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	params := mux.Vars(req)
 	name := params[handler.FileName]
-	if strings.HasPrefix(name, "capture_replayer_") {
-		// Older TiDB versions used this prefix both for bundles with embedded
-		// statistics and for bundles that expected statistics to be injected at
-		// download time. The filename alone cannot distinguish the two cases.
-		logutil.BgLogger().Warn("legacy plan replayer capture file may have no statistics", zap.String("filename", name))
+	if !replayer.IsCurrentPlanReplayerFile(name) {
+		handler.WriteErrorWithCode(w, http.StatusGone, errors.New("regenerate the plan replayer bundle to download it"))
+		return
 	}
 	handler := downloadFileHandler{
 		filePath:           filepath.Join(replayer.GetPlanReplayerDirName(), name),

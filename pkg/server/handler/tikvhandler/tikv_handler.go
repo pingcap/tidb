@@ -1657,14 +1657,19 @@ func parseQuery(query string, m url.Values, shouldUnescape bool) error {
 	return errors.Trace(err)
 }
 
-// ServeHTTP handles request of list a table's regions.
+// ServeHTTP handles requests for MVCC history.
 func (h MvccTxnHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	ctx := req.Context()
+	is, err := h.Schema()
+	if err != nil {
+		handler.WriteError(w, err)
+		return
+	}
 	var data any
 	params := mux.Vars(req)
-	var err error
 	switch h.op {
 	case OpMvccGetByHex:
-		data, err = h.HandleMvccGetByHex(params)
+		data, err = h.HandleMvccGetByHex(ctx, is, params[handler.HexKey])
 	case OpMvccGetByIdx, OpMvccGetByKey:
 		if req.URL == nil {
 			err = errors.BadRequestf("Invalid URL")
@@ -1674,29 +1679,41 @@ func (h MvccTxnHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		err = parseQuery(req.URL.RawQuery, values, true)
 		if err == nil {
 			if h.op == OpMvccGetByIdx {
-				data, err = h.handleMvccGetByIdx(params, values)
+				data, err = h.handleMvccGetByIdx(ctx, is, params, values)
 			} else {
-				data, err = h.handleMvccGetByKey(params, values)
+				data, err = h.handleMvccGetByKey(ctx, is, params, values)
 			}
 		}
 	case OpMvccGetByTxn:
-		data, err = h.handleMvccGetByTxn(params)
+		data, err = h.handleMvccGetByTxn(ctx, is, params)
 	default:
 		err = errors.NotSupportedf("Operation not supported.")
 	}
 	if err != nil {
-		handler.WriteError(w, err)
+		handler.WriteDiagnosticError(w, err)
 	} else {
 		handler.WriteData(w, data)
 	}
 }
 
-// handleMvccGetByIdx gets MVCC info by an index key.
-func (h MvccTxnHandler) handleMvccGetByIdx(params map[string]string, values url.Values) (any, error) {
-	dbName := params[handler.DBName]
-	tableName := params[handler.TableName]
+func (h MvccTxnHandler) diagnosticTable(ctx context.Context, is infoschema.InfoSchema, params map[string]string) (table.PhysicalTable, error) {
+	tableName, partitionName := handler.ExtractTableAndPartitionName(params[handler.TableName])
+	tbl, err := is.TableByName(ctx, ast.NewCIStr(params[handler.DBName]), ast.NewCIStr(tableName))
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := tbl.(table.PhysicalTable); !ok {
+		return nil, handler.ErrDiagnosticTableAccessDenied
+	}
+	if err := handler.CheckDiagnosticTableAccess(ctx, is, tbl.Meta().ID); err != nil {
+		return nil, err
+	}
+	return h.GetPartition(tbl, partitionName)
+}
 
-	t, err := h.GetTable(dbName, tableName)
+// handleMvccGetByIdx gets MVCC info by an index key.
+func (h MvccTxnHandler) handleMvccGetByIdx(ctx context.Context, is infoschema.InfoSchema, params map[string]string, values url.Values) (any, error) {
+	t, err := h.diagnosticTable(ctx, is, params)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1719,13 +1736,20 @@ func (h MvccTxnHandler) handleMvccGetByIdx(params map[string]string, values url.
 	if idx == nil {
 		return nil, errors.NotFoundf("Index %s not found!", params[handler.IndexName])
 	}
-	return h.GetMvccByIdxValue(idx, values, idxCols, handle)
+	data, err := h.GetMvccByIdxValue(idx, values, idxCols, handle)
+	if err != nil {
+		return nil, err
+	}
+	for _, result := range data {
+		if err := h.CheckMVCCLockAccess(ctx, is, result.Value.GetInfo().GetLock()); err != nil {
+			return nil, err
+		}
+	}
+	return data, nil
 }
 
-func (h MvccTxnHandler) handleMvccGetByKey(params map[string]string, values url.Values) (any, error) {
-	dbName := params[handler.DBName]
-	tableName := params[handler.TableName]
-	tb, err := h.GetTable(dbName, tableName)
+func (h MvccTxnHandler) handleMvccGetByKey(ctx context.Context, is infoschema.InfoSchema, params map[string]string, values url.Values) (any, error) {
+	tb, err := h.diagnosticTable(ctx, is, params)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
@@ -1737,6 +1761,9 @@ func (h MvccTxnHandler) handleMvccGetByKey(params map[string]string, values url.
 	encodedKey := tablecodec.EncodeRecordKey(tb.RecordPrefix(), handle)
 	data, err := h.GetMvccByEncodedKey(encodedKey)
 	if err != nil {
+		return nil, err
+	}
+	if err := h.CheckMVCCLockAccess(ctx, is, data.GetInfo().GetLock()); err != nil {
 		return nil, err
 	}
 	regionID, err := h.GetRegionIDByKey(encodedKey)
@@ -1799,18 +1826,35 @@ func (MvccTxnHandler) decodeMvccData(bs []byte, colMap map[int64]*types.FieldTyp
 	return record, err
 }
 
-func (h *MvccTxnHandler) handleMvccGetByTxn(params map[string]string) (any, error) {
+func (h MvccTxnHandler) handleMvccGetByTxn(ctx context.Context, is infoschema.InfoSchema, params map[string]string) (*helper.MvccKV, error) {
 	startTS, err := strconv.ParseInt(params[handler.StartTS], 0, 64)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
-	tableID, err := h.GetTableID(params[handler.DBName], params[handler.TableName])
+	tbl, err := h.diagnosticTable(ctx, is, params)
 	if err != nil {
 		return nil, errors.Trace(err)
 	}
+	tableID := tbl.GetPhysicalID()
 	startKey := tablecodec.EncodeTablePrefix(tableID)
 	endKey := tablecodec.EncodeRowKeyWithHandle(tableID, kv.IntHandle(math.MaxInt64))
-	return h.GetMvccByStartTs(uint64(startTS), startKey, endKey)
+	data, err := h.GetMvccByStartTs(uint64(startTS), startKey, endKey)
+	if err != nil || data == nil {
+		return data, err
+	}
+	// TiKV looks up the transaction in a region, which can contain other tables.
+	key, err := hex.DecodeString(data.Key)
+	if err != nil {
+		return nil, handler.ErrDiagnosticTableAccessDenied
+	}
+	keyspacePrefix := h.Store.GetCodec().EncodeKey(nil)
+	if err := handler.CheckMVCCKeyAccess(ctx, is, bytes.TrimPrefix(key, keyspacePrefix)); err != nil {
+		return nil, err
+	}
+	if err := h.CheckMVCCLockAccess(ctx, is, data.Value.GetInfo().GetLock()); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
 // ServerInfo is used to report the servers info when do http request.

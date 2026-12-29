@@ -178,7 +178,38 @@ func TestMaskingPolicyLoadErrorsAreReturned(t *testing.T) {
 		require.ErrorIs(t, err, loadErr)
 		_, err = is.HasMaskingPolicies(context.Background())
 		require.ErrorIs(t, err, loadErr)
+		_, err = HasEnabledMaskingPolicy(context.Background(), is, 1)
+		require.ErrorIs(t, err, loadErr)
+		_, err = EnabledMaskingPolicyTableIDs(context.Background(), is)
+		require.ErrorIs(t, err, loadErr)
 		require.False(t, is.maskingPoliciesLoaded)
+	}
+}
+
+func TestEnabledMaskingPolicyTablesWithMDL(t *testing.T) {
+	base := newInfoSchema(nil, nil)
+	base.maskingPolicyTableColumnMap = map[int64]map[int64]*model.MaskingPolicyInfo{
+		1: {1: {TableID: 1, Status: model.MaskingPolicyStatusEnable}},
+		2: {1: {TableID: 2, Status: model.MaskingPolicyStatusEnable}},
+		3: {1: {TableID: 3, Status: model.MaskingPolicyStatusEnable}},
+	}
+	current := newInfoSchema(nil, nil)
+	current.maskingPolicyTableColumnMap = map[int64]map[int64]*model.MaskingPolicyInfo{
+		2: {1: {TableID: 2, Status: model.MaskingPolicyStatusDisable}},
+		4: {1: {TableID: 4, Status: model.MaskingPolicyStatusEnable}},
+	}
+	is := &SessionExtendedInfoSchema{InfoSchema: base}
+	is.SetMaskingPolicySchema(1, 4, current)
+	is.SetMaskingPolicySchema(2, 2, current)
+
+	ctx := context.Background()
+	maskedTables, err := EnabledMaskingPolicyTableIDs(ctx, is)
+	require.NoError(t, err)
+	require.Equal(t, map[int64]struct{}{3: {}, 4: {}}, maskedTables)
+	for tableID, expected := range map[int64]bool{2: false, 3: true, 4: true} {
+		enabled, err := HasEnabledMaskingPolicy(ctx, is, tableID)
+		require.NoError(t, err)
+		require.Equal(t, expected, enabled, tableID)
 	}
 }
 

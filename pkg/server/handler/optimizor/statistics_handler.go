@@ -15,7 +15,6 @@
 package optimizor
 
 import (
-	"context"
 	"net/http"
 	"strconv"
 
@@ -44,6 +43,7 @@ func (sh *StatsHandler) Domain() *domain.Domain {
 func (sh StatsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
+	ctx := req.Context()
 	params := mux.Vars(req)
 
 	is := sh.do.InfoSchema()
@@ -58,17 +58,21 @@ func (sh StatsHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	tbl, err := is.TableByName(context.Background(), ast.NewCIStr(params[handler.DBName]), ast.NewCIStr(params[handler.TableName]))
+	tbl, err := is.TableByName(ctx, ast.NewCIStr(params[handler.DBName]), ast.NewCIStr(params[handler.TableName]))
 	if err != nil {
 		handler.WriteError(w, err)
-	} else {
-		js, err := h.Storage().DumpStatsToJSON(params[handler.DBName], tbl.Meta(), nil, dumpPartitionStats)
-		if err != nil {
-			handler.WriteError(w, err)
-		} else {
-			handler.WriteData(w, js)
-		}
+		return
 	}
+	if err := handler.CheckDiagnosticTableAccess(ctx, is, tbl.Meta().ID); err != nil {
+		handler.WriteDiagnosticError(w, err)
+		return
+	}
+	js, err := h.Storage().DumpStatsToJSON(params[handler.DBName], tbl.Meta(), nil, dumpPartitionStats)
+	if err != nil {
+		handler.WriteError(w, err)
+		return
+	}
+	handler.WriteData(w, js)
 }
 
 // StatsPriorityQueueHandler is the handler for dumping the stats priority queue snapshot.

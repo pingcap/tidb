@@ -20,6 +20,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	infoschemacontext "github.com/pingcap/tidb/pkg/infoschema/context"
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -285,13 +286,21 @@ func (*ShowExec) versionToTime(version uint64) types.Time {
 func (e *ShowExec) fetchShowStatsBuckets(ctx context.Context) error {
 	do := domain.GetDomain(e.Ctx())
 	h := do.StatsHandle()
-	dbs := do.InfoSchema().AllSchemaNames()
-	for _, db := range dbs {
-		tables, err := do.InfoSchema().SchemaTableInfos(ctx, db)
+	is := do.InfoSchema()
+	maskedTables, err := infoschema.EnabledMaskingPolicyTableIDs(ctx, is)
+	if err != nil {
+		return err
+	}
+	for _, db := range is.AllSchemaNames() {
+		tables, err := is.SchemaTableInfos(ctx, db)
 		if err != nil {
 			return errors.Trace(err)
 		}
 		for _, tbl := range tables {
+			// Index and partition bounds can contain values from masked columns.
+			if _, masked := maskedTables[tbl.ID]; masked {
+				continue
+			}
 			pi := tbl.GetPartitionInfo()
 			if pi == nil || e.Ctx().GetSessionVars().IsDynamicPartitionPruneEnabled() {
 				partitionName := ""
@@ -348,13 +357,20 @@ func (e *ShowExec) appendTableForStatsBuckets(dbName, tblName, partitionName str
 func (e *ShowExec) fetchShowStatsTopN(ctx context.Context) error {
 	do := domain.GetDomain(e.Ctx())
 	h := do.StatsHandle()
-	dbs := do.InfoSchema().AllSchemaNames()
-	for _, db := range dbs {
-		tables, err := do.InfoSchema().SchemaTableInfos(ctx, db)
+	is := do.InfoSchema()
+	maskedTables, err := infoschema.EnabledMaskingPolicyTableIDs(ctx, is)
+	if err != nil {
+		return err
+	}
+	for _, db := range is.AllSchemaNames() {
+		tables, err := is.SchemaTableInfos(ctx, db)
 		if err != nil {
 			return errors.Trace(err)
 		}
 		for _, tbl := range tables {
+			if _, masked := maskedTables[tbl.ID]; masked {
+				continue
+			}
 			pi := tbl.GetPartitionInfo()
 			if pi == nil || e.Ctx().GetSessionVars().IsDynamicPartitionPruneEnabled() {
 				partitionName := ""

@@ -517,7 +517,7 @@ func (h *planReplayerTaskDumpHandle) DrainTask() *PlanReplayerDumpTask {
 
 func checkUnHandledReplayerTask(ctx context.Context, sctx sessionctx.Context, task replayer.PlanReplayerTaskKey) (bool, error) {
 	exec := sctx.GetSQLExecutor()
-	rs, err := exec.ExecuteInternal(ctx, "select * from mysql.plan_replayer_status where sql_digest = %? and plan_digest = %? and fail_reason is null", task.SQLDigest, task.PlanDigest)
+	rs, err := exec.ExecuteInternal(ctx, "select token from mysql.plan_replayer_status where sql_digest = %? and plan_digest = %? and fail_reason is null", task.SQLDigest, task.PlanDigest)
 	if err != nil {
 		return false, err
 	}
@@ -529,8 +529,11 @@ func checkUnHandledReplayerTask(ctx context.Context, sctx sessionctx.Context, ta
 	if rows, err = sqlexec.DrainRecordSet(ctx, rs, 8); err != nil {
 		return false, errors.Trace(err)
 	}
-	if len(rows) > 0 {
-		return false, nil
+	for _, row := range rows {
+		// The HTTP download handler rejects bundles from older versions.
+		if replayer.IsCurrentPlanReplayerFile(row.GetString(0)) {
+			return false, nil
+		}
 	}
 	return true, nil
 }

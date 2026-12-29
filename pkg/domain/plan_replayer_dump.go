@@ -37,7 +37,6 @@ import (
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/statistics"
-	"github.com/pingcap/tidb/pkg/statistics/util"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	"github.com/pingcap/tidb/pkg/util/printer"
@@ -321,7 +320,7 @@ func DumpPlanReplayerInfo(ctx context.Context, sctx sessionctx.Context,
 	}
 
 	// Dump stats
-	if err = dumpStats(zw, pairs, do); err != nil {
+	if err = dumpStats(ctx, zw, pairs, do); err != nil {
 		return err
 	}
 
@@ -551,12 +550,27 @@ func dumpStatsMemStatus(zw *zip.Writer, pairs map[tableNamePair]struct{}, do *Do
 	return nil
 }
 
-func dumpStats(zw *zip.Writer, pairs map[tableNamePair]struct{}, do *Domain) error {
+func dumpStats(ctx context.Context, zw *zip.Writer, pairs map[tableNamePair]struct{}, do *Domain) error {
+	is := do.InfoSchema()
+	maskedTables, err := infoschema.EnabledMaskingPolicyTableIDs(ctx, is)
+	if err != nil {
+		return err
+	}
+
+	h := do.StatsHandle()
 	for pair := range pairs {
 		if pair.IsView {
 			continue
 		}
-		jsonTbl, err := getStatsForTable(do, pair)
+		tbl, err := is.TableByName(ctx, ast.NewCIStr(pair.DBName), ast.NewCIStr(pair.TableName))
+		if err != nil {
+			return err
+		}
+		// Column, index and partition statistics can contain the same original values.
+		if _, masked := maskedTables[tbl.Meta().ID]; masked {
+			continue
+		}
+		jsonTbl, err := h.Storage().DumpStatsToJSON(pair.DBName, tbl.Meta(), nil, true)
 		if err != nil {
 			return err
 		}
@@ -813,17 +827,6 @@ func extractTableNames(ctx context.Context, sctx sessionctx.Context,
 		return nil, tableExtractor.err
 	}
 	return tableExtractor.getTablesAndViews()
-}
-
-func getStatsForTable(do *Domain, pair tableNamePair) (*util.JSONTable, error) {
-	is := do.InfoSchema()
-	h := do.StatsHandle()
-	tbl, err := is.TableByName(context.Background(), ast.NewCIStr(pair.DBName), ast.NewCIStr(pair.TableName))
-	if err != nil {
-		return nil, err
-	}
-	jt, err := h.Storage().DumpStatsToJSON(pair.DBName, tbl.Meta(), nil, true)
-	return jt, err
 }
 
 func getShowCreateTable(pair tableNamePair, zw *zip.Writer, ctx sessionctx.Context) error {

@@ -15,11 +15,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/parser/terror"
 )
 
@@ -82,6 +84,30 @@ func WriteErrorWithCode(w http.ResponseWriter, statusCode int, err error) {
 	w.WriteHeader(statusCode)
 	_, err = w.Write([]byte(err.Error()))
 	terror.Log(errors.Trace(err))
+}
+
+// ErrDiagnosticTableAccessDenied reports that diagnostic data cannot be returned for the table.
+var ErrDiagnosticTableAccessDenied = errors.New("diagnostic data is unavailable for this table")
+
+// CheckDiagnosticTableAccess checks the masking policy of a resolved logical table.
+func CheckDiagnosticTableAccess(ctx context.Context, is infoschema.InfoSchema, tableID int64) error {
+	enabled, err := infoschema.HasEnabledMaskingPolicy(ctx, is, tableID)
+	if err != nil {
+		return errors.Annotate(err, "could not verify diagnostic table access")
+	}
+	if enabled {
+		return ErrDiagnosticTableAccessDenied
+	}
+	return nil
+}
+
+// WriteDiagnosticError reports a diagnostic request error, including table access denials.
+func WriteDiagnosticError(w http.ResponseWriter, err error) {
+	if errors.Cause(err) == ErrDiagnosticTableAccessDenied {
+		WriteErrorWithCode(w, http.StatusForbidden, err)
+		return
+	}
+	WriteError(w, err)
 }
 
 // WriteData writes data to response.
