@@ -211,11 +211,11 @@ impl tidb_executor::stmt_ctx_build::StmtCtxSession for Session {
     }
 
     fn selected_lock_keys_ref(&self) -> &Option<tidb_sessionctx::select_lock::SelectedLockKeys> {
-        &self.selected_lock_keys
+        &self.selected_lock_keys.current
     }
 
     fn selected_lock_keys_mut(&mut self) -> &mut Option<tidb_sessionctx::select_lock::SelectedLockKeys> {
-        &mut self.selected_lock_keys
+        &mut self.selected_lock_keys.current
     }
 
     fn sequence_last_values_ref(&self) -> &Arc<tidb_goruntime::sync::Mutex<HashMap<i64, i64>>> {

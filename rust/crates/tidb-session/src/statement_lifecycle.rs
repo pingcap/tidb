@@ -251,16 +251,10 @@ impl StatementLifecycle<'_> {
     ) -> Result<T, MysqlError> {
         self.session.in_no_delay_executor = false;
         let mut savepoint = self.txn.buffer().checkpoint();
-        self.session
-            .set_selected_lock_keys(self.txn.explicit().map(|transaction| {
-                tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_kv::transaction::LockWaitTime::Timeout(
-                        self.session.lock_wait_timeout(),
-                    ),
-                )
-                .with_read_committed(transaction.is_pessimistic() && self.session.is_read_committed())
-                .with_lock_state_observer(self.session.transaction_lock_state_observer())
-            }));
+        match self.txn.explicit().map(|transaction| transaction.is_pessimistic()) {
+            Some(pessimistic) => self.session.begin_selected_lock_keys(pessimistic),
+            None => self.session.set_selected_lock_keys(None),
+        }
         let mut retried: u32 = 0;
         // Go `doCommitWithRetry` replays a statement whose commit failed, not
         // one that failed itself. It reads the failed transaction's
@@ -304,6 +298,16 @@ impl StatementLifecycle<'_> {
                         break Err(error);
                     }
                     self.log_retried_commit(&error);
+                    if retried == 0 && self.session.stmt_ctx_shared.for_update() {
+                        // Go `s.retry` refuses before its first replay.
+                        let error = MysqlError::from_terror(
+                            &crate::session_errors::ERR_FOR_UPDATE_CANT_RETRY
+                                .gen_with_stack_by_args(&[self.session.connection_id().into()]),
+                        );
+                        self.session.observe_txn_retries(1);
+                        self.txn.finish_failed_commit(self.session, &error, true);
+                        break Err(error);
+                    }
                     // Go backs off between replays, not before the first.
                     if retried > 0 {
                         tidb_kv::back_off(retried);
@@ -433,20 +437,13 @@ impl StatementLifecycle<'_> {
         )
     }
 
-    /// Installs (or, with `false`, clears) an autocommit statement's
-    /// pessimistic mode: Go `TxnCtx.IsPessimistic`, and the session lock wait
-    /// its locking point reads take (`getLockWaitTime`).
+    /// Installs an autocommit write's mode, Go `TxnCtx.IsPessimistic`, and
+    /// what its locking reads take from the session, the lock wait above all
+    /// (`getLockWaitTime`).
     pub fn begin_autocommit_statement_locks(&mut self, pessimistic: bool) {
         self.session
             .set_autocommit_pessimistic_statement(pessimistic);
-        let selected = pessimistic.then(|| {
-            tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                tidb_kv::transaction::LockWaitTime::Timeout(self.session.lock_wait_timeout()),
-            )
-            .with_read_committed(self.session.is_read_committed())
-            .with_lock_state_observer(self.session.transaction_lock_state_observer())
-        });
-        self.session.set_selected_lock_keys(selected);
+        self.session.begin_selected_lock_keys(pessimistic);
     }
 
     /// Go `doCommitWithRetry`'s and `s.retry`'s log of a failed commit that
@@ -798,14 +795,7 @@ impl StatementLifecycle<'_> {
                 .explicit()
                 .is_some_and(|transaction| !transaction.is_pessimistic())
         {
-            self.session.set_selected_lock_keys(Some(
-                tidb_sessionctx::select_lock::SelectedLockKeys::new(
-                    tidb_kv::transaction::LockWaitTime::Timeout(
-                        self.session.lock_wait_timeout(),
-                    ),
-                )
-                .with_lock_state_observer(self.session.transaction_lock_state_observer()),
-            ));
+            self.session.begin_selected_lock_keys(false);
         }
         let scope = self.begin_statement_scope(true);
         let statement = ReadStatement {

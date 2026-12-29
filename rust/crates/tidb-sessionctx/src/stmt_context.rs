@@ -1425,6 +1425,9 @@ pub struct StmtCtxShared {
     /// successful statement does not imply this (a client can close a
     /// result set early).
     statement_ru_root_eof: AtomicBool,
+    /// Go `TxnCtx.ForUpdate`, which only an autocommit statement's retry
+    /// reads: the statement locked rows it selected.
+    for_update: AtomicBool,
     /// Go `StmtCtx.SetPlanDigest`'s value for a cached plan: the cache
     /// entry's normalized plan and digest cell, so a hit does not normalize
     /// the plan again.
@@ -1565,6 +1568,12 @@ impl StmtCtxShared {
         self.reading_rows.store(true, Ordering::Release);
     }
 
+    /// Go `TxnCtx.ForUpdate == 1`.
+    #[must_use]
+    pub fn for_update(&self) -> bool {
+        self.for_update.load(Ordering::Acquire)
+    }
+
     /// Go `ExecStmt.recordStatementRURootEOF`.
     pub fn record_statement_ru_root_eof(&self) {
         self.statement_ru_root_eof.store(true, Ordering::Release);
@@ -1589,12 +1598,14 @@ impl StmtCtxShared {
             preserve_found_rows,
             reading_rows,
             statement_ru_root_eof,
+            for_update,
             plan_digest,
             reads_masked_column,
             redact_diagnostics,
             txn_redact_diagnostics,
             masking_policy_checks,
         } = self;
+        *for_update.get_mut() = false;
         masking_policy_checks
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -6422,6 +6433,11 @@ impl StmtContext {
         self.0.shared().reads_masked_column.load(Ordering::Acquire)
     }
 
+    /// Go `doLockKeys`'s `TxnCtx.ForUpdate = 1`.
+    pub fn set_for_update(&self) {
+        self.0.shared().for_update.store(true, Ordering::Release);
+    }
+
     /// Go `StatementContext.RedactDiagnostics`.
     #[must_use]
     pub fn redact_diagnostics(&self) -> bool {
@@ -7075,15 +7091,15 @@ impl StmtContext {
     }
 
     /// Go `SessionVars.PessimisticLockEligible`: whether the statement's
-    /// locking reads lock. They do inside a transaction, and in an autocommit
-    /// write whose transaction is pessimistic, unless a `FOR SHARE` of the
-    /// statement was accepted as a noop.
+    /// locking reads lock. They do inside a transaction and in an autocommit
+    /// write (an optimistic one's commit then conflicts on the rows they
+    /// read), unless a `FOR SHARE` of the statement was accepted as a noop.
     #[must_use]
     pub fn pessimistic_lock_eligible(&self) -> bool {
         !self.0.shared().for_share_lock_enabled_by_noop()
             && (self.pessimistic_transaction()
                 || self.optimistic_transaction()
-                || self.selected_lock_keys.is_some())
+                || self.statement_class.is_dml())
     }
 
     /// Go `TxnCtx.IsPessimistic` of the statement's current transaction.

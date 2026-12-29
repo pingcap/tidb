@@ -40,6 +40,9 @@ Rules for performance work:
   timestamp.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
+- `SELECT ... FOR UPDATE OF p` of a partitioned table `p` locks no row unless it is
+  a point get: `filterLockTableKeys` looks the partition's ID of a key up among the
+  IDs of the named tables. Rust locks the rows it reads.
 - `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and
   `tidb_hash_exchange_with_new_collation = OFF`, panics: `attach2TaskForMpp`
   attaches the aggregate to the invalid task of the refused hash exchange. Rust

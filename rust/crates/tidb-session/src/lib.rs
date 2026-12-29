@@ -714,7 +714,7 @@ pub struct Session {
     /// Go `session.lockedTables`: the tables this session holds a
     /// `LOCK TABLES` lock on, by table ID ([`crate::table_lock`]).
     locked_tables: tidb_sessionctx::SessionTableLocks,
-    selected_lock_keys: Option<tidb_sessionctx::select_lock::SelectedLockKeys>,
+    selected_lock_keys: tidb_sessionctx::select_lock::SessionLockKeys,
     /// Go `TxnCtx.IsPessimistic` for an autocommit statement whose implicit
     /// transaction `decideTxnMode` made pessimistic, set by the storage owner
     /// for the statement attempt it runs.
@@ -1283,7 +1283,7 @@ impl Session {
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
             locked_tables: tidb_sessionctx::SessionTableLocks::default(),
-            selected_lock_keys: None,
+            selected_lock_keys: tidb_sessionctx::select_lock::SessionLockKeys::default(),
             autocommit_pessimistic_statement: false,
             statement_message: String::new(),
             statement_affected_rows: 0,
@@ -1809,19 +1809,12 @@ impl Session {
         );
     }
 
-    /// Enters or leaves Go's `TxnLockAcquiring` state around one synchronous
-    /// pessimistic `LockKeys` call.
-    /// [`Self::publish_transaction_lock_waiting`] as an observer a statement's
-    /// executors can hold (Go `LazyTxn.LockKeys`'s state updates).
-    pub fn transaction_lock_state_observer(
-        &self,
-    ) -> Option<tidb_sessionctx::select_lock::LockStateObserver> {
-        let process = self.process.as_ref()?.transaction_updater();
-        Some(tidb_sessionctx::select_lock::LockStateObserver::new(
-            move |waiting| {
-                process.transaction_lock_waiting(waiting);
-            },
-        ))
+    /// Installs what the locking operators of the next statement attempt take
+    /// from the session, the lock wait above all (Go `getLockWaitTime`).
+    pub(crate) fn begin_selected_lock_keys(&mut self, pessimistic: bool) {
+        let default_wait = tidb_kv::transaction::LockWaitTime::Timeout(self.lock_wait_timeout());
+        let read_committed = pessimistic && self.is_read_committed();
+        self.selected_lock_keys.begin(default_wait, read_committed);
     }
 
     /// Publishes whether the transaction waits on a lock to the process list.

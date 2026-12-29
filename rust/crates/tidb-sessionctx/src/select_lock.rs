@@ -96,21 +96,6 @@ impl SelectedLockKeys {
         self.lock_state.clone()
     }
 
-    /// Publishes lock acquisition to the session's transaction state.
-    #[must_use]
-    pub fn with_lock_state_observer(mut self, observer: Option<LockStateObserver>) -> Self {
-        self.lock_state = observer;
-        self
-    }
-
-    /// Records Go `IsPessimisticReadConsistency`: a pessimistic transaction
-    /// under read committed.
-    #[must_use]
-    pub fn with_read_committed(mut self, read_committed: bool) -> Self {
-        self.read_committed = read_committed;
-        self
-    }
-
     /// Go `IsPessimisticReadConsistency` for this attempt's transaction.
     pub fn read_committed(&self) -> bool {
         self.read_committed
@@ -142,5 +127,34 @@ impl SelectedLockKeys {
             unchanged: exclusive.into_iter().map(|(key, _)| key).collect(),
             unchanged_shared: shared.into_iter().map(|(key, _)| key).collect(),
         }
+    }
+}
+
+/// A session's [`SelectedLockKeys`], one statement attempt after another.
+#[derive(Debug, Default)]
+pub struct SessionLockKeys {
+    /// The running attempt's; `None` when nothing it reads takes a lock.
+    pub current: Option<SelectedLockKeys>,
+    /// What the next attempt takes over.
+    next: SelectedLockKeys,
+}
+
+impl SessionLockKeys {
+    /// Publishes lock acquisition to the session's transaction state.
+    pub fn set_lock_state_observer(&mut self, observer: LockStateObserver) {
+        self.next.lock_state = Some(observer);
+    }
+
+    /// An attempt starts, with no keys and the policy its locking operators
+    /// read. It takes the last one's key map over once nothing holds that.
+    pub fn begin(&mut self, default_wait: LockWaitTime, read_committed: bool) {
+        self.current = None;
+        match Arc::get_mut(&mut self.next.unchanged_keys) {
+            Some(keys) => keys.get_mut().unwrap_or_else(|p| p.into_inner()).clear(),
+            None => self.next.unchanged_keys = Arc::default(),
+        }
+        self.next.default_wait = default_wait;
+        self.next.read_committed = read_committed;
+        self.current = Some(self.next.clone());
     }
 }

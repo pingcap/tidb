@@ -1375,6 +1375,10 @@ impl Session {
         guard.set_process_plan_info(std::sync::Arc::clone(&self.process_plan_info));
         guard.set_sql_cpu_usage(std::sync::Arc::clone(&self.sql_cpu_usages));
         guard.set_cursor_tracker(self.cursor_tracker.clone());
+        let transaction = guard.transaction_updater();
+        self.selected_lock_keys.set_lock_state_observer(tidb_sessionctx::select_lock::LockStateObserver::new(
+            move |waiting| transaction.transaction_lock_waiting(waiting),
+        ));
         self.process = Some(guard);
     }
 

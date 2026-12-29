@@ -24,7 +24,7 @@ use tidb_datatype::FieldType;
 use tidb_expr::schema::Schema;
 use tidb_kv::transaction::LockWaitTime;
 
-use crate::{ExecError, Executor};
+use crate::{ExecError, Executor, StatementClass};
 use tidb_sessionctx::select_lock::*;
 
 /// Go `newLockCtx(sctx, lockWaitTime, numKeys, inSharedMode)`
@@ -125,6 +125,9 @@ pub(crate) fn do_lock_keys(
     wait: LockWaitTime,
     options: impl FnOnce(&mut tidb_kv::LockCtx, usize),
 ) -> Result<(), ExecError> {
+    if !matches!(ctx.statement_class(), StatementClass::Update | StatementClass::Delete) {
+        ctx.set_for_update();
+    }
     // "Skip the temporary table keys."
     let keys = tidb_tblctx::temporary_table::filter_temporary_table_keys(ctx.txn_temporary_tables(), keys);
     if keys.is_empty() {
