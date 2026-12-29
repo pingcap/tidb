@@ -495,9 +495,11 @@ func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(p
 				if unrestricted[cur] || len(restrictedIndices[cur]) == 0 {
 					enqueue(ins)
 				} else if off, ok := sliceLowOffset(ins.Low); ok {
-					for idx := range restrictedIndices[cur] {
-						if idx >= off {
-							enqueueIndex(ins, idx-off)
+					if off >= 0 {
+						for idx := range restrictedIndices[cur] {
+							if idx >= off {
+								enqueueIndex(ins, idx-off)
+							}
 						}
 					}
 				} else {
@@ -647,7 +649,10 @@ func isZeroOffset(low ssa.Value) bool {
 }
 
 func structSlotOverwritten(base ssa.Value, field int, origStore, readInstr ssa.Instruction) bool {
-	if origStore == nil || readInstr == nil || origStore.Parent() != readInstr.Parent() {
+	if readInstr == nil {
+		return false
+	}
+	if origStore != nil && origStore.Parent() != readInstr.Parent() {
 		return false
 	}
 	isOverwrite := func(instr ssa.Instruction) bool {
@@ -667,7 +672,10 @@ func structSlotOverwritten(base ssa.Value, field int, origStore, readInstr ssa.I
 }
 
 func sliceSlotOverwritten(containers []ssa.Value, idx ssa.Value, origStore, readInstr ssa.Instruction) bool {
-	if origStore == nil || readInstr == nil || origStore.Parent() != readInstr.Parent() {
+	if readInstr == nil {
+		return false
+	}
+	if origStore != nil && origStore.Parent() != readInstr.Parent() {
 		return false
 	}
 	inContainers := func(v ssa.Value) bool {
@@ -691,6 +699,28 @@ func sliceSlotOverwritten(containers []ssa.Value, idx ssa.Value, origStore, read
 	return useInvalidatedByStoreOrder(origStore, readInstr, isOverwrite)
 }
 
+// enqueueValidAddrLoads checks ordering/overwrites on the actual value loads
+// (*ssa.UnOp MUL) of an address (FieldAddr/IndexAddr) rather than the address
+// creation instruction itself, so `p := &c.fn; *p = cb; defer (*p)()` works.
+func enqueueValidAddrLoads(addr ssa.Value, isInvalid func(ssa.Instruction) bool, enqueue func(ssa.Value)) {
+	refs := addr.Referrers()
+	if refs == nil {
+		return
+	}
+	for _, r := range *refs {
+		switch x := r.(type) {
+		case *ssa.UnOp:
+			if x.Op == token.MUL && x.X == addr && !isInvalid(x) {
+				enqueue(x)
+			}
+		case *ssa.Call, *ssa.Defer, *ssa.Go:
+			if !isInvalid(x) {
+				enqueue(addr)
+			}
+		}
+	}
+}
+
 func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instruction, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
 	if base == nil {
 		return
@@ -706,8 +736,10 @@ func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instructio
 	for _, r := range *refs {
 		switch x := r.(type) {
 		case *ssa.FieldAddr:
-			if x.X == base && x.Field == field && !structSlotOverwritten(base, field, origStore, x) {
-				enqueue(x)
+			if x.X == base && x.Field == field {
+				enqueueValidAddrLoads(x, func(read ssa.Instruction) bool {
+					return structSlotOverwritten(base, field, origStore, read)
+				}, enqueue)
 			}
 		case *ssa.Field:
 			if x.X == base && x.Field == field && !structSlotOverwritten(base, field, origStore, x) {
@@ -769,9 +801,9 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, origStore ssa.Instruc
 				}
 				_, otherIsConst := x.Index.(*ssa.Const)
 				if !idxIsConst || !otherIsConst || mapKeysMatch(idx, x.Index) {
-					if !sliceSlotOverwritten(containers, idx, origStore, x) {
-						enqueue(x)
-					}
+					enqueueValidAddrLoads(x, func(read ssa.Instruction) bool {
+						return sliceSlotOverwritten(containers, idx, origStore, read)
+					}, enqueue)
 				}
 			case *ssa.Store:
 				if x.Val == c {
@@ -928,9 +960,65 @@ func blockCanReach(from, target *ssa.BasicBlock) bool {
 
 // useInvalidatedByStoreOrder reports whether use cannot validly observe store,
 // either because use executes before store (with no loop backedge) or because
-// an intervening overwrite executes on a path from store to use.
+// an intervening overwrite executes on a path from store (or function entry when
+// store is nil) to use.
 func useInvalidatedByStoreOrder(store, use ssa.Instruction, isOverwrite func(ssa.Instruction) bool) bool {
-	if store == nil || use == nil || store.Block() == nil || use.Block() == nil {
+	if use == nil || use.Block() == nil {
+		return false
+	}
+	if store == nil {
+		fn := use.Parent()
+		if fn == nil || len(fn.Blocks) == 0 {
+			return false
+		}
+		entry := fn.Blocks[0]
+		for _, instr := range use.Block().Instrs {
+			if instr == use {
+				break
+			}
+			if isOverwrite(instr) {
+				return true
+			}
+		}
+		if entry == use.Block() {
+			return false
+		}
+		canReachUse := map[*ssa.BasicBlock]bool{use.Block(): true}
+		backQueue := []*ssa.BasicBlock{use.Block()}
+		for len(backQueue) > 0 {
+			b := backQueue[0]
+			backQueue = backQueue[1:]
+			for _, pred := range b.Preds {
+				if !canReachUse[pred] {
+					canReachUse[pred] = true
+					backQueue = append(backQueue, pred)
+				}
+			}
+		}
+		seen := map[*ssa.BasicBlock]bool{use.Block(): true}
+		fwdQueue := []*ssa.BasicBlock{}
+		if canReachUse[entry] {
+			seen[entry] = true
+			fwdQueue = append(fwdQueue, entry)
+		}
+		for len(fwdQueue) > 0 {
+			b := fwdQueue[0]
+			fwdQueue = fwdQueue[1:]
+			for _, instr := range b.Instrs {
+				if isOverwrite(instr) {
+					return true
+				}
+			}
+			for _, succ := range b.Succs {
+				if !seen[succ] && canReachUse[succ] {
+					seen[succ] = true
+					fwdQueue = append(fwdQueue, succ)
+				}
+			}
+		}
+		return false
+	}
+	if store.Block() == nil {
 		return false
 	}
 	if store.Block() == use.Block() {
@@ -1210,6 +1298,9 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 					for f := range restrictedFields[cur] {
 						enqueueField(ins, f)
 					}
+					for idx := range restrictedIndices[cur] {
+						enqueueIndex(ins, idx)
+					}
 				}
 			case *ssa.UnOp:
 				if unrestricted[cur] {
@@ -1217,6 +1308,9 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 				} else {
 					for f := range restrictedFields[cur] {
 						enqueueField(ins, f)
+					}
+					for idx := range restrictedIndices[cur] {
+						enqueueIndex(ins, idx)
 					}
 				}
 			case *ssa.Field:
@@ -1235,9 +1329,11 @@ func paramFlowsToReturns(param *ssa.Parameter, depth int, onParamStore func(para
 				if unrestricted[cur] || len(restrictedIndices[cur]) == 0 {
 					enqueue(ins)
 				} else if off, ok := sliceLowOffset(ins.Low); ok {
-					for idx := range restrictedIndices[cur] {
-						if idx >= off {
-							enqueueIndex(ins, idx-off)
+					if off >= 0 {
+						for idx := range restrictedIndices[cur] {
+							if idx >= off {
+								enqueueIndex(ins, idx-off)
+							}
 						}
 					}
 				} else {

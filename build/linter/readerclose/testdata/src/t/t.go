@@ -692,3 +692,68 @@ func goodSliceRightIndexClose(ctx context.Context, s Storage, other objectio.Rea
 	defer rs[0].Close()
 	return nil
 }
+
+func badNegativeSliceOffsetTerminates(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "neg_slice_offset.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	rs := []objectio.Reader{r}
+	offset := -1
+	for len(rs) > 0 {
+		rs = rs[offset:]
+	}
+	return nil
+}
+
+func goodCallbackPrecreatedAddr(ctx context.Context, s Storage) error {
+	r1, err := s.Open(ctx, "cb_preaddr_struct.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{}
+	p := &c.fn
+	*p = func() { _ = r1.Close() }
+	defer (*p)()
+
+	r2, err := s.Open(ctx, "cb_preaddr_slice.csv")
+	if err != nil {
+		return err
+	}
+	cs := make([]func(), 1)
+	ps := &cs[0]
+	*ps = func() { _ = r2.Close() }
+	defer (*ps)()
+	return nil
+}
+
+func overwriteAndRunBox(p *cbBox) {
+	p.cleanup = func() {}
+	p.cleanup()
+}
+
+func badHelperOverwritesCallback(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_helper_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := &cbBox{cleanup: func() { _ = r.Close() }}
+	defer overwriteAndRunBox(c)
+	return nil
+}
+
+func wrapSlicePhi(r objectio.Reader, b bool) []objectio.Reader {
+	rs := []objectio.Reader{r}
+	if b {
+		rs = rs[:]
+	}
+	return rs
+}
+
+func goodWrapSlicePhi(ctx context.Context, s Storage, b bool) ([]objectio.Reader, error) {
+	r, err := s.Open(ctx, "wrap_slice_phi.csv")
+	if err != nil {
+		return nil, err
+	}
+	return wrapSlicePhi(r, b), nil
+}
