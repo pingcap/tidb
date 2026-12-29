@@ -357,6 +357,35 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 	if workerPanicFP.Outcome != pkgOutcomeMissingFP {
 		t.Fatalf("expected NEW_FAILPOINT for worker panic on missing failpoint, got %+v", workerPanicFP)
 	}
+
+	// 14. Parent's own t.Errorf alongside an exempt missing-failpoint subtest must stay RED.
+	parentOwnFailJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestParent"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestParent/subFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestParent/subFP","Output":"failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestParent/subFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestParent","Output":"    parent_test.go:20: parent assertion failed\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestParent"}`,
+	}, "\n")
+	parentOwnFail := classifyGoTestJSON("pkg/ddl", []string{"TestParent"}, 1, parentOwnFailJSON, time.Second, []string{"newFP"})
+	if parentOwnFail.Outcome != pkgOutcomeRed || !reflect.DeepEqual(parentOwnFail.FailedTests, []string{"TestParent"}) {
+		t.Fatalf("expected RED for parent's own failure, got %+v", parentOwnFail)
+	}
+
+	// 15. Unrelated panic in active test must NOT be masked by an exempt sibling subtest or earlier setup output.
+	unrelatedPanicJSON := strings.Join([]string{
+		`{"Action":"output","Package":"example/p","Output":"setup note: failpoint newFP does not exist\n"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestActive"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestActive/subFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestActive/subFP","Output":"failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestActive/subFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestActive","Output":"panic: real behavior mismatch\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	unrelatedPanic := classifyGoTestJSON("pkg/ddl", []string{"TestActive"}, 1, unrelatedPanicJSON, time.Second, []string{"newFP"})
+	if unrelatedPanic.Outcome != pkgOutcomeRed {
+		t.Fatalf("expected RED for unrelated active panic, got %+v", unrelatedPanic)
+	}
 }
 
 func TestResolveModuleAndPkg(t *testing.T) {

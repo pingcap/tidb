@@ -676,6 +676,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	if len(newFailpoints) > 0 {
 		testOutputs = map[string][]string{}
 	}
+	var panicLines []string
 	hasPanic := false
 
 	for _, line := range rawLines {
@@ -733,6 +734,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 					}
 					if strings.Contains(outLine, "panic:") {
 						hasPanic = true
+						panicLines = append(panicLines, outLine)
 					}
 				}
 			}
@@ -742,6 +744,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		plainLines = append(plainLines, trimmed)
 		if strings.Contains(trimmed, "panic:") {
 			hasPanic = true
+			panicLines = append(panicLines, trimmed)
 		}
 		if strings.Contains(trimmed, "[build failed]") || strings.Contains(trimmed, "[setup failed]") {
 			buildFail = true
@@ -807,7 +810,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 			hasMissingFPTest = true
 			continue
 		}
-		if parentHasSubFail[ft] && !parentHasRealSubFail[ft] {
+		if parentHasSubFail[ft] && !parentHasRealSubFail[ft] && !hasOwnFailureOutput(testOutputs[ft]) {
 			// Parent failed solely because its failing subtest(s) hit a missing new failpoint.
 			hasMissingFPTest = true
 			continue
@@ -820,33 +823,36 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		res.Outcome = pkgOutcomeRed
 		return res
 	}
-	if hasMissingFPTest {
-		res.Outcome = pkgOutcomeMissingFP
-		return res
-	}
 	if hasPanic && len(activeSet) > 0 {
-		// Check if the worker/active-test panic was caused by a missing newly-added failpoint.
+		// Check whether every active test's panic is specifically attributable to a missing new failpoint.
 		if len(newFailpoints) > 0 {
-			activeMissing := false
+			panicIsMissingFP := isMissingNewFailpoint(strings.Join(panicLines, "\n"), newFailpoints)
 			realActive := make([]string, 0, len(activeSet))
 			for at := range activeSet {
-				if missingFPExact[at] {
-					activeMissing = true
+				if missingFPExact[at] || panicIsMissingFP {
+					hasMissingFPTest = true
 					continue
 				}
 				realActive = append(realActive, at)
 			}
-			if len(realActive) == 0 && activeMissing {
+			if len(realActive) > 0 {
+				sort.Strings(realActive)
+				res.Outcome = pkgOutcomeRed
+				res.FailedTests = append([]string{"panic"}, realActive...)
+				return res
+			}
+			if hasMissingFPTest {
 				res.Outcome = pkgOutcomeMissingFP
 				return res
 			}
-			if len(missingFPExact) == 0 && isMissingNewFailpoint(allPlain, newFailpoints) {
-				res.Outcome = pkgOutcomeMissingFP
-				return res
-			}
+		} else {
+			res.Outcome = pkgOutcomeRed
+			res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeSet)...)
+			return res
 		}
-		res.Outcome = pkgOutcomeRed
-		res.FailedTests = append([]string{"panic"}, sortedKeysBool(activeSet)...)
+	}
+	if hasMissingFPTest {
+		res.Outcome = pkgOutcomeMissingFP
 		return res
 	}
 	if len(ranSet) == 0 || (len(activeSet) == 0 && (len(passedSet) > 0 || len(skippedSet) > 0)) {
@@ -855,6 +861,23 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	}
 	res.Outcome = pkgOutcomeUnknownFail
 	return res
+}
+
+func hasOwnFailureOutput(lines []string) bool {
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "=== RUN") ||
+			strings.HasPrefix(trimmed, "=== PAUSE") ||
+			strings.HasPrefix(trimmed, "=== CONT") ||
+			strings.HasPrefix(trimmed, "--- FAIL:") ||
+			strings.HasPrefix(trimmed, "--- PASS:") ||
+			strings.HasPrefix(trimmed, "--- SKIP:") {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func filterCompileLines(lines []string, limit int) []string {
