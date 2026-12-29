@@ -2637,3 +2637,34 @@ fn test_check_txn_status_on_optimistic_txn_break_consistency() {
     tk2.must_exec("admin check table t2");
     tk2.check("select * from t2 order by id", &["1 10", "2 11"]);
 }
+
+/// Go `txntest.TestAutocommitWriteRunawayLockCleanup` (txn_test.go): a write
+/// killed before its commit leaves none of its pessimistic locks.
+#[test]
+fn test_autocommit_write_runaway_lock_cleanup() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let store = realtikv!();
+    tidb_config::config_tree::config::update_global(|config| {
+        config.pessimistic_txn.pessimistic_auto_commit = tidb_config::config_tree::AtomicBool::new(true);
+    });
+    let mut tk = store.new_tk();
+    tk.must_exec("use test");
+    tk.must_exec("drop table if exists runaway_lock");
+    tk.must_exec("create table runaway_lock (id int primary key, v mediumblob, k int, key(k))");
+    tk.must_exec("insert into runaway_lock values (1,'old',1)");
+    tk.must_exec("drop resource group if exists runaway_lock_rg");
+    tk.must_exec("create resource group runaway_lock_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)");
+    tk.must_exec("set resource group runaway_lock_rg");
+    let error = tk.exec("update runaway_lock set v=repeat('x',1000000), k=2 where id=1").expect_err("the update is killed");
+    assert!(error.to_string().contains("identified as runaway query"), "{error}");
+    let mut other = store.new_tk();
+    other.must_exec("begin pessimistic");
+    other.check("select k,v from test.runaway_lock where id=1 for update nowait", &["1 old"]);
+    other.check("select count(*) from test.runaway_lock use index(k) where k=2", &["0"]);
+    other.must_exec("rollback");
+    tk.must_exec("set resource group default");
+    tk.must_exec("drop resource group runaway_lock_rg");
+    tk.must_exec("drop table runaway_lock");
+}

@@ -193,6 +193,7 @@ impl Session {
         self.ctx_exec_details = Some(crate::user_table::StatementCtxDetails {
             exec_details: std::sync::Arc::clone(query.exec_details),
             ru_details: std::sync::Arc::default(),
+            ruv2_metrics: None,
         });
         self.context_with_initialized_exec_details(query.import_sql);
         let domain = self

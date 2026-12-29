@@ -190,7 +190,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         args: &[PreparedValue],
         use_cursor: bool,
     ) -> Result<(), MysqlConnectionError> {
-        self.run_stmt_with_retry(|cc, tiflash_error| {
+        self.run_stmt_with_retry(true, |cc, tiflash_error| {
             let attempt = cc.execute_prepared_stmt_and_write_result(statement_id, general, args, use_cursor);
             if let Some(error) = tiflash_error {
                 cc.ctx().append_statement_error(error);

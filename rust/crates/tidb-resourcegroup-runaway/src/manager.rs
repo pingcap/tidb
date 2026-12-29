@@ -41,6 +41,9 @@ pub const MANUAL_SOURCE: &str = "manual";
 pub const MAX_WAIT_DURATION: Duration = Duration::from_secs(30);
 const MAX_WATCH_LIST_CAP: usize = 10_000;
 pub(crate) const MAX_WATCH_RECORD_CHANNEL_SIZE: usize = 1024;
+/// Go `maxRunawayTextBytes`: `sample_sql` and `watch_text` are MySQL TEXT
+/// columns.
+pub(crate) const MAX_RUNAWAY_TEXT_BYTES: usize = (1 << 16) - 1;
 
 const RUNAWAY_RECORD_FLUSH_INTERVAL: Duration = Duration::from_secs(30);
 const RUNAWAY_RECORD_GC_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -480,12 +483,14 @@ impl Manager {
         now: DateTime<Local>,
         exceed_cause: &str,
     ) {
+        let sample = checker.sample_sql();
+        let sample = &sample[..sample.floor_char_boundary(MAX_RUNAWAY_TEXT_BYTES)];
         let record = Record {
             resource_group_name: checker.resource_group_name().to_owned(),
             start_time: now.with_timezone(&Utc),
             match_type: match_type.to_owned(),
             action: action.to_owned(),
-            sample_text: checker.original_sql().to_owned(),
+            sample_text: sample.to_owned(),
             sql_digest: checker.sql_digest().to_owned(),
             plan_digest: checker.plan_digest().to_owned(),
             source: self.server_id.clone(),
@@ -500,6 +505,12 @@ impl Manager {
             self.channels.readable.notify_all();
         }
         // A full channel drops the record (Go's TODO: warn).
+    }
+
+    /// Go `<-rm.runawayQueriesChan`, until it is empty.
+    #[cfg(test)]
+    pub(crate) fn take_runaway_queries(&self) -> Vec<Record> {
+        self.channels.lock().runaway_queries.drain(..).collect()
     }
 
     /// Go `examineWatchList`: whether the query is in the watch list, with
@@ -612,19 +623,43 @@ impl Manager {
         plan_digest: &str,
         start_time: DateTime<Local>,
     ) -> Option<Arc<Checker>> {
-        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, || start_time)
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, false, || start_time)
+            .map(Arc::new)
     }
 
-    /// [`Self::derive_checker`] whose start time is read only for a checker
-    /// it creates.
+    /// Go `DeriveWriteChecker`: uses the original DML text for EXACT watches
+    /// and normalized text for event samples. A `buffered` write needs no
+    /// plan digest.
+    #[allow(clippy::too_many_arguments)]
+    pub fn derive_write_checker(
+        &self,
+        resource_group_name: &str,
+        original_sql: &str,
+        normalized_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: impl FnOnce() -> DateTime<Local>,
+        buffered: bool,
+    ) -> Option<Arc<Checker>> {
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, buffered, start_time).map(
+            |mut checker| {
+                checker.sample_sql = Some(normalized_sql.to_owned());
+                Arc::new(checker)
+            },
+        )
+    }
+
+    /// Go `deriveChecker`; the start time is read only for a checker it
+    /// creates.
     fn derive_checker_at(
         &self,
         resource_group_name: &str,
         original_sql: &str,
         sql_digest: &str,
         plan_digest: &str,
+        write: bool,
         start_time: impl FnOnce() -> DateTime<Local>,
-    ) -> Option<Arc<Checker>> {
+    ) -> Option<Checker> {
         let runaway_settings = match self.resource_group_ctl.runaway_settings(resource_group_name) {
             Ok(Some(settings)) => settings,
             Ok(None) => {
@@ -640,14 +675,14 @@ impl Manager {
             }
         };
         // Only check the normal statement.
-        if plan_digest.is_empty() {
+        if plan_digest.is_empty() && !write {
             return None;
         }
         if runaway_settings.is_none() && self.get_active_watch_count(resource_group_name) == 0 {
             return None;
         }
         tidb_metrics::server::TIDB_SERVER_QUERY_RUNAWAY_CHECK.with_label_values(&[resource_group_name, "hit", ""]).inc();
-        Some(Arc::new(Checker::new(
+        Some(Checker::new(
             self.this.upgrade()?,
             resource_group_name,
             runaway_settings,
@@ -655,7 +690,7 @@ impl Manager {
             sql_digest,
             plan_digest,
             start_time(),
-        )))
+        ))
     }
 }
 
@@ -668,10 +703,31 @@ impl tidb_kv::RunawayCheckerDeriver for Manager {
         plan_digest: &str,
         start_time: std::time::SystemTime,
     ) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
-        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, || {
-            DateTime::<Local>::from(start_time)
-        })
-        .map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>)
+        self.derive_checker_at(resource_group_name, original_sql, sql_digest, plan_digest, false, || start_time.into())
+            .map(|checker| Arc::new(checker) as Arc<dyn tidb_kv::RunawayChecker>)
+    }
+
+    fn derive_write_checker(
+        &self,
+        resource_group_name: &str,
+        original_sql: &str,
+        normalized_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+        buffered: bool,
+    ) -> Option<Arc<dyn tidb_kv::DmlRunawayChecker>> {
+        Manager::derive_write_checker(
+            self,
+            resource_group_name,
+            original_sql,
+            normalized_sql,
+            sql_digest,
+            plan_digest,
+            || start_time.into(),
+            buffered,
+        )
+        .map(|checker| checker as Arc<dyn tidb_kv::DmlRunawayChecker>)
     }
 }
 

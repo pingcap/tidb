@@ -1348,6 +1348,14 @@ impl QuerySession for FallbackSession {
         self.fallback = on;
     }
 
+    fn with_write_retry_usage(&mut self, same_ctx: bool) {
+        self.log.0.lock().unwrap().push(format!("usage same_ctx={same_ctx}"));
+    }
+
+    fn clear_write_retry_usage(&mut self) {
+        self.log.0.lock().unwrap().push("usage cleared".to_owned());
+    }
+
     fn reopen_statement_boundary(&mut self, fallback_error: Option<&MysqlError>) {
         self.log
             .0
@@ -1391,12 +1399,16 @@ fn a_tiflash_timeout_falls_back_to_tikv_once() {
         *log.0.lock().unwrap(),
         [
             "execute fallback=false",
+            "usage same_ctx=false",
             "reopen Some(9012)",
             "execute fallback=true",
+            "usage cleared",
             // The second statement reads TiFlash again.
             "execute fallback=false",
+            "usage same_ctx=false",
             "reopen Some(9012)",
             "execute fallback=true",
+            "usage cleared",
         ]
     );
 }
@@ -1461,12 +1473,16 @@ fn a_binary_execute_retries_and_falls_back_once_like_go() {
         *log.0.lock().unwrap(),
         [
             "execute fallback=false",
+            "usage same_ctx=true",
             "execute fallback=true",
             // Appended after the re-run, before TiFlash is restored.
             "append 9012 fallback=true",
+            "usage cleared",
             "execute fallback=false",
+            "usage same_ctx=true",
             "execute fallback=true",
             "append 9012 fallback=true",
+            "usage cleared",
         ]
     );
 }

@@ -447,6 +447,42 @@ pub struct StatementKvContext {
     /// Go master `SessionVars.EnableSharedLockUpgrade` (94eb995357f), which
     /// `newLockCtx` copies to `LockCtx.AllowSharedLockUpgrade`.
     pub allow_shared_lock_upgrade: bool,
+    /// Go `StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy)`, which
+    /// `installWriteResourceOptions` and `SetOptionsBeforeCommit` give the
+    /// statement's snapshots and transaction.
+    pub write_runaway: Option<WriteRunawayPolicy>,
+}
+
+/// Go `kv.WriteRunawayPolicy` of the running autocommit write, with the
+/// `kv.WriteResourceOptions` it installs.
+#[derive(Clone)]
+pub struct WriteRunawayPolicy {
+    /// The policy itself, which admits the commit.
+    pub checker: std::sync::Arc<dyn crate::WriteRunawayChecker>,
+    /// Go `WriteResourceOptions.Provider`: read for each batch of requests.
+    pub provider: tikv_client::ResourceControlContextProvider,
+}
+
+impl WriteRunawayPolicy {
+    /// The policy of `checker`.
+    #[must_use]
+    pub fn new(checker: std::sync::Arc<dyn crate::WriteRunawayChecker>) -> Self {
+        let source = std::sync::Arc::clone(&checker);
+        Self { checker, provider: tikv_client::ResourceControlContextProvider::new(move || source.snapshot()) }
+    }
+}
+
+impl std::fmt::Debug for WriteRunawayPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.checker.fmt(f)
+    }
+}
+
+impl PartialEq for WriteRunawayPolicy {
+    /// Whether both are the same attempt's.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.checker, &other.checker)
+    }
 }
 
 impl std::fmt::Debug for StatementKvContext {
@@ -468,6 +504,7 @@ impl std::fmt::Debug for StatementKvContext {
             .field("request_source_type", &self.request_source_type)
             .field("resource_group_name", &self.resource_group_name)
             .field("allow_shared_lock_upgrade", &self.allow_shared_lock_upgrade)
+            .field("write_runaway", &self.write_runaway)
             .finish()
     }
 }

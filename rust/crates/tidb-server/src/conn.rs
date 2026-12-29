@@ -2057,7 +2057,7 @@ impl<'a, F: QuerySessionFactory> ClientConn<'a, F> {
             }
             let expired_task_id = self.ctx().stmt_ctx_task_id();
             let mut rerun = false;
-            result = self.run_stmt_with_retry(|cc, tiflash_error| {
+            result = self.run_stmt_with_retry(false, |cc, tiflash_error| {
                 cc.handle_stmt(text, stmt, index == last, std::mem::replace(&mut rerun, true), tiflash_error)
             });
             if self.events.extensions.has_stmt_event_listeners() {

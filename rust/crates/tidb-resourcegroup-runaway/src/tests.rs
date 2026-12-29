@@ -24,8 +24,11 @@ use tidb_sqlescape::SqlArg;
 use crate::record::{gen_batch_delete_watch_by_id_stmt, gen_runaway_queries_stmt, null_time, Param};
 use crate::*;
 
+mod checker_test;
+
+/// The groups, and how often one was asked for by name.
 #[derive(Default)]
-struct FakeGroups(Mutex<HashMap<String, rmpb::ResourceGroup>>);
+struct FakeGroups(Mutex<HashMap<String, rmpb::ResourceGroup>>, std::sync::atomic::AtomicUsize);
 
 impl FakeGroups {
     fn put(&self, name: &str, settings: Option<rmpb::RunawaySettings>) {
@@ -38,11 +41,16 @@ impl FakeGroups {
 
 impl ResourceGroupsController for FakeGroups {
     fn get_resource_group(&self, name: &str) -> Result<Option<Arc<rmpb::ResourceGroup>>, String> {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(self.0.lock().unwrap().get(name).cloned().map(Arc::new))
     }
 
     fn get_config(&self) -> Arc<tikv_client::pd_resource_group::controller::RUConfig> {
         Arc::new(tikv_client::pd_resource_group::controller::default_ru_config())
+    }
+
+    fn get_ru_version(&self) -> tikv_client::pd_resource_group::controller::RUVersion {
+        tikv_client::pd_resource_group::controller::RU_VERSION_V1
     }
 }
 

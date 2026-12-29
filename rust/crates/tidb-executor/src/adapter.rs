@@ -132,6 +132,76 @@ pub fn decide_summary_stmt<'a>(gate: &SummaryGate<'a>) -> SummaryAction<'a> {
 // completion producer reuses `decide_summary_stmt`; detailed plan/RPC/phase
 // measurements remain explicit integration obligations, not package acceptance.
 
+/// Go `subqueryKeyCounter`: collects coprocessor scan deltas while the
+/// optimizer evaluates scalar subqueries. The final plan and its runaway
+/// policy aren't available yet. `StmtCtx.KeysRead` would also charge cache
+/// hits that scanned no keys.
+#[derive(Default)]
+pub(crate) struct SubqueryKeyCounter {
+    keys: std::sync::atomic::AtomicI64,
+}
+
+impl tidb_kv::RunawayChecker for SubqueryKeyCounter {
+    fn before_executor(&self) -> Result<String, tidb_terror::TerrorError> {
+        Ok(String::new())
+    }
+
+    fn before_cop_request(&self, _: &mut tidb_proto::kvrpcpb::Context) -> Result<(), tidb_terror::TerrorError> {
+        Ok(())
+    }
+
+    fn check_thresholds(
+        &self,
+        _: Option<&tikv_client::RuDetails>,
+        keys: i64,
+        _: Option<&str>,
+    ) -> Option<tidb_terror::TerrorError> {
+        self.keys.fetch_add(keys, std::sync::atomic::Ordering::SeqCst);
+        None
+    }
+
+    fn reset_total_processed_keys(&self) {}
+
+    fn check_action(&self) -> tidb_proto::resource_manager::RunawayAction {
+        tidb_proto::resource_manager::RunawayAction::NoneAction
+    }
+
+    fn check_rule_kill_action(&self) -> (String, bool) {
+        (String::new(), false)
+    }
+
+    fn processed_keys(&self) -> Option<i64> {
+        Some(self.keys.load(std::sync::atomic::Ordering::SeqCst))
+    }
+}
+
+/// Go `supportsWriteRunaway`: whether the runaway checker of the write
+/// `physical` guards its commit too. Only a buffered autocommit INSERT,
+/// UPDATE or DELETE of a client commits once, after its executors ran.
+pub(crate) fn supports_write_runaway(
+    ctx: &crate::StmtContext,
+    physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+    is: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> bool {
+    let session = ctx.dml_timeout_exempt();
+    if !session.autocommit || ctx.in_explain_stmt() {
+        return false;
+    }
+    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(dml) = physical else {
+        return false;
+    };
+    let pipelined = ctx
+        .session_txn_future()
+        .is_some_and(|session| session.bulk_dml_enabled() && session.use_pipelined_dml(ctx, is, false).is_some());
+    !pipelined
+        && match dml.go_operator.as_str() {
+            "Insert" => !session.batch_insert,
+            "Update" => true,
+            "Delete" => dml.is_multi_table || !session.batch_delete,
+            _ => false,
+        }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

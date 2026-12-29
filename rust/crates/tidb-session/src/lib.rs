@@ -554,6 +554,8 @@ pub struct Session {
     /// Go `StmtCtx.RunawayChecker` of the running statement, replaced when
     /// each statement starts.
     statement_runaway: Arc<tidb_sessionctx::StatementRunaway>,
+    /// Go `executor.WithWriteRetryUsage`'s value, for the next statement.
+    write_retry_usage: Option<tidb_sessionctx::WriteRetryUsage>,
     /// The cluster transaction layer owns the attempt boundary while this is
     /// true, so inner pessimistic retries do not re-arm the first-run hook.
     external_executor_breakpoint_scope: bool,
@@ -1225,6 +1227,7 @@ impl Session {
             executor_first_run_breakpoint: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             in_no_delay_executor: false,
             statement_runaway: Arc::default(),
+            write_retry_usage: None,
             external_executor_breakpoint_scope: false,
             session_memory: tidb_executor::SessionMemory::new(
                 tidb_memory::DEF_MEM_QUOTA_QUERY,
@@ -4167,13 +4170,18 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
         self.bulk_dml_enabled
     }
 
-    /// Go `usePipelinedDmlOrWarn`.
-    fn use_pipelined_dml_or_warn(
+    /// Go `usePipelinedDML`.
+    fn use_pipelined_dml(
         &self,
         ctx: &tidb_sessionctx::StmtContext,
         is: &dyn std::any::Any,
+        warn: bool,
     ) -> Option<tikv_client::PipelinedTxnOptions> {
-        let warn = |message: &str| ctx.append_warning_parts(tidb_errno::errcode::ErrUnknown, message);
+        let warn = |message: &str| {
+            if warn {
+                ctx.append_warning_parts(tidb_errno::errcode::ErrUnknown, message);
+            }
+        };
         if !self.bulk_dml_enabled || self.read_only {
             return None;
         }
@@ -4741,6 +4749,8 @@ impl StatementHandles {
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
     pub(crate) cop_stats: std::sync::Arc<tidb_execdetails::exec_details::SyncExecDetails>,
+    /// The details of its ctx, which the server's retry of it reads.
+    pub(crate) ctx: crate::user_table::StatementCtxDetails,
 }
 
 /// A statement's preprocessing done before the compile funnel, which takes

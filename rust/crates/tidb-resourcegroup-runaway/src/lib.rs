@@ -28,10 +28,12 @@ mod flusher;
 pub mod manager;
 pub mod record;
 mod syncer;
+pub mod write_checker;
 
 pub use checker::Checker;
 pub use manager::{ExitSignal, Manager, MANUAL_SOURCE, MAX_WAIT_DURATION};
 pub use record::{null_time, QuarantineRecord, Record};
+pub use write_checker::WriteChecker;
 
 
 /// Go `*rmclient.ResourceGroupsController`'s `GetResourceGroup`.
@@ -65,6 +67,9 @@ pub trait ResourceGroupsController: Send + Sync {
 
     /// Go `GetConfig`: the RU model the controller charges by.
     fn get_config(&self) -> std::sync::Arc<tikv_client::pd_resource_group::controller::RUConfig>;
+
+    /// Go `GetRUVersion`: the RU model's version.
+    fn get_ru_version(&self) -> tikv_client::pd_resource_group::controller::RUVersion;
 }
 
 /// Go `sessionctx.Context` as the runaway records drive a pooled session.

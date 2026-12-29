@@ -3618,6 +3618,8 @@ pub struct PhysicalDmlRoot {
     pub fast_update_list: bool,
     /// Go `Update.OrderedList`.
     pub update_assigns: Vec<UpdateAssign>,
+    /// Go `Delete.IsMultiTable`.
+    pub is_multi_table: bool,
     /// What the planner decided about an `INSERT ... SELECT`'s source: the
     /// names of its outputs and how many of them fill the insert.
     pub insert_select: Option<InsertSelectOutput>,

@@ -1432,10 +1432,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let batch_dml = tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::Relaxed)
             && dml_batch_size > 0
             && !self.in_transaction();
+        let autocommit = self.is_autocommit() && !self.in_transaction();
         tidb_sessionctx::DmlTimeoutExempt {
             all: vars.in_non_transactional_dml || batch_commit,
             batch_insert: batch_dml && vars.batch_insert(),
             batch_delete: batch_dml && batch_delete,
+            autocommit: autocommit && !vars.restricted_sql && !vars.in_non_transactional_dml,
         }
     }
 

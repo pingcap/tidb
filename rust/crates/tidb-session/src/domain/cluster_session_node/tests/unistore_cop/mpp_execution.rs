@@ -2963,3 +2963,84 @@ fn a_statement_reports_the_storage_it_reads() {
         assert_eq!(displayed(rows(&mut session, &summary)), [expected], "{sql}");
     }
 }
+
+/// Go `TestTiFlashFallback`'s "write accounting", `testWriteFallbackRUReporting`
+/// and `TestRunawayTiFlashFallback`: the fallback's attempt at a write counts
+/// the keys and request units of the attempt that timed out, and a binary
+/// execute reports both attempts' units as its own.
+#[test]
+fn test_tiflash_fallback_write_accounting() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let (stack, mut session) = tiflash_session(1, 2183);
+    rows(&mut session, "set sql_mode='', tidb_allow_fallback_to_tikv='tiflash', tidb_allow_batch_cop=1, tidb_allow_mpp=0, tidb_allow_tiflash_cop=on");
+    rows(&mut session, "set tidb_cost_model_version=1");
+    rows(&mut session, "create table t(a int not null primary key, b int not null)");
+    rows(&mut session, "alter table t set tiflash replica 1");
+    replica_available(&stack, &mut session, "t");
+    let values: Vec<String> = (0..50).map(|i| format!("({i}, 0)")).collect();
+    rows(&mut session, &format!("insert into t values{}", values.join(",")));
+    rows(&mut session, "create table keysrc(id int primary key)");
+    rows(&mut session, "insert into keysrc with recursive s(n) as (select 1 union all select n+1 from s where n < 30) select n from s");
+    rows(&mut session, "create table dst(id int)");
+    rows(&mut session, "create resource group key_rg ru_per_sec=10000 query_limit=(processed_keys=100 action=kill)");
+    rows(&mut session, "create resource group ru_rg ru_per_sec=10000 query_limit=(ru=100 action=kill)");
+    let _backoff = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/copr/ReduceCopNextMaxBackoff", "return(true)");
+    let _failing =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopRpcErrtiflash0", "return(\"tiflash0\")");
+
+    // What `clientConn.runStmtWithRetry` does around the two attempts;
+    // `failed_ru` is spent by the first one.
+    let fall_back = |session: &mut Session, sql: &str, binary: bool, failed_ru: tikv_client::RuDetails| {
+        // PREPARE evaluates the subquery too, under no runaway check: not
+        // the previous statement's either.
+        let general = binary.then(|| session.node_conn().prepare_general(sql).unwrap());
+        let run = |session: &mut Session| {
+            let ran = match &general {
+                None => session.run(sql).map(|_| ()),
+                Some(general) => session.node_conn().execute_prepared_output(general, &[]).map(|_| ()),
+            };
+            ran.map_err(|error| error.to_mysql_error())
+        };
+        let error = run(session).unwrap_err();
+        assert!(session.tiflash_fallback_allowed(error.code), "{error:?}");
+        session.statement_handles.spent_observation.as_ref().unwrap().ctx.ru_details.merge(&failed_ru);
+        session.with_write_retry_usage(binary);
+        session.set_tiflash_fallback(true);
+        let result = run(session);
+        session.set_tiflash_fallback(false);
+        session.clear_write_retry_usage();
+        let ru = session.statement_handles.spent_observation.as_ref().unwrap().ctx.ru_details.read_ru();
+        (result, ru)
+    };
+
+    // The scalar subquery scans 30 keys before the timeout. Fallback scans
+    // those 30 again and another 50 from t.
+    rows(&mut session, "set resource group key_rg");
+    let sql = "insert into dst select /*+ read_from_storage(tiflash[t]) */ sum(a)+(select sum(id) from keysrc) from t";
+    for binary in [false, true] {
+        let (result, _) = fall_back(&mut session, sql, binary, tikv_client::RuDetails::default());
+        let error = result.unwrap_err().error_string();
+        assert!(error.contains("ProcessedKeys = 110(100)"), "binary={binary}: {error}");
+    }
+    rows(&mut session, "set resource group ru_rg");
+    let sql = "insert into dst select /*+ read_from_storage(tiflash[t]) */ sum(a) from t";
+    for binary in [false, true] {
+        let failed = tikv_client::RuDetails::new_with(99.9, 0.0, Default::default());
+        let (result, read_ru) = fall_back(&mut session, sql, binary, failed);
+        let error = result.unwrap_err().error_string();
+        assert!(error.contains("runaway query"), "binary={binary}: {error}");
+        assert_eq!(read_ru >= 99.9, binary, "{read_ru}");
+    }
+    // A read has no usage to carry over: only the binary protocol's shared
+    // counter combines the attempts (Go `TestRunawayReadRetry`).
+    let sql = "select /*+ read_from_storage(tiflash[t]) */ sum(a) from t";
+    for binary in [false, true] {
+        let failed = tikv_client::RuDetails::new_with(100.0, 0.0, Default::default());
+        let (result, _) = fall_back(&mut session, sql, binary, failed);
+        assert_eq!(result.map_err(|error| error.code), if binary { Err(8253) } else { Ok(()) }, "binary={binary}");
+    }
+    rows(&mut session, "set resource group default");
+    check(&mut session, "select count(*) from dst", &[&["0"]]);
+}

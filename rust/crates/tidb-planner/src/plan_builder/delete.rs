@@ -329,6 +329,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             Ok(PhysicalPlan::Dml(PlanBox::new(PhysicalDmlRoot {
                 base,
                 go_operator: "Delete".to_owned(),
+                is_multi_table: matches!(delete.kind, DeleteKind::Multi { .. }),
                 select_plan: Some(select_plan),
                 fk_triggers,
                 tbl_col_pos_infos: tbl_col_pos_infos.into(),

@@ -34,8 +34,12 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
     /// failed before the client saw any of it and the transaction is ready to
     /// retry, or TiFlash timed out and may be left out. That attempt is told
     /// the timeout.
+    ///
+    /// Text statements start each attempt fresh. Binary prepared execution
+    /// supplies statement-wide execution details (`same_ctx`).
     pub(crate) fn run_stmt_with_retry(
         &mut self,
+        same_ctx: bool,
         mut attempt: impl FnMut(
             &mut Self,
             Option<&MysqlError>,
@@ -50,10 +54,16 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
         if safety == StmtRetrySafety::Unsafe {
             return Err(error);
         }
+        let mut retry = |cc: &mut Self, tiflash_error: Option<&MysqlError>| {
+            cc.ctx().with_write_retry_usage(same_ctx);
+            let (_, result) = attempt(cc, tiflash_error);
+            cc.ctx().clear_write_retry_usage();
+            result
+        };
         if retry_ready {
             let was_retrying = self.ctx().retrying();
             self.ctx().set_retrying(true);
-            let (_, result) = attempt(self, None);
+            let result = retry(self, None);
             self.ctx().set_retrying(was_retrying);
             return result;
         }
@@ -61,7 +71,7 @@ impl<F: QuerySessionFactory> ClientConn<'_, F> {
             return Err(error);
         }
         self.ctx().set_tiflash_fallback(true);
-        let (_, result) = attempt(self, Some(&cause));
+        let result = retry(self, Some(&cause));
         self.ctx().set_tiflash_fallback(false);
         result
     }

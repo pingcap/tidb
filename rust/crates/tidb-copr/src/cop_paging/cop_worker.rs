@@ -1258,9 +1258,9 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         Ok(())
     }
 
-    /// Go `handleCollectExecutionInfo` and `collectCopRuntimeStats`: the
-    /// response's runtime stats, when the read collects them, against the
-    /// runaway checker's thresholds.
+    /// Go `handleCollectExecutionInfo`: the response's runtime stats, when
+    /// the read collects them, and its keys against the runaway checker's
+    /// thresholds.
     fn handle_collect_execution_info(
         &mut self,
         backoffer: &CopBackoffer,
@@ -1268,9 +1268,46 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
         details_v2: Option<&ExecDetailsV2>,
         details: Option<&ExecDetails>,
     ) -> Result<Option<Box<ResponseRuntimeStats>>, NativeCopError> {
-        if !self.shared.collect_execution_info {
+        let checker = self.shared.metadata.runaway_checker.as_ref();
+        let stats = if self.shared.collect_execution_info {
+            Some(self.collect_cop_runtime_stats(backoffer, rpc_addr, details_v2, details))
+        } else if checker.is_some_and(|checker| checker.processed_keys().is_some()) {
+            None
+        } else {
+            // Go: "Preserve the legacy read path when execution statistics
+            // are off."
             return Ok(None);
+        };
+        if let Some(checker) = &self.shared.metadata.runaway_checker {
+            // Charge each response once, even when execution statistics are
+            // disabled.
+            let keys = match (details_v2, details) {
+                (Some(details), _) => {
+                    details.scan_detail_v2.as_ref().map_or(0, |scan| scan.processed_versions as i64)
+                }
+                (None, Some(details)) => details
+                    .scan_detail
+                    .as_ref()
+                    .and_then(|scan| scan.write.as_ref())
+                    .map_or(0, |write| write.processed),
+                (None, None) => 0,
+            };
+            let ru_details = self.shared.kv_context.ru_details.as_deref();
+            if let Some(runaway) = checker.check_thresholds(ru_details, keys, None) {
+                return Err(NativeCopError::Terror(runaway));
+            }
         }
+        Ok(stats)
+    }
+
+    /// Go `collectCopRuntimeStats`.
+    fn collect_cop_runtime_stats(
+        &mut self,
+        backoffer: &CopBackoffer,
+        rpc_addr: Option<&StoreAddr>,
+        details_v2: Option<&ExecDetailsV2>,
+        details: Option<&ExecDetails>,
+    ) -> Box<ResponseRuntimeStats> {
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/copr/disable-collect-execution")
             .is_some_and(|val| val.bool())
         {
@@ -1297,15 +1334,8 @@ impl<S: NativeCopStore + ?Sized> NativeCopResponse<S> {
                 scan.total_keys = write.total;
             }
         }
-        let processed_keys = scan.processed_keys;
         stats.scan_detail = Some(scan);
-        if let Some(checker) = &self.shared.metadata.runaway_checker {
-            let ru_details = self.shared.kv_context.ru_details.as_deref();
-            if let Some(runaway) = checker.check_thresholds(ru_details, processed_keys, None) {
-                return Err(NativeCopError::Terror(runaway));
-            }
-        }
-        Ok(Some(stats))
+        stats
     }
 
     /// Go `collectKVClientRuntimeStats`: the RPCs and backoffs since the last

@@ -540,6 +540,7 @@ impl PhysicalDmlRoot {
             tbl_col_pos_infos: self.tbl_col_pos_infos.clone(),
             fast_update_list: self.fast_update_list,
             update_assigns: self.update_assigns.clone(),
+            is_multi_table: self.is_multi_table,
             insert_select: self.insert_select.clone(),
             insert_expressions: self.insert_expressions.clone(),
             plan_id: self.plan_id,

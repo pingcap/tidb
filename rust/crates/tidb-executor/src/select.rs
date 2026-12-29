@@ -34,6 +34,7 @@ pub(crate) fn eval_subquery_first_row(
     ctx: &crate::StmtContext,
 ) -> Result<(Vec<tidb_datatype::Datum>, bool), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
+    ctx.count_subquery_keys(|| std::sync::Arc::new(crate::adapter::SubqueryKeyCounter::default()));
     let mut root = build(physical, catalog, ctx)?;
     let types = root.ret_field_types().to_vec();
     let result: Result<(Vec<tidb_datatype::Datum>, bool), DriverError> = (|| {

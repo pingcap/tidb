@@ -636,6 +636,7 @@ impl Session {
         })?;
         let previous = std::mem::take(&mut self.warnings);
         self.install_statement_warning_state(&stmt, previous);
+        self.statement_runaway = std::sync::Arc::default();
         self.reset_plan_cache_tracker();
         self.promote_plan_origin();
         // Go's next `PrevAffectedRows`, from the bits set for `stmt`, which

@@ -15,7 +15,7 @@
 //! Go `checker.go`: one statement's runaway checker.
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Local, SecondsFormat};
 use tidb_proto::kvrpcpb;
@@ -23,23 +23,34 @@ use tidb_proto::resource_manager as rmpb;
 use tidb_terror::TerrorError;
 use tikv_client::RuDetails;
 
-use crate::manager::Manager;
+use crate::manager::{Manager, MAX_RUNAWAY_TEXT_BYTES};
+
+/// Go `noPriorityOverride`.
+pub(crate) const NO_PRIORITY_OVERRIDE: u64 = 0;
+/// Go `cooldownPriority`: `ast.LowPriorityValue`.
+pub(crate) const COOLDOWN_PRIORITY: u64 = 1;
 
 /// Go `checker`: is the query runaway?
 pub struct Checker {
-    manager: Arc<Manager>,
+    pub(crate) manager: Arc<Manager>,
     resource_group_name: String,
-    original_sql: String,
+    pub(crate) original_sql: String,
+    /// Normalized for writes to keep SQL literals out of runaway event
+    /// records; `None` for the original SQL.
+    pub(crate) sample_sql: Option<String>,
     sql_digest: String,
     plan_digest: String,
 
     // threshold for resource usage
-    deadline: Option<DateTime<Local>>,
-    ru_threshold: i64,
-    processed_keys_threshold: i64,
+    pub(crate) deadline: Option<DateTime<Local>>,
+    pub(crate) ru_threshold: i64,
+    pub(crate) processed_keys_threshold: i64,
+    /// The checker survives transaction replay, so the failed server attempt
+    /// contributes to the write budget exactly once across all replays.
+    prior_write_ru: OnceLock<RuDetails>,
     /// From the group runaway settings, applied when a query lacks a
     /// specified watch rule.
-    settings: Option<rmpb::RunawaySettings>,
+    pub(crate) settings: Option<rmpb::RunawaySettings>,
 
     /// The specified watch action for the runaway query; the action in
     /// `settings` applies when it is not given.
@@ -47,11 +58,13 @@ pub struct Checker {
 
     // mutable fields below
     /// The total processed keys of all coprocessor tasks.
-    total_processed_keys: AtomicI64,
+    pub(crate) total_processed_keys: AtomicI64,
     /// Set when the query matches the group runaway settings.
-    marked_by_identify_in_runaway_settings: AtomicBool,
+    pub(crate) marked_by_identify_in_runaway_settings: AtomicBool,
     /// Set when the query matches the specified watch rules.
     marked_by_query_watch_rule: AtomicBool,
+    /// Go `switchGroupOnce` and `switchGroupValid`.
+    switch_group_valid: OnceLock<bool>,
 }
 
 impl Checker {
@@ -69,16 +82,19 @@ impl Checker {
             manager,
             resource_group_name: resource_group_name.to_owned(),
             original_sql: original_sql.to_owned(),
+            sample_sql: None,
             sql_digest: sql_digest.to_owned(),
             plan_digest: plan_digest.to_owned(),
             deadline: None,
             ru_threshold: 0,
             processed_keys_threshold: 0,
+            prior_write_ru: OnceLock::new(),
             settings,
             watch_action: AtomicI32::new(rmpb::RunawayAction::NoneAction as i32),
             total_processed_keys: AtomicI64::new(0),
             marked_by_identify_in_runaway_settings: AtomicBool::new(false),
             marked_by_query_watch_rule: AtomicBool::new(false),
+            switch_group_valid: OnceLock::new(),
         };
         if let Some(rule) = checker.settings.as_ref().map(|settings| settings.rule.clone().unwrap_or_default()) {
             // avoid setting deadline if the threshold is 0
@@ -92,7 +108,7 @@ impl Checker {
         checker
     }
 
-    fn settings_action(&self) -> rmpb::RunawayAction {
+    pub(crate) fn settings_action(&self) -> rmpb::RunawayAction {
         self.settings.as_ref().map_or(rmpb::RunawayAction::NoneAction, |settings| {
             rmpb::RunawayAction::try_from(settings.action).unwrap_or(rmpb::RunawayAction::NoneAction)
         })
@@ -102,12 +118,12 @@ impl Checker {
         self.settings.as_ref().map(|settings| settings.switch_group_name.clone()).unwrap_or_default()
     }
 
-    fn watch_action(&self) -> rmpb::RunawayAction {
+    pub(crate) fn watch_action(&self) -> rmpb::RunawayAction {
         rmpb::RunawayAction::try_from(self.watch_action.load(Ordering::SeqCst))
             .unwrap_or(rmpb::RunawayAction::NoneAction)
     }
 
-    fn is_marked_by_identify_in_runaway_settings(&self) -> bool {
+    pub(crate) fn is_marked_by_identify_in_runaway_settings(&self) -> bool {
         self.marked_by_identify_in_runaway_settings.load(Ordering::SeqCst)
     }
 
@@ -118,7 +134,7 @@ impl Checker {
     /// Go `ErrResourceGroupQueryRunawayQuarantine` for a `KILL` watch.
     pub fn before_executor(&self) -> Result<String, TerrorError> {
         // Check if the query matches any specified watch rules.
-        for convict in self.get_convict_identifiers() {
+        for convict in self.get_convict_identifiers().into_iter().filter(|convict| !convict.is_empty()) {
             let Some((mut action, mut switch_group_name, exceed_cause)) =
                 self.manager.examine_watch_list(&self.resource_group_name, convict)
             else {
@@ -159,6 +175,33 @@ impl Checker {
         }
     }
 
+    /// Go `ruleSwitchGroup`: validates the target once per statement. If the
+    /// lookup fails, subsequent batches keep their current group without
+    /// querying PD again.
+    pub(crate) fn rule_switch_group(&self) -> &str {
+        let target = self.settings.as_ref().map_or("", |settings| &settings.switch_group_name);
+        if *self.switch_group_valid.get_or_init(|| !self.check_switch_group_name(target).is_empty()) {
+            target
+        } else {
+            ""
+        }
+    }
+
+    /// Go `setCopDeadline`.
+    pub(crate) fn set_cop_deadline(&self, req: &mut kvrpcpb::Context, now: DateTime<Local>) {
+        let Some(deadline) = self.deadline.filter(|_| self.settings_action() == rmpb::RunawayAction::Kill) else {
+            return;
+        };
+        let remaining = (deadline - now).to_std().unwrap_or_default();
+        if !remaining.is_zero() && remaining < tikv_client::tikv::READ_TIMEOUT_MEDIUM {
+            // Zero means no deadline to client-go. Keep any tighter request limit.
+            let ms = (remaining.as_millis() as u64).max(1);
+            if req.max_execution_duration_ms == 0 || ms < req.max_execution_duration_ms {
+                req.max_execution_duration_ms = ms;
+            }
+        }
+    }
+
     /// Go `BeforeCopRequest`: checks runaway and modifies the request before
     /// it is sent.
     ///
@@ -170,25 +213,17 @@ impl Checker {
         if self.marked_by_query_watch_rule.load(Ordering::SeqCst)
             && self.watch_action() == rmpb::RunawayAction::CoolDown
         {
-            resource_control_context(req).override_priority = 1; // set priority to lowest
+            resource_control_context(req).override_priority = COOLDOWN_PRIORITY;
         }
-        let Some(settings) = &self.settings else {
+        if self.settings.is_none() {
             return Ok(());
-        };
+        }
         let now = Local::now();
         // Check and ensure the deadline exists.
         let exceed_cause = self.exceeds_thresholds(Some(now), None, 0);
         // Only set timeout when the query has not been marked as runaway yet.
         if !self.is_marked_by_identify_in_runaway_settings() && exceed_cause.is_empty() {
-            if self.settings_action() == rmpb::RunawayAction::Kill {
-                if let Some(deadline) = self.deadline {
-                    let until = deadline - now;
-                    // if the execution time is close to the threshold, set a timeout
-                    if until < chrono::Duration::from_std(tikv_client::tikv::READ_TIMEOUT_MEDIUM).expect("fits") {
-                        req.max_execution_duration_ms = until.num_milliseconds() as u64;
-                    }
-                }
-            }
+            self.set_cop_deadline(req, now);
             return Ok(());
         }
         // Safe to call concurrently: `CheckThresholds` may have marked it.
@@ -197,13 +232,13 @@ impl Checker {
             rmpb::RunawayAction::Kill => Err(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_INTERRUPTED
                 .fast_gen_by_args(&[exceed_cause.into()])),
             rmpb::RunawayAction::CoolDown => {
-                resource_control_context(req).override_priority = 1; // set priority to lowest
+                resource_control_context(req).override_priority = COOLDOWN_PRIORITY;
                 Ok(())
             }
             rmpb::RunawayAction::SwitchGroup => {
-                let switch_group_name = self.check_switch_group_name(&settings.switch_group_name);
-                if !switch_group_name.is_empty() {
-                    resource_control_context(req).resource_group_name = switch_group_name;
+                let target = self.rule_switch_group();
+                if !target.is_empty() {
+                    resource_control_context(req).resource_group_name = target.to_owned();
                 }
                 Ok(())
             }
@@ -248,6 +283,11 @@ impl Checker {
         let Some(watch) = &settings.watch else {
             return;
         };
+        let convict = self.get_setting_convict_identifier();
+        // An EXACT watch must round-trip without truncation to avoid matching a prefix.
+        if convict.is_empty() || convict.len() > MAX_RUNAWAY_TEXT_BYTES {
+            return;
+        }
         // The latest group settings changed: do not mark quarantine.
         match self.manager.resource_group_ctl.get_resource_group(&self.resource_group_name) {
             Ok(Some(group)) if group.runaway_settings.as_ref() == Some(settings) => {}
@@ -256,7 +296,7 @@ impl Checker {
         let ttl = std::time::Duration::from_millis(u64::try_from(watch.lasting_duration_ms).unwrap_or(0));
         self.manager.mark_quarantine(
             &self.resource_group_name,
-            &self.get_setting_convict_identifier(),
+            convict,
             rmpb::RunawayWatchType::try_from(watch.r#type).unwrap_or(rmpb::RunawayWatchType::NoneWatch),
             self.settings_action(),
             &settings.switch_group_name,
@@ -272,14 +312,19 @@ impl Checker {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok();
         if swapped {
-            self.mark_runaway("identify", self.settings_action(), &self.settings_switch_group_name(), now, exceed_cause);
-            if !self.marked_by_query_watch_rule.load(Ordering::SeqCst) {
-                self.mark_quarantine(now, exceed_cause);
-            }
+            self.record_identification(now, exceed_cause);
         }
     }
 
-    fn mark_runaway_by_query_watch_rule(&self, action: rmpb::RunawayAction, switch_group_name: &str, exceed_cause: &str) {
+    /// Go `recordIdentification`.
+    pub(crate) fn record_identification(&self, now: DateTime<Local>, exceed_cause: &str) {
+        self.mark_runaway("identify", self.settings_action(), &self.settings_switch_group_name(), now, exceed_cause);
+        if !self.marked_by_query_watch_rule.load(Ordering::SeqCst) {
+            self.mark_quarantine(now, exceed_cause);
+        }
+    }
+
+    pub(crate) fn mark_runaway_by_query_watch_rule(&self, action: rmpb::RunawayAction, switch_group_name: &str, exceed_cause: &str) {
         self.marked_by_query_watch_rule.store(true, Ordering::SeqCst);
         self.watch_action.store(action as i32, Ordering::SeqCst);
         self.mark_runaway("watch", action, switch_group_name, Local::now(), exceed_cause);
@@ -304,15 +349,15 @@ impl Checker {
         self.manager.mark_runaway(self, &action_str, match_type, now, exceed_cause);
     }
 
-    fn get_setting_convict_identifier(&self) -> String {
+    pub(crate) fn get_setting_convict_identifier(&self) -> &str {
         let Some(watch) = self.settings.as_ref().and_then(|settings| settings.watch.as_ref()) else {
-            return String::new();
+            return "";
         };
         match rmpb::RunawayWatchType::try_from(watch.r#type) {
-            Ok(rmpb::RunawayWatchType::Plan) => self.plan_digest.clone(),
-            Ok(rmpb::RunawayWatchType::Similar) => self.sql_digest.clone(),
-            Ok(rmpb::RunawayWatchType::Exact) => self.original_sql.clone(),
-            _ => String::new(),
+            Ok(rmpb::RunawayWatchType::Plan) => &self.plan_digest,
+            Ok(rmpb::RunawayWatchType::Similar) => &self.sql_digest,
+            Ok(rmpb::RunawayWatchType::Exact) => &self.original_sql,
+            _ => "",
         }
     }
 
@@ -324,8 +369,8 @@ impl Checker {
         &self.resource_group_name
     }
 
-    pub(crate) fn original_sql(&self) -> &str {
-        &self.original_sql
+    pub(crate) fn sample_sql(&self) -> &str {
+        self.sample_sql.as_deref().unwrap_or(&self.original_sql)
     }
 
     pub(crate) fn sql_digest(&self) -> &str {
@@ -343,28 +388,25 @@ impl Checker {
         // Go `checkThresholds`: an int sleeps that many milliseconds, and
         // past 50 the response's error is the deadline's; a bool makes the
         // response's processed keys 100.
-        const DEADLINE: &str = "Coprocessor task terminated due to exceeding the deadline";
         let mut process_keys = process_keys;
         let mut injected = None;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/resourcegroup/runaway/checkThresholds", |value| {
             if let Some(millis) = value.as_int() {
                 tidb_goruntime::proc::sleep(std::time::Duration::from_millis(millis.max(0) as u64));
                 if millis > 50 {
-                    injected = Some(TerrorError::compatible(tidb_terror::TerrorCode::new(1105), DEADLINE));
+                    injected = Some(TerrorError::compatible(tidb_terror::TerrorCode::new(1105), COP_DEADLINE));
                 }
             } else if value.as_bool().is_some() {
                 process_keys = 100;
             }
         });
-        let err = if injected.is_some() { Some(DEADLINE) } else { err };
+        let err = if injected.is_some() { Some(COP_DEADLINE) } else { err };
         let Some(_) = self.settings.as_ref() else {
             return injected;
         };
         let now = Local::now();
         // decide whether to check the time.
-        let check_time = err
-            .is_some_and(|err| err.starts_with("Coprocessor task terminated due to exceeding the deadline"))
-            .then_some(now);
+        let check_time = is_cop_deadline_error(err).then_some(now);
         // add the processed keys to the total processed keys.
         let total_processed_keys = self.total_processed_keys.fetch_add(process_keys, Ordering::SeqCst) + process_keys;
         let exceed_cause = self.exceeds_thresholds(check_time, ru_detail, total_processed_keys);
@@ -380,9 +422,24 @@ impl Checker {
         injected
     }
 
+    /// Go `SetPriorWriteRU`: snapshots the failed attempt for admission before
+    /// publishing the checker. Statement summaries and TopRU already recorded
+    /// that attempt.
+    pub fn set_prior_write_ru(&self, ru: &RuDetails) {
+        if self.ru_threshold > 0 {
+            let _ = self.prior_write_ru.set(ru.cloned());
+        }
+    }
+
+    /// Go `totalRU`.
+    pub(crate) fn total_ru(&self, ru: &RuDetails) -> f64 {
+        let prior = self.prior_write_ru.get().map_or(0.0, |prior| prior.read_ru() + prior.write_ru());
+        ru.read_ru() + ru.write_ru() + prior
+    }
+
     /// Go `exceedsThresholds`; `now` is `None` for Go's `NullTime`, which no
     /// deadline is before.
-    fn exceeds_thresholds(&self, now: Option<DateTime<Local>>, ru: Option<&RuDetails>, processed_keys: i64) -> String {
+    pub(crate) fn exceeds_thresholds(&self, now: Option<DateTime<Local>>, ru: Option<&RuDetails>, processed_keys: i64) -> String {
         if let (Some(deadline), Some(now)) = (self.deadline, now) {
             if deadline <= now {
                 // Go `exceedCause{cause: exceedCauseTime}.String()`.
@@ -394,7 +451,12 @@ impl Checker {
             }
         }
         if let Some(ru) = ru {
-            if self.ru_threshold != 0 && (ru.write_ru() + ru.read_ru()) as i64 >= self.ru_threshold {
+            if self.ru_threshold != 0 && self.total_ru(ru) as i64 >= self.ru_threshold {
+                // Only build combined details for the diagnostic, after crossing the limit.
+                let ru = ru.cloned();
+                if let Some(prior) = self.prior_write_ru.get() {
+                    ru.merge(prior);
+                }
                 return format!("RequestUnit = {ru}({})", self.ru_threshold);
             }
         }
@@ -410,8 +472,15 @@ impl Checker {
     }
 }
 
+const COP_DEADLINE: &str = "Coprocessor task terminated due to exceeding the deadline";
+
+/// Go `isCopDeadlineError`.
+pub(crate) fn is_cop_deadline_error(err: Option<&str>) -> bool {
+    err.is_some_and(|err| err.starts_with(COP_DEADLINE))
+}
+
 /// Go `req.ResourceControlContext`, created when absent.
-fn resource_control_context(req: &mut kvrpcpb::Context) -> &mut kvrpcpb::ResourceControlContext {
+pub(crate) fn resource_control_context(req: &mut kvrpcpb::Context) -> &mut kvrpcpb::ResourceControlContext {
     req.resource_control_context.get_or_insert_with(Default::default)
 }
 
@@ -438,5 +507,21 @@ impl tidb_kv::RunawayChecker for Checker {
 
     fn check_rule_kill_action(&self) -> (String, bool) {
         Checker::check_rule_kill_action(self)
+    }
+}
+
+impl tidb_kv::DmlRunawayChecker for Checker {
+    fn set_prior_write_ru(&self, ru: &RuDetails) {
+        Checker::set_prior_write_ru(self, ru);
+    }
+
+    fn new_write_checker(
+        self: Arc<Self>,
+        ctx: &Arc<tidb_kv::CancelHandle>,
+        ru: Arc<RuDetails>,
+        cancel: Box<dyn FnOnce() + Send>,
+        watch_group: String,
+    ) -> Arc<dyn tidb_kv::WriteRunawayChecker> {
+        Arc::new(crate::WriteChecker::new(self, ctx, ru, Some(cancel), watch_group))
     }
 }

@@ -1177,6 +1177,20 @@ impl TxnManager {
         record_abort_txn_duration(session, pessimistic, created);
     }
 
+    /// Rolls back an autocommit transaction refused before its commit.
+    fn abandon_autocommit_txn(&mut self, session: &mut Session, transaction: Box<dyn OpenClusterTransaction>) {
+        self.pin = None;
+        self.buffer
+            .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
+        let _ = transaction.rollback();
+        self.buffer.reset();
+        session.clear_txn_writes();
+        session.reset_txn_fair_locking();
+        if let Some(observer) = session.transaction_observer() {
+            observer.finished();
+        }
+    }
+
     /// Go `CommitTxn` of an autocommit statement's transaction.
     fn commit_autocommit_txn(
         &mut self,
@@ -1191,6 +1205,11 @@ impl TxnManager {
             .filter(|transaction| transaction.start_ts_if_active().is_some() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
+        let runaway = session.statement_runaway.write_checker();
+        let nothing_written = |runaway: Option<Arc<dyn tidb_kv::WriteRunawayChecker>>| {
+            runaway.map_or(Ok(()), |runaway| runaway.before_commit(Default::default()))
+                .map_err(|error| tidb_terror::MysqlError::from_terror(&error))
+        };
         let Some(mut transaction) = transaction else {
             // Go `doCommitWithRetry` returns for a transaction that is not
             // valid: a statement that entered none staged nothing (a write
@@ -1198,7 +1217,7 @@ impl TxnManager {
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
             self.autocommit_txn_bytes = 0;
             session.finish_txn_fair_locking(true);
-            return Ok(());
+            return nothing_written(runaway);
         };
         let write_details = self.buffer_write_details();
         self.autocommit_txn_bytes = write_details.0.unsigned_abs();
@@ -1212,7 +1231,14 @@ impl TxnManager {
             self.buffer.reset();
             session.publish_table_delta();
             session.finish_txn_fair_locking(true);
-            return Ok(());
+            return nothing_written(runaway);
+        }
+        // Go `doCommit`: the execution was cancelled after its last request.
+        if let Some(runaway) = runaway.filter(|runaway| runaway.execution().is_cancelled()) {
+            self.abandon_autocommit_txn(session, transaction);
+            return Err(crate::statement_lifecycle::handle_pending_sql_killer_signal(session)
+                .or_else(|| runaway.execution_error().err().map(|error| MysqlError::from_terror(&error)))
+                .unwrap_or_else(|| MysqlError::unknown("context canceled")));
         }
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
         // committing from here on.
@@ -1224,16 +1250,7 @@ impl TxnManager {
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
         // read-only mode before committing a non-read-only autocommit txn.
         if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {
-            self.pin = None;
-            self.buffer
-                .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
-            let _ = transaction.rollback();
-            self.buffer.reset();
-            session.clear_txn_writes();
-            session.reset_txn_fair_locking();
-            if let Some(observer) = session.transaction_observer() {
-                observer.finished();
-            }
+            self.abandon_autocommit_txn(session, transaction);
             return Err(
                 tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE),
             );

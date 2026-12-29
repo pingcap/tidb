@@ -746,6 +746,20 @@ pub trait RunawayCheckerDeriver: Send + Sync {
         plan_digest: &str,
         start_time: std::time::SystemTime,
     ) -> Option<Arc<dyn RunawayChecker>>;
+
+    /// Go `DeriveWriteChecker`: the checker of an INSERT, UPDATE or DELETE.
+    /// `buffered` tells whether it can guard the statement's commit.
+    #[allow(clippy::too_many_arguments)]
+    fn derive_write_checker(
+        &self,
+        resource_group_name: &str,
+        original_sql: &str,
+        normalized_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+        buffered: bool,
+    ) -> Option<Arc<dyn DmlRunawayChecker>>;
 }
 
 /// Go `resourcegroup.RunawayChecker`: checks runaway queries.
@@ -776,6 +790,61 @@ pub trait RunawayChecker: Send + Sync {
     fn check_action(&self) -> tidb_proto::resource_manager::RunawayAction;
     /// Go `CheckRuleKillAction`: whether the group settings kill the query.
     fn check_rule_kill_action(&self) -> (String, bool);
+    /// Go `WriteRunawayChecker.ProcessedKeys`: the keys the readers of one
+    /// write scanned. `None` for a checker that is no `WriteRunawayChecker`.
+    fn processed_keys(&self) -> Option<i64> {
+        None
+    }
+}
+
+/// Go `*runaway.Checker` of an INSERT, UPDATE or DELETE.
+pub trait DmlRunawayChecker: RunawayChecker {
+    /// Go `SetPriorWriteRU`: what a failed attempt of the statement used.
+    fn set_prior_write_ru(&self, ru: &tikv_client::RuDetails);
+    /// Go `NewWriteChecker`: binds a matched statement to its own
+    /// cancellation callback. `ctx` is the statement's scope.
+    fn new_write_checker(
+        self: Arc<Self>,
+        ctx: &Arc<crate::CancelHandle>,
+        ru: Arc<tikv_client::RuDetails>,
+        cancel: Box<dyn FnOnce() + Send>,
+        watch_group: String,
+    ) -> Arc<dyn WriteRunawayChecker>;
+}
+
+/// Go `*runaway.WriteChecker`, with Go `kv.WriteRunawayPolicy`: one autocommit
+/// statement's policy through its execution, transaction activation and commit.
+pub trait WriteRunawayChecker: RunawayChecker {
+    /// Go `kv.WriteResourceOptions.Provider`: the resource group (empty for
+    /// the request's own) and priority a new batch of requests takes.
+    fn snapshot(&self) -> (String, u64);
+    /// Go `ExecutionContext`: the scope the attempt's requests run under.
+    fn execution(&self) -> &Arc<crate::CancelHandle>;
+    /// Go `NeedsCommitEstimate`.
+    fn needs_commit_estimate(&self) -> bool;
+    /// Go `BeforeCommit`: the last cancellable checkpoint for this attempt.
+    ///
+    /// # Errors
+    /// The interruption error of a KILL group.
+    fn before_commit(&self, cost: tikv_client::CommitCost) -> Result<(), tidb_terror::TerrorError>;
+    /// Go `ExecutionError`: a runaway kill, only while the attempt is
+    /// cancellable.
+    ///
+    /// # Errors
+    /// The interruption error of a KILL group.
+    fn execution_error(&self) -> Result<(), tidb_terror::TerrorError>;
+    /// Go `Finish`: records any last foreground consumption without changing
+    /// the result.
+    fn finish(&self);
+    /// Go `NewWriteChecker` over this attempt's `Checker`, watch group and RU
+    /// details, for the next replay of the transaction.
+    fn replay(&self, ctx: &Arc<crate::CancelHandle>, cancel: Box<dyn FnOnce() + Send>) -> Arc<dyn WriteRunawayChecker>;
+}
+
+impl std::fmt::Debug for dyn WriteRunawayChecker {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("WriteRunawayChecker")
+    }
 }
 
 impl std::fmt::Debug for dyn RunawayChecker {

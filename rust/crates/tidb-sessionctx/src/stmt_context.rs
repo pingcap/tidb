@@ -113,6 +113,14 @@ pub enum StatementClass {
     LoadData,
 }
 
+impl StatementClass {
+    /// Go `InInsertStmt || InUpdateStmt || InDeleteStmt`.
+    #[must_use]
+    pub fn is_dml(self) -> bool {
+        matches!(self, Self::Insert | Self::Update | Self::Delete)
+    }
+}
+
 /// Go `retryInfoAutoIDs`: the ids the statement's attempts gave their rows,
 /// in order, and how far the running attempt has read them.
 #[derive(Debug, Default)]
@@ -411,6 +419,9 @@ pub struct DmlTimeoutExempt {
     pub batch_insert: bool,
     /// Deprecated batch DELETE outside a transaction.
     pub batch_delete: bool,
+    /// Go `supportsWriteRunaway`'s session half: a client's autocommit
+    /// statement outside a transaction, no part of a non-transactional DML.
+    pub autocommit: bool,
 }
 
 /// Go `session.PrepareTSFuture`'s session half, which a transaction's
@@ -430,6 +441,17 @@ pub trait SessionTxnFuture: Send + Sync + std::fmt::Debug {
         &self,
         ctx: &StmtContext,
         is: &dyn std::any::Any,
+    ) -> Option<tikv_client::PipelinedTxnOptions> {
+        self.use_pipelined_dml(ctx, is, true)
+    }
+
+    /// Go `usePipelinedDML`: [`Self::use_pipelined_dml_or_warn`], appending
+    /// its warnings only when `warn` is set.
+    fn use_pipelined_dml(
+        &self,
+        ctx: &StmtContext,
+        is: &dyn std::any::Any,
+        warn: bool,
     ) -> Option<tikv_client::PipelinedTxnOptions>;
 }
 
@@ -1214,6 +1236,7 @@ impl std::ops::DerefMut for StmtContext {
 /// planDigest, startTime)`'s manager and the inputs the session binds when
 /// the statement starts; the group and the plan digest come once it is
 /// planned.
+#[derive(Clone)]
 pub struct RunawayDeriver {
     /// Go `ResourceGroupRunawayManager`, which derives the statement's checker.
     pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
@@ -1261,28 +1284,100 @@ pub struct StatementRunaway {
     /// `None` when resource control is off or the node has no runaway
     /// manager (Go's `EnableResourceControl && rm != nil`).
     deriver: Option<RunawayDeriver>,
-    /// Set only for a statement that has one: most have none.
-    checker: std::sync::OnceLock<Arc<dyn tidb_kv::RunawayChecker>>,
+    /// What the failed attempt the server repeats had used.
+    prior: Option<WriteRetryUsage>,
+    /// Written on the statement's goroutine before it builds its executors.
+    current: tidb_hack::go_plain::GoPlain<CurrentRunaway>,
     switch_group: std::sync::OnceLock<String>,
 }
 
+/// Go `StmtCtx.RunawayChecker` and `ExecStmt.writeRunaway`.
+#[derive(Default)]
+struct CurrentRunaway {
+    checker: CurrentRunawayChecker,
+    /// This attempt's `ExecStmt.Exec` ran `prepareRunaway`: the retries of a
+    /// pessimistic lock error rebuild only its executor.
+    prepared: bool,
+}
+
+/// What Go `StmtCtx.RunawayChecker` holds.
+#[derive(Default)]
+enum CurrentRunawayChecker {
+    #[default]
+    None,
+    /// Go `subqueryKeyCounter`, set by `EvalSubqueryFirstRow` while the
+    /// statement is planned.
+    SubqueryKeys(Arc<dyn tidb_kv::RunawayChecker>),
+    Checker(Arc<dyn tidb_kv::RunawayChecker>),
+    /// Go `ExecStmt.writeRunaway`, and the statement whose requests run under
+    /// its execution scope until it finishes.
+    Write(Arc<dyn tidb_kv::WriteRunawayChecker>, Option<Arc<tidb_variable::mem_quota::StatementLifetime>>),
+}
+
+/// Go `writeRetryUsage`: the work of a statement's failed attempt, counted by
+/// the next one if its plan and effective DML mode qualify for write checks.
+#[derive(Clone, Debug)]
+pub struct WriteRetryUsage {
+    /// The request units of the attempt.
+    pub ru: Arc<tikv_client::RuDetails>,
+    /// The keys its readers scanned.
+    pub keys: i64,
+}
+
 impl StatementRunaway {
-    /// The statement of `source`, whose checker `deriver` derives.
+    /// The statement of `source`, whose checker `deriver` derives. `prior` is
+    /// Go `WithWriteRetryUsage`'s value.
     #[must_use]
-    pub fn new(source: Arc<StatementSource>, deriver: Option<RunawayDeriver>) -> Self {
-        Self {
-            source: Some(source),
-            plan_digest: std::sync::OnceLock::new(),
-            deriver,
-            checker: std::sync::OnceLock::new(),
-            switch_group: std::sync::OnceLock::new(),
-        }
+    pub fn new(source: Arc<StatementSource>, deriver: Option<RunawayDeriver>, prior: Option<WriteRetryUsage>) -> Self {
+        Self { source: Some(source), deriver, prior, ..Self::default() }
     }
 
-    /// The derived checker, if any.
+    /// The same statement once an EXECUTE is known to run the prepared
+    /// statement of `source`.
+    #[must_use]
+    pub fn retarget(&self, source: Arc<StatementSource>) -> Self {
+        Self::new(source, self.deriver.clone(), self.prior.clone())
+    }
+
+    /// The statement's checker, if any.
     #[must_use]
     pub fn checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
-        self.checker.get().cloned()
+        self.current.with(|current| {
+            Some(match &current.checker {
+                CurrentRunawayChecker::None => return None,
+                CurrentRunawayChecker::SubqueryKeys(checker) | CurrentRunawayChecker::Checker(checker) => {
+                    Arc::clone(checker)
+                }
+                CurrentRunawayChecker::Write(checker, _) => Arc::clone(checker) as _,
+            })
+        })
+    }
+
+    /// Go `StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy)`.
+    #[must_use]
+    pub fn write_checker(&self) -> Option<Arc<dyn tidb_kv::WriteRunawayChecker>> {
+        self.current.with(|current| match &current.checker {
+            CurrentRunawayChecker::Write(checker, _) => Some(Arc::clone(checker)),
+            _ => None,
+        })
+    }
+
+    /// Go `session.retry` runs the statement's `Exec` again.
+    pub fn begin_replay(&self) {
+        self.current.with_mut(|current| current.prepared = false);
+    }
+
+    /// Go `ExecStmt.FinishWriteRunaway`: detaches this attempt from the
+    /// connection before it can run another statement.
+    pub fn finish_write_runaway(&self) {
+        let running = self.current.with_mut(|current| match &mut current.checker {
+            CurrentRunawayChecker::Write(checker, running) => running.take().map(|running| (Arc::clone(checker), running)),
+            _ => None,
+        });
+        if let Some((checker, running)) = running {
+            checker.finish();
+            running.set_execution(None);
+        }
     }
 }
 
@@ -7333,38 +7428,110 @@ impl StmtContext {
             .unwrap_or("")
     }
 
-    /// Go `ExecStmt.Exec`'s runaway step once the plan digest is known:
-    /// `DeriveChecker` over the statement's group, then `BeforeExecutor`,
-    /// whose switch group the statement's later requests carry.
+    /// Go `EvalSubqueryFirstRow`: shares one `counter` across the subqueries
+    /// evaluated before [`Self::prepare_runaway`] installs the write checker.
+    /// Keeps an existing execution checker intact.
+    pub fn count_subquery_keys(&self, counter: impl FnOnce() -> Arc<dyn tidb_kv::RunawayChecker>) {
+        if self.statement_class.is_dml() && self.dml_timeout_exempt.autocommit && self.runaway.deriver.is_some() {
+            self.runaway.current.with_mut(|current| {
+                if matches!(current.checker, CurrentRunawayChecker::None) {
+                    current.checker = CurrentRunawayChecker::SubqueryKeys(counter());
+                }
+            });
+        }
+    }
+
+    /// How the session commits a DML; see [`DmlTimeoutExempt`].
+    #[must_use]
+    pub fn dml_timeout_exempt(&self) -> DmlTimeoutExempt {
+        self.dml_timeout_exempt
+    }
+
+    /// Go `ExecStmt.prepareRunaway`, once the plan digest is known: derives
+    /// the statement's checker over its group, then runs `BeforeExecutor`,
+    /// whose switch group the statement's later requests carry. `supported`
+    /// is Go `supportsWriteRunaway`: whether the checker guards the
+    /// statement's commit too.
     ///
     /// # Errors
-    /// The quarantine error of a KILL watch.
-    pub fn check_runaway_before_executor(&self, plan_digest: &Arc<str>) -> Result<(), tidb_terror::TerrorError> {
+    /// The quarantine error of a KILL watch, or a KILL rule's error when the
+    /// statement's earlier work already exceeds a threshold.
+    pub fn prepare_runaway(
+        &self,
+        plan_digest: &Arc<str>,
+        supported: impl FnOnce() -> bool,
+    ) -> Result<(), tidb_terror::TerrorError> {
         let Some(deriver) = &self.runaway.deriver else {
             return Ok(());
         };
+        if self.runaway.current.with(|current| current.prepared) {
+            return Ok(());
+        }
         // A cached plan has set the same digest already.
         if self.plan_digest().is_empty() {
             let _ = self.runaway.plan_digest.set(Arc::clone(plan_digest));
         }
-        let checker = match self.runaway.checker.get() {
-            Some(checker) => checker,
-            None => {
-                let Some(derived) = deriver.manager.derive_checker(
-                    &self.scope.resource_group_name,
-                    self.runaway.source.as_ref().map_or("", |source| &source.text),
-                    self.sql_digest(),
-                    plan_digest,
-                    deriver.start_time,
-                ) else {
-                    return Ok(());
-                };
-                self.runaway.checker.get_or_init(|| derived)
+        let memory = self.statement_memory();
+        let killer = Arc::clone(memory.sql_killer());
+        // The background monitor runs in a separate goroutine, so it cannot
+        // return an error to the executor. Cancelling the execution alone
+        // won't interrupt SLEEP(), which polls the killer.
+        let cancel = Box::new(move || killer.send_kill_signal(tidb_sqlkiller::KillSignal::RunawayQueryExceeded));
+        let mut keys = 0;
+        let write = if let Some(previous) = self.runaway.write_checker() {
+            // A replay of the transaction reuses the checker and the RU.
+            self.runaway.finish_write_runaway();
+            previous.replay(memory.dispatch(), cancel)
+        } else {
+            let supported = supported();
+            let source = self.runaway.source.as_ref();
+            let (text, normalized) = source.map_or(("", ""), |source| (&*source.text, &*source.normalized));
+            let (group, digest, start) = (self.resource_group_name(), self.sql_digest(), deriver.start_time);
+            let (dml, checker) = if self.statement_class.is_dml() {
+                let dml =
+                    deriver.manager.derive_write_checker(group, text, normalized, digest, plan_digest, start, supported);
+                let checker = dml.clone().map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>);
+                (dml, checker)
+            } else {
+                (None, deriver.manager.derive_checker(group, text, digest, plan_digest, start))
+            };
+            let switch_group = checker.as_ref().map_or(Ok(String::new()), |checker| checker.before_executor())?;
+            if !switch_group.is_empty() {
+                let _ = self.runaway.switch_group.set(switch_group.clone());
             }
+            let Some(dml) = dml.filter(|_| supported) else {
+                self.runaway.current.set(CurrentRunaway {
+                    checker: checker.map_or(CurrentRunawayChecker::None, CurrentRunawayChecker::Checker),
+                    prepared: true,
+                });
+                return Ok(());
+            };
+            let ru = self.ru_details().unwrap_or_default();
+            if let Some(prior) = &self.runaway.prior {
+                keys = prior.keys;
+                if !Arc::ptr_eq(&prior.ru, &ru) {
+                    dml.set_prior_write_ru(&prior.ru);
+                }
+            }
+            dml.new_write_checker(memory.dispatch(), ru, cancel, switch_group)
         };
-        let switch_group_name = checker.before_executor()?;
-        if !switch_group_name.is_empty() {
-            let _ = self.runaway.switch_group.set(switch_group_name);
+        memory.lifetime.set_execution(Some(Arc::clone(write.execution())));
+        if let Some(cell) = &self.handles.statement_kv_context {
+            cell.update(|context| context.write_runaway = Some(tidb_kv::WriteRunawayPolicy::new(Arc::clone(&write))));
+        }
+        // Replacing the counter transfers planning work once, even on a retry.
+        let pending = self.runaway.current.replace(CurrentRunaway {
+            checker: CurrentRunawayChecker::Write(Arc::clone(&write), Some(Arc::clone(&memory.lifetime))),
+            prepared: true,
+        });
+        let pending = match &pending.checker {
+            CurrentRunawayChecker::SubqueryKeys(counter) => counter.processed_keys(),
+            _ => None,
+        };
+        if pending.is_some() || keys > 0 {
+            if let Some(error) = tidb_kv::RunawayChecker::check_thresholds(&*write, None, keys + pending.unwrap_or(0), None) {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -9120,6 +9287,19 @@ mod tests {
                     self.derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
                     self.answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
                 }
+
+                fn derive_write_checker(
+                    &self,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: std::time::SystemTime,
+                    _: bool,
+                ) -> Option<Arc<dyn tidb_kv::DmlRunawayChecker>> {
+                    unreachable!("a query")
+                }
             }
             let deriver = RunawayDeriver {
                 manager: Arc::new(Deriving { derived, answer }),
@@ -9129,7 +9309,7 @@ mod tests {
                 StatementMemory::default(),
                 StmtContextSessionState {
                     scope: Arc::new(StmtSessionScope { resource_group_name: "rg1".into(), ..Default::default() }),
-                    runaway: Arc::new(StatementRunaway::new(test_source(), Some(deriver))),
+                    runaway: Arc::new(StatementRunaway::new(test_source(), Some(deriver), None)),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -9138,13 +9318,13 @@ mod tests {
         assert_eq!(ctx.resource_group_name(), "rg1");
         // Go `StatementContext.GetPlanDigest` before `ExecStmt.Exec` computed it.
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", ""));
-        ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
+        ctx.prepare_runaway(&Arc::from("pd"), || false).unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", "pd"));
         assert_eq!(ctx.resource_group_name(), "rg2");
         assert!(ctx.runaway_checker().is_some());
         assert_eq!(*derived.lock().unwrap(), [("rg1".to_owned(), "pd".to_owned())]);
         let ctx = context(Err(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_QUARANTINE.clone()));
-        assert!(ctx.check_runaway_before_executor(&Arc::from("pd")).is_err());
+        assert!(ctx.prepare_runaway(&Arc::from("pd"), || false).is_err());
         assert_eq!(ctx.resource_group_name(), "rg1");
 
         // Without a checker (resource control off, or no runaway manager) Go
@@ -9153,13 +9333,13 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    runaway: Arc::new(StatementRunaway::new(test_source(), None)),
+                    runaway: Arc::new(StatementRunaway::new(test_source(), None, None)),
                     ..StmtContextSessionState::default()
                 },
             )
         };
         let ctx = no_checker();
-        ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
+        ctx.prepare_runaway(&Arc::from("pd"), || false).unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", ""));
         let cached = Arc::new(std::sync::OnceLock::new());
         let ctx = no_checker().with_cached_plan_digest(Arc::clone(&cached));

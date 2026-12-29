@@ -194,7 +194,7 @@ pub fn publish_physical_process_info(
     physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    publish_process_info_over(ctx, || std::sync::Arc::new(physical.deep_clone()), catalog)
+    publish_process_info_over(ctx, physical, || std::sync::Arc::new(physical.deep_clone()), catalog)
 }
 
 /// [`publish_physical_process_info`] for a plan the caller shares: the
@@ -207,11 +207,12 @@ pub fn publish_shared_physical_process_info(
     physical: &std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    publish_process_info_over(ctx, || std::sync::Arc::clone(physical), catalog)
+    publish_process_info_over(ctx, physical, || std::sync::Arc::clone(physical), catalog)
 }
 
 fn publish_process_info_over(
     ctx: &crate::StmtContext,
+    physical: &PhysicalPlan,
     stored: impl FnOnce() -> std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
@@ -224,7 +225,9 @@ fn publish_process_info_over(
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
-    ctx.check_runaway_before_executor(&plan.facts().plan_digest)?;
+    ctx.prepare_runaway(&plan.facts().plan_digest, || {
+        crate::adapter::supports_write_runaway(ctx, physical, catalog)
+    })?;
     ctx.finish_physical_process_info(plan, Some(execution_started));
     Ok(())
 }
@@ -806,7 +809,7 @@ pub(crate) fn publish_analyze_process_info(
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<(), DriverError> {
     let base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(plan.id, "Analyze", 0);
-    publish_process_info_over(ctx, || std::sync::Arc::new(plan_of_operator("Analyze", base, None)), catalog)
+    publish_shared_physical_process_info(ctx, &std::sync::Arc::new(plan_of_operator("Analyze", base, None)), catalog)
 }
 
 /// Go `Explain.RenderResult` over `ImportInto`: the operator over its

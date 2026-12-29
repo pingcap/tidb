@@ -145,7 +145,7 @@ impl Session {
 
     /// Go `newSctx.GetSQLExecutor().ExecuteInternal("explain " + sql)` then
     /// `newSctx.GetSessionVars().StmtCtx.GetPlanDigest()`, on a system
-    /// session of its own.
+    /// session of its own in this session's database.
     fn plan_digest_of(&self, sql: &str) -> Result<String, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
         let domain = self
@@ -153,6 +153,8 @@ impl Session {
             .and_then(|services| services.domain.upgrade())
             .ok_or_else(|| unknown("no system session to explain the statement"))?;
         let mut session = domain.open_system_session().map_err(|error| unknown(error.error_string()))?;
+        session.vars.current_db.clone_from(&self.vars.current_db);
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_OTHERS);
         session.run(&format!("explain {sql}"))?;
         let digest = session
             .process_plan_info

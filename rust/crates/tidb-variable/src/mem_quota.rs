@@ -328,9 +328,20 @@ pub struct StatementLifetime {
     stmt: Arc<Tracker>,
     pub disk_stmt: Arc<Tracker>,
     finished: AtomicBool,
+    /// Go `WriteChecker.ExecutionContext()`: the `ctx` an autocommit write
+    /// with a runaway policy executes under. The statement's goroutine sets
+    /// it before the executors are built.
+    execution: tidb_hack::go_plain::GoPlain<Option<Arc<tidb_kv::CancelHandle>>>,
 }
 
 impl StatementLifetime {
+    /// Go `ExecStmt.Exec`'s `ctx` once `prepareRunaway` returned: the
+    /// statement's requests derive from `execution`, or from its command
+    /// again.
+    pub fn set_execution(&self, execution: Option<Arc<tidb_kv::CancelHandle>>) {
+        self.execution.set(execution);
+    }
+
     fn finish(&self) {
         if self.finished.swap(true, SeqCst) {
             return;
@@ -589,6 +600,7 @@ impl SessionMemory {
                 stmt,
                 disk_stmt,
                 finished: AtomicBool::new(false),
+                execution: Default::default(),
             }),
             roots: Arc::clone(&self.roots),
             spill_storage,
@@ -671,6 +683,13 @@ impl CoprocessorScope {
     }
 }
 
+impl StatementMemoryParts {
+    /// The `ctx` `ExecStmt.Exec` builds the executors under.
+    fn execution(&self) -> Arc<tidb_kv::CancelHandle> {
+        self.lifetime.execution.with(|execution| Arc::clone(execution.as_ref().unwrap_or(&self.dispatch)))
+    }
+}
+
 impl StatementMemory {
     /// The handle itself, for a holder that keeps it untyped
     /// ([`Self::from_parts`] takes it back).
@@ -726,9 +745,14 @@ impl StatementMemory {
         parts.coprocessor_scope = Some(Arc::new(CoprocessorScope {
             current: Mutex::new(None),
             parent,
-            dispatch: Arc::clone(&parts.dispatch),
+            dispatch: parts.execution(),
         }));
         self
+    }
+    /// The scope of the wire command, which the statement runs under.
+    #[must_use]
+    pub fn dispatch(&self) -> &Arc<tidb_kv::CancelHandle> {
+        &self.dispatch
     }
     /// Go `context.WithCancel(workerCtx)`: a request-local child.
     /// Closing a response cancels only this child;
@@ -736,7 +760,7 @@ impl StatementMemory {
     pub fn coprocessor_request_cancellation(&self) -> Arc<tidb_kv::CancelHandle> {
         self.coprocessor_scope
             .as_ref()
-            .map_or_else(|| self.dispatch.request_child(), |scope| scope.request_child())
+            .map_or_else(|| self.execution().request_child(), |scope| scope.request_child())
     }
     /// The `ctx` the statement's executors hand on: the innermost Apply
     /// worker's, else the wire command's.

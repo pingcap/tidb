@@ -123,6 +123,14 @@ impl QuerySession for Session {
         Session::set_retrying(self, retrying);
     }
 
+    fn with_write_retry_usage(&mut self, same_ctx: bool) {
+        Session::with_write_retry_usage(self, same_ctx);
+    }
+
+    fn clear_write_retry_usage(&mut self) {
+        Session::clear_write_retry_usage(self);
+    }
+
     fn tiflash_fallback_allowed(&self, code: u16) -> bool {
         Session::tiflash_fallback_allowed(self, code)
     }

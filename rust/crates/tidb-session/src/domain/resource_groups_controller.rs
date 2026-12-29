@@ -150,6 +150,10 @@ impl<PdC: tikv_client::PdClient> tidb_resourcegroup_runaway::ResourceGroupsContr
     fn get_config(&self) -> Arc<tikv_client::pd_resource_group::controller::RUConfig> {
         self.controller.get_config()
     }
+
+    fn get_ru_version(&self) -> tikv_client::pd_resource_group::controller::RUVersion {
+        self.controller.get_ru_version()
+    }
 }
 
 #[cfg(test)]

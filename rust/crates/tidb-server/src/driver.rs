@@ -183,6 +183,14 @@ pub trait QuerySession {
     /// Go `RetryInfo.Retrying` around the connection's re-run of a statement.
     fn set_retrying(&mut self, _retrying: bool) {}
 
+    /// Go `executor.WithWriteRetryUsage` before the connection's re-run of a
+    /// statement: the re-run counts the failed attempt's usage, and under the
+    /// `same_ctx` its details too.
+    fn with_write_retry_usage(&mut self, _same_ctx: bool) {}
+
+    /// The re-run is over.
+    fn clear_write_retry_usage(&mut self) {}
+
     /// Go `clientConn.handleQuery`'s TiFlash fallback condition: a TiFlash
     /// server timeout under `tidb_allow_fallback_to_tikv` naming TiFlash.
     /// Default: never.
