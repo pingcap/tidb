@@ -1711,7 +1711,7 @@ func TestCheckCN(t *testing.T) {
 
 func TestDDLHookHandler(t *testing.T) {
 	ts := createBasicHTTPHandlerTestSuite()
-
+	testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/server/enableTestAPI", "return")
 	ts.startServer(t)
 	defer ts.stopServer(t)
 	resp, err := ts.FetchStatus("/test/ddl/hook")

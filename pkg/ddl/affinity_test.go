@@ -2521,6 +2521,9 @@ func TestParseAffinityGroupID(t *testing.T) {
 	invalidIDs := []string{
 		"",
 		"_tidb_",
+		// Affinity groups of affinity table groups do not belong to a table.
+		"_tidb_tg_1_i0",
+		"_tidb_ks42_tg_1_i0",
 		"_tidb_t_",
 		"_tidb_t_0",
 		"_tidb_t_-1",

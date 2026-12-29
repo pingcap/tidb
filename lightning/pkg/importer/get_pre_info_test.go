@@ -26,15 +26,18 @@ import (
 	"github.com/DATA-DOG/go-sqlmock"
 	mysql_sql_driver "github.com/go-sql-driver/mysql"
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/lightning/pkg/errormanager"
 	"github.com/pingcap/tidb/lightning/pkg/importer/mock"
 	ropts "github.com/pingcap/tidb/lightning/pkg/importer/opts"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/config"
+	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/pingcap/tidb/pkg/lightning/mydump"
 	"github.com/pingcap/tidb/pkg/objstore"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
 	"github.com/stretchr/testify/require"
 )
@@ -607,6 +610,36 @@ func TestGetPreInfoSampleSource(t *testing.T) {
 		require.Greater(t, sampledIndexRatio, 1.0)
 		require.Equal(t, subTest.ExpectIsOrdered, isRowOrderedFromSample)
 	}
+}
+
+func TestGetPreInfoSampleSourceBinary(t *testing.T) {
+	ctx := context.Background()
+	core, err := newTableInfo("CREATE TABLE t (id INT PRIMARY KEY, b VARBINARY(1))", 1)
+	require.NoError(t, err)
+	cfg := config.NewConfig()
+	cfg.TikvImporter.Backend = config.BackendLocal
+	cfg.Mydumper.DataCharacterSet = "latin1"
+	cfg.TiDB.SQLMode = mysql.ModeStrictAllTables
+	dataFile := "db.t.csv"
+	mockSrc, err := mock.NewImportSource(map[string]*mock.DBSourceData{
+		"db": {Name: "db", Tables: map[string]*mock.TableSourceData{
+			"t": {
+				DBName: "db", TableName: "t",
+				SchemaFile: &mock.SourceFile{FileName: "db.t-schema.sql", Data: []byte("CREATE TABLE t (id INT PRIMARY KEY, b VARBINARY(1))")},
+				DataFiles: []*mock.SourceFile{
+					{FileName: dataFile, Data: []byte("b,id\n\xe9,1\n\xe9,2\n")},
+				},
+			},
+		}},
+	})
+	require.NoError(t, err)
+	ig, err := NewPreImportInfoGetter(cfg, mockSrc.GetAllDBFileMetas(), mockSrc.GetStorage(), mock.NewTargetInfo(), nil, nil)
+	require.NoError(t, err)
+	// Converting the source byte to UTF-8 would overflow VARBINARY(1) during sampling.
+	_, ordered, err := ig.sampleDataFromTable(ctx, "db", mockSrc.GetAllDBFileMetas()[0].Tables[0],
+		core, errormanager.New(nil, cfg, log.L()), common.DefaultImportantVariables)
+	require.NoError(t, err)
+	require.True(t, ordered)
 }
 
 func TestGetPreInfoSampleSourceCompressed(t *testing.T) {

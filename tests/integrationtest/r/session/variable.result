@@ -83,7 +83,7 @@ DROP TABLE IF EXISTS t_sel_in_share;
 CREATE TABLE t_sel_in_share (id int DEFAULT NULL);
 insert into t_sel_in_share values (11);
 select * from t_sel_in_share lock in share mode;
-Error 1235 (42000): function LOCK IN SHARE MODE has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+Error 1235 (42000): FOR SHARE (LOCK IN SHARE MODE) is disabled; on TiDB Classic, set tidb_enable_select_for_share=ON in a pessimistic READ COMMITTED or REPEATABLE READ transaction (tidb_enable_noop_functions alone does not lock rows)
 set @@tidb_enable_noop_functions = 1;
 select * from t_sel_in_share lock in share mode;
 id

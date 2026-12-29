@@ -41,6 +41,7 @@ import (
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/oracle"
+	"go.uber.org/atomic"
 )
 
 func makePebbleDB(t *testing.T, opt *pebble.Options) (*pebble.DB, string) {
@@ -85,7 +86,7 @@ func TestSSTIngestDiskHeadroom(t *testing.T) {
 				logger: log.L(),
 			}
 			e.db.Store(db)
-			e.sstIngester = dbSSTIngester{e: e}
+			e.sstIngester = e.newDBSSTIngester()
 			if tc.probeFails {
 				e.sstDir = filepath.Join(dir, "missing")
 				_, err := common.GetStorageSize(e.sstDir)
@@ -208,7 +209,7 @@ func TestSSTMergeReleasesDiskReservation(t *testing.T) {
 			if tc.removeFirstInput {
 				require.NoError(t, os.Remove(metas[0].path))
 			}
-			merged, err := (dbSSTIngester{e: e}).mergeSSTs(metas, dir, 16*1024)
+			merged, err := e.newDBSSTIngester().mergeSSTs(metas, dir, 16*1024)
 			if tc.removeFirstInput {
 				require.ErrorContains(t, err, "input-0.sst")
 				require.Nil(t, merged)
@@ -427,7 +428,7 @@ func TestEngineSizeDuringDirectIngest(t *testing.T) {
 	t.Cleanup(func() { require.NoError(t, db.Close()) })
 	e := &Engine{sstDir: dir, logger: log.L()}
 	e.db.Store(db)
-	e.sstIngester = dbSSTIngester{e: e}
+	e.sstIngester = e.newDBSSTIngester()
 
 	w := &Writer{engine: e}
 	sw, err := w.createSSTWriter()
@@ -471,7 +472,7 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 	}
 	f.TS = oracle.GoTimeToTS(time.Now())
 	f.db.Store(db)
-	f.sstIngester = dbSSTIngester{e: f}
+	f.sstIngester = f.newDBSSTIngester()
 	sstPath := path.Join(tmpPath, uuid.New().String()+".sst")
 	file, err := vfs.Default.Create(sstPath)
 	require.NoError(t, err)
@@ -496,6 +497,45 @@ func TestIngestSSTWithClosedEngine(t *testing.T) {
 			path: sstPath,
 		},
 	}), errorEngineClosed)
+}
+
+func TestDBSSTIngesterUsesCurrentDB(t *testing.T) {
+	firstDB, sstDir := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, firstDB.Close()) })
+	secondDB, _ := makePebbleDB(t, nil)
+	t.Cleanup(func() { require.NoError(t, secondDB.Close()) })
+
+	var db atomic.Pointer[pebble.DB]
+	var pendingFileSize atomic.Int64
+	ingester := dbSSTIngester{db: &db, logger: log.L(), pendingFileSize: &pendingFileSize}
+	writeSST := func(key string) *sstMeta {
+		sstPath := filepath.Join(sstDir, key+".sst")
+		writer, err := newSSTWriter(sstPath, 0)
+		require.NoError(t, err)
+		sw := &sstWriter{sstMeta: &sstMeta{path: sstPath}, writer: writer, logger: log.L()}
+		require.NoError(t, sw.writeKVs([]common.KvPair{{Key: []byte(key), Val: []byte("value")}}))
+		meta, err := sw.close()
+		require.NoError(t, err)
+		return meta
+	}
+
+	db.Store(firstDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("first")}))
+	db.Store(secondDB)
+	require.NoError(t, ingester.ingest([]*sstMeta{writeSST("second")}))
+
+	_, closer, err := firstDB.Get([]byte("second"))
+	if closer != nil {
+		require.NoError(t, closer.Close())
+	}
+	require.ErrorIs(t, err, pebble.ErrNotFound)
+	value, closer, err := secondDB.Get([]byte("second"))
+	require.NoError(t, err)
+	require.Equal(t, []byte("value"), value)
+	require.NoError(t, closer.Close())
+
+	db.Store(nil)
+	require.ErrorIs(t, ingester.ingest([]*sstMeta{writeSST("closed")}), errorEngineClosed)
 }
 
 func TestGetFirstAndLastKey(t *testing.T) {

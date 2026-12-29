@@ -43,20 +43,18 @@ import (
 )
 
 func TestAutoAnalyzeThroughDXF(t *testing.T) {
-	if kerneltype.IsNextGen() {
-		t.Skip("the next-gen kernel does not run auto-analyze statements as DXF tasks yet")
-	}
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int, index idx(a))")
 	tk.MustExec("insert into t values (1), (2), (3)")
-	exec.EnableDistTaskAutoAnalyze.Store(true)
-	defer exec.EnableDistTaskAutoAnalyze.Store(false)
 	// The stats owner has a service scope of its own, which the tasks must not follow.
 	vardef.ServiceScope.Store("stats-owner")
 	defer vardef.ServiceScope.Store("")
 	targetScope := ""
+	if kerneltype.IsNextGen() {
+		targetScope = handle.NextGenTargetScope
+	}
 
 	ctx := context.Background()
 	h := dom.StatsHandle()
@@ -150,7 +148,7 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 				}
 			},
 		)
-		meta, err := json.Marshal(&autoanalyze.TaskMeta{SQL: c.sql, Params: c.params, TableID: caseInfo.ID})
+		meta, err := json.Marshal(&autoanalyze.TaskMeta{SQL: c.sql, Params: c.params, DBID: caseInfo.DBID, TableID: caseInfo.ID})
 		require.NoError(t, err)
 		tasks := len(tk.MustQuery(allTasks).Rows())
 		taskKey := fmt.Sprintf("%s/%s/%d/other-owner-%d", keyspace, proto.AutoAnalyze, caseInfo.ID, i)
@@ -221,17 +219,12 @@ func TestAutoAnalyzeThroughDXF(t *testing.T) {
 // owner while the statement runs as a DXF task. A kill must cancel the task,
 // except a kill by the graceful shutdown of the stats owner.
 func TestKillDispatchedAutoAnalyze(t *testing.T) {
-	if kerneltype.IsNextGen() {
-		t.Skip("the next-gen kernel does not run auto-analyze statements as DXF tasks yet")
-	}
 	store, dom := testkit.CreateMockStoreAndDomain(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table t (a int) partition by range (a) " +
 		"(partition p0 values less than (2), partition p1 values less than (10))")
 	tk.MustExec("insert into t values (1), (2), (3)")
-	exec.EnableDistTaskAutoAnalyze.Store(true)
-	defer exec.EnableDistTaskAutoAnalyze.Store(false)
 	ctx := context.Background()
 	h := dom.StatsHandle()
 	require.NoError(t, statstestutil.HandleNextDDLEventWithTxn(h))
@@ -323,6 +316,10 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return tk.MustQuery("select count(*) from mysql.analyze_jobs where state = 'running'").Rows()[0][0] == "2"
 	}, 30*time.Second, 50*time.Millisecond)
+	// A DXF service node that stops during the statement leaves its job running, with the ID
+	// of the waiting process.
+	tk.MustExec("insert into mysql.analyze_jobs (table_schema, table_name, job_info, state, instance, process_id) "+
+		"values ('test', 't', 'left running', 'running', '10.0.0.9:4000', ?)", waitingID)
 	dom.SysProcTracker().KillSysProcess(waitingID)
 
 	select {
@@ -337,6 +334,14 @@ func TestKillDispatchedAutoAnalyze(t *testing.T) {
 		return len(tasks) == 1 && tasks[0][0] == "AutoAnalyze" && tasks[0][1] == "reverted" &&
 			len(dom.SysProcTracker().GetSysProcessList()) == 0
 	}, 30*time.Second, 50*time.Millisecond)
+	// The task carried the ID of the waiting process, which a KILL can reach.
+	tk.MustQuery("select json_extract(convert(meta using utf8mb4), '$.process_id') from (select meta from mysql.tidb_global_task " +
+		"union all select meta from mysql.tidb_global_task_history) tasks").Check(testkit.Rows(fmt.Sprint(waitingID)))
+	// The job fails when the task stops. Only a service node of the next-gen kernel shows that ID.
+	if kerneltype.IsNextGen() {
+		tk.MustQuery("select state from mysql.analyze_jobs where job_info = 'left running'").Check(testkit.Rows("failed"))
+	}
+	tk.MustExec("delete from mysql.analyze_jobs where job_info = 'left running'")
 
 	// The stats owner shuts down gracefully. The test kills only the process that waits for the
 	// task, as for a task that runs on another node. The wait ends, and the task continues.
