@@ -188,6 +188,14 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		}
 		tk.MustQuery(query + both + " and false").CheckContain("TableDual")
 		tk.MustContainErrMsg(query+"not ("+a+" or "+b+")", "pure-negative")
+		// A lossy LIKE cannot be rechecked independently of the other OR branch.
+		tk.MustContainErrMsg(query+a+" and ("+b+" or b like 'abcd%wxyz')", "matching current TiFlash full-text index path")
+
+		// The same word occurs on two columns. Only the middle conjunct supplies the score.
+		const appleOnB = "fts_match_word('apple', b with parser ngram)"
+		tk.MustQuery("explain format='brief' select " + appleOnB + " from t_multi where " +
+			a + " and " + appleOnB + " and " + c + " order by " + appleOnB + " desc limit 10").
+			CheckContain("ftsIndex:top10 (filter(apple IN test.t_multi.a) AND (apple IN test.t_multi.b AND filter(citrus IN test.t_multi.a)))->_FTS_SCORE")
 
 		// Only A scores. All filters must be applied before limiting the candidates.
 		const rank = " order by " + a + " desc limit 10"

@@ -52,6 +52,16 @@ func TestFTSDeploymentModes(t *testing.T) {
 			require.Contains(t, plan[len(plan)-1], "ftsIndex:hello IN test.fts_t.title")
 			plan = testdata.ConvertRowsToStrings(tk.MustQuery("explain format = 'plan_tree' select id, fts_match_word('hello', title) as score from fts_t where fts_match_word('hello', title) order by score desc limit 10").Rows())
 			require.Contains(t, plan[len(plan)-1], "ftsIndex:top10 hello IN test.fts_t.title->_FTS_SCORE")
+
+			// Only the composite index covers all three full-text predicates.
+			const where = " where fts_match_word('hello', title) and fts_match_word('world', body)" +
+				" and not fts_match_word('deprecated', body) limit 10"
+			tk.MustQuery("explain format='brief' select id from fts_t" + where).MultiCheckContain([]string{
+				"index:ft_title_body(title, body)",
+				"ftsIndex:(hello IN test.fts_t.title AND (world IN test.fts_t.body AND NOT(deprecated IN test.fts_t.body)))",
+			})
+			tk.MustContainErrMsg("explain select id from fts_t ignore index(ft_title_body)"+where, "matching current TiFlash full-text index path")
+
 			tk.MustContainErrMsg("explain select fts_match_word('hello', title) from fts_t", "'FTS_MATCH_WORD()' in SELECT requires a matching 'FTS_MATCH_WORD()' in WHERE")
 			tk.MustContainErrMsg("explain select * from fts_t where fts_match_word(title, body)", "match against a non-constant string")
 			tk.MustExec("create table no_replica(title text)")
