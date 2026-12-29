@@ -321,14 +321,7 @@ impl tidb_stats_handle_util::AutoAnalyzeProcIdGenerator for DomainMvStatsHandle 
 impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
     /// Go `GetNonPseudoPhysicalTableStats`.
     fn get_non_pseudo_physical_table_stats(&self, physical_table_id: i64) -> Option<tidb_mvservice::MLogStats> {
-        let domain = self.0.upgrade()?;
-        let statistics = domain.stats.load();
-        let table = statistics
-            .get(&physical_table_id)
-            .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)?;
-        if table.hist_coll.pseudo {
-            return None;
-        }
+        let table = self.0.upgrade()?.get_non_pseudo_physical_table_stats(physical_table_id)?;
         Some(tidb_mvservice::MLogStats {
             pseudo: table.hist_coll.pseudo,
             stats_ver: table.hist_coll.stats_version,

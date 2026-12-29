@@ -147,6 +147,11 @@ pub trait InternalSqlRunner {
     fn set_use_plan_baselines(&mut self, enabled: bool);
 }
 
+/// Go `bindingLogger`.
+pub(crate) fn binding_logger() -> tidb_logutil::Logger {
+    tidb_logutil::with_category(&tidb_logutil::bg_logger(), "sql-bind")
+}
+
 /// Go `kv.WithInternalSourceType(context.Background(), kv.InternalTxnBindInfo)`.
 fn bind_info_ctx() -> TraceContext {
     with_internal_source_type(&TraceContext::new(), tidb_kv::INTERNAL_TXN_BIND_INFO)
@@ -397,7 +402,7 @@ where
                 crate::binding_plan_generation::check_binding_validation(runner, sql)
             });
             if let Err(error) = prepared {
-                tidb_logutil::bg_logger().warn(
+                binding_logger().warn(
                     "failed to generate bind record from data row",
                     &[tidb_logutil::zap_error(error)],
                 );

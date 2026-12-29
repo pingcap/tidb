@@ -1399,7 +1399,7 @@ pub fn register_mv_service(
 pub fn should_handle_mv_create_event(event: &tidb_ddl_notifier::SchemaChangeEvent) -> bool {
     use tidb_model::ActionType;
     let has_mv_related_table_info = |table: &TableInfo| table.materialized_view.is_some() || table.materialized_view_log.is_some();
-    match event.action_type() {
+    match event.get_type() {
         ActionType::ACTION_CREATE_TABLE => has_mv_related_table_info(event.get_create_table_info()),
         ActionType::ACTION_DROP_TABLE => has_mv_related_table_info(event.get_drop_table_info()),
         ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH

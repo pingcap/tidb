@@ -117,7 +117,7 @@ fn stats_notifier_uses_a_real_internal_transaction_like_go() {
         publisher.as_mut(),
         9_001,
         -1,
-        SchemaChangeEvent::flashback_cluster(),
+        SchemaChangeEvent::new_flashback_cluster_event(),
         &ClusterNotifierTableStore,
     )
     .expect("flashback event publishes");
@@ -593,6 +593,37 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
         ]]
     );
     assert_ne!(locked_id, analyze_id);
+}
+
+/// Go `ProcessDMLChanges` reads the changed tables alone: a refresh without a
+/// change costs the same however many tables the schema has.
+#[test]
+fn a_queue_refresh_does_not_copy_every_table() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let factory = stack.factory;
+    let mut session = factory.open_session(session_context(2208)).expect("session opens");
+    rows(&mut session, "USE test");
+    let queue = factory.auto_analyze_priority_queue(Duration::ZERO);
+    queue.initialize().expect("priority queue initializes");
+    let refresh = || {
+        // The first run fills the caches of the statistics session.
+        let _ = queue.process_dml_changes();
+        let before = tidb_jemalloc::thread_allocations();
+        let _ = queue.process_dml_changes();
+        tidb_jemalloc::thread_allocations() - before
+    };
+    let few = refresh();
+    const TABLES: u64 = 40;
+    for table in 0..TABLES {
+        rows(&mut session, &format!("CREATE TABLE unchanged_{table} (a INT, b INT, KEY (b))"));
+    }
+    let many = refresh();
+    assert!(
+        many < few + TABLES,
+        "a refresh made {few} allocations before {TABLES} tables were created and {many} after"
+    );
+    queue.close();
 }
 
 /// Pinned root `TestAutoAnalyzeSkipColumnTypes`: auto analyze reads the live

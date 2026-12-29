@@ -391,6 +391,6 @@ fn test_reorg_partition_failures_notify_after_finalization_retry() {
         "statistics must not be notified before the final metadata update can fail"
     );
     assert_eq!(events.len(), 1);
-    assert_eq!(events.try_recv().unwrap().action_type(), ActionType::ACTION_REORGANIZE_PARTITION);
+    assert_eq!(events.try_recv().unwrap().get_type(), ActionType::ACTION_REORGANIZE_PARTITION);
     tk.must_exec("admin check table t");
 }

@@ -18,6 +18,7 @@
 //! sessions hold, is the parent module.
 
 pub mod ddl_notifier;
+mod meta_snapshot_store;
 mod ru_stats_writer;
 pub mod workload_learning;
 pub mod plan_replayer_owner;
@@ -61,6 +62,7 @@ use crate::cluster_session::{
 };
 use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
+use tidb_stats_handle_syncload::stats_watch::TableStatsState;
 use crate::ddl_job_history_store;
 use crate::sys_session::{stats_session_error, SysProcesses};
 use crate::util::is_analyze_table_sql;
@@ -607,7 +609,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
             let current = self.stats.load();
             let Some(current) = current
                 .get(&item.table_id)
-                .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+                .and_then(TableStatsState::loaded)
             else {
                 continue;
             };
@@ -1312,6 +1314,16 @@ impl Domain {
         }))
     }
 
+    /// Go `statsHandle.Get`: the cached statistics of a physical table.
+    fn stats_cache_get(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.stats.load().get(&physical_id).and_then(TableStatsState::loaded).cloned()
+    }
+
+    /// Go `statsHandle.GetNonPseudoPhysicalTableStats`.
+    fn get_non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.stats_cache_get(physical_id).filter(|stats| !stats.hist_coll.pseudo)
+    }
+
     fn auto_analyze_refresh_parameters(
         &self,
     ) -> Result<tidb_stats_handle_autoanalyze_refresher::RefreshParameters, String> {
@@ -1956,7 +1968,7 @@ impl Domain {
                 };
                 let realtime_count = stats
                     .get(&table_id)
-                    .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+                    .and_then(TableStatsState::loaded)
                     .map(|table| table.hist_coll.realtime_count);
                 if !tidb_stats_handle_usage::need_dump_stats_delta(
                     force_dump,
@@ -3154,102 +3166,111 @@ impl ClusterPriorityQueueSource {
 impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
     for ClusterPriorityQueueSource
 {
-    fn next_check_version_with_offset(&self) -> u64 {
-        self.factory()
-            .map(|factory| {
-                factory
-                    .stats
-                    .get_next_check_version_with_offset(self.stats_lease)
-            })
-            .unwrap_or(0)
+    fn get_next_check_version_with_offset(&self) -> u64 {
+        self.factory().map_or(0, |factory| {
+            factory.stats.get_next_check_version_with_offset(self.stats_lease)
+        })
     }
 
-    fn queue_inventory(
-        &self,
-    ) -> Result<tidb_stats_handle_autoanalyze_priorityqueue::QueueInventory, String> {
-        use tidb_stats_handle_autoanalyze_priorityqueue::{
-            InventoryTable, PartitionIdAndName, PartitionPruneMode, QueueInventory,
+    fn queue_session(&self) -> Result<tidb_stats_handle_autoanalyze_priorityqueue::QueueSession, String> {
+        use tidb_stats_handle_autoanalyze_exec::{
+            get_auto_analyze_parameters, parse_auto_analyze_ratio, AutoAnalyzeSessionContext,
         };
-
-        let factory = self.factory()?;
-        let catalog = factory.catalog.get_latest();
-        let statistics = factory.stats.load();
-        let snapshot = factory.transactions.open_snapshot("default")?;
-        let current_ts = snapshot.start_ts();
-        // Go `statsHandle.GetLockedTables` on a statistics session.
-        let locked_table_ids = {
-            let pool = factory.stats_session_pool()?;
-            let mut locked = std::collections::BTreeSet::new();
-            tidb_stats_handle_util::call_with_sctx(
-                pool.as_ref(),
-                |sctx| {
-                    locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
-                    Ok(())
-                },
-                &[],
-            )
-            .map_err(|error| error.to_string())?;
-            locked.into_iter().collect::<std::collections::HashSet<i64>>()
-        };
-        let ratio = factory
-            .global_vars
-            .get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)
-            .map_err(|error| format!("{error:?}"))?;
-        let prune_mode = factory
-            .global_vars
-            .get(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
-            .map_err(|error| format!("{error:?}"))?;
-        let requested_version = factory
-            .global_vars
-            .get(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION)
-            .map_err(|error| format!("{error:?}"))?
-            .parse::<i32>()
-            .map_err(|error| error.to_string())?;
-        let mut tables = Vec::new();
-        for database in &catalog.stored_schemas() {
-            for table in catalog.schema_table_infos(database.read().name.original()).map_err(|error| error.to_string())? {
-                let table = table.read();
-                let global_stats = statistics
-                    .get(&table.id)
-                    .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-                    .map(|stats| stats.as_ref().clone());
-                let mut partition_stats = std::collections::HashMap::new();
-                if let Some(partition) = table.get_partition_info() {
-                    for definition in partition.read().definitions.snapshot() {
-                        if let Some(stats) = statistics
-                            .get(&definition.id)
-                            .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-                        {
-                            partition_stats.insert(
-                                PartitionIdAndName::new(definition.name.original(), definition.id),
-                                stats.as_ref().clone(),
-                            );
-                        }
-                    }
-                }
-                tables.push(InventoryTable {
-                    schema_name: database.read().name.original().to_owned(),
-                    table: Arc::new(table.clone()),
-                    global_stats,
-                    partition_stats,
+        use tidb_stats_handle_autoanalyze_priorityqueue::{PartitionPruneMode, QueueSession};
+        let mut session = None;
+        tidb_stats_handle_util::call_with_sctx(
+            self.session_pool.as_ref(),
+            |sctx| {
+                let parameters = get_auto_analyze_parameters(sctx);
+                let ratio = parameters
+                    .get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)
+                    .map_or("", String::as_str);
+                let locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
+                session = Some(QueueSession {
+                    locked_tables: locked.into_iter().collect(),
+                    prune_mode: if AutoAnalyzeSessionContext::partition_prune_mode(sctx).eq_ignore_ascii_case("static") {
+                        PartitionPruneMode::Static
+                    } else {
+                        PartitionPruneMode::Dynamic
+                    },
+                    auto_analyze_ratio: parse_auto_analyze_ratio(ratio),
+                    analyze_version: i32::try_from(tidb_stats_handle_util::StatsSessionContext::analyze_version(sctx))?,
+                    current_ts: tidb_stats_handle_util::get_start_ts(sctx)?,
                 });
-            }
-        }
-        Ok(QueueInventory {
-            tables,
-            locked_table_ids,
-            prune_mode: if prune_mode.eq_ignore_ascii_case("static") {
-                PartitionPruneMode::Static
-            } else {
-                PartitionPruneMode::Dynamic
+                Ok(())
             },
-            auto_analyze_ratio: tidb_stats_handle_autoanalyze_exec::parse_auto_analyze_ratio(
-                &ratio,
-            ),
-            requested_version,
+            &[tidb_stats_handle_util::FLAG_WRAP_TXN],
+        )
+        .map_err(|error| error.to_string())?;
+        session.ok_or_else(|| "the statistics session did not run".to_owned())
+    }
+
+    fn get_start_ts(&self) -> Result<u64, String> {
+        let mut start_ts = 0;
+        tidb_stats_handle_util::call_with_sctx(
+            self.session_pool.as_ref(),
+            |sctx| {
+                start_ts = tidb_stats_handle_util::get_start_ts(sctx)?;
+                Ok(())
+            },
+            &[tidb_stats_handle_util::FLAG_WRAP_TXN],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(start_ts)
+    }
+
+    fn iter_all_tables(
+        &self,
+        current_ts: u64,
+        visit: &mut (dyn FnMut(&tidb_model::TableInfo) + Send),
+    ) -> Result<(), String> {
+        let factory = self.factory()?;
+        // A table whose database the latest schema does not have was dropped
+        // with it.
+        let databases: std::collections::HashSet<i64> = factory
+            .catalog
+            .get_latest()
+            .stored_schemas()
+            .iter()
+            .map(|database| database.read())
+            .filter(|database| !tidb_metadef::is_mem_or_sys_db(database.name.lowercase()))
+            .map(|database| database.id)
+            .collect();
+        tidb_meta::transaction::iter_all_tables(
+            &meta_snapshot_store::ClusterMetaSnapshotStore(factory.transactions.as_ref()),
             current_ts,
-            auto_analyze_min_count: tidb_stats::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst),
-        })
+            (tidb_cpu::get_cpu_count() / 2) as i32,
+            &|| false,
+            |table| {
+                if databases.contains(&table.db_id) {
+                    visit(table);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn stats_cache_values(&self) -> Vec<Arc<tidb_stats::Table>> {
+        self.factory().map_or_else(
+            |_| Vec::new(),
+            |factory| {
+                let statistics = factory.stats.load();
+                statistics.values().filter_map(TableStatsState::loaded).cloned().collect()
+            },
+        )
+    }
+
+    fn stats_cache_get(&self, table_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.factory().ok()?.stats_cache_get(table_id)
+    }
+
+    fn get_non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.factory().ok()?.get_non_pseudo_physical_table_stats(physical_id)
+    }
+
+    fn table_info_by_id(&self, physical_id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        self.factory().ok()?.catalog.get_latest().physical_table_info_by_id(physical_id)
     }
 }
 

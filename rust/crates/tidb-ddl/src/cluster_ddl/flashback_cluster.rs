@@ -718,7 +718,7 @@ pub(super) fn on_flashback_cluster(
         SchemaState::WRITE_REORGANIZATION => {
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
+                async_notify_event(txn, SchemaChangeEvent::new_flashback_cluster_event(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
                 return Ok(action_step(job_only_write(active.job.id, Vec::new())));
@@ -746,7 +746,7 @@ pub(super) fn on_flashback_cluster(
                     )
                     .map_err(flashback_failed)?;
             }
-            async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
+            async_notify_event(txn, SchemaChangeEvent::new_flashback_cluster_event(), &active.job, NO_SUB_JOB)?;
             let write = update_schema_version(txn, active, &[])?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;

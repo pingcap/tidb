@@ -517,7 +517,7 @@ fn ddl_notifier_table_store_delivers_in_order_and_cleans_up() {
             publisher.as_mut(),
             job_id,
             -1,
-            SchemaChangeEvent::create_table(tidb_model::TableInfo {
+            SchemaChangeEvent::new_create_table_event(tidb_model::TableInfo {
                 id: 999 + job_id,
                 name: tidb_ast::CiString::new(table_name),
                 ..tidb_model::TableInfo::default()
@@ -884,7 +884,7 @@ fn flashback_cluster_event_refreshes_statistics_versions_like_go() {
              WHERE table_id = {table_id}"
         ),
     ));
-    handle_stats_schema_change(&mut session, &SchemaChangeEvent::flashback_cluster());
+    handle_stats_schema_change(&mut session, &SchemaChangeEvent::new_flashback_cluster_event());
     let after = displayed(rows(
         &mut session,
         &format!(
@@ -938,7 +938,7 @@ fn delayed_create_and_add_column_events_preserve_newer_statistics_like_go() {
              FROM mysql.stats_meta WHERE table_id = {create_id}"
         ),
     ));
-    handle_stats_schema_change(&mut session, &SchemaChangeEvent::create_table(create_table));
+    handle_stats_schema_change(&mut session, &SchemaChangeEvent::new_create_table_event(create_table));
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1008,7 +1008,7 @@ fn delayed_create_and_add_column_events_preserve_newer_statistics_like_go() {
     for column in delayed_columns {
         handle_stats_schema_change(
             &mut session,
-            &SchemaChangeEvent::add_columns(column_table.clone_like_go(), vec![column]),
+            &SchemaChangeEvent::new_add_column_event(column_table.clone_like_go(), vec![column]),
         );
     }
     assert_eq!(

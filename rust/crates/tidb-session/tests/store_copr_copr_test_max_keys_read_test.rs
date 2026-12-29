@@ -42,6 +42,14 @@ fn test_runaway_scalar_subquery_cache_hit() {
     // write checker rejects the first INSERT. The cache hit scans no new keys.
     let sql = "insert into dst values ((select sum(id) from src))";
     tk.must_get_err_code(sql, tidb_errno::errcode::ErrResourceGroupQueryRunawayInterrupted);
-    tk.must_exec(sql);
+    // The cache admits an entry in the background: until it has, the INSERT
+    // scans the keys again and is rejected again.
+    eventually("the INSERT reads the cached scan", || match tk.exec(sql) {
+        Ok(_) => true,
+        Err(error) => {
+            assert_eq!(error.code, tidb_errno::errcode::ErrResourceGroupQueryRunawayInterrupted, "{error}");
+            false
+        }
+    });
     tk.must_query("select * from dst").check(["7260"]);
 }

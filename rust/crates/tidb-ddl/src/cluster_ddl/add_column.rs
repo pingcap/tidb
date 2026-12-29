@@ -409,7 +409,7 @@ pub(super) fn on_add_column(
     }
     async_notify_event(
         txn,
-        SchemaChangeEvent::add_columns(
+        SchemaChangeEvent::new_add_column_event(
             info.clone_like_go(),
             vec![column.read().clone_like_go()],
         ),

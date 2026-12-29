@@ -2244,28 +2244,28 @@ fn test_register_mv_service_bootstrap_and_ddl_handler() {
     let typed = |action: ActionType| {
         serde_json::from_str::<tidb_ddl_notifier::SchemaChangeEvent>(&format!(r#"{{"type":{}}}"#, action.0)).unwrap()
     };
-    assert_eq!(0, handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(table(1, "t"))));
+    assert_eq!(0, handle(tidb_ddl_notifier::SchemaChangeEvent::new_create_table_event(table(1, "t"))));
     let mut mlog = table(2, "mlog");
     mlog.materialized_view_log = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewLogInfo {
         base_table_id: 1,
         ..Default::default()
     }));
-    assert_eq!(1, handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(mlog)));
+    assert_eq!(1, handle(tidb_ddl_notifier::SchemaChangeEvent::new_create_table_event(mlog)));
     let mut mv = table(3, "mv");
     mv.materialized_view = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewInfo {
         base_table_ids: vec![1].into(),
         ..Default::default()
     }));
-    assert_eq!(2, handle(tidb_ddl_notifier::SchemaChangeEvent::create_table(mv.clone_like_go())));
+    assert_eq!(2, handle(tidb_ddl_notifier::SchemaChangeEvent::new_create_table_event(mv.clone_like_go())));
     assert_eq!(2, handle(typed(ActionType::ACTION_CREATE_MATERIALIZED_VIEW_LOG)));
     assert_eq!(2, handle(typed(ActionType::ACTION_CREATE_MATERIALIZED_VIEW)));
     assert_eq!(3, handle(typed(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH)));
     assert_eq!(4, handle(typed(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE)));
     assert_eq!(5, handle(typed(ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER)));
-    assert_eq!(5, handle(tidb_ddl_notifier::SchemaChangeEvent::drop_table(table(4, "t4"))));
+    assert_eq!(5, handle(tidb_ddl_notifier::SchemaChangeEvent::new_drop_table_event(table(4, "t4"))));
     let mut drop_mv = table(5, "mv5");
     drop_mv.materialized_view = mv.materialized_view.clone();
-    assert_eq!(6, handle(tidb_ddl_notifier::SchemaChangeEvent::drop_table(drop_mv)));
+    assert_eq!(6, handle(tidb_ddl_notifier::SchemaChangeEvent::new_drop_table_event(drop_mv)));
 }
 
 /// Go's `nil` session the MV handler ignores.

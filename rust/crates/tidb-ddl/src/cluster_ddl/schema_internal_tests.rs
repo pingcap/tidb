@@ -118,7 +118,7 @@ fn test_drop_schema_event_size() {
                     .unwrap();
             assert!(end > start);
             if end - start > 1 {
-                let data = serde_json::to_vec(&SchemaChangeEvent::drop_schema(&db_info, &tables[start..end]))
+                let data = serde_json::to_vec(&SchemaChangeEvent::new_drop_schema_event(&db_info, &tables[start..end]))
                     .unwrap();
                 // The event has a little more than the tables, like the schema
                 // name.

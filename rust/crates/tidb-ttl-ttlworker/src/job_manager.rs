@@ -458,11 +458,7 @@ impl JobManagerState {
     fn job_loop_with_session(&mut self, se: &Session) -> Result<()> {
         let timer_store = (self.new_timer_store)();
         let (job_request_tx, job_request_rx) = tidb_goruntime::chan::bounded::<SubmitTtlManagerJobRequest>(0);
-        let adapter: Arc<dyn TtlJobAdapter> = Arc::new(ManagerJobAdapter {
-            store: self.store.clone(),
-            sess_pool: Arc::clone(&self.sess_pool),
-            request_ch: job_request_tx,
-        });
+        let adapter = new_manager_job_adapter(self.store.clone(), Arc::clone(&self.sess_pool), job_request_tx);
         let timer_rt = new_ttl_timer_runtime(timer_store.clone(), adapter);
         let mut timer_syncer = new_ttl_timer_syncer(
             Arc::clone(&self.sess_pool),

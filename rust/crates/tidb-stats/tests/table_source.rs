@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::sync::Arc;
+use std::sync::{atomic::Ordering::SeqCst, Arc};
 use tidb_goruntime::sync::RwLock;
 
 use tidb_datatype::Datum;
 use tidb_stats::{
+    AUTO_ANALYZE_MIN_CNT,
     CacheItemMemoryUsage,
     Bucket, ColAndIdxExistenceMap, Column, CopyIntent, HistColl, Histogram, Index,
     StatsLoadedStatus, Table, TopN, ALL_EVICTED, PSEUDO_ROW_COUNT, PSEUDO_VERSION,
@@ -523,8 +524,11 @@ fn source_health_outdated_analysis_and_mv_scaling_match() {
     RATIO_OF_PSEUDO_ESTIMATE.store(original);
     assert!(table.is_initialized());
     assert!(table.is_analyzed());
-    assert!(table.is_eligible_for_analysis(100));
-    assert!(!table.is_eligible_for_analysis(101));
+    let original = AUTO_ANALYZE_MIN_CNT.swap(100, SeqCst);
+    assert!(table.is_eligible_for_analysis());
+    AUTO_ANALYZE_MIN_CNT.store(101, SeqCst);
+    assert!(!table.is_eligible_for_analysis());
+    AUTO_ANALYZE_MIN_CNT.store(original, SeqCst);
 
     let mut mv = index(8, 160, true, StatsLoadedStatus::full_load());
     mv.top_n = None;

@@ -962,7 +962,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
     let (mut start, mut sub_job_id) = (0, 0);
     while start < mini_tables.len() {
         let end = drop_schema_event_batch_end(&mini_tables, start, tables_per_job, max_event_size)?;
-        let event = SchemaChangeEvent::drop_schema(db_info, &mini_tables[start..end]);
+        let event = SchemaChangeEvent::new_drop_schema_event(db_info, &mini_tables[start..end]);
         async_notify_event(txn, event, &active.job, sub_job_id)?;
         start = end;
         sub_job_id += 1;

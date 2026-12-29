@@ -1453,7 +1453,7 @@ pub(super) fn on_create_materialized_view_log(
     }
     let mut write = update_schema_version(txn, active, &[(schema_id, base.id)])?;
     *table_handle.write() = mlog.clone();
-    async_notify_event(txn, SchemaChangeEvent::create_table(mlog.clone_like_go()), &active.job, NO_SUB_JOB)?;
+    async_notify_event(txn, SchemaChangeEvent::new_create_table_event(mlog.clone_like_go()), &active.job, NO_SUB_JOB)?;
     active.job.finish_multiple_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -1604,7 +1604,7 @@ pub(super) fn on_alter_materialized_view_log_purge(
             }
             Some(())
         },
-        SchemaChangeEvent::alter_materialized_view_log_purge,
+        SchemaChangeEvent::new_alter_materialized_view_log_purge_event,
     )
 }
 
@@ -2926,7 +2926,7 @@ pub(super) fn on_create_materialized_view(
             let infos: Vec<(i64, i64)> = extra.iter().map(|(schema, table)| (*schema, table.id)).collect();
             let mut write = update_schema_version(txn, active, &infos)?;
             *table_handle.write() = mview.clone();
-            async_notify_event(txn, SchemaChangeEvent::create_table(mview.clone_like_go()), &active.job, NO_SUB_JOB)?;
+            async_notify_event(txn, SchemaChangeEvent::new_create_table_event(mview.clone_like_go()), &active.job, NO_SUB_JOB)?;
             if let Err(error) = prewrite_create_materialized_view_refresh_info(sessions, mview.id) {
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
@@ -3321,7 +3321,7 @@ pub(super) fn on_alter_materialized_view_refresh(
             }
             Some(())
         },
-        SchemaChangeEvent::alter_materialized_view_refresh,
+        SchemaChangeEvent::new_alter_materialized_view_refresh_event,
     )
 }
 
@@ -3345,7 +3345,7 @@ pub(super) fn on_alter_materialized_view_attributes(
             info.alert_refresh_failed = args.alert_refresh_failed;
             Some(())
         },
-        SchemaChangeEvent::alter_materialized_view_attributes,
+        SchemaChangeEvent::new_alter_materialized_view_attributes_event,
     )
 }
 
@@ -3783,7 +3783,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     let mut write = update_schema_version(txn, active, &info_ids)?;
     async_notify_event(
         txn,
-        SchemaChangeEvent::mview_refresh_out_of_place_cutover(
+        SchemaChangeEvent::new_mview_refresh_out_of_place_cutover_event(
             new_mview.clone_like_go(),
             old.clone_like_go(),
             new_mlog.as_ref().map(TableInfo::clone_like_go),

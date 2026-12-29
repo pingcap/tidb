@@ -3996,7 +3996,7 @@ fn exchange_partition_swaps_ids_auto_ids_and_notifier_payload() {
     let events = notifier_events(&mut store, &exchanged);
     assert_eq!(events.len(), 1);
     let (_, event) = &events[0];
-    let (event_table, event_partition, event_standalone) = event.exchange_partition_info();
+    let (event_table, event_partition, event_standalone) = event.get_exchange_partition_info();
     assert_eq!(event_table.id, partitioned_id);
     assert_eq!(event_partition.definitions.get(0).id, old_partition_id);
     assert_eq!(event_standalone.id, old_standalone_id);

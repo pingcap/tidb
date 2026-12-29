@@ -24,12 +24,17 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use tidb_goruntime::chan::{Receiver, RecvTimeoutError, Sender};
 use tidb_goruntime::chan as mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::{Condvar, Mutex};
 use tidb_goruntime::proc::JoinHandle;
 use std::time::{Duration, Instant};
-use tidb_model::{SchemaState, TableInfo};
+use tidb_ddl_notifier::SchemaChangeEvent;
+use tidb_log::Field;
+use tidb_logutil::{sample_logger_factory, zap_error, SampledLogger, LOG_FIELD_CATEGORY};
+use tidb_model::go_runtime::GoShared;
+use tidb_model::{ActionType, PartitionDefinition, PartitionInfo, SchemaState, TableInfo};
 use tidb_stats::Table;
+use tidb_stats_handle_logutil::{stats_err_verbose_sample_logger, stats_logger, stats_sample_logger};
 
 /// Go `EventNone`.
 pub const EVENT_NONE: f64 = 0.0;
@@ -280,17 +285,69 @@ pub trait AnalysisJobContext {
     fn auto_analyze_partition_batch_size(&self) -> usize;
 }
 
-/// Go's statistics handle, session pool, and latest InfoSchema as one queue
-/// ownership boundary.
+/// What an [`AnalysisPriorityQueue`] reads: Go's `pool`, `tables`,
+/// `statsCache` and `tableStats` arguments of `NewAnalysisPriorityQueue`.
 pub trait PriorityQueueSource: AnalysisJobContext + Send + Sync {
-    /// Go `StatsHandle.GetNextCheckVersionWithOffset`. Queue operations call
+    /// Go `StatsCache.GetNextCheckVersionWithOffset`. Queue operations call
     /// this before scanning the cache so DML committed during a long scan is
     /// observed again rather than missed.
-    fn next_check_version_with_offset(&self) -> u64;
+    fn get_next_check_version_with_offset(&self) -> u64;
 
-    /// Build the current cache/InfoSchema image used by initialization,
-    /// rebuild, DML refresh, retry, and DDL handling.
-    fn queue_inventory(&self) -> Result<QueueInventory, String>;
+    /// What an operation that makes jobs reads inside
+    /// `statsutil.CallWithSCtx(pq.pool.SPool(), ..., FlagWrapTxn)`.
+    fn queue_session(&self) -> Result<QueueSession, String>;
+
+    /// Go `statsutil.GetStartTS` of such a session.
+    fn get_start_ts(&self) -> Result<u64, String>;
+
+    /// Go `meta.IterAllTables` at `current_ts`, without the tables of memory
+    /// and system databases. It calls `visit` serially and keeps no table.
+    fn iter_all_tables(
+        &self,
+        current_ts: u64,
+        visit: &mut (dyn FnMut(&TableInfo) + Send),
+    ) -> Result<(), String>;
+
+    /// Go `StatsCache.Values`.
+    fn stats_cache_values(&self) -> Vec<Arc<Table>>;
+
+    /// Go `StatsCache.Get`.
+    fn stats_cache_get(&self, table_id: i64) -> Option<Arc<Table>>;
+
+    /// Go `NonPseudoPhysicalTableStatsGetter.GetNonPseudoPhysicalTableStats`.
+    fn get_non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<Arc<Table>>;
+
+    /// Go `TableInfoGetter.TableInfoByID` in the latest schema: a
+    /// partition's is its parent table.
+    fn table_info_by_id(&self, physical_id: i64) -> Option<GoShared<TableInfo>>;
+}
+
+/// What a queue operation reads from its session.
+#[derive(Clone, Debug)]
+pub struct QueueSession {
+    /// Go `lockstats.QueryLockedTables`.
+    pub locked_tables: HashSet<i64>,
+    /// Go `SessionVars.PartitionPruneMode`.
+    pub prune_mode: PartitionPruneMode,
+    /// `tidb_auto_analyze_ratio` of Go `exec.GetAutoAnalyzeParameters`.
+    pub auto_analyze_ratio: f64,
+    /// Go `SessionVars.AnalyzeVersion`.
+    pub analyze_version: i32,
+    /// Go `statsutil.GetStartTS`.
+    pub current_ts: u64,
+}
+
+impl QueueSession {
+    fn job_factory(&self) -> AnalysisJobFactory {
+        AnalysisJobFactory::new(self.auto_analyze_ratio, self.current_ts, self.analyze_version)
+    }
+
+    /// The definitions of `partition_info` that are not locked.
+    fn unlocked(&self, partition_info: &PartitionInfo) -> Vec<PartitionDefinition> {
+        let mut definitions = partition_info.definitions.snapshot();
+        definitions.retain(|definition| !self.locked_tables.contains(&definition.id));
+        definitions
+    }
 }
 
 /// Go `ValidateAndPrepare` result plus its failure-hook retry decision.
@@ -803,115 +860,6 @@ pub enum PartitionPruneMode {
     Dynamic,
 }
 
-/// One logical table and its canonical statistics-cache entries.
-#[derive(Clone, Debug)]
-pub struct InventoryTable {
-    /// Original-case schema name.
-    pub schema_name: String,
-    /// Current table metadata.
-    pub table: Arc<TableInfo>,
-    /// Logical/nonpartitioned statistics entry.
-    pub global_stats: Option<Table>,
-    /// Eligible physical partition entries.
-    pub partition_stats: HashMap<PartitionIdAndName, Table>,
-}
-
-/// One complete cache/InfoSchema image consumed by Go `Initialize`.
-#[derive(Clone, Debug)]
-pub struct QueueInventory {
-    /// Current tables, including ones that do not produce a job.
-    pub tables: Vec<InventoryTable>,
-    /// One lock-table query result for the whole scan.
-    pub locked_table_ids: HashSet<i64>,
-    /// Current prune mode.
-    pub prune_mode: PartitionPruneMode,
-    /// Current `tidb_auto_analyze_ratio`.
-    pub auto_analyze_ratio: f64,
-    /// Current session analyze version.
-    pub requested_version: i32,
-    /// TSO read from the restricted session.
-    pub current_ts: u64,
-    /// Go's live mutable `AutoAnalyzeMinCnt`.
-    pub auto_analyze_min_count: i64,
-}
-
-/// Go DDL notifier events consumed by `HandleDDLEvent`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PriorityQueueDdlEvent {
-    /// `ActionAddIndex`.
-    AddIndex {
-        /// Current logical table ID.
-        table_id: i64,
-        /// Whether DDL already analyzed the index.
-        analyzed: bool,
-    },
-    /// `ActionTruncateTable`; all IDs belong to the dropped table image.
-    TruncateTable {
-        /// Logical and physical IDs from the dropped table image.
-        dropped_ids: Vec<i64>,
-    },
-    /// `ActionDropTable`.
-    DropTable {
-        /// Logical and physical IDs from the dropped table image.
-        dropped_ids: Vec<i64>,
-    },
-    /// `ActionTruncateTablePartition`.
-    TruncatePartition {
-        /// Current logical table ID.
-        table_id: i64,
-        /// Old physical partition IDs.
-        dropped_partition_ids: Vec<i64>,
-    },
-    /// `ActionDropTablePartition`.
-    DropPartition {
-        /// Current logical table ID.
-        table_id: i64,
-        /// Removed physical partition IDs.
-        dropped_partition_ids: Vec<i64>,
-    },
-    /// `ActionExchangeTablePartition`.
-    ExchangePartition {
-        /// Current partitioned-table ID.
-        partitioned_table_id: i64,
-        /// Physical ID of the exchanged-out partition.
-        old_partition_id: i64,
-        /// Old standalone-table ID.
-        old_standalone_table_id: i64,
-        /// Current standalone-table ID after exchange.
-        new_standalone_table_id: Option<i64>,
-    },
-    /// `ActionReorganizePartition`.
-    ReorganizePartition {
-        /// Current logical table ID.
-        table_id: i64,
-        /// Replaced physical partition IDs.
-        dropped_partition_ids: Vec<i64>,
-    },
-    /// `ActionAlterTablePartitioning`.
-    AlterTablePartitioning {
-        /// Former nonpartitioned physical ID.
-        old_table_id: i64,
-        /// Current logical partitioned-table ID.
-        new_table_id: i64,
-    },
-    /// `ActionRemovePartitioning`.
-    RemovePartitioning {
-        /// Former logical partitioned-table ID.
-        old_table_id: i64,
-        /// Former physical partition IDs.
-        dropped_partition_ids: Vec<i64>,
-        /// Current nonpartitioned table ID.
-        new_table_id: i64,
-    },
-    /// `ActionDropSchema`, flattened from Go `MiniDBInfo`.
-    DropSchema {
-        /// Every logical and physical table ID in the dropped schema.
-        dropped_ids: Vec<i64>,
-    },
-    /// Every notifier action Go deliberately ignores.
-    Other,
-}
-
 /// Go notifier's only externally returned queue-handler error.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DdlHandleError {
@@ -926,32 +874,6 @@ impl fmt::Display for DdlHandleError {
 }
 
 impl std::error::Error for DdlHandleError {}
-
-impl QueueInventory {
-    fn stats_by_physical_id(&self, physical_id: i64) -> Option<&Table> {
-        self.tables.iter().find_map(|entry| {
-            entry
-                .global_stats
-                .as_ref()
-                .filter(|stats| stats.hist_coll.physical_id == physical_id)
-                .or_else(|| {
-                    entry.partition_stats.iter().find_map(|(partition, stats)| {
-                        (partition.id == physical_id).then_some(stats)
-                    })
-                })
-        })
-    }
-
-    fn entry_by_physical_id(&self, physical_id: i64) -> Option<&InventoryTable> {
-        self.tables.iter().find(|entry| {
-            entry.table.id == physical_id
-                || entry
-                    .partition_stats
-                    .keys()
-                    .any(|partition| partition.id == physical_id)
-        })
-    }
-}
 
 #[derive(Debug, Default)]
 struct QueueState {
@@ -1041,22 +963,23 @@ impl AnalysisPriorityQueue {
         })
     }
 
-    /// Go `Initialize`'s cache/InfoSchema scan and atomic publication.
+    /// Go `Initialize`.
     pub fn initialize(self: &Arc<Self>) -> Result<(), QueueRuntimeError> {
         let mut state = self.lock_state();
         if state.initialized {
+            stats_logger().warn("Priority queue already initialized", &[]);
             return Ok(());
         }
-        let next_check_version = self.source.next_check_version_with_offset();
-        let inventory = self
-            .source
-            .queue_inventory()
-            .map_err(QueueRuntimeError::Source)?;
-        state.heap = PqHeapImpl::new();
+        let start = Instant::now();
+        if let Err(error) = self.rebuild_without_lock(&mut state) {
+            stats_logger().error(
+                "Failed to initialize priority queue",
+                &[zap_error(&error), Field::duration("duration", start.elapsed())],
+            );
+            return Err(error);
+        }
         state.running_jobs = HashSet::new();
         state.must_retry_jobs = HashSet::new();
-        Self::build_jobs(&self.calculator, &mut state, &inventory);
-        state.last_dml_update_fetch_timestamp = next_check_version;
         state.initialized = true;
         let (stop, receiver) = mpsc::unbounded();
         let queue = Arc::downgrade(self);
@@ -1071,6 +994,7 @@ impl AnalysisPriorityQueue {
             queue.reset_sync_fields();
         });
         *self.lock_worker() = Some(QueueWorker { stop, join });
+        stats_logger().info("Priority queue initialized", &[Field::duration("duration", start.elapsed())]);
         Ok(())
     }
 
@@ -1078,131 +1002,285 @@ impl AnalysisPriorityQueue {
     pub fn rebuild(&self) -> Result<(), QueueRuntimeError> {
         let mut state = self.lock_state();
         Self::require_initialized(&state)?;
+        self.rebuild_without_lock(&mut state)
+    }
+
+    /// Go `rebuildWithoutLock`.
+    fn rebuild_without_lock(&self, state: &mut QueueState) -> Result<(), QueueRuntimeError> {
         state.heap = PqHeapImpl::new();
-        let next_check_version = self.source.next_check_version_with_offset();
-        let inventory = self
-            .source
-            .queue_inventory()
+        // Read before the scan, which can take a minute: the changes made
+        // during it are processed again rather than missed.
+        let next_check_version = self.source.get_next_check_version_with_offset();
+        self.fetch_all_tables_and_build_analysis_jobs(state)
             .map_err(QueueRuntimeError::Source)?;
-        Self::build_jobs(&self.calculator, &mut state, &inventory);
         state.last_dml_update_fetch_timestamp = next_check_version;
         Ok(())
     }
 
-    /// Go `ProcessDMLChanges` over one current cache and InfoSchema image.
-    pub fn process_dml_changes(&self) -> Result<(), QueueRuntimeError> {
-        let mut state = self.lock_state();
-        Self::require_initialized(&state)?;
-        let next_check_version = self.source.next_check_version_with_offset();
-        let inventory = self
-            .source
-            .queue_inventory()
-            .map_err(QueueRuntimeError::Source)?;
-        let last_version = state.last_dml_update_fetch_timestamp;
-        let factory = Self::job_factory(&inventory);
-
-        for entry in &inventory.tables {
-            if tidb_metadef::is_mem_or_sys_db(&entry.schema_name.to_ascii_lowercase())
-                || !is_table_handled_by_priority_queue(&entry.table)
-            {
-                continue;
-            }
-            let partitioned = entry.table.partition.is_some();
-            if let Some(stats) = entry
-                .global_stats
-                .as_ref()
-                .filter(|stats| stats.version > last_version)
-            {
-                Self::process_changed_stats(
-                    &self.calculator,
-                    &mut state,
-                    &inventory,
-                    entry,
-                    stats,
-                    partitioned,
-                    None,
-                    &factory,
-                );
-            }
-            for (partition, stats) in &entry.partition_stats {
-                if stats.version <= last_version {
-                    continue;
-                }
-                Self::process_changed_stats(
-                    &self.calculator,
-                    &mut state,
-                    &inventory,
-                    entry,
-                    stats,
-                    partitioned,
-                    Some(partition),
-                    &factory,
-                );
-            }
-        }
-        if next_check_version > last_version {
-            state.last_dml_update_fetch_timestamp = next_check_version;
-        }
+    /// Go `fetchAllTablesAndBuildAnalysisJobs`: the jobs are made during the
+    /// scan, since keeping every table until its end can use up the memory.
+    fn fetch_all_tables_and_build_analysis_jobs(&self, state: &mut QueueState) -> Result<(), String> {
+        let session = self.source.queue_session()?;
+        let factory = session.job_factory();
+        let start = Instant::now();
+        let mut table_count = 0;
+        self.source.iter_all_tables(session.current_ts, &mut |table| {
+            table_count += 1;
+            self.push_jobs_for_table(state, &session, factory, table);
+        })?;
+        stats_logger().info(
+            "Fetched all tables",
+            &[
+                Field::new("tableCount", tidb_log::Value::I64(table_count)),
+                Field::duration("duration", start.elapsed()),
+            ],
+        );
         Ok(())
     }
 
-    /// Go `RequeueMustRetryJobs` using the current metadata/statistics image.
-    pub fn requeue_must_retry_jobs(&self) -> Result<(), QueueRuntimeError> {
+    /// Go `fetchAllTablesAndBuildAnalysisJobs`' `pushJobsForTable`.
+    fn push_jobs_for_table(
+        &self,
+        state: &mut QueueState,
+        session: &QueueSession,
+        factory: AnalysisJobFactory,
+        table: &TableInfo,
+    ) {
+        if session.locked_tables.contains(&table.id) || !is_table_handled_by_priority_queue(table) {
+            return;
+        }
+        let Some(partition_info) = table.get_partition_info() else {
+            let job = self
+                .source
+                .get_non_pseudo_physical_table_stats(table.id)
+                .and_then(|stats| factory.create_non_partitioned_table_analysis_job(table, &stats));
+            return self.push_without_lock(state, job);
+        };
+        let partition_stats = get_partition_stats(self.source.as_ref(), &session.unlocked(&partition_info.read()));
+        match session.prune_mode {
+            PartitionPruneMode::Static => {
+                for (partition, stats) in &partition_stats {
+                    let job = factory.create_static_partition_analysis_job(table, partition.id, stats);
+                    self.push_without_lock(state, job);
+                }
+            }
+            PartitionPruneMode::Dynamic => {
+                let job = self
+                    .source
+                    .get_non_pseudo_physical_table_stats(table.id)
+                    .and_then(|stats| {
+                        factory.create_dynamic_partitioned_table_analysis_job(table, &stats, &partition_stats)
+                    });
+                self.push_without_lock(state, job);
+            }
+        }
+    }
+
+    /// Go `ProcessDMLChanges`: the tables whose statistics changed since the
+    /// last call.
+    pub fn process_dml_changes(&self) {
         let mut state = self.lock_state();
-        Self::require_initialized(&state)?;
-        let inventory = self
-            .source
-            .queue_inventory()
-            .map_err(QueueRuntimeError::Source)?;
-        let table_ids = state.must_retry_jobs.drain().collect::<Vec<_>>();
-        for table_id in table_ids {
-            let Some(entry) = inventory.entry_by_physical_id(table_id) else {
+        if !state.initialized {
+            return;
+        }
+        let start = Instant::now();
+        // Read before the cache, so that changes made meanwhile are processed
+        // again rather than missed.
+        let new_max_version = self.source.get_next_check_version_with_offset();
+        let session = match self.source.queue_session() {
+            Ok(session) => session,
+            Err(error) => {
+                stats_err_verbose_sample_logger().error("Failed to process DML changes", &[zap_error(&error)]);
+                return;
+            }
+        };
+        let last_fetch_timestamp = state.last_dml_update_fetch_timestamp;
+        for stats in self.source.stats_cache_values() {
+            if stats.version > last_fetch_timestamp {
+                self.process_table_stats(&mut state, &session, &stats);
+            }
+        }
+        if new_max_version > last_fetch_timestamp {
+            queue_sampler_logger().info(
+                "Updating last fetch timestamp",
+                &[Field::new("new_max_version", tidb_log::Value::U64(new_max_version))],
+            );
+            state.last_dml_update_fetch_timestamp = new_max_version;
+        }
+        log_slow("DML changes processed", start);
+    }
+
+    /// Go `processTableStats`.
+    fn process_table_stats(&self, state: &mut QueueState, session: &QueueSession, stats: &Table) {
+        if !stats.is_eligible_for_analysis() {
+            return;
+        }
+        let factory = session.job_factory();
+        let physical_id = stats.hist_coll.physical_id;
+        // The changes of a dynamic partitioned table's partitions always take
+        // the first branch, which makes the whole table's job again.
+        let job = match state.heap.get(physical_id).cloned() {
+            None => self.try_create_job(session, factory, stats),
+            Some(_) if session.locked_tables.contains(&physical_id) => {
+                let _ = state.heap.delete(physical_id);
+                return;
+            }
+            Some(old_job) => self.try_update_job(factory, stats, old_job),
+        };
+        self.push_without_lock(state, job);
+    }
+
+    /// Go `tryCreateJob`.
+    fn try_create_job(
+        &self,
+        session: &QueueSession,
+        factory: AnalysisJobFactory,
+        stats: &Table,
+    ) -> Option<AnalysisJob> {
+        let physical_id = stats.hist_coll.physical_id;
+        let Some(table_info) = self.source.table_info_by_id(physical_id) else {
+            stats_logger().warn(
+                "Table info not found for table id",
+                &[Field::new("tableID", tidb_log::Value::I64(physical_id))],
+            );
+            return None;
+        };
+        let table = table_info.read();
+        if !is_table_handled_by_priority_queue(&table) {
+            return None;
+        }
+        let Some(partition_info) = table.get_partition_info() else {
+            if session.locked_tables.contains(&table.id) {
+                return None;
+            }
+            return factory.create_non_partitioned_table_analysis_job(&table, stats);
+        };
+        let partition_info = partition_info.read();
+        match session.prune_mode {
+            PartitionPruneMode::Static => {
+                // The statistics of the parent table find no definition: it
+                // is not analyzed in static mode.
+                let is_partition = partition_info
+                    .definitions
+                    .with_visible(|definitions| definitions.iter().any(|definition| definition.id == physical_id));
+                if !is_partition || session.locked_tables.contains(&physical_id) {
+                    return None;
+                }
+                factory.create_static_partition_analysis_job(&table, physical_id, stats)
+            }
+            PartitionPruneMode::Dynamic => {
+                if session.locked_tables.contains(&table.id) {
+                    return None;
+                }
+                let global_stats = self.source.get_non_pseudo_physical_table_stats(table.id)?;
+                let partition_stats = get_partition_stats(self.source.as_ref(), &session.unlocked(&partition_info));
+                factory.create_dynamic_partitioned_table_analysis_job(&table, &global_stats, &partition_stats)
+            }
+        }
+    }
+
+    /// Go `tryUpdateJob`.
+    fn try_update_job(
+        &self,
+        factory: AnalysisJobFactory,
+        stats: &Table,
+        mut old_job: AnalysisJob,
+    ) -> Option<AnalysisJob> {
+        // One changed partition cannot be updated alone, so the job of a
+        // dynamic partitioned table is made again.
+        if matches!(old_job, AnalysisJob::DynamicPartitioned(_)) {
+            let physical_id = stats.hist_coll.physical_id;
+            let Some(table_info) = self.source.table_info_by_id(physical_id) else {
+                stats_logger().warn(
+                    "Table info not found during updating job",
+                    &[
+                        Field::new("tableID", tidb_log::Value::I64(physical_id)),
+                        Field::string("job", old_job.to_string()),
+                    ],
+                );
+                return None;
+            };
+            let table = table_info.read();
+            let definitions = table.get_partition_info()?.read().definitions.snapshot();
+            let partition_stats = get_partition_stats(self.source.as_ref(), &definitions);
+            return factory.create_dynamic_partitioned_table_analysis_job(&table, stats, &partition_stats);
+        }
+        let mut indicators = old_job.indicators();
+        indicators.change_percentage = factory.change_percentage(stats);
+        indicators.table_size = factory.table_size(stats);
+        old_job.set_indicators(indicators);
+        Some(old_job)
+    }
+
+    /// Go `RequeueMustRetryJobs`.
+    pub fn requeue_must_retry_jobs(&self) {
+        let mut state = self.lock_state();
+        if !state.initialized {
+            return;
+        }
+        let start = Instant::now();
+        // Taken out first, so that the tables can be added to the queue again.
+        for table_id in std::mem::take(&mut state.must_retry_jobs) {
+            let field = Field::new("tableID", tidb_log::Value::I64(table_id));
+            let Some(table_info) = self.source.table_info_by_id(table_id) else {
+                stats_logger().warn("Table info not found during requeueing must retry jobs", &[field]);
                 continue;
             };
-            Self::recreate_table_jobs(&self.calculator, &mut state, &inventory, entry.table.id);
+            let table = table_info.read().clone();
+            if let Err(error) = self.recreate_and_push_job_for_table(&mut state, &table) {
+                stats_err_verbose_sample_logger()
+                    .error("Failed to recreate and push job for table", &[zap_error(&error), field]);
+            }
         }
-        Ok(())
+        log_slow("Must retry jobs requeued", start);
     }
 
-    /// Go `RefreshLastAnalysisDuration` using the current TSO and stats cache.
-    pub fn refresh_last_analysis_duration(&self) -> Result<(), QueueRuntimeError> {
+    /// Go `RefreshLastAnalysisDuration`.
+    pub fn refresh_last_analysis_duration(&self) {
         let mut state = self.lock_state();
-        Self::require_initialized(&state)?;
-        let inventory = self
-            .source
-            .queue_inventory()
-            .map_err(QueueRuntimeError::Source)?;
-        let factory = Self::job_factory(&inventory);
-        let keys = state.heap.keys().collect::<Vec<_>>();
-        for table_id in keys {
-            let stats = inventory.stats_by_physical_id(table_id);
-            let Some(stats) = stats else {
+        if !state.initialized {
+            return;
+        }
+        let start = Instant::now();
+        let current_ts = match self.source.get_start_ts() {
+            Ok(current_ts) => current_ts,
+            Err(error) => {
+                stats_err_verbose_sample_logger()
+                    .error("Failed to refresh last analysis duration", &[zap_error(&error)]);
+                return;
+            }
+        };
+        let factory = AnalysisJobFactory::new(0.0, current_ts, 0);
+        for mut job in state.heap.list().cloned().collect::<Vec<_>>() {
+            let table_id = job.table_id();
+            let Some(stats) = self.source.stats_cache_get(table_id) else {
+                stats_logger().warn(
+                    "Table stats not found during refreshing last analysis duration",
+                    &[
+                        Field::new("tableID", tidb_log::Value::I64(table_id)),
+                        Field::string("job", job.to_string()),
+                    ],
+                );
+                // A safeguard: the DDL event of a dropped table has already
+                // deleted its jobs.
                 let _ = state.heap.delete(table_id);
                 continue;
             };
-            let Some(mut job) = state.heap.get(table_id).cloned() else {
-                continue;
-            };
             let mut indicators = job.indicators();
-            indicators.last_analysis_duration = factory.last_analysis_duration(stats);
+            indicators.last_analysis_duration = factory.last_analysis_duration(&stats);
             job.set_indicators(indicators);
             job.set_weight(self.calculator.calculate_weight(&job));
             state.heap.add_or_update(job);
         }
-        Ok(())
+        log_slow("Last analysis duration refreshed", start);
     }
 
-    /// Go `HandleDDLEvent`, including its initialization gate and best-effort
-    /// mutation semantics. A panic would stop the DDL notifier, and a new
+    /// Go `HandleDDLEvent`. A panic would stop the DDL notifier, and a new
     /// stats owner would replay the same event, so it is logged and the event
     /// skipped, as an error is.
-    pub fn handle_ddl_event(
-        &self,
-        run_auto_analyze: bool,
-        event: &PriorityQueueDdlEvent,
-    ) -> Result<(), DdlHandleError> {
+    pub fn handle_ddl_event(&self, event: &SchemaChangeEvent) -> Result<(), DdlHandleError> {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.handle_ddl_event_unrecovered(run_auto_analyze, event)
+            self.handle_ddl_event_unrecovered(event)
         }))
         .unwrap_or_else(|payload| {
             tidb_util::misc::recover("stats", "AnalysisPriorityQueue.HandleDDLEvent", payload);
@@ -1210,98 +1288,159 @@ impl AnalysisPriorityQueue {
         })
     }
 
-    fn handle_ddl_event_unrecovered(
-        &self,
-        run_auto_analyze: bool,
-        event: &PriorityQueueDdlEvent,
-    ) -> Result<(), DdlHandleError> {
+    fn handle_ddl_event_unrecovered(&self, event: &SchemaChangeEvent) -> Result<(), DdlHandleError> {
         let mut state = self.lock_state();
         if !state.initialized {
-            return if run_auto_analyze {
+            // With auto analyze enabled the initialization is not finished
+            // yet. With it disabled the events can be ignored: a later
+            // initialization makes the jobs of all tables.
+            return if tidb_vardef::RUN_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst) {
                 Err(DdlHandleError::NotReadyRetryLater)
             } else {
                 Ok(())
             };
         }
-        let inventory = match self.source.queue_inventory() {
-            Ok(inventory) => inventory,
-            Err(_) => return Ok(()),
+        let handled = match event.get_type() {
+            ActionType::ACTION_ADD_INDEX => self.handle_add_index_event(&mut state, event),
+            ActionType::ACTION_TRUNCATE_TABLE => {
+                let (_, dropped_table) = event.get_truncate_table_info();
+                Self::delete_jobs_of_table(&mut state, dropped_table);
+                Ok(())
+            }
+            ActionType::ACTION_DROP_TABLE => {
+                Self::delete_jobs_of_table(&mut state, event.get_drop_table_info());
+                Ok(())
+            }
+            ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
+                let (global_table, _, dropped) = event.get_truncate_partition_info();
+                self.replace_jobs(&mut state, global_table.id, dropped, global_table)
+            }
+            ActionType::ACTION_DROP_TABLE_PARTITION => {
+                let (global_table, dropped) = event.get_drop_partition_info();
+                self.replace_jobs(&mut state, global_table.id, dropped, global_table)
+            }
+            ActionType::ACTION_EXCHANGE_TABLE_PARTITION => {
+                self.handle_exchange_table_partition_event(&mut state, event)
+            }
+            ActionType::ACTION_REORGANIZE_PARTITION => {
+                let (global_table, _, dropped) = event.get_reorganize_partition_info();
+                self.replace_jobs(&mut state, global_table.id, dropped, global_table)
+            }
+            ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
+                let (old_single_table_id, new_global_table, _) = event.get_add_partitioning_info();
+                Self::get_and_delete_job(&mut state, old_single_table_id);
+                Self::get_and_delete_job(&mut state, new_global_table.id);
+                self.recreate_and_push_job_for_table(&mut state, new_global_table)
+            }
+            ActionType::ACTION_REMOVE_PARTITIONING => {
+                let (old_table_id, new_single_table, dropped) = event.get_remove_partitioning_info();
+                self.replace_jobs(&mut state, old_table_id, dropped, new_single_table)
+            }
+            ActionType::ACTION_DROP_SCHEMA => {
+                for table in &event.get_drop_schema_info().tables {
+                    for partition in &table.partitions {
+                        Self::get_and_delete_job(&mut state, partition.id);
+                    }
+                    Self::get_and_delete_job(&mut state, table.id);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
         };
-        let mut delete = |table_id| {
-            if state.heap.get(table_id).is_some() {
-                let _ = state.heap.delete(table_id);
+        // Go keeps no error, since the notifier has no retry limit.
+        if let Err(error) = handled {
+            stats_err_verbose_sample_logger().error(
+                &format!("Failed to handle {} event", event.get_type()),
+                &[zap_error(&error), Field::string("event", event.to_string())],
+            );
+        }
+        Ok(())
+    }
+
+    /// Go `getAndDeleteJob`; a missing job is no error.
+    fn get_and_delete_job(state: &mut QueueState, table_id: i64) {
+        let _ = state.heap.delete(table_id);
+    }
+
+    /// The jobs of a dropped table: its own, and in static mode those of its
+    /// partitions.
+    fn delete_jobs_of_table(state: &mut QueueState, table: &TableInfo) {
+        for physical_id in table.physical_table_ids() {
+            Self::get_and_delete_job(state, physical_id);
+        }
+        Self::get_and_delete_job(state, table.id);
+    }
+
+    /// The common part of Go's handlers of dropped partitions: the jobs of
+    /// the partitions (static mode) and of the table `global_table_id`
+    /// (dynamic mode) go, and those of `table` are made again, since it may
+    /// have other partitions.
+    fn replace_jobs(
+        &self,
+        state: &mut QueueState,
+        global_table_id: i64,
+        dropped: &PartitionInfo,
+        table: &TableInfo,
+    ) -> Result<(), String> {
+        for definition in dropped.definitions.snapshot() {
+            Self::get_and_delete_job(state, definition.id);
+        }
+        Self::get_and_delete_job(state, global_table_id);
+        self.recreate_and_push_job_for_table(state, table)
+    }
+
+    /// Go `handleAddIndexEvent`.
+    fn handle_add_index_event(&self, state: &mut QueueState, event: &SchemaChangeEvent) -> Result<(), String> {
+        let (table, indexes, analyzed) = event.get_add_index_info();
+        if analyzed {
+            return Ok(());
+        }
+        // Columnar indexes have their own job type.
+        tidb_intest::assert_func(Some(|| indexes.iter().all(|index| !index.is_columnar_index())));
+        self.recreate_and_push_job_for_table(state, table)
+    }
+
+    /// Go `handleExchangeTablePartitionEvent`.
+    fn handle_exchange_table_partition_event(
+        &self,
+        state: &mut QueueState,
+        event: &SchemaChangeEvent,
+    ) -> Result<(), String> {
+        let (global_table, partition_info, non_partitioned_table) = event.get_exchange_partition_info();
+        let partition_id = partition_info
+            .definitions
+            .with_visible(|definitions| definitions[0].id);
+        Self::get_and_delete_job(state, partition_id);
+        Self::get_and_delete_job(state, non_partitioned_table.id);
+        Self::get_and_delete_job(state, global_table.id);
+        self.recreate_and_push_job_for_table(state, global_table)?;
+        // The exchanged-out table now has the partition's ID.
+        match self.source.table_info_by_id(partition_id) {
+            Some(table_info) => {
+                let table = table_info.read().clone();
+                self.recreate_and_push_job_for_table(state, &table)
             }
+            None => Ok(()),
+        }
+    }
+
+    /// Go `recreateAndPushJobForTable`: one job for the table, or one for
+    /// each partition in static mode.
+    fn recreate_and_push_job_for_table(&self, state: &mut QueueState, table: &TableInfo) -> Result<(), String> {
+        let session = self.source.queue_session()?;
+        let physical_ids = match table.get_partition_info() {
+            Some(partition_info) if session.prune_mode == PartitionPruneMode::Static => partition_info
+                .read()
+                .definitions
+                .with_visible(|definitions| definitions.iter().map(|definition| definition.id).collect()),
+            _ => vec![table.id],
         };
-        match event {
-            PriorityQueueDdlEvent::AddIndex { table_id, analyzed } => {
-                if !analyzed {
-                    Self::recreate_table_jobs(&self.calculator, &mut state, &inventory, *table_id);
-                }
-            }
-            PriorityQueueDdlEvent::TruncateTable { dropped_ids }
-            | PriorityQueueDdlEvent::DropTable { dropped_ids }
-            | PriorityQueueDdlEvent::DropSchema { dropped_ids } => {
-                for table_id in dropped_ids {
-                    delete(*table_id);
-                }
-            }
-            PriorityQueueDdlEvent::TruncatePartition {
-                table_id,
-                dropped_partition_ids,
-            }
-            | PriorityQueueDdlEvent::DropPartition {
-                table_id,
-                dropped_partition_ids,
-            }
-            | PriorityQueueDdlEvent::ReorganizePartition {
-                table_id,
-                dropped_partition_ids,
-            } => {
-                for partition_id in dropped_partition_ids {
-                    delete(*partition_id);
-                }
-                delete(*table_id);
-                Self::recreate_table_jobs(&self.calculator, &mut state, &inventory, *table_id);
-            }
-            PriorityQueueDdlEvent::ExchangePartition {
-                partitioned_table_id,
-                old_partition_id,
-                old_standalone_table_id,
-                new_standalone_table_id,
-            } => {
-                delete(*old_partition_id);
-                delete(*old_standalone_table_id);
-                delete(*partitioned_table_id);
-                Self::recreate_table_jobs(
-                    &self.calculator,
-                    &mut state,
-                    &inventory,
-                    *partitioned_table_id,
-                );
-                if let Some(table_id) = new_standalone_table_id {
-                    Self::recreate_table_jobs(&self.calculator, &mut state, &inventory, *table_id);
-                }
-            }
-            PriorityQueueDdlEvent::AlterTablePartitioning {
-                old_table_id,
-                new_table_id,
-            } => {
-                delete(*old_table_id);
-                delete(*new_table_id);
-                Self::recreate_table_jobs(&self.calculator, &mut state, &inventory, *new_table_id);
-            }
-            PriorityQueueDdlEvent::RemovePartitioning {
-                old_table_id,
-                dropped_partition_ids,
-                new_table_id,
-            } => {
-                for partition_id in dropped_partition_ids {
-                    delete(*partition_id);
-                }
-                delete(*old_table_id);
-                Self::recreate_table_jobs(&self.calculator, &mut state, &inventory, *new_table_id);
-            }
-            PriorityQueueDdlEvent::Other => {}
+        for physical_id in physical_ids {
+            let Some(stats) = self.source.get_non_pseudo_physical_table_stats(physical_id) else {
+                return Ok(());
+            };
+            let job = self.try_create_job(&session, session.job_factory(), &stats);
+            self.push_without_lock(state, job);
         }
         Ok(())
     }
@@ -1315,7 +1454,7 @@ impl AnalysisPriorityQueue {
     pub fn push(&self, job: Option<AnalysisJob>) -> Result<(), QueueError> {
         let mut state = self.lock_state();
         Self::require_initialized(&state)?;
-        Self::push_locked(&self.calculator, &mut state, job);
+        self.push_without_lock(&mut state, job);
         Ok(())
     }
 
@@ -1444,7 +1583,7 @@ impl AnalysisPriorityQueue {
                 let wait_for = Instant::now() + Duration::from_secs(5);
                 while Instant::now() < wait_for {
                     tidb_goruntime::proc::sleep(Duration::from_millis(10));
-                    let _ = self.process_dml_changes();
+                    self.process_dml_changes();
                 }
             },
         );
@@ -1457,24 +1596,30 @@ impl AnalysisPriorityQueue {
         loop {
             let next = next_dml.min(next_duration).min(next_retry);
             match receiver.recv_timeout(next.saturating_duration_since(Instant::now())) {
-                Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => {
+                    stats_logger().info("Priority queue stopped", &[]);
+                    return;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
             if now >= next_dml {
-                let _ = self.process_dml_changes();
+                queue_sampler_logger().info("Start to fetch DML changes of tables", &[]);
+                self.process_dml_changes();
                 while next_dml <= now {
                     next_dml += DML_CHANGES_FETCH_INTERVAL;
                 }
             }
             if now >= next_duration {
-                let _ = self.refresh_last_analysis_duration();
+                queue_sampler_logger().info("Start to refresh last analysis durations of jobs", &[]);
+                self.refresh_last_analysis_duration();
                 while next_duration <= now {
                     next_duration += LAST_ANALYSIS_DURATION_REFRESH_INTERVAL;
                 }
             }
             if now >= next_retry {
-                let _ = self.requeue_must_retry_jobs();
+                queue_sampler_logger().info("Start to requeue must retry jobs", &[]);
+                self.requeue_must_retry_jobs();
                 while next_retry <= now {
                     next_retry += MUST_RETRY_JOB_REQUEUE_INTERVAL;
                 }
@@ -1487,206 +1632,34 @@ impl AnalysisPriorityQueue {
         self.stopped.notify_all();
     }
 
-    fn push_locked(
-        calculator: &PriorityCalculator,
-        state: &mut QueueState,
-        mut job: Option<AnalysisJob>,
-    ) {
-        let Some(mut job) = job.take() else {
+    /// Go `pushWithoutLock`.
+    fn push_without_lock(&self, state: &mut QueueState, job: Option<AnalysisJob>) {
+        let Some(mut job) = job else {
             return;
         };
         let table_id = job.table_id();
+        // It waits for the next requeue interval.
         if state.must_retry_jobs.contains(&table_id) {
             return;
         }
+        // The same table is not analyzed twice at a time; it may need another
+        // analysis soon, such as for an index added meanwhile.
         if state.running_jobs.contains(&table_id) {
             state.must_retry_jobs.insert(table_id);
             return;
         }
-        let weight = calculator.calculate_weight(&job);
+        let weight = self.calculator.calculate_weight(&job);
+        if weight <= 0.0 {
+            stats_sample_logger().warn(
+                "Table gets a negative weight",
+                &[
+                    Field::new("weight", tidb_log::Value::F64(weight)),
+                    Field::string("job", job.to_string()),
+                ],
+            );
+        }
         job.set_weight(weight);
         state.heap.add_or_update(job);
-    }
-
-    fn build_jobs(
-        calculator: &PriorityCalculator,
-        state: &mut QueueState,
-        inventory: &QueueInventory,
-    ) {
-        let factory = Self::job_factory(inventory);
-        for entry in &inventory.tables {
-            if tidb_metadef::is_mem_or_sys_db(&entry.schema_name.to_ascii_lowercase())
-                || !is_table_handled_by_priority_queue(&entry.table)
-                || inventory.locked_table_ids.contains(&entry.table.id)
-            {
-                continue;
-            }
-            let job = match (entry.table.partition.is_some(), inventory.prune_mode) {
-                (false, _) => entry
-                    .global_stats
-                    .as_ref()
-                    .and_then(|stats| factory.create_non_partitioned_table_analysis_job(&entry.table, stats)),
-                (true, PartitionPruneMode::Static) => {
-                    for (partition, stats) in &entry.partition_stats {
-                        if inventory.locked_table_ids.contains(&partition.id) {
-                            continue;
-                        }
-                        let job =
-                            factory.create_static_partition_analysis_job(&entry.table, partition.id, stats);
-                        Self::push_locked(calculator, state, job);
-                    }
-                    None
-                }
-                (true, PartitionPruneMode::Dynamic) => {
-                    let global = entry.global_stats.as_ref();
-                    global.and_then(|global| {
-                        let partitions = entry
-                            .partition_stats
-                            .iter()
-                            .filter(|(partition, _)| {
-                                !inventory.locked_table_ids.contains(&partition.id)
-                            })
-                            .map(|(partition, stats)| (partition.clone(), stats.clone()))
-                            .collect();
-                        factory.create_dynamic_partitioned_table_analysis_job(&entry.table, global, &partitions)
-                    })
-                }
-            };
-            Self::push_locked(calculator, state, job);
-        }
-    }
-
-    fn process_changed_stats(
-        calculator: &PriorityCalculator,
-        state: &mut QueueState,
-        inventory: &QueueInventory,
-        entry: &InventoryTable,
-        stats: &Table,
-        partitioned: bool,
-        partition: Option<&PartitionIdAndName>,
-        factory: &AnalysisJobFactory,
-    ) {
-        if !stats.is_eligible_for_analysis(inventory.auto_analyze_min_count) {
-            return;
-        }
-        let physical_id = stats.hist_coll.physical_id;
-        let old = state.heap.get(physical_id).cloned();
-        let job = if let Some(mut old) = old {
-            if inventory.locked_table_ids.contains(&physical_id) {
-                let _ = state.heap.delete(physical_id);
-                return;
-            }
-            if matches!(old, AnalysisJob::DynamicPartitioned(_)) {
-                Self::create_job_for_entry(inventory, entry, None, factory)
-            } else {
-                let mut indicators = old.indicators();
-                indicators.change_percentage = factory.change_percentage(stats);
-                indicators.table_size = factory.table_size(stats);
-                old.set_indicators(indicators);
-                Some(old)
-            }
-        } else if !partitioned {
-            Self::create_job_for_entry(inventory, entry, None, factory)
-        } else {
-            match inventory.prune_mode {
-                PartitionPruneMode::Static => partition.and_then(|partition| {
-                    Self::create_job_for_entry(inventory, entry, Some(partition.id), factory)
-                }),
-                PartitionPruneMode::Dynamic => {
-                    Self::create_job_for_entry(inventory, entry, None, factory)
-                }
-            }
-        };
-        Self::push_locked(calculator, state, job);
-    }
-
-    fn recreate_table_jobs(
-        calculator: &PriorityCalculator,
-        state: &mut QueueState,
-        inventory: &QueueInventory,
-        table_id: i64,
-    ) {
-        let Some(entry) = inventory.entry_by_physical_id(table_id) else {
-            return;
-        };
-        let factory = Self::job_factory(inventory);
-        if entry.table.partition.is_some() && inventory.prune_mode == PartitionPruneMode::Static {
-            let Some(partition_info) = entry.table.get_partition_info() else {
-                return;
-            };
-            for partition in partition_info.read().definitions.snapshot() {
-                if !entry
-                    .partition_stats
-                    .keys()
-                    .any(|candidate| candidate.id == partition.id)
-                {
-                    return;
-                }
-                let job =
-                    Self::create_job_for_entry(inventory, entry, Some(partition.id), &factory);
-                Self::push_locked(calculator, state, job);
-            }
-        } else {
-            let job = Self::create_job_for_entry(inventory, entry, None, &factory);
-            Self::push_locked(calculator, state, job);
-        }
-    }
-
-    fn create_job_for_entry(
-        inventory: &QueueInventory,
-        entry: &InventoryTable,
-        partition_id: Option<i64>,
-        factory: &AnalysisJobFactory,
-    ) -> Option<AnalysisJob> {
-        if !is_table_handled_by_priority_queue(&entry.table) {
-            return None;
-        }
-        if entry.table.partition.is_none() {
-            if inventory.locked_table_ids.contains(&entry.table.id) {
-                return None;
-            }
-            return entry
-                .global_stats
-                .as_ref()
-                .and_then(|stats| factory.create_non_partitioned_table_analysis_job(&entry.table, stats));
-        }
-        match inventory.prune_mode {
-            PartitionPruneMode::Static => {
-                let partition_id = partition_id?;
-                if inventory.locked_table_ids.contains(&partition_id) {
-                    return None;
-                }
-                let stats = entry
-                    .partition_stats
-                    .iter()
-                    .find_map(|(partition, stats)| {
-                        (partition.id == partition_id).then_some(stats)
-                    })?;
-                factory.create_static_partition_analysis_job(&entry.table, partition_id, stats)
-            }
-            PartitionPruneMode::Dynamic => {
-                if inventory.locked_table_ids.contains(&entry.table.id) {
-                    return None;
-                }
-                let global = entry.global_stats.as_ref()?;
-                let partitions = entry
-                    .partition_stats
-                    .iter()
-                    .filter(|(partition, _)| !inventory.locked_table_ids.contains(&partition.id))
-                    .map(|(partition, stats)| (partition.clone(), stats.clone()))
-                    .collect();
-                factory.create_dynamic_partitioned_table_analysis_job(&entry.table, global, &partitions)
-            }
-        }
-    }
-
-    fn job_factory(inventory: &QueueInventory) -> AnalysisJobFactory {
-        AnalysisJobFactory::new(
-            inventory.auto_analyze_ratio,
-            inventory.current_ts,
-            inventory.requested_version,
-            inventory.auto_analyze_min_count,
-        )
     }
 
     fn require_initialized(state: &QueueState) -> Result<(), QueueError> {
@@ -1725,30 +1698,22 @@ pub struct AnalysisJobFactory {
     auto_analyze_ratio: f64,
     current_ts: u64,
     requested_version: i32,
-    auto_analyze_min_count: i64,
 }
 
 impl AnalysisJobFactory {
-    /// Go `NewAnalysisJobFactory`; the minimum count is explicit because the
-    /// Rust statistics package does not expose Go's mutable test global.
-    pub const fn new(
-        auto_analyze_ratio: f64,
-        current_ts: u64,
-        requested_version: i32,
-        auto_analyze_min_count: i64,
-    ) -> Self {
+    /// Go `NewAnalysisJobFactory`.
+    pub const fn new(auto_analyze_ratio: f64, current_ts: u64, requested_version: i32) -> Self {
         Self {
             auto_analyze_ratio,
             current_ts,
             requested_version,
-            auto_analyze_min_count,
         }
     }
 
     /// Go `CreateNonPartitionedTableAnalysisJob`.
     #[must_use]
     pub fn create_non_partitioned_table_analysis_job(self, table: &TableInfo, stats: &Table) -> Option<AnalysisJob> {
-        if !stats.is_eligible_for_analysis(self.auto_analyze_min_count) {
+        if !stats.is_eligible_for_analysis() {
             return None;
         }
         let change_percentage = self.change_percentage(stats);
@@ -1805,25 +1770,20 @@ impl AnalysisJobFactory {
         self,
         table: &TableInfo,
         global_stats: &Table,
-        partition_stats: &HashMap<PartitionIdAndName, Table>,
+        partition_stats: &HashMap<PartitionIdAndName, Arc<Table>>,
     ) -> Option<AnalysisJob> {
-        if !global_stats.is_eligible_for_analysis(self.auto_analyze_min_count) {
+        if !global_stats.is_eligible_for_analysis() {
             return None;
         }
-        let eligible_partition_stats = partition_stats
-            .iter()
-            .filter(|(_, stats)| stats.is_eligible_for_analysis(self.auto_analyze_min_count))
-            .map(|(partition, stats)| (partition.clone(), stats.clone()))
-            .collect::<HashMap<_, _>>();
         let (indicators, partition_ids) =
-            self.calculate_indicators_for_partitions(global_stats, &eligible_partition_stats);
+            self.calculate_indicators_for_partitions(global_stats, partition_stats);
         let partition_index_ids =
-            partition_indexes_needing_analyze(table, &eligible_partition_stats);
+            partition_indexes_needing_analyze(table, partition_stats);
         if partition_ids.is_empty() && partition_index_ids.is_empty() {
             return None;
         }
         let versions_match = analyze_version_matches(global_stats, self.requested_version)
-            && eligible_partition_stats
+            && partition_stats
                 .values()
                 .all(|stats| analyze_version_matches(stats, self.requested_version));
         Some(AnalysisJob::DynamicPartitioned(
@@ -1888,7 +1848,7 @@ impl AnalysisJobFactory {
     pub fn calculate_indicators_for_partitions(
         self,
         global_stats: &Table,
-        partition_stats: &HashMap<PartitionIdAndName, Table>,
+        partition_stats: &HashMap<PartitionIdAndName, Arc<Table>>,
     ) -> (Indicators, HashSet<i64>) {
         tidb_intest::assert_with_message(
             global_stats.existence_map.is_some(),
@@ -1938,6 +1898,25 @@ pub struct PartitionIdAndName {
     pub name: String,
     /// Physical partition ID.
     pub id: i64,
+}
+
+/// Go `GetPartitionStats`: the statistics of the partitions that are ready to
+/// analyze.
+fn get_partition_stats(
+    table_stats: &dyn PriorityQueueSource,
+    definitions: &[PartitionDefinition],
+) -> HashMap<PartitionIdAndName, Arc<Table>> {
+    let mut partition_stats = HashMap::with_capacity(definitions.len());
+    for definition in definitions {
+        let Some(stats) = table_stats
+            .get_non_pseudo_physical_table_stats(definition.id)
+            .filter(|stats| stats.is_eligible_for_analysis())
+        else {
+            continue;
+        };
+        partition_stats.insert(PartitionIdAndName::new(definition.name.original(), definition.id), stats);
+    }
+    partition_stats
 }
 
 /// Go `AutoAnalysisTimeWindow`.
@@ -2015,6 +1994,25 @@ fn analyze_version_matches(stats: &Table, requested_version: i32) -> bool {
     )
 }
 
+/// Go `slowLogThreshold`: an operation that takes longer is logged.
+const SLOW_LOG_THRESHOLD: Duration = Duration::from_millis(150);
+
+/// Go `queueSamplerLogger`: at most one log of a message in 15 minutes.
+fn queue_sampler_logger() -> SampledLogger {
+    static LOGGER: LazyLock<SampledLogger> = LazyLock::new(|| {
+        let category = Field::string(LOG_FIELD_CATEGORY, "stats");
+        sample_logger_factory(Duration::from_secs(15 * 60), 1, vec![category])()
+    });
+    LOGGER.clone()
+}
+
+fn log_slow(message: &str, start: Instant) {
+    let duration = start.elapsed();
+    if duration > SLOW_LOG_THRESHOLD {
+        queue_sampler_logger().info(message, &[Field::duration("duration", duration)]);
+    }
+}
+
 /// Go `isTableHandledByPriorityQueue`: a view has no rows, and the
 /// materialized view service analyzes the materialized view logs.
 fn is_table_handled_by_priority_queue(table: &TableInfo) -> bool {
@@ -2047,7 +2045,7 @@ fn indexes_needing_analyze(table: &TableInfo, stats: &Table) -> HashSet<i64> {
 
 fn partition_indexes_needing_analyze(
     table: &TableInfo,
-    partition_stats: &HashMap<PartitionIdAndName, Table>,
+    partition_stats: &HashMap<PartitionIdAndName, Arc<Table>>,
 ) -> HashMap<i64, Vec<i64>> {
     let mut result = HashMap::with_capacity(table.indices.len());
     for shared_index in table.indices.iter_deref() {
@@ -2467,9 +2465,9 @@ mod tests {
     use std::fmt::Write as _;
     use tidb_goruntime::sync::RwLock;
     use tidb_ast::CiString;
-    use tidb_model::go_runtime::{GoShared, GoSharedPointerSlice};
+    use tidb_model::go_runtime::GoSharedPointerSlice;
     use tidb_goruntime::go_runtime::GoSharedSlice;
-    use tidb_model::{IndexInfo, PartitionDefinition, PartitionInfo};
+    use tidb_model::IndexInfo;
     use tidb_stats::{ColAndIdxExistenceMap, HistColl};
 
     fn job(table_id: i64, weight: f64) -> AnalysisJob {
@@ -2478,6 +2476,10 @@ mod tests {
             weight,
             ..NonPartitionedTableAnalysisJob::default()
         })
+    }
+
+    fn partitions(definitions: &[(i64, &str)]) -> PartitionInfo {
+        table_info(0, "", definitions).get_partition_info().unwrap().read().clone()
     }
 
     fn table_info(id: i64, name: &str, partitions: &[(i64, &str)]) -> Arc<TableInfo> {
@@ -2519,7 +2521,41 @@ mod tests {
         }
     }
 
+    /// One table of the schema and its cached statistics.
+    #[derive(Clone)]
+    struct InventoryTable {
+        table: Arc<TableInfo>,
+        global_stats: Option<Table>,
+        partition_stats: HashMap<PartitionIdAndName, Table>,
+    }
+
+    /// The schema, the statistics cache and the session [`MockJobContext`]
+    /// answers from.
+    #[derive(Clone)]
+    struct QueueInventory {
+        tables: Vec<InventoryTable>,
+        locked_table_ids: HashSet<i64>,
+        prune_mode: PartitionPruneMode,
+        auto_analyze_ratio: f64,
+        requested_version: i32,
+        current_ts: u64,
+    }
+
+    impl QueueInventory {
+        fn stats(&self) -> impl Iterator<Item = &Table> {
+            self.tables
+                .iter()
+                .flat_map(|table| table.global_stats.iter().chain(table.partition_stats.values()))
+        }
+    }
+
+    /// As Go's tests, which set `statistics.AutoAnalyzeMinCnt = 0`.
+    fn analyze_tables_of_any_size() {
+        tidb_stats::AUTO_ANALYZE_MIN_CNT.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn inventory(tables: Vec<InventoryTable>, prune_mode: PartitionPruneMode) -> QueueInventory {
+        analyze_tables_of_any_size();
         QueueInventory {
             tables,
             locked_table_ids: HashSet::new(),
@@ -2527,7 +2563,6 @@ mod tests {
             auto_analyze_ratio: 0.5,
             requested_version: 2,
             current_ts: 10 << 18,
-            auto_analyze_min_count: 0,
         }
     }
 
@@ -2557,26 +2592,94 @@ mod tests {
         }
     }
 
-    impl PriorityQueueSource for MockJobContext {
-        fn next_check_version_with_offset(&self) -> u64 {
-            self.source_calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push("version");
-            self.next_check_version
-                .load(std::sync::atomic::Ordering::Relaxed)
-        }
-
-        fn queue_inventory(&self) -> Result<QueueInventory, String> {
-            self.source_calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push("inventory");
+    impl MockJobContext {
+        fn inventory(&self) -> Result<QueueInventory, String> {
             self.inventory
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone()
                 .ok_or_else(|| "inventory unavailable".to_owned())
+        }
+
+        fn called(&self, call: &'static str) {
+            self.source_calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(call);
+        }
+
+        fn take_calls(&self) -> Vec<&'static str> {
+            std::mem::take(&mut *self.source_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+        }
+    }
+
+    impl PriorityQueueSource for MockJobContext {
+        fn get_next_check_version_with_offset(&self) -> u64 {
+            self.called("version");
+            self.next_check_version
+                .load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn queue_session(&self) -> Result<QueueSession, String> {
+            self.called("session");
+            let inventory = self.inventory()?;
+            Ok(QueueSession {
+                locked_tables: inventory.locked_table_ids,
+                prune_mode: inventory.prune_mode,
+                auto_analyze_ratio: inventory.auto_analyze_ratio,
+                analyze_version: inventory.requested_version,
+                current_ts: inventory.current_ts,
+            })
+        }
+
+        fn get_start_ts(&self) -> Result<u64, String> {
+            self.called("start ts");
+            Ok(self.inventory()?.current_ts)
+        }
+
+        fn iter_all_tables(
+            &self,
+            _current_ts: u64,
+            visit: &mut (dyn FnMut(&TableInfo) + Send),
+        ) -> Result<(), String> {
+            self.called("all tables");
+            for table in self.inventory()?.tables {
+                visit(&table.table);
+            }
+            Ok(())
+        }
+
+        fn stats_cache_values(&self) -> Vec<Arc<Table>> {
+            self.called("all statistics");
+            self.inventory()
+                .map(|inventory| inventory.stats().cloned().map(Arc::new).collect())
+                .unwrap_or_default()
+        }
+
+        fn stats_cache_get(&self, table_id: i64) -> Option<Arc<Table>> {
+            self.inventory()
+                .ok()?
+                .stats()
+                .find(|stats| stats.hist_coll.physical_id == table_id)
+                .cloned()
+                .map(Arc::new)
+        }
+
+        fn get_non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<Arc<Table>> {
+            self.stats_cache_get(physical_id).filter(|stats| !stats.hist_coll.pseudo)
+        }
+
+        fn table_info_by_id(&self, physical_id: i64) -> Option<GoShared<TableInfo>> {
+            self.called("table");
+            self.inventory()
+                .ok()?
+                .tables
+                .iter()
+                .find(|table| {
+                    table.table.id == physical_id
+                        || table.partition_stats.keys().any(|partition| partition.id == physical_id)
+                })
+                .map(|table| GoShared::new((*table.table).clone()))
         }
     }
 
@@ -2942,7 +3045,6 @@ mod tests {
         let table = table_info(1, "t", &[]);
         let mut image = inventory(
             vec![InventoryTable {
-                schema_name: "test".to_owned(),
                 table: Arc::clone(&table),
                 global_stats: Some(stats(1, 5, 100, 60)),
                 partition_stats: HashMap::new(),
@@ -2957,15 +3059,14 @@ mod tests {
         });
         let queue = AnalysisPriorityQueue::new(source.clone());
         assert_eq!(queue.len().unwrap_err(), QueueError::NotInitialized);
+        let any_event = SchemaChangeEvent::new_flashback_cluster_event();
         assert_eq!(
-            queue
-                .handle_ddl_event(true, &PriorityQueueDdlEvent::Other)
-                .unwrap_err(),
+            queue.handle_ddl_event(&any_event).unwrap_err(),
             DdlHandleError::NotReadyRetryLater
         );
-        assert!(queue
-            .handle_ddl_event(false, &PriorityQueueDdlEvent::Other)
-            .is_ok());
+        let enabled = tidb_vardef::RUN_AUTO_ANALYZE.swap(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(queue.handle_ddl_event(&any_event).is_ok());
+        tidb_vardef::RUN_AUTO_ANALYZE.store(enabled, std::sync::atomic::Ordering::SeqCst);
 
         queue.initialize().unwrap();
         assert_eq!(queue.len().unwrap(), 1);
@@ -2981,20 +3082,15 @@ mod tests {
             .inventory
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image.clone());
-        queue.process_dml_changes().unwrap();
+        queue.process_dml_changes();
         assert!(queue.is_empty().unwrap());
         assert_eq!(queue.snapshot().unwrap().must_retry_tables, vec![1]);
 
         assert!(running.analyze());
-        queue.requeue_must_retry_jobs().unwrap();
+        queue.requeue_must_retry_jobs();
         assert_eq!(queue.len().unwrap(), 1);
         queue
-            .handle_ddl_event(
-                true,
-                &PriorityQueueDdlEvent::DropTable {
-                    dropped_ids: vec![1],
-                },
-            )
+            .handle_ddl_event(&SchemaChangeEvent::new_drop_table_event((*table).clone()))
             .unwrap();
         assert!(queue.is_empty().unwrap());
         queue.close();
@@ -3010,7 +3106,6 @@ mod tests {
         log.materialized_view_log = Some(GoShared::new(Default::default()));
         let mut image = inventory(
             vec![InventoryTable {
-                schema_name: "test".to_owned(),
                 table: Arc::new(log),
                 global_stats: Some(stats(40, 5, 100, 60)),
                 partition_stats: HashMap::new(),
@@ -3028,11 +3123,11 @@ mod tests {
 
         image.tables[0].global_stats = Some(stats(40, 11, 100, 70));
         *source.inventory.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image);
-        queue.process_dml_changes().unwrap();
+        queue.process_dml_changes();
         assert!(queue.is_empty().unwrap());
 
         queue.lock_state().must_retry_jobs.insert(40);
-        queue.requeue_must_retry_jobs().unwrap();
+        queue.requeue_must_retry_jobs();
         assert!(queue.is_empty().unwrap());
         queue.close();
     }
@@ -3058,14 +3153,13 @@ mod tests {
     }
 
     #[test]
-    fn source_queue_static_lock_and_system_view_filters() {
+    fn source_queue_static_lock_and_view_filters() {
         let partitioned = table_info(10, "pt", &[(11, "p0"), (12, "p1")]);
         let mut view = (*table_info(20, "v", &[])).clone();
         view.view = Some(GoShared::new(Default::default()));
         let mut image = inventory(
             vec![
                 InventoryTable {
-                    schema_name: "test".to_owned(),
                     table: partitioned,
                     global_stats: Some(stats(10, 5, 200, 150)),
                     partition_stats: HashMap::from([
@@ -3074,15 +3168,8 @@ mod tests {
                     ]),
                 },
                 InventoryTable {
-                    schema_name: "test".to_owned(),
                     table: Arc::new(view),
                     global_stats: Some(stats(20, 5, 100, 60)),
-                    partition_stats: HashMap::new(),
-                },
-                InventoryTable {
-                    schema_name: "mysql".to_owned(),
-                    table: table_info(30, "sys", &[]),
-                    global_stats: Some(stats(30, 5, 100, 60)),
                     partition_stats: HashMap::new(),
                 },
             ],
@@ -3210,26 +3297,56 @@ mod tests {
         });
         let queue = AnalysisPriorityQueue::new(source.clone());
         queue.initialize().unwrap();
-        assert_eq!(
-            *source
-                .source_calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ["version", "inventory"]
-        );
-        source
-            .source_calls
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
-        queue.process_dml_changes().unwrap();
-        assert_eq!(
-            *source
-                .source_calls
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-            ["version", "inventory"]
-        );
+        assert_eq!(source.take_calls(), ["version", "session", "all tables"]);
+        queue.process_dml_changes();
+        assert_eq!(source.take_calls(), ["version", "session", "all statistics"]);
+        queue.close();
+    }
+
+    /// Only the initialization and a rebuild scan the schema; every other
+    /// operation reads the tables it is about.
+    #[test]
+    fn an_operation_reads_only_the_tables_it_is_about() {
+        let table = |id: i64, modified: i64| InventoryTable {
+            table: table_info(id, &format!("t{id}"), &[]),
+            global_stats: Some(stats(id, 5, 100, modified)),
+            partition_stats: HashMap::new(),
+        };
+        let mut image = inventory((1..=20).map(|id| table(id, 60)).collect(), PartitionPruneMode::Dynamic);
+        let source = Arc::new(MockJobContext {
+            inventory: Mutex::new(Some(image.clone())),
+            ..MockJobContext::default()
+        });
+        let queue = AnalysisPriorityQueue::new(source.clone());
+        queue.initialize().unwrap();
+        assert_eq!(queue.len().unwrap(), 20);
+        source.take_calls();
+
+        // A dropped table's jobs are deleted without a read.
+        let dropped = (*image.tables[0].table).clone();
+        queue.handle_ddl_event(&SchemaChangeEvent::new_drop_table_event(dropped)).unwrap();
+        assert_eq!(queue.len().unwrap(), 19);
+        assert!(source.take_calls().is_empty());
+
+        // A changed table that has a job keeps it, with a new weight.
+        image.tables[1].global_stats = Some(stats(2, 15, 100, 90));
+        // A changed table that has none, such as the one just dropped, is
+        // looked up alone.
+        image.tables[0].global_stats = Some(stats(1, 15, 100, 90));
+        *source.inventory.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(image);
+        queue.process_dml_changes();
+        assert_eq!(source.take_calls(), ["version", "session", "all statistics", "table"]);
+        assert_eq!(queue.len().unwrap(), 20);
+
+        let running = queue.pop().unwrap();
+        assert!(!running.analyze());
+        source.take_calls();
+        queue.requeue_must_retry_jobs();
+        assert_eq!(source.take_calls(), ["table", "session", "table"]);
+
+        queue.refresh_last_analysis_duration();
+        assert_eq!(source.take_calls(), ["start ts"]);
+        assert_eq!(queue.len().unwrap(), 20);
         queue.close();
     }
 
@@ -3238,7 +3355,6 @@ mod tests {
         let table = table_info(10, "pt", &[(11, "p0"), (12, "p1")]);
         let image = inventory(
             vec![InventoryTable {
-                schema_name: "test".to_owned(),
                 table,
                 global_stats: Some(stats(10, 5, 200, 150)),
                 partition_stats: HashMap::from([
@@ -3263,7 +3379,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
         assert!(completed.analyze());
         assert!(queue.is_empty().unwrap());
-        queue.requeue_must_retry_jobs().unwrap();
+        queue.requeue_must_retry_jobs();
         assert_eq!(queue.len().unwrap(), 2);
         assert_eq!(
             queue
@@ -3304,7 +3420,6 @@ mod tests {
         let source = Arc::new(MockJobContext {
             inventory: Mutex::new(Some(inventory(
                 vec![InventoryTable {
-                    schema_name: "test".to_owned(),
                     table: table_info(1, "t", &[]),
                     global_stats: Some(stats(1, 5, 100, 60)),
                     partition_stats: HashMap::new(),
@@ -3335,8 +3450,7 @@ mod tests {
         let source = Arc::new(MockJobContext {
             inventory: Mutex::new(Some(inventory(
                 vec![InventoryTable {
-                    schema_name: "test".to_owned(),
-                    table,
+                    table: Arc::clone(&table),
                     global_stats: Some(stats(10, 5, 200, 150)),
                     partition_stats: HashMap::from([
                         (PartitionIdAndName::new("p0", 11), stats(11, 5, 100, 60)),
@@ -3352,30 +3466,26 @@ mod tests {
         assert_eq!(queue.peek().unwrap().table_id(), 10);
         queue
             .handle_ddl_event(
-                true,
-                &PriorityQueueDdlEvent::DropPartition {
-                    table_id: 10,
-                    dropped_partition_ids: vec![11],
-                },
+                &SchemaChangeEvent::new_drop_partition_event((*table).clone(), partitions(&[(11, "p0")])),
             )
             .unwrap();
         assert_eq!(queue.len().unwrap(), 1);
         queue
             .handle_ddl_event(
-                true,
-                &PriorityQueueDdlEvent::TruncatePartition {
-                    table_id: 10,
-                    dropped_partition_ids: vec![12],
-                },
+                &SchemaChangeEvent::new_truncate_partition_event(
+                    (*table).clone(),
+                    partitions(&[(13, "p1")]),
+                    partitions(&[(12, "p1")]),
+                ),
             )
             .unwrap();
         assert_eq!(queue.len().unwrap(), 1);
         queue
             .handle_ddl_event(
-                true,
-                &PriorityQueueDdlEvent::DropSchema {
-                    dropped_ids: vec![10, 11, 12],
-                },
+                &SchemaChangeEvent::new_drop_schema_event(
+                    &tidb_model::db::DBInfo::default(),
+                    &[tidb_ddl_notifier::MiniTableInfoForSchemaEvent::new(&table)],
+                ),
             )
             .unwrap();
         assert!(queue.is_empty().unwrap());
@@ -3389,11 +3499,7 @@ mod tests {
         }
         queue
             .handle_ddl_event(
-                true,
-                &PriorityQueueDdlEvent::AddIndex {
-                    table_id: 10,
-                    analyzed: false,
-                },
+                &SchemaChangeEvent::new_add_index_event((*table).clone(), Vec::new(), false),
             )
             .unwrap();
         assert_eq!(queue.snapshot().unwrap().must_retry_tables, [10]);
@@ -3403,6 +3509,7 @@ mod tests {
 
     #[test]
     fn source_factory_matches_ratio_index_version_and_partition_rules() {
+        analyze_tables_of_any_size();
         let mut table = (*table_info(1, "t", &[])).clone();
         table.indices = GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(IndexInfo {
             id: 7,
@@ -3412,7 +3519,7 @@ mod tests {
         }))]);
         let mut table_stats = stats(1, 5, 100, 40);
         table_stats.hist_coll.stats_version = 1;
-        let disabled = AnalysisJobFactory::new(0.0, 10 << 18, 2, 0);
+        let disabled = AnalysisJobFactory::new(0.0, 10 << 18, 2);
         let job = disabled
             .create_non_partitioned_table_analysis_job(&table, &table_stats)
             .unwrap();
@@ -3441,7 +3548,7 @@ mod tests {
             UNANALYZED_LAST_ANALYSIS_DURATION
         );
 
-        let threshold = AnalysisJobFactory::new(0.4, 10 << 18, 2, 0);
+        let threshold = AnalysisJobFactory::new(0.4, 10 << 18, 2);
         table_stats.last_analyze_version = 1;
         assert!(threshold
             .create_non_partitioned_table_analysis_job(&table, &table_stats)

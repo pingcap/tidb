@@ -3340,7 +3340,7 @@ fn do_modify_column_type_with_data(
             let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
             async_notify_event(
                 txn,
-                SchemaChangeEvent::modify_columns(
+                SchemaChangeEvent::new_modify_column_event(
                     target.info.clone_like_go(),
                     vec![changing.read().clone_like_go()],
                     analyzed,

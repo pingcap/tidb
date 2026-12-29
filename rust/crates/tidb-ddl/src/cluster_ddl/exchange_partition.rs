@@ -530,7 +530,7 @@ pub(super) fn on_exchange_table_partition(
     let mut write = update_version_and_table_info_with_check(txn, active, &mut standalone, &mut [], true)?;
     async_notify_event(
         txn,
-        SchemaChangeEvent::exchange_partition(
+        SchemaChangeEvent::new_exchange_partition_event(
             partitioned.clone_like_go(),
             event_partition_info(vec![definition]),
             original_standalone,

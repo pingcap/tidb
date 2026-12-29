@@ -171,7 +171,7 @@ fn exchange_partition_event_updates_global_statistics_like_go() {
     );
     handle_stats_schema_change(
         &mut session,
-        &SchemaChangeEvent::exchange_partition(
+        &SchemaChangeEvent::new_exchange_partition_event(
             partitioned,
             partition_payload(&[partition_id]),
             standalone,
@@ -711,7 +711,7 @@ fn reorganize_partition_event_updates_statistics_like_go() {
         &format!("SELECT count, modify_count FROM mysql.stats_meta WHERE table_id = {logical_id}"),
     ));
     let added_id = 9_100_000_001_i64;
-    let event = SchemaChangeEvent::reorganize_partitions(
+    let event = SchemaChangeEvent::new_reorganize_partition_event(
         table,
         partition_payload(&[added_id]),
         partition_payload(&[dropped_id]),
@@ -832,7 +832,7 @@ fn add_and_remove_partitioning_events_move_statistics_like_go() {
     single.id = single_table_id;
     handle_stats_schema_change(
         &mut session,
-        &SchemaChangeEvent::remove_partitioning(global_table_id, single, added),
+        &SchemaChangeEvent::new_remove_partitioning_event(global_table_id, single, added),
     );
     assert_eq!(
         displayed(rows(

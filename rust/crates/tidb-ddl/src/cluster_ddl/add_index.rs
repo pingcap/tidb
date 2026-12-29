@@ -1739,7 +1739,7 @@ fn plan_write_reorganization(
         .collect();
     async_notify_event(
         txn,
-        SchemaChangeEvent::add_indexes(info.clone_like_go(), added, analyzed),
+        SchemaChangeEvent::new_add_index_event(info.clone_like_go(), added, analyzed),
         &active.job,
         NO_SUB_JOB,
     )?;

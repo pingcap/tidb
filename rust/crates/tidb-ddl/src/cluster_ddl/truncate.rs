@@ -304,7 +304,7 @@ pub(super) fn on_truncate_table(
     let mut write = update_schema_version(txn, active, &[])?;
     async_notify_event(
         txn,
-        SchemaChangeEvent::truncate_table(info.clone_like_go(), stored.clone_like_go()),
+        SchemaChangeEvent::new_truncate_table_event(info.clone_like_go(), stored.clone_like_go()),
         &active.job,
         NO_SUB_JOB,
     )?;

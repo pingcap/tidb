@@ -1063,7 +1063,7 @@ fn drop_table_meta(txn: &mut JobTxn<'_>, active: &ActiveDdlJob, info: &TableInfo
         materialized_view::delete_materialized_view_log_purge_info(txn, table_id)?;
     }
     if !info.is_sequence() && !info.is_view() {
-        async_notify_event(txn, SchemaChangeEvent::drop_table(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
+        async_notify_event(txn, SchemaChangeEvent::new_drop_table_event(info.clone_like_go()), &active.job, NO_SUB_JOB)?;
     }
     Ok(())
 }
