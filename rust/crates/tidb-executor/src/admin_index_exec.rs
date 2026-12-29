@@ -617,10 +617,15 @@ impl CleanupIndexExec {
     /// Go `init`: the scan starts after the index's least key.
     fn init(&mut self) -> Result<(), ExecError> {
         self.clear_idx_values();
-        self.last_idx_key = self
-            .table
-            .split_index_key(&self.index, vec![Datum::Null], self.physical_id, &tidb_exprctx::Columns::time_zone(&self.admin.ctx))
-            .map_err(kv_error)?;
+        (self.last_idx_key, _) = tidb_table::tables::gen_index_key(
+            &self.table.read_meta(),
+            &self.index.read(),
+            self.physical_id,
+            vec![Datum::Null],
+            Some(&TableHandle::Int(i64::MIN)),
+            &tidb_exprctx::Columns::time_zone(&self.admin.ctx),
+        )
+        .map_err(kv_error)?;
         Ok(())
     }
 

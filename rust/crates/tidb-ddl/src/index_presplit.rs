@@ -258,14 +258,16 @@ fn gen_index_key(
     values: Vec<Datum>,
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<Vec<u8>, DdlPlanError> {
-    let encode = |error: String| DdlPlanError::Encode(error);
-    let table = tidb_table::table_from_meta::table_from_meta(tbl_info, &tidb_table::table_from_meta::AutoIdSource::Unavailable)
-        .map_err(DdlPlanError::from_mysql_error)?;
-    let index = tidb_table::table_from_meta::kv_index(&GoShared::new(idx_info.clone()), table.deletable_columns())
-        .map_err(DdlPlanError::from_mysql_error)?;
-    table
-        .split_index_key(&index, values, physical_id, zone)
-        .map_err(|error| encode(format!("{error:?}")))
+    tidb_table::tables::gen_index_key(
+        tbl_info,
+        idx_info,
+        physical_id,
+        values,
+        Some(&tidb_table::tables::TableHandle::Int(i64::MIN)),
+        zone,
+    )
+    .map(|(key, _)| key)
+    .map_err(|error| DdlPlanError::Encode(format!("{error:?}")))
 }
 
 /// Go `splitIndexRegionAndWait`: how many regions the split made and how many

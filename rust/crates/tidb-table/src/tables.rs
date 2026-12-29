@@ -86,6 +86,7 @@ use tidb_tablecodec::table_key::{encode_row_key_with_handle, get_table_handle_ke
 use tidb_datatype::{new_collation_enabled, Datum, FieldType, SessionTimeZone};
 use tidb_expr::expression::Expression;
 
+pub use index_entries::gen_index_key;
 pub use index_entries::index_entry_handle;
 pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;

@@ -313,20 +313,14 @@ pub fn get_split_index_keys(
 ) -> Result<Vec<Vec<u8>>, MysqlError> {
     let mut new_keys = keys;
     get_split_idx_physical_start_and_other_idx_keys(tb_info, &index_info.read(), physical_id, &mut new_keys);
-    let table = tidb_table::table_from_meta::table_from_meta(
-        tb_info,
-        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-    )?;
-    let index = tidb_table::table_from_meta::kv_index(index_info, table.deletable_columns())?;
+    // The smallest handle does not affect the split point.
+    let handle = tidb_table::tables::TableHandle::Int(i64::MIN);
     let gen_index_key = |values: &[Datum]| {
-        // Go `GenIndexKey` with `kv.IntHandle(math.MinInt64)`, which does not
-        // affect the split point.
-        table
-            .split_index_key(&index, values.to_vec(), physical_id, zone)
+        tidb_table::tables::gen_index_key(tb_info, &index_info.read(), physical_id, values.to_vec(), Some(&handle), zone)
             .map_err(encode_error)
     };
-    let lower_idx_key = gen_index_key(lower)?;
-    let upper_idx_key = gen_index_key(upper)?;
+    let (lower_idx_key, _) = gen_index_key(lower)?;
+    let (upper_idx_key, _) = gen_index_key(upper)?;
     if lower_idx_key >= upper_idx_key {
         return Err(split_range_err(
             split_range_error,

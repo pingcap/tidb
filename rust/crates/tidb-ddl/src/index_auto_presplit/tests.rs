@@ -21,7 +21,7 @@ use std::time::Instant;
 use tidb_ddl_build::session_pool::ReorgSessionVars;
 use tidb_goruntime::sync::Mutex;
 use tidb_kv::region_map::RegionStore;
-use tidb_model::{IndexArg, IndexArgSplitOpt, ModifyIndexArgs, ReorgType};
+use tidb_model::{IndexArg, IndexArgSplitOpt, ModifyIndexArgs, ReorgType, SchemaState};
 use tidb_stats::{ColAndIdxExistenceMap, Column, HistColl, StatsLoadedStatus, Table};
 
 use super::*;
@@ -627,6 +627,46 @@ fn test_auto_pre_split_index_regions_gate_and_manual_override() {
     assert_eq!(failures.len(), 1);
     let fields = format!("{:?}", failures[0]);
     assert!(fields.contains("\"t\"") && fields.contains("\"idx\""), "{fields}");
+}
+
+/// ADD INDEX splits before its first state change: the index, and the hidden
+/// column of an expression index, are still in `StateNone`, which Go
+/// `tables.NewIndex` takes and `tables.TableFromMeta` refuses.
+#[test]
+fn an_index_being_added_is_split() {
+    let runner = Runner::new();
+    let info = table_info(TEST_TABLE_SQL);
+    let split = |values: IndexArgSplitOpt| IndexArg { split_opt: Some(GoShared::new(values)), ..IndexArg::default() };
+    let args = || {
+        [
+            split(IndexArgSplitOpt {
+                lower: vec!["1".to_owned()].into(),
+                upper: vec!["100".to_owned()].into(),
+                num: 3,
+                ..IndexArgSplitOpt::default()
+            }),
+            split(IndexArgSplitOpt {
+                value_lists: vec![vec!["10".to_owned()].into(), vec!["20".to_owned()].into()].into(),
+                ..IndexArgSplitOpt::default()
+            }),
+        ]
+    };
+    let split_keys = || {
+        args().map(|arg| {
+            let (result, keys) =
+                runner.run(&Context::background(), Some(&FakeStore::ok()), &info, vec![arg], None);
+            result.expect("the index is split");
+            keys
+        })
+    };
+    let public = split_keys();
+    assert!(public.iter().all(|keys| keys.len() == 3), "{public:?}");
+    info.indices.iter_deref().next().unwrap().write().state = SchemaState::NONE;
+    assert_eq!(split_keys(), public);
+    let column = column_b(&info);
+    column.write().state = SchemaState::NONE;
+    column.write().hidden = true;
+    assert_eq!(split_keys(), public);
 }
 
 /// Go "boundary planning failure is cached" and "boundary planning skip

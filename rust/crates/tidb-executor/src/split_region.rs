@@ -22,8 +22,7 @@
 //! to the store's `SplitRegions`; the answer is how many regions they created
 //! and the fraction that finished scattering.
 
-use tidb_table::tables::TableCommon;
-use tidb_table::tables::Index;
+use tidb_table::tables::{Index, TableCommon, TableHandle};
 use crate::{DriverError, ExecError, MysqlError, StmtContext};
 use tidb_tablecodec::table_key::encode_record_key;
 use tidb_util_regionsplit::{
@@ -82,7 +81,7 @@ pub fn split_region(
             let (index, values) =
                 plan_index_split(stmt, index_name, table, table_name, &converter)?;
             physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
-                index_split_keys(table, &meta, index, physical_id, &values, &zone, keys)
+                index_split_keys(&meta, index, physical_id, &values, &zone, keys)
             })?
         }
         _ => {
@@ -346,7 +345,6 @@ fn physical_ids(
 /// Go `getSplitIdxPhysicalKeysFromValueList` and
 /// `getSplitIdxPhysicalKeysFromBound`: `keys` with one physical table's after.
 fn index_split_keys(
-    table: &TableCommon,
     tb_info: &tidb_model::TableInfo,
     index: &Index,
     physical_id: i64,
@@ -358,9 +356,15 @@ fn index_split_keys(
         SplitValues::Lists(lists) => {
             get_split_idx_physical_start_and_other_idx_keys(tb_info, &index.read(), physical_id, &mut keys);
             for list in lists {
-                let key = table
-                    .split_index_key(index, list.clone(), physical_id, zone)
-                    .map_err(|error| DriverError::from(ExecError::from(error)))?;
+                let (key, _) = tidb_table::tables::gen_index_key(
+                    tb_info,
+                    &index.read(),
+                    physical_id,
+                    list.clone(),
+                    Some(&TableHandle::Int(i64::MIN)),
+                    zone,
+                )
+                .map_err(|error| DriverError::from(ExecError::from(error)))?;
                 keys.push(key);
             }
             Ok(keys)

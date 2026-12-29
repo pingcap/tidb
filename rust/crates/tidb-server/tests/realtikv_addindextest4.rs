@@ -393,6 +393,16 @@ fn test_add_index_show_analyze_progress() {
     tk1.must_exec("drop table if exists t;");
     tk1.must_exec("create table t (a int, b int, key idx_b(b));");
     tk1.must_exec("insert into t values (1, 1), (2, 2), (3, 3);");
+    // Go `queryAnalyzeStatusSince` compares whole seconds: an ANALYZE of a
+    // table of this name that began in the job's second counts as the job's.
+    // The job's second is PD's, which may lag this clock.
+    let first = begin.lock().unwrap().clone();
+    let first_analyze = tk1.must_query(&format!(
+        "select max(start_time) from mysql.analyze_jobs where table_name = 't' and start_time >= '{first}'"
+    ))[0][0].clone();
+    while tk1.must_query("select now() - interval 1 second;")[0][0] <= first_analyze {
+        tidb_goruntime::proc::sleep(std::time::Duration::from_millis(50));
+    }
     *begin.lock().unwrap() = tk1.must_query("select now();")[0][0].clone();
     job_id.store(0, Ordering::SeqCst);
     let _after = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/ddl/afterAnalyzeTable", |err| {

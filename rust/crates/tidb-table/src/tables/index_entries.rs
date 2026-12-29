@@ -50,6 +50,129 @@ use super::{
     datum_text, CreateIdxOpt, DupKeyCheckMode, Index, KvTableError, TableCommon, TableHandle, UpdateRecordOpt,
 };
 
+/// Go `tables.NewIndex(physicalID, tblInfo, idxInfo)`'s `GenIndexKey`: the
+/// key of `values`, which may be the index's leading columns only, and
+/// whether they are distinct.
+///
+/// It reads the metadata alone. A DDL makes keys of an index it is still
+/// adding, whose `StateNone`, and that of its hidden columns, no built table
+/// takes ([`crate::table_from_meta::table_from_meta`]).
+///
+/// # Errors
+///
+/// A value its column's changing type does not take, or one that does not
+/// encode.
+pub fn gen_index_key(
+    tbl_info: &tidb_model::TableInfo,
+    idx_info: &tidb_model::index::IndexInfo,
+    physical_id: i64,
+    mut values: Vec<Datum>,
+    handle: Option<&TableHandle>,
+    zone: &SessionTimeZone,
+) -> Result<(Vec<u8>, bool), KvTableError> {
+    let columns: Vec<_> = tbl_info.columns.iter_deref().collect();
+    for (value, part) in values.iter_mut().zip(idx_info.columns.iter_deref()) {
+        let part = part.read();
+        let column = usize::try_from(part.offset).ok().and_then(|offset| columns.get(offset)).ok_or_else(|| {
+            KvTableError::Encode(format!(
+                "index {} covers unknown column {}",
+                idx_info.name.original(),
+                part.name.original()
+            ))
+        })?;
+        let column = column.read();
+        // Go `castIndexValuesToChangingTypes`.
+        let changing = column.changing_field_type.as_ref().filter(|_| part.use_changing_type).map(|tp| tp.read().clone());
+        if let Some(changing) = &changing {
+            *value = cast_to_changing_type(value, changing)?;
+        }
+        // Go `tablecodec.TruncateIndexValues`.
+        if part.length != UNSPECIFIED_LENGTH {
+            let field_type = changing.as_ref().unwrap_or(&column.field_type);
+            if let Cow::Owned(prefix) = datum_with_prefix_len(value, part.length, field_type) {
+                *value = prefix;
+            }
+        }
+    }
+    key_of_index_values(
+        Encoder::new(tidb_datatype::new_collation_enabled()),
+        zone,
+        tbl_info.has_clustered_index(),
+        idx_info,
+        |index_id| {
+            tbl_info
+                .get_partition_info()
+                .and_then(|partition| {
+                    let partition = partition.read();
+                    let is_new = partition
+                        .ddl_changed_index
+                        .as_ref()
+                        .is_some_and(|changed| changed.read().get(&index_id).copied().unwrap_or(false));
+                    (partition.new_table_id != 0 && is_new).then_some(partition.new_table_id)
+                })
+                .unwrap_or(tbl_info.id)
+        },
+        physical_id,
+        values.iter(),
+        handle,
+    )
+}
+
+/// Go `table.CastColumnValueWithStrictMode`.
+fn cast_to_changing_type(value: &Datum, changing: &tidb_datatype::FieldType) -> Result<Datum, KvTableError> {
+    let converted = value
+        .convert_to_in_context(changing, &tidb_datatype::ConversionContext::strict(), SessionTimeZone::utc_ref())
+        .map_err(|error| KvTableError::Encode(format!("{error:?}")))?;
+    match converted.error {
+        None => Ok(converted.value),
+        Some(error) => Err(KvTableError::Encode(format!("{error:?}"))),
+    }
+}
+
+/// What Go `index.GenIndexKey` does with values already cast and cut to the
+/// index's prefixes: a global index's keys go to its table, with the
+/// partition in the handle from V1 on.
+#[allow(clippy::too_many_arguments)]
+fn key_of_index_values<'a>(
+    encoder: Encoder,
+    zone: &SessionTimeZone,
+    has_clustered_index: bool,
+    info: &tidb_model::index::IndexInfo,
+    global_index_table_id: impl FnOnce(i64) -> i64,
+    physical_id: i64,
+    values: impl Clone + Iterator<Item = &'a Datum>,
+    handle: Option<&TableHandle>,
+) -> Result<(Vec<u8>, bool), KvTableError> {
+    let handle = handle.map(|handle| -> Result<tidb_kv::Handle, KvTableError> {
+        let handle = txn_handle(handle)?;
+        if info.global && info.global_index_version >= 1 {
+            return Ok(tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into());
+        }
+        Ok(handle)
+    }).transpose()?;
+    // The key parts are projected already; the rest of the metadata only
+    // controls the prefix and the handle suffix.
+    let index_info = CodecIndexInfo {
+        id: info.id,
+        columns: Vec::new(),
+        unique: info.unique,
+        global: info.global,
+        global_index_version: info.global_index_version,
+        primary: info.primary,
+    };
+    let table_id = if info.global { global_index_table_id(info.id) } else { physical_id };
+    encode_truncated_index_key_refs(
+        encoder,
+        Some(zone),
+        has_clustered_index,
+        &index_info,
+        table_id,
+        values,
+        handle.as_ref(),
+    )
+    .map_err(|error| KvTableError::Encode(format!("{error:?}")))
+}
+
 /// One index entry `ADMIN CHECK` reads back.
 pub struct IndexEntryForCheck {
     /// The entry's key.
@@ -607,28 +730,6 @@ impl TableCommon {
         self.index_key_of_values(index, &values, Some(handle), physical_id, zone, true)
     }
 
-    /// Go `index.GenIndexKey(..., kv.IntHandle(math.MinInt64), nil)`: the
-    /// key `SPLIT INDEX` splits at for one (possibly leading-column-only)
-    /// value tuple. The minimum handle keeps the handle suffix from moving
-    /// the split point.
-    pub fn split_index_key(
-        &self,
-        index: &Index,
-        values: Vec<Datum>,
-        physical_id: i64,
-        zone: &SessionTimeZone,
-    ) -> Result<Vec<u8>, KvTableError> {
-        self.index_key_of_values(
-            index,
-            &values,
-            Some(&TableHandle::Int(i64::MIN)),
-            physical_id,
-            zone,
-            false,
-        )
-        .map(|(key, _)| key)
-    }
-
     /// Go `addUnchangedKeysForLockByRow`'s `lockUniqueKeys` half: one key
     /// per public unique index (`idx.FetchValues` + `GenIndexKey`) of the row
     /// as it stands; a clustered primary key is the record key itself.
@@ -691,28 +792,6 @@ impl TableCommon {
         prefixes_applied: bool,
     ) -> Result<(Vec<u8>, bool), KvTableError> {
         let info = index.read();
-        let handle = handle.map(|handle| -> Result<tidb_kv::Handle, KvTableError> {
-            let handle = match handle {
-                TableHandle::Int(value) => tidb_kv::IntHandle::new(*value).into(),
-                TableHandle::Common(bytes) => tidb_kv::CommonHandle::new(bytes.clone())
-                    .map_err(|error| KvTableError::Encode(format!("{error:?}")))?
-                    .into(),
-            };
-            if info.global && info.global_index_version >= 1 {
-                return Ok(tidb_kv::PartitionHandle::new(physical_id, Some(handle)).into());
-            }
-            Ok(handle)
-        }).transpose()?;
-        // Key parts are already projected for ordinary row writes. The
-        // remaining key metadata only controls the prefix and handle suffix.
-        let index_info = CodecIndexInfo {
-            id: info.id,
-            columns: Vec::new(),
-            unique: info.unique,
-            global: info.global,
-            global_index_version: info.global_index_version,
-            primary: info.primary,
-        };
         let mut truncated = None;
         if !prefixes_applied || self.changing_index_parts.contains_key(&info.id) {
             for (position, value) in values.iter().enumerate() {
@@ -733,26 +812,20 @@ impl TableCommon {
                 }
             }
         }
-        drop(info);
-        let table_id = if index_info.global {
-            self.global_index_table_id(index_info.id)
-        } else {
-            physical_id
-        };
         let values = values.iter().enumerate().map(|(position, value)| match &truncated {
             Some(parts) => parts[position].as_ref(),
             None => value.borrow(),
         });
-        encode_truncated_index_key_refs(
+        key_of_index_values(
             Encoder::new(self.use_new_collation),
-            Some(zone),
+            zone,
             self.pk_handle_offset().is_some() || !self.common_handle_offsets().is_empty(),
-            &index_info,
-            table_id,
+            &info,
+            |index_id| self.global_index_table_id(index_id),
+            physical_id,
             values,
-            handle.as_ref(),
+            handle,
         )
-        .map_err(|error| KvTableError::Encode(format!("{error:?}")))
     }
 
     /// The `tidb-tablecodec` projection of this table's metadata, which is
