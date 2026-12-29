@@ -234,6 +234,10 @@ impl ActionType {
     /// Go master `ActionRecalculateStorageClassInterval` (4c09a9cb69e),
     /// reserved for storage class interval recalculation.
     pub const ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL: ActionType = ActionType(96);
+    /// Go master `ActionCreateAffinityTableGroup` (e25fbf9afd).
+    pub const ACTION_CREATE_AFFINITY_TABLE_GROUP: ActionType = ActionType(97);
+    /// Go master `ActionDropAffinityTableGroup` (e25fbf9afd).
+    pub const ACTION_DROP_AFFINITY_TABLE_GROUP: ActionType = ActionType(98);
 }
 
 /// Go `ActionMap`: the display name of each DDL action.
@@ -452,6 +456,8 @@ pub const ACTION_MAP: &[(ActionType, &str)] = &[
     (ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW, "drop materialized view shadow table"),
     (ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY, "alter table affinity policy"),
     (ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL, "recalculate storage class interval"),
+    (ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP, "create affinity table group"),
+    (ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP, "drop affinity table group"),
     (
         ActionType::DEPRECATEDACTION_ALTER_TABLE_ALTER_PARTITION,
         "alter partition",
@@ -573,8 +579,10 @@ mod tests {
             ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
             ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
             ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL,
+            ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+            ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP,
         ];
-        assert_eq!(declared.len(), 96);
+        assert_eq!(declared.len(), 98);
         assert!(declared
             .iter()
             .all(|action| !(200..256).contains(&u16::from(action.0))));

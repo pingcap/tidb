@@ -541,6 +541,10 @@ fn involving_schema_alias_normalization_and_validation_are_source_shaped() {
                 policy: GoString::from("PolicyName"),
                 ..Default::default()
             },
+            InvolvingSchemaInfo {
+                affinity_table_group: GoString::from("GroupName"),
+                ..Default::default()
+            },
         ],
         4,
     );
@@ -555,20 +559,24 @@ fn involving_schema_alias_normalization_and_validation_are_source_shaped() {
     assert_eq!(returned.get(0).database, "testdb");
     assert_eq!(returned.get(0).table, "t1");
     assert_eq!(returned.get(1).policy, "policyname");
+    assert_eq!(returned.get(2).affinity_table_group, "groupname");
     assert!(job.check_involving_schema_info().is_ok());
 
-    let invalid = Job {
-        involving_schema_info: GoSharedSlice::from_vec(vec![InvolvingSchemaInfo {
-            policy: GoString::from("p"),
-            resource_group: GoString::from("r"),
+    for (policy, affinity_table_group) in [("p", ""), ("", "g")] {
+        let invalid = Job {
+            involving_schema_info: GoSharedSlice::from_vec(vec![InvolvingSchemaInfo {
+                policy: GoString::from(policy),
+                resource_group: GoString::from("r"),
+                affinity_table_group: GoString::from(affinity_table_group),
+                ..Default::default()
+            }]),
             ..Default::default()
-        }]),
-        ..Default::default()
-    };
-    assert!(invalid
-        .check_involving_schema_info()
-        .unwrap_err()
-        .contains("only one type"));
+        };
+        assert!(invalid
+            .check_involving_schema_info()
+            .unwrap_err()
+            .contains("must involve only one type of object"));
+    }
 
     let fallback = Job {
         schema_name: GoString::from("db"),

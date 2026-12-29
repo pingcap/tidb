@@ -1842,6 +1842,12 @@ impl<S: StoreClient> crate::cluster_ddl::SnapshotMetaAt for StoreSnapshotMeta<S>
             .map_err(DdlPlanError::Meta)
     }
 
+    fn affinity_table_groups_at(&self, ts: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError> {
+        let mut meta = self.meta_at(ts)?;
+        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.affinity_table_groups())
+            .map_err(DdlPlanError::Meta)
+    }
+
     fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError> {
         tidb_meta::transaction::get_schema_diff_commit_ts(&self.opener, version, start_ts)
             .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string())))

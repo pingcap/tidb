@@ -620,6 +620,11 @@ pub static IGNORE_INLIST_PLAN_DIGEST: AtomicBool = AtomicBool::new(defaults::DEF
 
 /// Go `vardef.EnableConnectionEventLog` (`tidb_enable_connection_event_log`).
 pub static ENABLE_CONNECTION_EVENT_LOG: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_CONNECTION_EVENT_LOG);
+/// Go `vardef.EnableAffinityTableGroup` (`tidb_enable_affinity_table_group`).
+pub static ENABLE_AFFINITY_TABLE_GROUP: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_AFFINITY_TABLE_GROUP);
+/// Go `vardef.AffinityTableGroupMaxGlobalID` (`tidb_affinity_table_group_max_global_id`).
+pub static AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID);
 
 /// Go `vardef.EnableDistTask` (`tidb_enable_dist_task`).
 pub static ENABLE_DIST_TASK: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK);

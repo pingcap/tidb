@@ -77,12 +77,20 @@ impl GlobalIdAllocator {
         })
     }
 
+    /// Go `GetGlobalID`.
+    #[must_use]
+    pub fn current(&self) -> i64 {
+        self.current
+    }
+
     /// Go `GenGlobalIDs(count)`.
     pub fn allocate(&mut self, count: i64) -> Result<Vec<i64>, JobSubmitError> {
-        let first = self
-            .current
-            .checked_add(1)
-            .ok_or(JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?;
+        let orig_id = self.advance(count)?;
+        Ok((orig_id + 1..=self.current).collect())
+    }
+
+    /// Go `AdvanceGlobalIDs(n)`: the global ID before the advance.
+    pub fn advance(&mut self, count: i64) -> Result<i64, JobSubmitError> {
         let new_max = self
             .current
             .checked_add(count)
@@ -90,8 +98,7 @@ impl GlobalIdAllocator {
         if new_max > MAX_USER_GLOBAL_ID {
             return Err(JobSubmitError::GlobalIdExhausted { wanted: new_max });
         }
-        self.current = new_max;
-        Ok((first..=new_max).collect())
+        Ok(std::mem::replace(&mut self.current, new_max))
     }
 
     /// The write that persists the counter, when IDs were allocated.
@@ -156,6 +163,16 @@ fn create_schema_args(spec: &JobSpec) -> GoShared<tidb_model::CreateSchemaArgs> 
     match &spec.args {
         JobArgsValue::CreateSchema(Some(args)) => args.clone(),
         _ => panic!("Go JobSpec.Args is not *model.CreateSchemaArgs"),
+    }
+}
+
+/// The group of an `ActionCreateAffinityTableGroup` spec.
+fn affinity_table_group(spec: &JobSpec) -> GoShared<tidb_model::AffinityTableGroupInfo> {
+    match &spec.args {
+        JobArgsValue::AffinityTableGroup(Some(args)) => {
+            args.read().group_info.get().expect("nil AffinityTableGroupArgs.GroupInfo")
+        }
+        _ => panic!("Go JobSpec.Args is not *model.AffinityTableGroupArgs"),
     }
 }
 
@@ -257,7 +274,9 @@ pub fn get_required_gid_count(specs: &[JobSpec]) -> usize {
                     count += table_id_count(&table.read());
                 }
             }
-            ActionType::ACTION_CREATE_SCHEMA | ActionType::ACTION_CREATE_RESOURCE_GROUP => {
+            ActionType::ACTION_CREATE_SCHEMA
+            | ActionType::ACTION_CREATE_RESOURCE_GROUP
+            | ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP => {
                 count += 1;
             }
             ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
@@ -404,6 +423,13 @@ pub fn assign_g_ids_for_jobs(specs: &mut [JobSpec], ids: &[i64]) {
                         .id = allocator.next();
                 }
             }
+            ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP => {
+                let group = affinity_table_group(spec);
+                if !spec.id_allocated {
+                    group.write().id = allocator.next();
+                }
+                spec.job.schema_id = group.read().id;
+            }
             ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
                 if !spec.id_allocated {
                     let partition = table_partition_args(spec)
@@ -486,6 +512,16 @@ pub enum JobSubmitError {
         /// The ID the allocation would have reached.
         wanted: i64,
     },
+    /// `ErrAffinityTableGroupIDBudget`: the physical IDs of an affinity table
+    /// group do not fit under `tidb_affinity_table_group_max_global_id`.
+    AffinityTableGroupIdBudget {
+        /// The physical IDs to reserve.
+        reserved: i64,
+        /// The global ID before the job.
+        current: i64,
+        /// The variable's value.
+        limit: i64,
+    },
     /// The job insert's statement failed (Go `se.Execute`).
     Sql(tidb_terror::MysqlError),
     /// A plain Go `errors.New` / `errors.Errorf` error.
@@ -525,6 +561,14 @@ impl JobSubmitError {
             Self::BdrRestricted(role) => Some(
                 tidb_dbterror::ERR_BDR_RESTRICTED_DDL
                     .gen_with_stack_by_args(&[role.as_str().into()]),
+            ),
+            Self::AffinityTableGroupIdBudget { reserved, current, limit } => Some(
+                tidb_dbterror::ERR_AFFINITY_TABLE_GROUP_ID_BUDGET.gen_with_stack_by_args(&[
+                    (*reserved).into(),
+                    (*current).into(),
+                    tidb_vardef::tidb_vars::TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID.into(),
+                    (*limit).into(),
+                ]),
             ),
             Self::InvalidInvolvingSchemaInfo(_)
             | Self::FlashbackClusterJob
@@ -797,14 +841,72 @@ pub fn plan_assign_global_ids<S: MetaSnapshot>(
     let count = i64::try_from(get_required_gid_count(specs))
         .map_err(|_| JobSubmitError::GlobalIdExhausted { wanted: i64::MAX })?;
     let mut allocator = GlobalIdAllocator::load(snapshot)?;
+    check_affinity_table_group_id_budgets(&allocator, specs, count)?;
     let ids = allocator.allocate(count)?;
     assign_g_ids_for_jobs(specs, &ids);
+    reserve_affinity_table_group_ids(&mut allocator, specs)?;
 
     let mut mutations = Vec::new();
     if let Some(global_id) = allocator.mutation()? {
         mutations.push(global_id);
     }
     Ok(mutations)
+}
+
+/// Go `CheckAffinityTableGroupIDBudget`: the global ID stays within
+/// `tidb_affinity_table_group_max_global_id` after allocating `id_count` IDs
+/// for the job and reserving the physical IDs of the group.
+///
+/// # Errors
+///
+/// `ErrAffinityTableGroupIDBudget`.
+pub fn check_affinity_table_group_id_budget(
+    current_id: i64,
+    id_count: i64,
+    group: &tidb_model::AffinityTableGroupInfo,
+) -> Result<(), JobSubmitError> {
+    let reserved = group.partitions * group.member_slots;
+    let limit = tidb_vardef::AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID.load(std::sync::atomic::Ordering::SeqCst);
+    if current_id + id_count + reserved > limit {
+        return Err(JobSubmitError::AffinityTableGroupIdBudget { reserved, current: current_id, limit });
+    }
+    Ok(())
+}
+
+/// The groups that `ActionCreateAffinityTableGroup` specs create.
+fn created_affinity_table_groups(
+    specs: &[JobSpec],
+) -> impl Iterator<Item = GoShared<tidb_model::AffinityTableGroupInfo>> + '_ {
+    specs
+        .iter()
+        .filter(|spec| spec.job.type_ == ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP)
+        .map(affinity_table_group)
+}
+
+/// Go `checkAffinityTableGroupIDBudgets`, before any ID is allocated. The job
+/// submitter submits each job that creates an affinity table group alone.
+fn check_affinity_table_group_id_budgets(
+    allocator: &GlobalIdAllocator,
+    specs: &[JobSpec],
+    id_count: i64,
+) -> Result<(), JobSubmitError> {
+    for group in created_affinity_table_groups(specs) {
+        check_affinity_table_group_id_budget(allocator.current(), id_count, &group.read())?;
+    }
+    Ok(())
+}
+
+/// Go `reserveAffinityTableGroupIDs`: the contiguous physical IDs of the
+/// groups.
+fn reserve_affinity_table_group_ids(
+    allocator: &mut GlobalIdAllocator,
+    specs: &[JobSpec],
+) -> Result<(), JobSubmitError> {
+    for group in created_affinity_table_groups(specs) {
+        let mut group = group.write();
+        group.start_id = allocator.advance(group.partitions * group.member_slots)? + 1;
+    }
+    Ok(())
 }
 
 /// Go `util.WrapKey2String`: a key as a SQL hex literal, `''` when empty.
@@ -1377,6 +1479,68 @@ mod tests {
         assert_eq!(partition.read().definitions.get(0).id, 61);
         assert_eq!(partition.read().new_table_id, 61);
         assert_eq!(remove.job.id, 62);
+    }
+
+    /// A meta store with nothing but its global ID.
+    struct GlobalIdOnly(i64);
+
+    impl MetaSnapshot for GlobalIdOnly {
+        fn get(&mut self, wanted: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            assert_eq!(wanted, key::next_global_id_kv_key());
+            Ok(Some(value::encode_int_value(self.0)))
+        }
+
+        fn scan_prefix(
+            &mut self,
+            _: &[u8],
+        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+            unreachable!()
+        }
+    }
+
+    /// Go `TestSubmitBatchReservesAffinityTableGroupIDs`.
+    #[test]
+    fn test_submit_batch_reserves_affinity_table_group_ids() {
+        let submit = |before: i64, partitions: i64, member_slots: i64| {
+            let group = GoShared::new(tidb_model::AffinityTableGroupInfo {
+                name: tidb_ast::CiString::new("G"),
+                partitions,
+                member_slots,
+                ..Default::default()
+            });
+            let mut spec = JobSpec {
+                job: job(ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP),
+                args: tidb_model::AffinityTableGroupArgs::into_job_args_value(Some(GoShared::new(
+                    tidb_model::AffinityTableGroupArgs {
+                        group_info: GoField::new(Some(group.clone())),
+                    },
+                ))),
+                id_allocated: false,
+            };
+            let mutations = plan_assign_global_ids(&mut GlobalIdOnly(before), std::slice::from_mut(&mut spec));
+            let group = group.read().clone();
+            (mutations, spec, group)
+        };
+        let global_id = |id: i64| vec![BufferMutation::set(key::next_global_id_kv_key(), value::encode_int_value(id)).unwrap()];
+
+        let (mutations, spec, group) = submit(100, 4, 8);
+        assert_eq!(group.id, 101);
+        assert_eq!(spec.job.schema_id, group.id);
+        assert_eq!(spec.job.id, 102);
+        assert_eq!(group.start_id, 103);
+        assert_eq!(mutations.unwrap(), global_id(102 + 32));
+        assert_eq!((job_2_schema_ids(&spec), job_2_table_ids(&spec)), ("101".to_owned(), "0".to_owned()));
+
+        // A job with 32 reserved IDs reaches the limit exactly.
+        let limit = tidb_vardef::defaults::DEF_TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID;
+        let at_limit = limit - 2 - 32;
+        let (rejected, spec, group) = submit(at_limit, 1, 33);
+        assert_eq!(
+            rejected.unwrap_err().to_terror().map(|error| error.identity()),
+            Some(tidb_dbterror::ERR_AFFINITY_TABLE_GROUP_ID_BUDGET.identity())
+        );
+        assert_eq!((spec.job.id, group.id, group.start_id), (0, 0, 0), "a rejected job must not use IDs");
+        assert_eq!(submit(at_limit, 4, 8).0.unwrap(), global_id(limit));
     }
 
     #[test]

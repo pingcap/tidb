@@ -315,6 +315,14 @@ impl tidb_domain_affinity::PdAffinityClient for RecordingAffinityClient {
         self.get_alls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(Default::default())
     }
+    /// Go's embedded nil `pdhttp.Client`: never called.
+    fn get_region_label_rules_by_ids(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+        unreachable!("GetRegionLabelRulesByIDs")
+    }
+
     fn update_affinity_group_policies(
         &self,
         _: &[String],
@@ -428,6 +436,14 @@ impl tidb_domain_affinity::PdAffinityClient for ScriptedAffinityClient {
     ) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         unreachable!("SHOW AFFINITY asks for the groups it shows")
     }
+    /// Go's embedded nil `pdhttp.Client`: never called.
+    fn get_region_label_rules_by_ids(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+        unreachable!("GetRegionLabelRulesByIDs")
+    }
+
     fn update_affinity_group_policies(
         &self,
         _: &[String],

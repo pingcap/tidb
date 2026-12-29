@@ -24,6 +24,7 @@ tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-metadef = { path = "../tidb-metadef" }
+tidb-vardef = { path = "../tidb-vardef" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

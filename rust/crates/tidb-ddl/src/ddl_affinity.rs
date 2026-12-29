@@ -38,9 +38,14 @@ pub fn get_partition_affinity_group_id(codec: &dyn LabelCodec, table_id: i64, pa
 
 /// Go `buildAffinityGroupKeyRange`: encode both physical table bounds using the store codec.
 fn build_affinity_group_key_range(codec: &dyn LabelCodec, physical_id: i64) -> AffinityGroupKeyRange {
+    build_affinity_group_id_range(codec, physical_id, physical_id + 1)
+}
+
+/// Go `buildAffinityGroupIDRange`: covers the physical IDs `[start_id, end_id)`.
+pub(crate) fn build_affinity_group_id_range(codec: &dyn LabelCodec, start_id: i64, end_id: i64) -> AffinityGroupKeyRange {
     let (start_key, end_key) = codec.encode_region_range(
-        &tidb_tablecodec::table_key::encode_table_prefix(physical_id),
-        &tidb_tablecodec::table_key::encode_table_prefix(physical_id + 1),
+        &tidb_tablecodec::table_key::encode_table_prefix(start_id),
+        &tidb_tablecodec::table_key::encode_table_prefix(end_id),
     );
     AffinityGroupKeyRange { start_key, end_key }
 }
@@ -1342,6 +1347,10 @@ mod tests {
         for invalid in [
             "",
             "_tidb_",
+            // Affinity groups of affinity table groups do not belong to a
+            // table.
+            "_tidb_tg_1_i0",
+            "_tidb_ks42_tg_1_i0",
             "_tidb_t_",
             "_tidb_t_0",
             "_tidb_t_-1",
@@ -1634,6 +1643,9 @@ mod tests {
             unreachable!()
         }
         fn databases_at(&self, _: u64) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError> {
+            unreachable!()
+        }
+        fn affinity_table_groups_at(&self, _: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError> {
             unreachable!()
         }
     }

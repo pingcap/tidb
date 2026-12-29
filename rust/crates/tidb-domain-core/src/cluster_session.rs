@@ -202,6 +202,7 @@ fn build_cluster_session_catalog(
     for group in loaded.resource_groups() {
         catalog.set_resource_group(group.clone());
     }
+    catalog = catalog.with_affinity_table_groups(loaded.all_affinity_table_groups().cloned().collect());
     // Go `infoschema`'s policy map, from meta: a table's, partition's or
     // schema's placement reference resolves against it.
     for policy in loaded.policies() {

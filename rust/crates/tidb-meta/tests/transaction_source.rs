@@ -920,6 +920,34 @@ fn policies_masking_policies_and_resource_groups_preserve_source_lifecycle() {
     );
 }
 
+/// Go `TestAffinityTableGroup`.
+#[test]
+fn test_affinity_table_group() {
+    use tidb_model::{AffinityTableGroupInfo, SchemaState};
+    let meta = Mutator::new(MemoryTransaction::default());
+    let mut group = AffinityTableGroupInfo {
+        id: 10,
+        name: CiString::new("G1"),
+        partitions: 2,
+        member_slots: 4,
+        start_id: 11,
+        state: SchemaState::PUBLIC,
+    };
+    assert_eq!(meta.affinity_table_group(group.id), Ok(None));
+    assert!(meta.update_affinity_table_group(&group).is_err());
+    assert!(meta.create_affinity_table_group(&AffinityTableGroupInfo::default()).is_err());
+
+    meta.create_affinity_table_group(&group).unwrap();
+    assert!(meta.create_affinity_table_group(&group).is_err());
+    group.state = SchemaState::DELETE_ONLY;
+    meta.update_affinity_table_group(&group).unwrap();
+    assert_eq!(meta.affinity_table_group(group.id), Ok(Some(group.clone())));
+    assert_eq!(meta.affinity_table_groups(), Ok(vec![group.clone()]));
+
+    meta.drop_affinity_table_group(group.id).unwrap();
+    assert_eq!(meta.affinity_table_groups(), Ok(Vec::new()));
+}
+
 #[test]
 fn policy_masking_and_resource_reads_preserve_magic_json_and_empty_panics() {
     let with_hash_value = |hash: &[u8], field: &[u8], stored: &[u8]| {

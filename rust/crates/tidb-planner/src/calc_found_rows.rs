@@ -55,6 +55,7 @@ pub(crate) fn handle_unsupported_calc_found_rows(
     }
 }
 
+/// The refusal of syntax the planner has no plan for (MySQL 1235).
 pub(crate) fn not_supported_yet(reason: &str) -> PlanError {
     PlanError::from(tidb_plannererrors::ERR_NOT_SUPPORTED_YET.gen_with_stack_by_args(&[reason.into()]))
 }

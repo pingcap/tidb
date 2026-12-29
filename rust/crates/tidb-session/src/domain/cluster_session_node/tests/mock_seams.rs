@@ -210,6 +210,24 @@ impl ClusterDdl for MockDdl {
         Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
     }
 
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let _ = (stmt, context);
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let _ = (stmt, context);
+        Err(MysqlError::unknown("the mock catalog writer does not execute DDL"))
+    }
+
     fn create_placement_policy(
         &self,
         _: &tidb_ast::CreatePlacementPolicyStmt,

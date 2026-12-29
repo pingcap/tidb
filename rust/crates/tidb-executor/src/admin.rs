@@ -1124,10 +1124,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 let rows = self.show_ddl_rows()?;
                 return Ok(Some(self.plan_rows(tidb_planner::show_schema::build_show_ddl_fields(), rows)));
             }
-            // Go `Compile` + `runStmt` over `buildShow`'s plan.
-            tidb_ast::AdminStmt::Show(show) if crate::show::is_planned_show(show.tp) => {
-                self.run_planned_show(show).map(Some)
+            tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
+                Ok(Some(StmtOutput::Affected(0)))
             }
+            // Go `Compile` + `runStmt` over `buildShow`'s plan.
+            tidb_ast::AdminStmt::Show(show) => self.run_planned_show(show).map(Some),
             tidb_ast::AdminStmt::AdminCheck(check) => {
                 self.admin_check_stmt(check.as_ref()).map(Some)
             }
@@ -1136,9 +1137,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             tidb_ast::AdminStmt::AdminCleanupIndex(cleanup) => {
                 self.admin_cleanup_index_stmt(cleanup.as_ref()).map(Some)
-            }
-            tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
-                Ok(Some(StmtOutput::Affected(0)))
             }
             _ => Ok(None),
         }

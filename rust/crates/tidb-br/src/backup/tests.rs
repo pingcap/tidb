@@ -855,7 +855,7 @@ fn backup_of_a_silent_store_times_out(rt: &tokio::runtime::Runtime, headers: boo
 }
 
 /// Go `TestSkipUnsupportedDDLJob`'s job types (Go master dae13f380e6): the
-/// placement, attribute and AFFINITY_POLICY jobs are skipped, the balance
+/// placement, attribute, AFFINITY_POLICY and AFFINITY TABLE GROUP jobs are skipped, the balance
 /// policy being stored only in PD; ALTER TABLE ... AFFINITY is kept.
 #[test]
 fn skip_unsupported_ddl_job_types() {
@@ -870,6 +870,8 @@ fn skip_unsupported_ddl_job_types() {
         A::ACTION_ALTER_TABLE_ATTRIBUTES,
         A::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
         A::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+        A::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+        A::ACTION_DROP_AFFINITY_TABLE_GROUP,
     ] {
         assert!(skipped(action), "{action}");
     }

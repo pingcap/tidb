@@ -119,9 +119,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         match show.tp {
             // TODO: replace this case when the affinity table group SHOW
             // statements are implemented.
-            T::AffinityTableGroups => return Err(not_supported_yet("SHOW AFFINITY TABLE GROUPS")),
-            T::AffinityTableGroupStatus => return Err(not_supported_yet("SHOW AFFINITY TABLE GROUP STATUS")),
-            T::CreateAffinityTableGroup => return Err(not_supported_yet("SHOW CREATE AFFINITY TABLE GROUP")),
+            T::AffinityTableGroups | T::AffinityTableGroupStatus | T::CreateAffinityTableGroup => {
+                return Err(not_supported_yet(show.tp.sem_command()));
+            }
             T::Databases | T::Variables | T::Tables | T::MaterializedViews | T::MaterializedViewLogs
             | T::Columns | T::TableStatus | T::Collation | T::Affinity => {
                 if matches!(show.tp, T::Tables | T::TableStatus | T::MaterializedViews | T::MaterializedViewLogs)

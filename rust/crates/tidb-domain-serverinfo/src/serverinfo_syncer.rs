@@ -642,7 +642,10 @@ impl Syncer {
             return Ok(all);
         }
         let Some(etcd) = self.etcd.as_ref() else {
-            let info = self.get_local_server_info();
+            // Go builds the info anew (`getServerInfo`), so a test's change of
+            // the capability shows.
+            let mut info = self.get_local_server_info();
+            info.static_info.affinity_table_group = affinity_table_group_capability();
             return Ok(HashMap::from([(info.static_info.id.clone(), info)]));
         };
         get_info(etcd.as_ref(), SERVER_INFORMATION_PATH, KEY_OP_DEFAULT_RETRY_CNT)
@@ -958,6 +961,24 @@ fn node_id_with_random<E: std::fmt::Debug>(
 
 pub use tidb_stringutil::build_string_from_labels;
 
+/// Go `affinityTableGroupCapabilityForTest`.
+static AFFINITY_TABLE_GROUP_CAPABILITY_FOR_TEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Go `AffinityTableGroupCapability`: whether this node supports affinity
+/// table groups. The feature is incomplete, so only tests can turn it on.
+#[must_use]
+pub fn affinity_table_group_capability() -> bool {
+    tidb_intest::in_test() && AFFINITY_TABLE_GROUP_CAPABILITY_FOR_TEST.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Go `SetAffinityTableGroupCapabilityForTest`: the server info built
+/// afterwards advertises the affinity table group capability. It returns the
+/// restore function.
+pub fn set_affinity_table_group_capability_for_test() -> impl Fn() + Send + Sync {
+    let old = AFFINITY_TABLE_GROUP_CAPABILITY_FOR_TEST.swap(true, std::sync::atomic::Ordering::SeqCst);
+    move || AFFINITY_TABLE_GROUP_CAPABILITY_FOR_TEST.store(old, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Go `getServerInfo` (`syncer.go:481`): this node's own record, read out
 /// of the global config at startup.
 ///
@@ -995,6 +1016,7 @@ pub fn server_info_from_config(
             schema_read_only: true,
             gc_affinity_groups: true,
             storage_class_interval: true,
+            affinity_table_group: affinity_table_group_capability(),
             ..crate::serverinfo::StaticInfo::default()
         },
         dynamic_info: crate::serverinfo::DynamicInfo {
@@ -1832,6 +1854,7 @@ mod tests {
         assert!(info.static_info.schema_read_only);
         assert!(info.static_info.gc_affinity_groups);
         assert!(info.static_info.storage_class_interval);
+        assert!(!info.static_info.affinity_table_group);
     }
 
     /// Go `TestAssumedServerInfoSyncer`.

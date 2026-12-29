@@ -54,6 +54,10 @@ macro_rules! get_global {
 }
 
 set_global! {
+    set_tidb_enable_affinity_table_group => |s| tidb_vardef::ENABLE_AFFINITY_TABLE_GROUP.store(on(s), SeqCst);
+    set_tidb_affinity_table_group_max_global_id => |s| if let Ok(v) = s.parse::<i64>() {
+        tidb_vardef::AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID.store(v, SeqCst);
+    };
     set_tidb_ttl_job_enable => |s| tidb_vardef::ENABLE_TTL_JOB.store(on(s), SeqCst);
     // Go: `strconv.ParseInt(s, 10, 64)` then `Store`; the registry has
     // validated the value, so the parse cannot fail.
@@ -180,6 +184,8 @@ pub(super) fn set_tidb_instance_plan_cache_max_mem_size(
 }
 
 get_global! {
+    get_tidb_enable_affinity_table_group => on_off(tidb_vardef::ENABLE_AFFINITY_TABLE_GROUP.load(SeqCst));
+    get_tidb_affinity_table_group_max_global_id => tidb_vardef::AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID.load(SeqCst).to_string();
     get_tidb_ttl_job_enable => on_off(tidb_vardef::ENABLE_TTL_JOB.load(SeqCst));
     get_tidb_ttl_scan_batch_size => tidb_vardef::TTL_SCAN_BATCH_SIZE.load(SeqCst).to_string();
     get_tidb_ttl_delete_batch_size => tidb_vardef::TTL_DELETE_BATCH_SIZE.load(SeqCst).to_string();

@@ -163,6 +163,20 @@ pub trait ClusterDdl: Send + Sync {
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
+    /// Go `executor.CreateAffinityTableGroup`.
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropAffinityTableGroup`.
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
     /// Go `executor.CreatePlacementPolicy`.
     fn create_placement_policy(
         &self,
@@ -534,6 +548,8 @@ pub trait ClusterDdl: Send + Sync {
                 tidb_ast::DdlStmt::CreatePlacementPolicy(statement) => {
                     self.create_placement_policy(statement, context)
                 }
+                tidb_ast::DdlStmt::CreateAffinityTableGroup(stmt) => self.create_affinity_table_group(stmt, context),
+                tidb_ast::DdlStmt::DropAffinityTableGroup(stmt) => self.drop_affinity_table_group(stmt, context),
                 tidb_ast::DdlStmt::CreateDatabase {
                     name,
                     if_not_exists,
@@ -4396,6 +4412,22 @@ where
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_placement_policy(self, statement, context)
+    }
+
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        executor::create_affinity_table_group(self, stmt, context)
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        executor::drop_affinity_table_group(self, stmt, context)
     }
 
     fn refresh_meta(

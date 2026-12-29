@@ -289,6 +289,7 @@ pub enum PersistedDdlJobPlan {
 pub(crate) mod action_spec;
 pub mod add_column;
 pub mod add_index;
+mod affinity_table_group;
 pub(crate) mod analyze;
 pub mod alter_table;
 mod column;
@@ -459,12 +460,13 @@ fn job_control_step(job: &Job) -> PersistedDdlActionStep {
 }
 
 fn cancelled_ddl_job(active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob) -> DdlPlanError {
-    cancel_ddl_job(
-        active,
-        DdlPlanError::from(
-            tidb_dbterror::ERR_CANCELLED_DDL_JOB
-                .generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
-        ),
+    cancel_ddl_job(active, cancelled_ddl_job_error())
+}
+
+/// Go `dbterror.ErrCancelledDDLJob`.
+fn cancelled_ddl_job_error() -> DdlPlanError {
+    DdlPlanError::from(
+        tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
     )
 }
 

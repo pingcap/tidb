@@ -61,6 +61,7 @@ fn info_syncer_marshal() {
             disable_rpc: false,
             storage_class_interval: false,
             gc_affinity_groups: false,
+            affinity_table_group: false,
         },
         dynamic_info: DynamicInfo {
             labels: HashMap::from([("zone".to_owned(), "ap-northeast-1a".to_owned())]),

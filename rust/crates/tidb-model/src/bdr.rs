@@ -175,6 +175,8 @@ const BDR_ACTION_ENTRIES: &[(DDLBDRType, &[ActionType])] = &[
             ActionType::ACTION_CREATE_RESOURCE_GROUP,
             ActionType::ACTION_ALTER_RESOURCE_GROUP,
             ActionType::ACTION_DROP_RESOURCE_GROUP,
+            ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+            ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP,
         ],
     ),
     (

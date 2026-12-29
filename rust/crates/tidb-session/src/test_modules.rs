@@ -20,6 +20,7 @@
 mod tests_adaptive_limit_scan;
 mod tests_admin_check;
 mod tests_affinity_storage_class;
+mod tests_affinity_table_group;
 mod tests_alter_column;
 mod tests_alter_schema;
 mod tests_analyze;

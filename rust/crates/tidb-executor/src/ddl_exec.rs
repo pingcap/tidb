@@ -242,6 +242,8 @@ pub trait DdlExec {
             | DdlStmt::DropSequence(..)
             | DdlStmt::AlterSequence(..)
             | DdlStmt::CreateMaskingPolicy(_)
+            | DdlStmt::CreateAffinityTableGroup(_)
+            | DdlStmt::DropAffinityTableGroup(_)
             | DdlStmt::CreatePlacementPolicy(..)
             | DdlStmt::DropPlacementPolicy(..)
             | DdlStmt::AlterPlacementPolicy(..) => {

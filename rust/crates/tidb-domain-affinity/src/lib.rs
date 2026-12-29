@@ -118,6 +118,19 @@ fn is_zero(value: &u64) -> bool {
 pub type AffinityGroups = BTreeMap<String, Vec<AffinityGroupKeyRange>>;
 /// Group states keyed by id, Go's `map[string]*AffinityGroupState`.
 pub type AffinityGroupStates = HashMap<String, AffinityGroupState>;
+/// Group ID to its key ranges in PD (Go's `map[string][]AffinityGroupKeyRange`
+/// of `GetGroupRanges`). A group without ranges has no entry, and one whose
+/// ranges cannot be parsed has `None`, Go's nil slice.
+pub type AffinityGroupRanges = HashMap<String, Option<Vec<AffinityGroupKeyRange>>>;
+
+/// What Go's affinity manager reads of a `pdhttp.LabelRule`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionLabelRule {
+    /// Go `ID`.
+    pub id: String,
+    /// Go `Data`, an `any` decoded from JSON.
+    pub data: serde_json::Value,
+}
 
 /// An error from the PD HTTP client, as Go's error values carry it.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -209,6 +222,8 @@ pub trait PdAffinityClient: Send + Sync {
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError>;
     /// Go `BatchDeleteAffinityGroups(ctx, ids, force)`.
     fn batch_delete_affinity_groups(&self, ids: &[String], force: bool) -> Result<(), PdHttpError>;
+    /// Go `GetRegionLabelRulesByIDs(ctx, ruleIDs)`.
+    fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<RegionLabelRule>, PdHttpError>;
 }
 
 /// Go `Manager`: affinity groups held by PD.
@@ -240,6 +255,8 @@ pub trait Manager: Send + Sync {
     fn get_existing_affinity_groups_by_prefix(&self, prefix: &str) -> Result<AffinityGroupStates, PdHttpError> {
         self.get_affinity_groups_by_prefix(prefix)
     }
+    /// Go `GetAffinityGroupRanges`: the key ranges of the affinity groups.
+    fn get_affinity_group_ranges(&self, ids: &[String]) -> Result<AffinityGroupRanges, PdHttpError>;
     /// Go `UpdateAffinityGroupPolicies`: `GroupNotFound` if a group does not
     /// exist, `PolicyNotSupported` if PD has no API to set balance policies.
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError>;
@@ -248,6 +265,9 @@ pub trait Manager: Send + Sync {
 /// Go `pdGroupNotFoundCode`: in the body of PD's 404 for a missing group; a
 /// 404 without it means that PD does not have the API.
 const PD_GROUP_NOT_FOUND_CODE: &str = "PD:affinity:ErrAffinityGroupNotFound";
+/// Go `labelRuleIDPrefix`: the prefix of the IDs of the region label rules in
+/// which PD keeps the key ranges of affinity groups.
+const LABEL_RULE_ID_PREFIX: &str = "affinity_group/";
 
 /// Go `pdManager`: the manager over PD's HTTP API.
 pub struct PdManager {
@@ -389,6 +409,21 @@ impl Manager for PdManager {
         self.get_affinity_groups_by_prefix_strict(prefix, true)
     }
 
+    /// Go `pdManager.GetAffinityGroupRanges`: from the groups' region label
+    /// rules, as an affinity group state only has the range count.
+    fn get_affinity_group_ranges(&self, ids: &[String]) -> Result<AffinityGroupRanges, PdHttpError> {
+        let mut result = AffinityGroupRanges::with_capacity(ids.len());
+        for batch in ids.chunks(MAX_AFFINITY_GROUP_IDS_COUNT) {
+            let rule_ids: Vec<String> = batch.iter().map(|id| format!("{LABEL_RULE_ID_PREFIX}{id}")).collect();
+            for rule in self.client.get_region_label_rules_by_ids(&rule_ids)? {
+                if let Some(id) = rule.id.strip_prefix(LABEL_RULE_ID_PREFIX) {
+                    result.insert(id.to_owned(), parse_label_rule_ranges(&rule.data));
+                }
+            }
+        }
+        Ok(result)
+    }
+
     /// Go `pdManager.UpdateAffinityGroupPolicies`: PD checks all groups
     /// before splitting the writes into transactions.
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<(), PdHttpError> {
@@ -481,10 +516,27 @@ fn is_unsupported_error(error: &PdHttpError) -> bool {
     matches!(extract_pd_http_status_code(error), Some(404 | 405 | 501))
 }
 
+/// Go `parseLabelRuleRanges`: `None` if `data` is not a list of hex key
+/// ranges.
+fn parse_label_rule_ranges(data: &serde_json::Value) -> Option<Vec<AffinityGroupKeyRange>> {
+    data.as_array()?
+        .iter()
+        .map(|item| {
+            let key = |name| tidb_goruntime::go_hex::decode_string(item.get(name)?.as_str()?).ok();
+            Some(AffinityGroupKeyRange {
+                start_key: key("start_key")?,
+                end_key: key("end_key")?,
+            })
+        })
+        .collect()
+}
+
 /// Go `mockManager`: groups held in memory, for a store without PD.
 #[derive(Default)]
 pub struct MockManager {
     groups: RwLock<AffinityGroupStates>,
+    /// Go `ranges`; written while `groups` is held.
+    ranges: RwLock<AffinityGroups>,
 }
 
 impl MockManager {
@@ -525,6 +577,10 @@ impl Manager for MockManager {
                 state.group.balance_policy = source.group.balance_policy.clone();
             }
             created.insert(id.clone(), state);
+            self.ranges
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), ranges.clone());
         }
         held.extend(created);
         Ok(())
@@ -550,10 +606,20 @@ impl Manager for MockManager {
             return Ok(());
         }
         let mut held = self.groups.write().unwrap_or_else(PoisonError::into_inner);
+        let mut ranges = self.ranges.write().unwrap_or_else(PoisonError::into_inner);
         for id in ids {
             held.remove(id);
+            ranges.remove(id);
         }
         Ok(())
+    }
+
+    fn get_affinity_group_ranges(&self, ids: &[String]) -> Result<AffinityGroupRanges, PdHttpError> {
+        let ranges = self.ranges.read().unwrap_or_else(PoisonError::into_inner);
+        Ok(ids
+            .iter()
+            .filter_map(|id| ranges.get(id).map(|ranges| (id.clone(), Some(ranges.clone()))))
+            .collect())
     }
 
     fn get_affinity_groups(&self, ids: &[String]) -> Result<AffinityGroupStates, PdHttpError> {
@@ -735,9 +801,11 @@ pub fn get_groups_by_prefix(prefix: &str) -> Result<AffinityGroupStates, PdHttpE
     manager().get_affinity_groups_by_prefix(prefix)
 }
 
-/// Go `isRetryableReadError`: `is_retryable_error`, except never for an
-/// unsupported API.
-fn is_retryable_read_error(error: &PdHttpError) -> bool {
+/// Go `IsRetryableGroupError`: whether an error of a request that reads or
+/// writes affinity groups may pass. PD's answers that it rejects the request,
+/// or that it has no such API, are not retryable.
+#[must_use]
+pub fn is_retryable_group_error(error: &PdHttpError) -> bool {
     !matches!(error, PdHttpError::ApiNotSupported(_)) && is_retryable_error(error)
 }
 
@@ -768,9 +836,24 @@ pub fn get_existing_groups(ids: &[String]) -> Result<AffinityGroupStates, PdHttp
             groups = manager.get_existing_affinity_groups(ids)?;
             Ok(())
         },
-        is_retryable_read_error,
+        is_retryable_group_error,
     )?;
     Ok(groups)
+}
+
+/// Go `GetGroupRanges`: the key ranges that PD holds for affinity groups. It
+/// retries transient PD errors.
+pub fn get_group_ranges(ids: &[String]) -> Result<AffinityGroupRanges, PdHttpError> {
+    let manager = initialized_manager()?;
+    let mut ranges = AffinityGroupRanges::new();
+    retry_transient_error(
+        || {
+            ranges = manager.get_affinity_group_ranges(ids)?;
+            Ok(())
+        },
+        is_retryable_group_error,
+    )?;
+    Ok(ranges)
 }
 
 /// Go `GetExistingGroupsByPrefix`: [`get_groups_by_prefix`], except that it
@@ -785,7 +868,7 @@ pub fn get_existing_groups_by_prefix(prefix: &str) -> Result<AffinityGroupStates
             groups = manager.get_existing_affinity_groups_by_prefix(prefix)?;
             Ok(())
         },
-        is_retryable_read_error,
+        is_retryable_group_error,
     )?;
     Ok(groups)
 }
@@ -846,6 +929,7 @@ mod tests {
         get: Mutex<VecDeque<(Vec<String>, Result<AffinityGroupStates, PdHttpError>)>>,
         by_prefix: Mutex<VecDeque<(String, Result<AffinityGroupStates, PdHttpError>)>>,
         delete: Mutex<VecDeque<(Vec<String>, Result<(), PdHttpError>)>>,
+        label_rules: Mutex<VecDeque<(Vec<String>, Result<Vec<RegionLabelRule>, PdHttpError>)>>,
         policy_errs: Mutex<VecDeque<PdHttpError>>,
         policy_calls: Mutex<Vec<Vec<String>>>,
     }
@@ -867,12 +951,17 @@ mod tests {
             self.delete.lock().unwrap().push_back((ids.to_vec(), answer));
         }
 
+        fn expect_label_rules(&self, rule_ids: &[String], answer: Result<Vec<RegionLabelRule>, PdHttpError>) {
+            self.label_rules.lock().unwrap().push_back((rule_ids.to_vec(), answer));
+        }
+
         /// Go `AssertExpectations`: every scripted call happened.
         fn assert_expectations(&self) {
             assert!(self.create.lock().unwrap().is_empty(), "CreateAffinityGroups");
             assert!(self.get.lock().unwrap().is_empty(), "GetAffinityGroups");
             assert!(self.by_prefix.lock().unwrap().is_empty(), "GetAffinityGroupsByPrefix");
             assert!(self.delete.lock().unwrap().is_empty(), "BatchDeleteAffinityGroups");
+            assert!(self.label_rules.lock().unwrap().is_empty(), "GetRegionLabelRulesByIDs");
         }
     }
 
@@ -917,6 +1006,13 @@ mod tests {
                 self.delete.lock().unwrap().pop_front().expect("unexpected BatchDeleteAffinityGroups call");
             assert_eq!(ids, expected.as_slice());
             assert!(force);
+            answer
+        }
+
+        fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<RegionLabelRule>, PdHttpError> {
+            let (expected, answer) =
+                self.label_rules.lock().unwrap().pop_front().expect("unexpected GetRegionLabelRulesByIDs call");
+            assert_eq!(rule_ids, expected.as_slice());
             answer
         }
     }
@@ -1347,6 +1443,9 @@ mod tests {
         fn get_affinity_groups_by_prefix(&self, _: &str) -> Result<AffinityGroupStates, PdHttpError> {
             Ok(AffinityGroupStates::new())
         }
+        fn get_affinity_group_ranges(&self, _: &[String]) -> Result<AffinityGroupRanges, PdHttpError> {
+            Ok(AffinityGroupRanges::new())
+        }
         fn update_affinity_group_policies(&self, _: &[String], _: &str) -> Result<(), PdHttpError> {
             Ok(())
         }
@@ -1437,6 +1536,53 @@ mod tests {
         for (code, text) in [(500, "Internal Server Error"), (503, "Service Unavailable"), (400, "Bad Request")] {
             assert!(!is_unsupported_error(&pd_status_err(code, text)));
         }
+    }
+
+    /// Go `TestGetGroupRanges`.
+    #[test]
+    fn test_get_group_ranges() {
+        let _serial = PACKAGE_MANAGER.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = STATE.lock().unwrap().take();
+        let not_initialized = get_group_ranges(&["g".to_owned()]).unwrap_err().to_string();
+        assert!(not_initialized.contains("not initialized"), "{not_initialized}");
+
+        let client = Arc::new(MockPdClient::default());
+        install(Arc::new(manager_over(&client)));
+        let hex_range = serde_json::json!({"start_key": "61", "end_key": "62"});
+        let rule = |id: &str, data| RegionLabelRule { id: format!("affinity_group/{id}"), data };
+        let ids = ["ok", "absent", "empty", "bad_type", "bad_hex", "no_end"].map(str::to_owned);
+        let rule_ids = ids.clone().map(|id| format!("affinity_group/{id}"));
+        // Transient errors are retried.
+        client.expect_label_rules(&rule_ids, Err(pd_status_err(503, "Service Unavailable")));
+        client.expect_label_rules(
+            &rule_ids,
+            Ok(vec![
+                rule("ok", serde_json::json!([hex_range])),
+                rule("empty", serde_json::json!([])),
+                rule("bad_type", serde_json::json!("x")),
+                rule("bad_hex", serde_json::json!([{"start_key": "zz", "end_key": "62"}])),
+                rule("no_end", serde_json::json!([hex_range, {"start_key": "61"}])),
+            ]),
+        );
+        let expected: AffinityGroupRanges = [
+            ("ok", Some(vec![range("a", "b")])),
+            ("empty", Some(Vec::new())),
+            ("bad_type", None),
+            ("bad_hex", None),
+            ("no_end", None),
+        ]
+        .map(|(id, ranges)| (id.to_owned(), ranges))
+        .into();
+        assert_eq!(get_group_ranges(&ids), Ok(expected));
+
+        // A rejected request is not retried.
+        client.expect_label_rules(&["affinity_group/g".to_owned()], Err(pd_status_err(400, "Bad Request")));
+        let error = get_group_ranges(&["g".to_owned()]).unwrap_err();
+        assert!(!is_retryable_group_error(&error), "{error}");
+        assert!(!is_retryable_group_error(&PdHttpError::ApiNotSupported(Box::new(PdHttpError::Message("x".to_owned())))));
+
+        client.assert_expectations();
+        *STATE.lock().unwrap() = previous;
     }
 
     /// Go `TestStrictGetAffinityGroupsReportUnsupported` (8430b212fe5). Go's

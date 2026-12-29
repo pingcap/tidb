@@ -145,6 +145,8 @@ impl_go_json_merge_object!(InvolvingSchemaInfo, destination, map, key, {
         map.next_value_seed(NullNoopSeed(&mut destination.policy))?;
     } else if go_json_field_matches(&key, "resource_group") {
         map.next_value_seed(NullNoopSeed(&mut destination.resource_group))?;
+    } else if go_json_field_matches(&key, "affinity_table_group") {
+        map.next_value_seed(NullNoopSeed(&mut destination.affinity_table_group))?;
     } else if go_json_field_matches(&key, "mode") {
         map.next_value_seed(NullNoopSeed(&mut destination.mode))?;
     } else {

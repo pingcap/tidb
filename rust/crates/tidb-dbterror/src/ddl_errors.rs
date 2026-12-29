@@ -417,6 +417,14 @@ ddl_std_errors! {
     ERR_STORAGE_CLASS_INVALID_SPEC => errcode::ErrStorageClassInvalidSpec,
     /// Source `dbterror.ErrInvalidTableAffinity`.
     ERR_INVALID_TABLE_AFFINITY => errcode::ErrInvalidAffinityOption,
+    /// Source `dbterror.ErrAffinityTableGroupUnavailable`.
+    ERR_AFFINITY_TABLE_GROUP_UNAVAILABLE => errcode::ErrAffinityTableGroupUnavailable,
+    /// Source `dbterror.ErrInvalidAffinityTableGroup`.
+    ERR_INVALID_AFFINITY_TABLE_GROUP => errcode::ErrInvalidAffinityTableGroup,
+    /// Source `dbterror.ErrAffinityTableGroupIDBudget`.
+    ERR_AFFINITY_TABLE_GROUP_ID_BUDGET => errcode::ErrAffinityTableGroupIDBudget,
+    /// Source `dbterror.ErrAffinityTableGroupInconsistent`.
+    ERR_AFFINITY_TABLE_GROUP_INCONSISTENT => errcode::ErrAffinityTableGroupInconsistent,
     /// Source `dbterror.ErrForbiddenDDL`.
     ERR_FORBIDDEN_DDL => errcode::ErrForbiddenDDL,
 }
@@ -1235,6 +1243,10 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
         ),
         ("ErrInvalidTableAffinity", &*ERR_INVALID_TABLE_AFFINITY),
         ("ErrInvalidAffinityPolicy", &*ERR_INVALID_AFFINITY_POLICY),
+        ("ErrAffinityTableGroupUnavailable", &*ERR_AFFINITY_TABLE_GROUP_UNAVAILABLE),
+        ("ErrInvalidAffinityTableGroup", &*ERR_INVALID_AFFINITY_TABLE_GROUP),
+        ("ErrAffinityTableGroupIDBudget", &*ERR_AFFINITY_TABLE_GROUP_ID_BUDGET),
+        ("ErrAffinityTableGroupInconsistent", &*ERR_AFFINITY_TABLE_GROUP_INCONSISTENT),
         ("ErrForbiddenDDL", &*ERR_FORBIDDEN_DDL),
         ("ErrRunMultiSchemaChanges", &*ERR_RUN_MULTI_SCHEMA_CHANGES),
         ("ErrOperateSameColumn", &*ERR_OPERATE_SAME_COLUMN),

@@ -367,6 +367,9 @@ pub struct InfoSchema {
     /// Go `infoschema`'s resource groups by lowercase name, `default`
     /// always among them.
     resource_groups: HashMap<String, tidb_model::ResourceGroupInfo>,
+    /// Go `affinityTableGroupMap`: every affinity table group by lowercase
+    /// name, those in a non-public state too.
+    affinity_table_groups: HashMap<String, tidb_model::AffinityTableGroupInfo>,
     /// Go infoSchema masking policies, shared by session views of this version.
     masking_policies: Arc<masking_policy::MaskingPolicyCache>,
     /// Go infoSchema.ts, the snapshot used to build this image.
@@ -813,6 +816,7 @@ impl SessionExtendedInfoSchema {
             } else { databases.push(database); }
         }
         let mut schema = Self::init_with_db_infos(databases, self.policies().cloned().collect(), self.resource_groups().cloned().collect(), self.schema_meta_version());
+        schema.schema_mut().affinity_table_groups = self.schema.affinity_table_groups.clone();
         schema.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
         schema.set_schema_ts(self.schema_ts());
         schema.set_schema_commit_ts(self.schema_commit_ts());
@@ -1089,6 +1093,7 @@ impl SessionExtendedInfoSchema {
                 v1_metadata_by_id: None,
                 policies: HashMap::new(),
                 resource_groups: HashMap::new(),
+                affinity_table_groups: HashMap::new(),
                 masking_policies: Arc::default(),
                 schema_ts: 0,
                 uses_infoschema_v2: false,
@@ -1535,6 +1540,41 @@ impl SessionExtendedInfoSchema {
         self.bump_version();
     }
 
+    /// Go `infoSchemaMisc.AffinityTableGroupByName`: the group, which may be
+    /// in a non-public state.
+    #[must_use]
+    pub fn affinity_table_group_by_name(&self, name: &tidb_ast::CiString) -> Option<&tidb_model::AffinityTableGroupInfo> {
+        self.schema.affinity_table_groups.get(name.lowercase())
+    }
+
+    /// Go `infoSchemaMisc.AllAffinityTableGroups`: every group, including
+    /// those in a non-public state.
+    pub fn all_affinity_table_groups(&self) -> impl Iterator<Item = &tidb_model::AffinityTableGroupInfo> {
+        self.schema.affinity_table_groups.values()
+    }
+
+    /// Go `Builder.WithAffinityTableGroups`: the groups of a full load.
+    #[must_use]
+    pub fn with_affinity_table_groups(mut self, groups: Vec<tidb_model::AffinityTableGroupInfo>) -> Self {
+        for group in groups {
+            self.schema_mut().affinity_table_groups.insert(group.name.lowercase().to_owned(), group);
+        }
+        self
+    }
+
+    /// Go `applyAffinityTableGroup`: the group `id` as meta holds it now. A
+    /// group being dropped stays visible with its state until its meta is
+    /// removed.
+    pub fn apply_affinity_table_group(&mut self, id: i64, group: Option<tidb_model::AffinityTableGroupInfo>) {
+        self.bump_metadata_version();
+        let groups = &mut self.schema_mut().affinity_table_groups;
+        groups.retain(|_, held| held.id != id);
+        if let Some(group) = group {
+            groups.insert(group.name.lowercase().to_owned(), group);
+        }
+        self.bump_version();
+    }
+
     /// Go `infoSchemaMisc.setPolicy`: a policy loaded from meta, as stored
     /// (the references to it are by id).
     pub fn set_policy(&mut self, policy: tidb_model::PolicyInfo) {
@@ -1775,6 +1815,7 @@ impl SessionExtendedInfoSchema {
             self.schema_meta_version(),
         );
         copied.inherit_loader_state(self);
+        copied.schema_mut().affinity_table_groups = self.schema.affinity_table_groups.clone();
         copied.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
         copied
     }

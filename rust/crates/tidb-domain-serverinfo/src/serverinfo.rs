@@ -112,6 +112,10 @@ pub struct StaticInfo {
     /// and while one serves, DDL deletes retired groups after the commit.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gc_affinity_groups: bool,
+    /// Go `AffinityTableGroup`: this node supports affinity table groups. They
+    /// can only be used when every node advertises it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub affinity_table_group: bool,
 }
 
 impl std::fmt::Debug for StaticInfo {
@@ -134,6 +138,8 @@ impl std::fmt::Debug for StaticInfo {
             .field("schema_read_only", &self.schema_read_only)
             .field("disable_rpc", &self.disable_rpc)
             .field("storage_class_interval", &self.storage_class_interval)
+            .field("gc_affinity_groups", &self.gc_affinity_groups)
+            .field("affinity_table_group", &self.affinity_table_group)
             .finish()
     }
 }
@@ -287,6 +293,7 @@ mod tests {
                 disable_rpc: false,
                 storage_class_interval: false,
                 gc_affinity_groups: false,
+                affinity_table_group: false,
             },
             dynamic_info: DynamicInfo {
                 labels: [("foo".to_owned(), "bar".to_owned())].into_iter().collect(),

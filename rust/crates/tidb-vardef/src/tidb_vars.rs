@@ -1685,6 +1685,11 @@ pub const TIDB_INDEX_LOOK_UP_PUSH_DOWN_POLICY: &str = "tidb_index_lookup_pushdow
 /// TiDBEnableConnectionEventLog controls whether to log connection events.
 /// Go `TiDBEnableConnectionEventLog`.
 pub const TIDB_ENABLE_CONNECTION_EVENT_LOG: &str = "tidb_enable_connection_event_log";
+/// Go `TiDBEnableAffinityTableGroup`: whether affinity table groups can be created.
+pub const TIDB_ENABLE_AFFINITY_TABLE_GROUP: &str = "tidb_enable_affinity_table_group";
+/// Go `TiDBAffinityTableGroupMaxGlobalID`: the largest global ID that creating
+/// an affinity table group may reserve.
+pub const TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID: &str = "tidb_affinity_table_group_max_global_id";
 /// OptObjectiveDeterminate is a possible value for TiDBOptObjective.
 /// Go `OptObjectiveDeterminate`.
 pub const OPT_OBJECTIVE_DETERMINATE: &str = "determinate";

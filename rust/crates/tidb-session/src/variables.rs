@@ -487,6 +487,13 @@ impl Session {
         value: String,
         is_global: bool,
     ) -> Result<(), DriverError> {
+        // Go checks the validated value, which is ON for exactly these.
+        if is_global
+            && name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_ENABLE_AFFINITY_TABLE_GROUP)
+            && tidb_vardef::option_values::tidb_opt_on(&value)
+        {
+            tidb_domain_infosync::check_affinity_table_group_supported()?;
+        }
         if is_global {
             if let Some(services) = &self.domain_services {
                 let sysvars = std::sync::Arc::clone(&services.sysvars);

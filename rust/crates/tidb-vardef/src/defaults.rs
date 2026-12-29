@@ -930,6 +930,10 @@ pub const DEF_TIDB_INDEX_LOOK_UP_PUSH_DOWN_POLICY: &str = "hint-only";
 pub const DEF_ENABLE_CACHE_PREPARE_STMT: bool = false;
 /// Go `DefTiDBEnableConnectionEventLog` (= `false`).
 pub const DEF_TIDB_ENABLE_CONNECTION_EVENT_LOG: bool = false;
+/// Go `DefTiDBEnableAffinityTableGroup`.
+pub const DEF_TIDB_ENABLE_AFFINITY_TABLE_GROUP: bool = false;
+/// Go `DefTiDBAffinityTableGroupMaxGlobalID`.
+pub const DEF_TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID: i64 = 1 << 31;
 
 #[cfg(test)]
 mod tests {

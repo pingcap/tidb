@@ -48,6 +48,7 @@ KNOWN = [
     ("a NUL byte moves Go's column by one", "\0", r"^S ", r"^S "),
     ("unported: 558c417977, a parser on MATCH's column", r"(?i)fts_match_word\s*\(.*\bwith\b", r"", r""),
     ("unported: c767f6fd8c, storage class transitions", r"(?i)show\s+storage_class\s+transitions", r"", r"^S "),
+    ("Go master's affinity table groups (7f17723035), newer than the pin", r"(?i)affinity\s+(table|group)|affinity_table_group", r"", r""),
     ("a misplaced hint: Go warns twice when it reads the hint ahead", r"/\*\+", r"^A .*(8066.*){2}", r"^A .*8066"),
     ("CALIBRATE's third option twice: Go compares an option with the first two", r"(?i)^calibrate", r"^A ", r"Dupliated"),
     ("SWITCH_GROUP without a name: Go cannot restore it", r"(?i)switch_group\s*\(\s*``", r"^A |^R ", r"^A "),

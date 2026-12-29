@@ -575,7 +575,6 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     }
 
     /// Go `ShowExec.fetchAll`: the rows of one planned SHOW, by its type.
-    /// Only the kinds [`is_planned_show`] lists reach it.
     fn fetch_all(&mut self, leaf: &tidb_planner_core_operator_physicalop::PhysicalShow) -> Result<Vec<Vec<Datum>>, DriverError> {
         use tidb_ast::ShowStmtType as T;
         let contents = &leaf.contents;

@@ -29,7 +29,7 @@ use tidb_goruntime::GoString;
 
 use crate::table::ConstraintInfo;
 use crate::{
-    ActionType, ColumnDefaultValue, ColumnInfo, DBInfo, GoAny, GoAnyBytes, GoAnyJsonError,
+    ActionType, AffinityTableGroupInfo, ColumnDefaultValue, ColumnInfo, DBInfo, GoAny, GoAnyBytes, GoAnyJsonError,
     GoAnyValue, GoEqualityProjection, GoJsonProjection, GoJsonReference, GoJsonReferenceIdentity,
     GoJsonValue, GoShared, GoSharedPointerSlice, GoSharedSlice, GoTypeIdentity, GoTypeKind, Job,
     JobState, JobVersion, PartitionInfo, PolicyRefInfo, ResourceGroupInfo, TableInfo, TableMode,
@@ -398,6 +398,8 @@ pub enum JobArgsValue {
     RenameTables(Option<GoShared<RenameTablesArgs>>),
     /// `*model.ResourceGroupArgs`, including a typed nil pointer.
     ResourceGroup(Option<GoShared<ResourceGroupArgs>>),
+    /// `*model.AffinityTableGroupArgs`, including a typed nil pointer.
+    AffinityTableGroup(Option<GoShared<AffinityTableGroupArgs>>),
     /// `*model.DropSchemaArgs`, including a typed nil pointer.
     DropSchema(Option<GoShared<DropSchemaArgs>>),
     /// `*model.ModifySchemaArgs`, including a typed nil pointer.
@@ -505,6 +507,7 @@ impl JobArgsValue {
             Self::RenameTable(value) => job.fill_args(value.clone()),
             Self::RenameTables(value) => job.fill_args(value.clone()),
             Self::ResourceGroup(value) => job.fill_args(value.clone()),
+            Self::AffinityTableGroup(value) => job.fill_args(value.clone()),
             Self::DropSchema(value) => job.fill_args(value.clone()),
             Self::ModifySchema(value) => job.fill_args(value.clone()),
             Self::CreateTable(value) => job.fill_args(value.clone()),
@@ -562,6 +565,7 @@ impl JobArgsValue {
             Self::RenameTable(_) => "RenameTableArgs",
             Self::RenameTables(_) => "RenameTablesArgs",
             Self::ResourceGroup(_) => "ResourceGroupArgs",
+            Self::AffinityTableGroup(_) => "AffinityTableGroupArgs",
             Self::DropSchema(_) => "DropSchemaArgs",
             Self::ModifySchema(_) => "ModifySchemaArgs",
             Self::CreateTable(_) => "CreateTableArgs",
@@ -622,6 +626,7 @@ impl JobArgsValue {
             Self::RenameTable(value) => value.as_ref().map(GoShared::identity_address),
             Self::RenameTables(value) => value.as_ref().map(GoShared::identity_address),
             Self::ResourceGroup(value) => value.as_ref().map(GoShared::identity_address),
+            Self::AffinityTableGroup(value) => value.as_ref().map(GoShared::identity_address),
             Self::DropSchema(value) => value.as_ref().map(GoShared::identity_address),
             Self::ModifySchema(value) => value.as_ref().map(GoShared::identity_address),
             Self::CreateTable(value) => value.as_ref().map(GoShared::identity_address),
@@ -705,6 +710,11 @@ impl JobArgsValue {
             .go_json_projection(),
             Self::ResourceGroup(value) => GoTypedPointer::new(
                 model_type("ResourceGroupArgs", GoTypeKind::Struct),
+                value.clone(),
+            )
+            .go_json_projection(),
+            Self::AffinityTableGroup(value) => GoTypedPointer::new(
+                model_type("AffinityTableGroupArgs", GoTypeKind::Struct),
                 value.clone(),
             )
             .go_json_projection(),

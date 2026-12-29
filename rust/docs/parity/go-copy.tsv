@@ -117,7 +117,6 @@ idle	tidb-distsql::set_partition_key_ranges	4
 idle	tidb-distsql::set_partitions_and_handles	4
 idle	tidb-distsql::set_table_handles	4
 idle	tidb-distsql::set_txn_scope	4
-idle	tidb-domain-affinity::create_groups_if_not_exists	9
 idle	tidb-domain-affinity::get_groups	6
 idle	tidb-domain-core::get_ks_info_cache	10
 idle	tidb-domain-infosync::close_status_server	5
@@ -201,11 +200,9 @@ idle	tidb-memory::task_num_by_pattern	8
 idle	tidb-memory::wait_alloc	4
 idle	tidb-meta::copy_to	19
 idle	tidb-meta::get_history_ddl_count	7
-idle	tidb-meta::get_masking_policy	8
 idle	tidb-meta::get_masking_policy_id	4
 idle	tidb-meta::iter_all_tables	85
 idle	tidb-meta::iter_databases	7
-idle	tidb-meta::list_masking_policies	11
 idle	tidb-meta::restart_sequence_value	24
 idle	tidb-metaservice::resolve_etcd_dial_info	17
 idle	tidb-metrics::init_ruv2_metrics	9
@@ -682,7 +679,6 @@ near	tidb-mvservice::reschedule_mlog_purge tidb-mvservice::reschedule_mlog_purge
 near	tidb-mvservice::reschedule_mview tidb-mvservice::reschedule_mview_success	56
 near	tidb-mvservice::set_mlog_purge_hist_retention tidb-mvservice::set_mview_refresh_hist_retention	68
 near	tidb-objstore::try_lock_remote_read tidb-objstore::try_lock_remote_write	84
-near	tidb-parser::parse_admin_checksum tidb-parser::parse_admin_cleanup_table_lock	55
 near	tidb-parser::parse_auth_hash tidb-parser::parse_load_string_value	63
 near	tidb-parser::parse_cast tidb-parser::parse_json_sum_crc32	66	two productions of Go's grammar: ARRAY is optional in one and required, with its own error, in the other
 near	tidb-parser::parse_datetime_precision_func tidb-parser::parse_optional_braces_func	48
@@ -831,7 +827,6 @@ same	tidb-kv::release tikv-client-rs::put_token	76
 same	tidb-logutil::sample_err_verbose_logger_factory tidb-logutil::sample_logger_factory	67
 same	tidb-memory::wake tidb-mvservice::wake	31
 same	tidb-meta::code tidb-structure::code	30
-same	tidb-meta::databases tidb-meta::policies	48
 same	tidb-meta::gen_masking_policy_id tidb-meta::gen_placement_policy_id	41
 same	tidb-metrics::get_backfill_progress_by_table_id tidb-metrics::get_backfill_total_by_table_id	52	Go GetBackfillProgressByTableID and GetBackfillTotalByTableID are the same pair
 same	tidb-metrics::register_once@server.rs tidb-metrics::register_once@stats.rs	46
@@ -1279,7 +1274,6 @@ words	tidb-ddl-build::find_column_info tidb-model::find_column_info	3
 words	tidb-ddl-ingest::create_dir tidb-disk::create_dir_all_0750	6
 words	tidb-ddl-ingest::create_dir tidb-extsort::create_sort_directory	6
 words	tidb-ddl::check_request@foreign_key.rs tidb-ddl::check_request@modify_column.rs	15
-words	tidb-ddl::drop_table_meta tidb-ddl::rollback_create_materialized_view	30	Go writes the two sequences apart: onDropTableOrView's last step and rollbackCreateMaterializedView, with their own log lines
 words	tidb-ddl::expected_mview_cutover_del_range_cnt tidb-ddl::insert_mview_cutover_del_range	7	Go has both: one inserts the ranges, the test check counts them independently
 words	tidb-ddl::internal_ddl_context tidb-ddl::split_context	2
 words	tidb-ddl::masking_policy_type_from_expr tidb-model::new	9
@@ -1372,6 +1366,7 @@ words	tidb-kv::blocking tidb-unistore::serve_blocking	5
 words	tidb-kv::encode_tag_with_key tikv-client-rs::encode_element	9
 words	tidb-kv::name@kv_contract.rs tidb-kv::name@store_type.rs	7
 words	tidb-kv::range_entries tikv-client-rs::key_range	7
+words	tidb-kv::release tikv-client-rs::get_token	8	Go has two types too: kv.CoprRequestLimiter's TryAcquire/Release, and client-go util.RateLimit, which waits for a token
 words	tidb-kv::time_until_deadline tidb-store-driver-txn::remaining	5
 words	tidb-lightning-duplicate::common_prefix_length tidb-stats::common_prefix_length	5
 words	tidb-lightning-metric::histogram_opts tikv-client-rs::histogram_opts	6

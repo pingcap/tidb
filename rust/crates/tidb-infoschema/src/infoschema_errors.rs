@@ -50,6 +50,12 @@ pub static ERR_RESOURCE_GROUP_EXISTS: LazyLock<TerrorError> =
 /// Source `infoschema.ErrResourceGroupNotExists` (`pkg/infoschema/error.go:38`).
 pub static ERR_RESOURCE_GROUP_NOT_EXISTS: LazyLock<TerrorError> =
     LazyLock::new(|| std_err(Class::Schema, errcode::ErrResourceGroupNotExists));
+/// Source `infoschema.ErrAffinityTableGroupExists` (`pkg/infoschema/error.go`, Go master e25fbf9afd).
+pub static ERR_AFFINITY_TABLE_GROUP_EXISTS: LazyLock<TerrorError> =
+    LazyLock::new(|| std_err(Class::Schema, errcode::ErrAffinityTableGroupExists));
+/// Source `infoschema.ErrAffinityTableGroupNotExists` (`pkg/infoschema/error.go`, Go master e25fbf9afd).
+pub static ERR_AFFINITY_TABLE_GROUP_NOT_EXISTS: LazyLock<TerrorError> =
+    LazyLock::new(|| std_err(Class::Schema, errcode::ErrAffinityTableGroupNotExists));
 /// Source `infoschema.ErrResourceGroupInvalidBackgroundTaskName` (`pkg/infoschema/error.go:40`).
 pub static ERR_RESOURCE_GROUP_INVALID_BACKGROUND_TASK_NAME: LazyLock<TerrorError> =
     LazyLock::new(|| {
@@ -268,6 +274,10 @@ mod go_class_code_tests {
             errcode::ErrResourceGroupNotExists as isize,
             "infoschema::ERR_RESOURCE_GROUP_NOT_EXISTS"
         );
+        assert_eq!(super::ERR_AFFINITY_TABLE_GROUP_EXISTS.class(), TerrorClass::Schema, "infoschema::ERR_AFFINITY_TABLE_GROUP_EXISTS");
+        assert_eq!(super::ERR_AFFINITY_TABLE_GROUP_EXISTS.code().value(), errcode::ErrAffinityTableGroupExists as isize, "infoschema::ERR_AFFINITY_TABLE_GROUP_EXISTS");
+        assert_eq!(super::ERR_AFFINITY_TABLE_GROUP_NOT_EXISTS.class(), TerrorClass::Schema, "infoschema::ERR_AFFINITY_TABLE_GROUP_NOT_EXISTS");
+        assert_eq!(super::ERR_AFFINITY_TABLE_GROUP_NOT_EXISTS.code().value(), errcode::ErrAffinityTableGroupNotExists as isize, "infoschema::ERR_AFFINITY_TABLE_GROUP_NOT_EXISTS");
         assert_eq!(
             super::ERR_RESOURCE_GROUP_INVALID_BACKGROUND_TASK_NAME.class(),
             TerrorClass::Executor,

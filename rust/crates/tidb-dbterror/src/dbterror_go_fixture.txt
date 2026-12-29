@@ -236,3 +236,7 @@ ErrGeneratedColumnNamedFunctionIsNotAllowed3763ddl:3763Expression of generate
 ErrMaskingPolicyExists8268ddl:8268Masking policy '%-.192s' already exists
 ErrMaskingPolicyNotExists8269ddl:8269Unknown masking policy '%-.192s'
 ErrInvalidAffinityPolicy8266ddl:8266AFFINITY_POLICY must be 'auto' or 'fixed', got %s
+ErrAffinityTableGroupUnavailable8281ddl:8281Affinity table groups are unavailable: %s
+ErrInvalidAffinityTableGroup8282ddl:8282Invalid affinity table group: %s
+ErrAffinityTableGroupIDBudget8283ddl:8283Cannot reserve %d physical IDs for the affinity table group: the current global ID is %d, and it cannot exceed %s = %d after the reservation
+ErrAffinityTableGroupInconsistent8284ddl:8284Affinity table group conflicts with PD: %s

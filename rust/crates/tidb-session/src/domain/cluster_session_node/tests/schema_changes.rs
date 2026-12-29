@@ -168,6 +168,24 @@ impl ClusterDdl for ReportDdl {
         panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
     }
 
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let _ = (stmt, context);
+        panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let _ = (stmt, context);
+        panic!("this fixture reports DROP TABLE and option-only ALTER TABLE only")
+    }
+
     fn create_placement_policy(
         &self,
         _: &tidb_ast::CreatePlacementPolicyStmt,
@@ -666,6 +684,24 @@ impl ClusterDdl for UndeterminedDdl {
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         let _ = (statement, context);
+        Err(self.0.clone())
+    }
+
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let _ = (stmt, context);
+        Err(self.0.clone())
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        let _ = (stmt, context);
         Err(self.0.clone())
     }
 

@@ -1379,6 +1379,10 @@ pub fn skip_unsupported_ddl_job(job: &Job) -> bool {
         A::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
         // The balance policy of affinity groups is stored only in PD.
         A::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+        // Affinity table groups own physical IDs and affinity groups of the
+        // source cluster.
+        A::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+        A::ACTION_DROP_AFFINITY_TABLE_GROUP,
     ]
     .contains(&job.type_)
 }

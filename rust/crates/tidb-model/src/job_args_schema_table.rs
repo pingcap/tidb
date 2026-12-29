@@ -538,6 +538,53 @@ pub fn get_resource_group_args(
     get_or_decode_args(job)
 }
 
+/// Go `AffinityTableGroupArgs`: the arguments of affinity table group jobs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct AffinityTableGroupArgs {
+    /// Go `GroupInfo`. It only carries the ID and the name for
+    /// `ActionDropAffinityTableGroup`.
+    #[serde(default, skip_serializing_if = "field_shared_pointer_is_none")]
+    pub group_info: GoField<Option<GoShared<AffinityTableGroupInfo>>>,
+}
+
+impl JobArgs for AffinityTableGroupArgs {
+    fn into_job_args_value(value: Option<GoShared<Self>>) -> JobArgsValue {
+        JobArgsValue::AffinityTableGroup(value)
+    }
+
+    fn from_job_args_value(value: &JobArgsValue) -> Option<Option<GoShared<Self>>> {
+        match value {
+            JobArgsValue::AffinityTableGroup(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
+    fn get_args_v1(value: Option<&GoShared<Self>>, _: &Job) -> GoSharedSlice<GoAny> {
+        let info = value.expect("nil *AffinityTableGroupArgs receiver").read().group_info.get();
+        GoSharedSlice::from_vec(vec![typed_pointer_any(
+            model_type("AffinityTableGroupInfo", GoTypeKind::Struct),
+            info,
+        )])
+    }
+
+    fn decode_v1(job: &mut Job) -> Result<Option<GoShared<Self>>, serde_json::Error> {
+        let info = GoShared::new(AffinityTableGroupInfo::default());
+        let mut decoder = V1Decoder::new(job)?;
+        decoder.decode_pointee(&info, model_type("AffinityTableGroupInfo", GoTypeKind::Struct))?;
+        decoder.finish(job);
+        Ok(Some(GoShared::new(Self {
+            group_info: GoField::new(Some(info)),
+        })))
+    }
+}
+
+/// Go `GetAffinityTableGroupArgs`.
+pub fn get_affinity_table_group_args(
+    job: &mut Job,
+) -> Result<Option<GoShared<AffinityTableGroupArgs>>, serde_json::Error> {
+    get_or_decode_args(job)
+}
+
 /// Go `DropSchemaArgs`.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct DropSchemaArgs {

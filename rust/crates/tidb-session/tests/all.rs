@@ -28,6 +28,7 @@ tidb_planner_init::link!();
 
 mod planner_core_casetest_index_index_test;
 mod planner_core_casetest_integration_test;
+mod planner_core_casetest_plan_test;
 mod session_test_meta_session_test;
 mod session_test_session_test;
 mod session_test_variable_variable_test;

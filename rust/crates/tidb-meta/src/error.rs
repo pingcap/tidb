@@ -104,6 +104,10 @@ pub enum MetaError {
     ResourceGroupNotExists,
     /// Go `GetResourceGroup`'s ID-specific missing context.
     ResourceGroupIdNotExists(i64),
+    /// Go `CreateAffinityTableGroup`'s "already exists".
+    AffinityTableGroupIdExists(i64),
+    /// Go `UpdateAffinityTableGroup`'s "doesn't exist".
+    AffinityTableGroupIdNotExists(i64),
     /// A create operation received Go's invalid zero object ID.
     InvalidObjectId(&'static str),
     /// A generated global ID crossed Go `metadef.MaxUserGlobalID`.
@@ -158,6 +162,8 @@ impl fmt::Display for MetaError {
             }
             Self::Helper(message) => formatter.write_str(message),
             Self::InvalidObjectId(object) => write!(formatter, "{object}.ID is invalid"),
+            Self::AffinityTableGroupIdExists(id) => write!(formatter, "affinity table group id {id} already exists"),
+            Self::AffinityTableGroupIdNotExists(id) => write!(formatter, "affinity table group id {id} doesn't exist"),
             Self::GlobalIdExceedsLimit { generated, limit } => {
                 write!(formatter, "global id:{generated} exceeds the limit:{limit}")
             }

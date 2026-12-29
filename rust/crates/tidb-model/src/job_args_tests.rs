@@ -2359,6 +2359,33 @@ fn test_alter_table_affinity_args() {
     }
 }
 
+/// Go `TestAffinityTableGroupArgs`.
+#[test]
+fn test_affinity_table_group_args() {
+    let group = crate::AffinityTableGroupInfo {
+        id: 100,
+        name: CiString::new("Group1"),
+        partitions: 4,
+        member_slots: 8,
+        start_id: 101,
+        ..Default::default()
+    };
+    for action in [
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+        ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP,
+    ] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(crate::AffinityTableGroupArgs {
+                group_info: GoField::new(Some(GoShared::new(group.clone()))),
+            });
+            let mut job = encoded_job(version, action, args);
+            let decoded = crate::get_affinity_table_group_args(&mut job).unwrap().unwrap();
+            let decoded = decoded.read().group_info.get().unwrap();
+            assert_eq!(*decoded.read(), group);
+        }
+    }
+}
+
 /// Go `TestMaskingPolicyArgs`: round trips by action and version, and
 /// release-8.5's persisted alter actions (the parser's AST enums must not
 /// change what a job means).

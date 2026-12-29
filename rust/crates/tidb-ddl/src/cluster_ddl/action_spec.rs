@@ -60,6 +60,8 @@ pub(super) fn run_step(
         ActionType::ACTION_CREATE_RESOURCE_GROUP => resource_group::on_create_resource_group(txn, active),
         ActionType::ACTION_ALTER_RESOURCE_GROUP => resource_group::on_alter_resource_group(txn, catalog, active),
         ActionType::ACTION_DROP_RESOURCE_GROUP => resource_group::on_drop_resource_group(txn, catalog, active),
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP => affinity_table_group::on_create_affinity_table_group(txn, active),
+        ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP => affinity_table_group::on_drop_affinity_table_group(txn, active),
         ActionType::ACTION_CREATE_MASKING_POLICY => masking_policy::on_create_masking_policy(txn, catalog, active),
         ActionType::ACTION_ALTER_MASKING_POLICY => masking_policy::on_alter_masking_policy(txn, catalog, active),
         ActionType::ACTION_DROP_MASKING_POLICY => masking_policy::on_drop_masking_policy(txn, active),
@@ -150,7 +152,12 @@ pub(super) fn run_cancel_step(
         | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => {
             rollingback::cancel_only_not_handled_job(active, SchemaState::NONE)
         }
-        ActionType::ACTION_DROP_FOREIGN_KEY => rollingback::cancel_only_not_handled_job(active, SchemaState::PUBLIC),
+        ActionType::ACTION_DROP_FOREIGN_KEY | ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP => {
+            rollingback::cancel_only_not_handled_job(active, SchemaState::PUBLIC)
+        }
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP => {
+            affinity_table_group::rollingback_create_affinity_table_group(active)
+        }
         ActionType::ACTION_DROP_SCHEMA => rollingback::rollingback_drop_schema(txn, active),
         ActionType::ACTION_DROP_TABLE
         | ActionType::ACTION_DROP_VIEW

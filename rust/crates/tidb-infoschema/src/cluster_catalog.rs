@@ -342,13 +342,15 @@ pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
         .iter()
         .map(|group| (**group).clone())
         .collect();
+    let affinity_table_groups = reader.affinity_table_groups().map_err(read)?;
     let databases = fetch_all_schemas_with_tables(&reader, skip_load_schema, keep, use_v2).map_err(read)?;
     let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
         databases,
         policies,
         resource_groups,
         schema_version,
-    );
+    )
+    .with_affinity_table_groups(affinity_table_groups);
     schema.set_schema_ts(ts);
     schema.set_uses_infoschema_v2(use_v2);
     Ok(schema)

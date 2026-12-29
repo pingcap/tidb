@@ -366,7 +366,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 // TODO: replace this case when ADMIN REPAIR AFFINITY TABLE
                 // GROUP is implemented as a synchronous admin command.
                 AdminStmt::RepairAffinityTableGroup(_) => {
-                    return Err(crate::calc_found_rows::not_supported_yet("ADMIN REPAIR AFFINITY TABLE GROUP"));
+                    return Err(crate::calc_found_rows::not_supported_yet(stmt.sem_command()));
                 }
                 AdminStmt::DropStats(drop) => self.require_insert_and_select_priv(drop.tables.iter()),
                 AdminStmt::Grant(grant) => {

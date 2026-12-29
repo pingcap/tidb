@@ -217,6 +217,9 @@ pub struct InvolvingSchemaInfo {
     /// The resource group name.
     #[serde(default, skip_serializing_if = "GoString::is_empty")]
     pub resource_group: GoString,
+    /// The affinity table group name.
+    #[serde(default, skip_serializing_if = "GoString::is_empty")]
+    pub affinity_table_group: GoString,
     /// The involvement mode.
     #[serde(default, skip_serializing_if = "is_exclusive_mode")]
     pub mode: InvolvingSchemaInfoMode,
@@ -1280,6 +1283,7 @@ impl Job {
                 normalize_involving_name(&mut info.table);
                 normalize_involving_name(&mut info.policy);
                 normalize_involving_name(&mut info.resource_group);
+                normalize_involving_name(&mut info.affinity_table_group);
             }
         });
     }
@@ -1291,10 +1295,13 @@ impl Job {
         }
         self.involving_schema_info.with_visible(|entries| {
             for info in entries {
-                match (info.policy.is_empty(), info.resource_group.is_empty()) {
-                    (true, true) => check_involving_table(&info.database, &info.table, false)?,
-                    (true, false) | (false, true)
-                        if info.database.is_empty() && info.table.is_empty() => {}
+                let other_objects = [&info.policy, &info.resource_group, &info.affinity_table_group]
+                    .into_iter()
+                    .filter(|name| !name.is_empty())
+                    .count();
+                match other_objects {
+                    0 => check_involving_table(&info.database, &info.table, false)?,
+                    1 if info.database.is_empty() && info.table.is_empty() => {}
                     _ => return Err(INVALID_INVOLVING_OBJECT_TYPES),
                 }
             }
@@ -1325,7 +1332,7 @@ fn marshal_args(
     Ok(PersistedRawJson::from_marshaled_bytes(bytes))
 }
 
-const INVALID_INVOLVING_OBJECT_TYPES: &str = "InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group";
+const INVALID_INVOLVING_OBJECT_TYPES: &str = "InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group, affinity table group";
 
 fn check_involving_table(
     database: &GoString,

@@ -203,6 +203,14 @@ impl PdAffinityClient for TruncateAffinityPdClient {
         self.get_affinity_groups(&ids)
     }
 
+    /// Go's embedded nil `pdhttp.Client`: never called.
+    fn get_region_label_rules_by_ids(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, PdHttpError> {
+        unreachable!("GetRegionLabelRulesByIDs")
+    }
+
     /// Go `truncateAffinityPDClient.UpdateAffinityGroupPolicies`: the mock
     /// manager's update, or a 500 after the first `policy_chunk_size` groups.
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError> {

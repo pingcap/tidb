@@ -378,6 +378,7 @@ fn try_load_schema_diffs<S: MetaSnapshot>(
             current.resource_groups().cloned().collect(),
             current.schema_meta_version(),
         )
+        .with_affinity_table_groups(current.all_affinity_table_groups().cloned().collect())
     } else {
         current.metadata_copy_for_diff(Some((&table_ids, &dropped_schemas)))?
     };
@@ -539,6 +540,11 @@ fn apply_diff<S: MetaSnapshot>(
         }
         ActionType::ACTION_DROP_RESOURCE_GROUP => {
             catalog.delete_resource_group_by_id(diff.schema_id);
+            Ok(Vec::new())
+        }
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP | ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP => {
+            let group = with_meta_reader(snapshot, |meta| meta.affinity_table_group(diff.schema_id))?;
+            catalog.apply_affinity_table_group(diff.schema_id, group);
             Ok(Vec::new())
         }
         ActionType::ACTION_CREATE_MASKING_POLICY

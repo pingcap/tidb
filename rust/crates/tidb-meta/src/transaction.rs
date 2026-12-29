@@ -38,6 +38,7 @@ use tidb_metadef::system::MAX_USER_GLOBAL_ID;
 use tidb_model::db::DBInfo;
 use tidb_model::masking_policy::MaskingPolicyInfo;
 use tidb_model::placement::PolicyInfo;
+use tidb_model::AffinityTableGroupInfo;
 use tidb_model::resource_group::{ResourceGroupInfo, ResourceGroupSettings};
 use tidb_model::schema_diff::SchemaDiff;
 use tidb_model::schema_state::SchemaState;
@@ -725,6 +726,18 @@ impl<T: MetaTransaction> Mutator<T> {
             .map_err(|_| MetaError::Storage("metadata transaction lock poisoned".to_owned()))
     }
 
+    /// The value of `field` in the meta hash `hash`.
+    fn hash_entry<R>(&self, hash: &[u8], field: &[u8], decode: impl FnOnce(&[u8]) -> Result<R>) -> Result<Option<R>> {
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction).h_get(hash, field)?.map(|stored| decode(&stored)).transpose()
+    }
+
+    /// Every value of the meta hash `hash`, in encoded field order.
+    fn hash_entries<R>(&self, hash: &[u8], decode: impl Fn(&[u8]) -> Result<R>) -> Result<Vec<R>> {
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction).h_get_all(hash)?.iter().map(|pair| decode(&pair.value)).collect()
+    }
+
     /// Applies a read-only assertion directly to the raw transaction.
     pub fn inspect<R>(&self, inspect: impl FnOnce(&T) -> R) -> Result<R> {
         self.lock().map(|transaction| inspect(&transaction))
@@ -904,21 +917,12 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetDatabase`.
     pub fn database(&self, database_id: i64) -> Result<Option<DBInfo>> {
-        let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .h_get(key::DBS, &key::db_key(database_id))?
-            .map(|stored| value::parse_db_info(&stored))
-            .transpose()
+        self.hash_entry(key::DBS, &key::db_key(database_id), value::parse_db_info)
     }
 
     /// Go `Mutator.ListDatabases`, preserving encoded field order.
     pub fn databases(&self) -> Result<Vec<DBInfo>> {
-        let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .h_get_all(key::DBS)?
-            .into_iter()
-            .map(|pair| value::parse_db_info(&pair.value))
-            .collect()
+        self.hash_entries(key::DBS, value::parse_db_info)
     }
 
     /// Go `Mutator.IterDatabases`, stopping at the first callback error.
@@ -1021,21 +1025,13 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetPolicy`.
     pub fn policy(&self, policy_id: i64) -> Result<PolicyInfo> {
-        let mut transaction = self.lock()?;
-        let stored = meta_structure(&mut *transaction)
-            .h_get(key::POLICIES, &key::policy_key(policy_id))?
-            .ok_or(MetaError::PolicyIdNotExists(policy_id))?;
-        value::parse_policy_info(&stored)
+        self.hash_entry(key::POLICIES, &key::policy_key(policy_id), value::parse_policy_info)?
+            .ok_or(MetaError::PolicyIdNotExists(policy_id))
     }
 
     /// Go `Mutator.ListPolicies` in encoded field order.
     pub fn policies(&self) -> Result<Vec<PolicyInfo>> {
-        let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .h_get_all(key::POLICIES)?
-            .into_iter()
-            .map(|pair| value::parse_policy_info(&pair.value))
-            .collect()
+        self.hash_entries(key::POLICIES, value::parse_policy_info)
     }
 
     /// Go `Mutator.DropPolicy`.
@@ -1086,25 +1082,13 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetMaskingPolicy`.
     pub fn get_masking_policy(&self, policy_id: i64) -> Result<MaskingPolicyInfo> {
-        let mut transaction = self.lock()?;
-        let stored = meta_structure(&mut *transaction)
-            .h_get(key::MASKING_POLICIES, &key::masking_policy_key(policy_id))?
-            .ok_or(MetaError::MaskingPolicyIdNotExists(policy_id))?;
-        serde_json::from_slice(value::detach_magic_byte(&stored)?)
-            .map_err(|error| MetaError::InvalidJson(error.to_string()))
+        self.hash_entry(key::MASKING_POLICIES, &key::masking_policy_key(policy_id), value::decode_object)?
+            .ok_or(MetaError::MaskingPolicyIdNotExists(policy_id))
     }
 
     /// Go `Mutator.ListMaskingPolicies` in encoded field order.
     pub fn list_masking_policies(&self) -> Result<Vec<MaskingPolicyInfo>> {
-        let mut transaction = self.lock()?;
-        meta_structure(&mut *transaction)
-            .h_get_all(key::MASKING_POLICIES)?
-            .into_iter()
-            .map(|pair| {
-                serde_json::from_slice(value::detach_magic_byte(&pair.value)?)
-                    .map_err(|error| MetaError::InvalidJson(error.to_string()))
-            })
-            .collect()
+        self.hash_entries(key::MASKING_POLICIES, value::decode_object)
     }
 
     /// Go `Mutator.DropMaskingPolicy`.
@@ -1161,11 +1145,8 @@ impl<T: MetaTransaction> Mutator<T> {
 
     /// Go `Mutator.GetResourceGroup`.
     pub fn resource_group(&self, group_id: i64) -> Result<Arc<ResourceGroupInfo>> {
-        let mut transaction = self.lock()?;
-        let stored = meta_structure(&mut *transaction)
-            .h_get(key::RESOURCE_GROUPS, &key::resource_group_key(group_id))?;
-        match stored {
-            Some(stored) => decode_resource_group(value::detach_magic_byte(&stored)?).map(Arc::new),
+        match self.hash_entry(key::RESOURCE_GROUPS, &key::resource_group_key(group_id), value::decode_object)? {
+            Some(group) => Ok(Arc::new(group)),
             None if group_id == DEFAULT_RESOURCE_GROUP_ID => Ok(default_group_meta_4_test()),
             None => Err(MetaError::ResourceGroupIdNotExists(group_id)),
         }
@@ -1174,12 +1155,8 @@ impl<T: MetaTransaction> Mutator<T> {
     /// Go `Mutator.ListResourceGroups`, adding the implicit default exactly
     /// when no stored group has lower-case name `default`.
     pub fn resource_groups(&self) -> Result<Vec<Arc<ResourceGroupInfo>>> {
-        let mut transaction = self.lock()?;
-        let mut groups = meta_structure(&mut *transaction)
-            .h_get_all(key::RESOURCE_GROUPS)?
-            .into_iter()
-            .map(|pair| decode_resource_group(value::detach_magic_byte(&pair.value)?).map(Arc::new))
-            .collect::<Result<Vec<_>>>()?;
+        let mut groups: Vec<Arc<ResourceGroupInfo>> =
+            self.hash_entries(key::RESOURCE_GROUPS, |stored| value::decode_object(stored).map(Arc::new))?;
         if !groups
             .iter()
             .any(|group| group.name.lowercase() == "default")
@@ -1187,6 +1164,55 @@ impl<T: MetaTransaction> Mutator<T> {
             groups.push(default_group_meta_4_test());
         }
         Ok(groups)
+    }
+
+    /// Go `Mutator.setAffinityTableGroup`.
+    fn set_affinity_table_group(&self, group: &AffinityTableGroupInfo) -> Result<()> {
+        let data = tidb_model::serde_helpers::to_go_json(group)
+            .map_err(|error| MetaError::InvalidJson(error.to_string()))?;
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction).h_set(
+            key::AFFINITY_TABLE_GROUPS,
+            &key::affinity_table_group_key(group.id),
+            &value::attach_magic_byte(&data),
+        )
+    }
+
+    /// Go `Mutator.CreateAffinityTableGroup`.
+    pub fn create_affinity_table_group(&self, group: &AffinityTableGroupInfo) -> Result<()> {
+        if group.id == 0 {
+            return Err(MetaError::InvalidObjectId("group"));
+        }
+        if self.affinity_table_group(group.id)?.is_some() {
+            return Err(MetaError::AffinityTableGroupIdExists(group.id));
+        }
+        self.set_affinity_table_group(group)
+    }
+
+    /// Go `Mutator.UpdateAffinityTableGroup`.
+    pub fn update_affinity_table_group(&self, group: &AffinityTableGroupInfo) -> Result<()> {
+        if self.affinity_table_group(group.id)?.is_none() {
+            return Err(MetaError::AffinityTableGroupIdNotExists(group.id));
+        }
+        self.set_affinity_table_group(group)
+    }
+
+    /// Go `Mutator.DropAffinityTableGroup`.
+    pub fn drop_affinity_table_group(&self, group_id: i64) -> Result<()> {
+        let mut transaction = self.lock()?;
+        meta_structure(&mut *transaction)
+            .h_del(key::AFFINITY_TABLE_GROUPS, &[&key::affinity_table_group_key(group_id)])
+    }
+
+    /// Go `Mutator.GetAffinityTableGroup`: `None` when the group doesn't
+    /// exist.
+    pub fn affinity_table_group(&self, group_id: i64) -> Result<Option<AffinityTableGroupInfo>> {
+        self.hash_entry(key::AFFINITY_TABLE_GROUPS, &key::affinity_table_group_key(group_id), value::decode_object)
+    }
+
+    /// Go `Mutator.ListAffinityTableGroups`.
+    pub fn affinity_table_groups(&self) -> Result<Vec<AffinityTableGroupInfo>> {
+        self.hash_entries(key::AFFINITY_TABLE_GROUPS, value::decode_object)
     }
 
     /// Go `Mutator.CreateTableOrView`.

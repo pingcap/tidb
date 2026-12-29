@@ -964,6 +964,24 @@ pub fn drop_placement_policy<E: ExecutorStore>(
     Executor::run(executor, "", context, |executor| executor.drop_placement_policy(statement))
 }
 
+/// Go `executor.CreateAffinityTableGroup`.
+pub fn create_affinity_table_group<E: ExecutorStore>(
+    executor: &E,
+    stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+    context: &dyn DdlSessionContext,
+) -> Result<ClusterDdlReport, MysqlError> {
+    Executor::run(executor, "", context, |executor| executor.create_affinity_table_group(stmt))
+}
+
+/// Go `executor.DropAffinityTableGroup`.
+pub fn drop_affinity_table_group<E: ExecutorStore>(
+    executor: &E,
+    stmt: &tidb_ast::DropAffinityTableGroupStmt,
+    context: &dyn DdlSessionContext,
+) -> Result<ClusterDdlReport, MysqlError> {
+    Executor::run(executor, "", context, |executor| executor.drop_affinity_table_group(stmt))
+}
+
 /// Go `executor.AlterSchema`: charset, then placement; the session runs the TiFlash loop.
 pub fn alter_schema<E: ExecutorStore>(
     executor: &E,

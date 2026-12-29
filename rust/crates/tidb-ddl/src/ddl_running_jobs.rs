@@ -30,6 +30,7 @@ struct Objects {
     schemas: HashMap<Vec<u8>, HashMap<Vec<u8>, i64>>,
     placement_policies: HashMap<Vec<u8>, i64>,
     resource_groups: HashMap<Vec<u8>, i64>,
+    affinity_table_groups: HashMap<Vec<u8>, i64>,
 }
 
 impl Objects {
@@ -37,6 +38,7 @@ impl Objects {
         self.schemas.is_empty()
             && self.placement_policies.is_empty()
             && self.resource_groups.is_empty()
+            && self.affinity_table_groups.is_empty()
     }
 }
 
@@ -138,6 +140,25 @@ impl RunningJobs {
                     ) {
                         return false;
                     }
+                    debug_assert!(
+                        info.policy == INVOLVING_NONE
+                            && info.resource_group == INVOLVING_NONE
+                            && info.affinity_table_group == INVOLVING_NONE,
+                        "InvolvingSchemaInfo should be like an enumerate type: {info:?}"
+                    );
+                    continue;
+                }
+                if info.affinity_table_group != INVOLVING_NONE {
+                    if checking
+                        .affinity_table_groups
+                        .contains_key(info.affinity_table_group.as_bytes())
+                    {
+                        return false;
+                    }
+                    debug_assert!(
+                        info.policy == INVOLVING_NONE && info.resource_group == INVOLVING_NONE,
+                        "InvolvingSchemaInfo should be like an enumerate type: {info:?}"
+                    );
                     continue;
                 }
                 if info.policy != INVOLVING_NONE {
@@ -268,6 +289,12 @@ fn add_objects(to_add: &mut Objects, info: &InvolvingSchemaInfo) {
             .entry(info.resource_group.as_bytes().to_vec())
             .or_default() += 1;
     }
+    if info.affinity_table_group != INVOLVING_NONE {
+        *to_add
+            .affinity_table_groups
+            .entry(info.affinity_table_group.as_bytes().to_vec())
+            .or_default() += 1;
+    }
 }
 
 /// Go `removeRunningWithoutLock`.
@@ -297,6 +324,12 @@ fn remove_running(j: &mut RunningJobsInner, job_id: i64, involves: &[InvolvingSc
             decrement(
                 &mut to_remove.resource_groups,
                 info.resource_group.as_bytes(),
+            );
+        }
+        if info.affinity_table_group != INVOLVING_NONE {
+            decrement(
+                &mut to_remove.affinity_table_groups,
+                info.affinity_table_group.as_bytes(),
             );
         }
     }
@@ -349,6 +382,7 @@ mod tests {
             } else {
                 InvolvingSchemaInfoMode::EXCLUSIVE
             },
+            ..Default::default()
         }
     }
 
@@ -361,6 +395,7 @@ mod tests {
             }
             assert!(checking.placement_policies.values().all(|v| *v > 0));
             assert!(checking.resource_groups.values().all(|v| *v > 0));
+            assert!(checking.affinity_table_groups.values().all(|v| *v > 0));
         }
     }
 
@@ -473,6 +508,28 @@ mod tests {
 
         assert!(!j.check_runnable(0, &[info("db3", "t3", "", "", false)]));
         assert!(!j.check_runnable(0, &[info("", "", "p1", "", false)]));
+
+        // Affinity table groups only conflict with the same name, running or
+        // pending.
+        let group = |name: &str| {
+            [InvolvingSchemaInfo {
+                affinity_table_group: name.into(),
+                ..Default::default()
+            }]
+        };
+        let (group0, group1) = (group("g0"), group("g1"));
+        assert!(j.check_runnable(5, &group0));
+        j.add_running(5, &group0);
+        check_invariants(&j);
+        assert!(!j.check_runnable(0, &group0));
+        assert!(j.check_runnable(0, &group1));
+        j.add_pending(&group1);
+        assert!(!j.check_runnable(0, &group1));
+        j.reset_all_pending();
+        j.remove_running(5, &group0);
+        check_invariants(&j);
+        assert!(j.read().exclusive.affinity_table_groups.is_empty());
+        assert!(j.check_runnable(0, &group0));
     }
 
     #[test]

@@ -130,7 +130,7 @@ impl SessionStmt {
 
 impl crate::ShowStmtType {
     /// The command name SEM's restricted-SQL list matches a SHOW against.
-    fn sem_command(self) -> &'static str {
+    pub fn sem_command(self) -> &'static str {
         use crate::ShowStmtType;
         match self {
             ShowStmtType::Grants => "SHOW GRANTS",

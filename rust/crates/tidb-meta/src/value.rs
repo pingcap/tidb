@@ -132,10 +132,14 @@ pub fn serialize_schema_diff(diff: &SchemaDiff) -> Result<Vec<u8>> {
     to_json(diff)
 }
 
+/// The JSON object behind a stored value's magic byte.
+pub(crate) fn decode_object<T: serde::de::DeserializeOwned>(stored: &[u8]) -> Result<T> {
+    from_json(detach_magic_byte(stored)?)
+}
+
 /// Go `ListPolicies`: JSON behind the magic byte.
 pub fn parse_policy_info(value: &[u8]) -> Result<PolicyInfo> {
-    let data = detach_magic_byte(value)?;
-    from_json(data)
+    decode_object(value)
 }
 
 /// The write side of [`parse_policy_info`]. Go `Mutator.CreatePolicy`.

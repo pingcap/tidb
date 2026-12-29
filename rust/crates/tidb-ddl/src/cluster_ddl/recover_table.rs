@@ -1057,6 +1057,8 @@ pub trait SnapshotMetaAt {
     fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError>;
     /// Go `snapMeta.ListDatabases()`.
     fn databases_at(&self, ts: u64) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
+    /// Go `snapMeta.ListAffinityTableGroups()`.
+    fn affinity_table_groups_at(&self, ts: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError>;
 }
 
 fn unknown(message: String) -> DdlPlanError {

@@ -45,6 +45,8 @@ pub const POLICIES: &[u8] = b"Policies";
 pub const MASKING_POLICIES: &[u8] = b"MaskingPolicies";
 /// Go `mResourceGroups`.
 pub const RESOURCE_GROUPS: &[u8] = b"ResourceGroups";
+/// Go `mAffinityTableGroups`.
+pub const AFFINITY_TABLE_GROUPS: &[u8] = b"AffinityTableGroups";
 /// Go `mPolicyGlobalID`.
 pub const POLICY_GLOBAL_ID: &[u8] = b"PolicyGlobalID";
 /// Go `mMaskingPolicyGlobalID`.
@@ -98,6 +100,8 @@ pub const POLICY_PREFIX: &str = "Policy";
 pub const MASKING_POLICY_PREFIX: &str = "MaskingPolicy";
 /// Go `mResourceGroupPrefix`.
 pub const RESOURCE_GROUP_PREFIX: &str = "RG";
+/// Go `mAffinityTableGroupPrefix`.
+pub const AFFINITY_TABLE_GROUP_PREFIX: &str = "ATG";
 
 /// Go `fmt.Appendf(nil, "%s:%d", prefix, id)`: every meta hash field and every
 /// ID-carrying meta key name shares this one shape.
@@ -323,6 +327,11 @@ pub fn resource_group_key(group_id: i64) -> Vec<u8> {
     prefixed_id(RESOURCE_GROUP_PREFIX, group_id)
 }
 
+/// Go `affinityTableGroupKey`.
+pub fn affinity_table_group_key(group_id: i64) -> Vec<u8> {
+    prefixed_id(AFFINITY_TABLE_GROUP_PREFIX, group_id)
+}
+
 /// Go `Mutator.jobIDKey`: signed ID reinterpreted as big-endian uint64.
 pub fn job_id_key(job_id: i64) -> [u8; 8] {
     (job_id as u64).to_be_bytes()
@@ -452,5 +461,11 @@ pub fn policies_kv_prefix() -> Vec<u8> {
 #[must_use]
 pub fn resource_group_kv_key(group_id: i64) -> Vec<u8> {
     encode_meta_key(RESOURCE_GROUPS, &resource_group_key(group_id))
+}
+
+/// The raw KV key holding one affinity table group.
+#[must_use]
+pub fn affinity_table_group_kv_key(group_id: i64) -> Vec<u8> {
+    encode_meta_key(AFFINITY_TABLE_GROUPS, &affinity_table_group_key(group_id))
 }
 

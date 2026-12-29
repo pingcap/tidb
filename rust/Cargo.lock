@@ -5839,6 +5839,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
 ]
 
 [[package]]
@@ -6768,6 +6769,7 @@ name = "tidb-domain-affinity"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-go-strconv",
@@ -6984,6 +6986,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-domain-affinity",
+ "tidb-domain-serverinfo",
  "tidb-encrypt",
  "tidb-errno",
  "tidb-expression-aggregation",

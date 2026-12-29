@@ -32,15 +32,16 @@ pub fn load_info_schema<S: MetaSnapshot>(
             .map(|table| Some(GoShared::new(table)))
             .collect(),
     );
-    let (policies, groups) = with_meta_reader(snapshot, |meta| {
-        Ok((meta.policies()?, meta.resource_groups()?))
+    let (policies, groups, affinity_table_groups) = with_meta_reader(snapshot, |meta| {
+        Ok((meta.policies()?, meta.resource_groups()?, meta.affinity_table_groups()?))
     })?;
     Ok(SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
         vec![GoShared::new(database)],
         policies,
         groups.iter().map(|group| (**group).clone()).collect(),
         version,
-    ))
+    )
+    .with_affinity_table_groups(affinity_table_groups))
 }
 
 /// Go `Loader.LoadWithTS`'s `legacyNextGen` initialization: whether the
