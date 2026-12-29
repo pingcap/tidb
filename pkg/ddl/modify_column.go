@@ -203,7 +203,7 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 	// Check at StateNone before any reorg, flag mutation, allocator migration, or non-revertible mark.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		if err = checkColumnReferencedByPartialCondition(tblInfo, oldCol.Name); err != nil {
-			if hasModifyFlag(oldCol) {
+			if args.ModifyColumnType != model.ModifyTypeRenameOnly && hasModifyFlag(oldCol) {
 				job.State = model.JobStateRollingback
 			} else {
 				job.State = model.JobStateCancelled

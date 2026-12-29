@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	"github.com/pingcap/tidb/pkg/ddl/ingest"
+	"github.com/pingcap/tidb/pkg/ddl/testargsv1"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/serverinfo"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -422,11 +423,27 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 		tk.MustQuery("show create table t").CheckContain("idx_partial")
 		tk.MustExec("set tidb_enable_fast_table_check = on")
 		tk.MustExec("admin check table t")
+
+		// Constant-folded partial predicates on NOT NULL columns still keep column dependencies.
+		tk.MustExec("drop table if exists t_folded")
+		t.Cleanup(func() { tk.MustExec("drop table if exists t_folded") })
+		for _, cond := range []string{"a is not null", "a is null"} {
+			tk.MustExec("drop table if exists t_folded")
+			tk.MustExec("create table t_folded (id int primary key, a int not null, v int, index idx_partial(v) where " + cond + ")")
+			for _, sql := range []string{
+				"alter table t_folded rename column a to b",
+				"alter table t_folded change column a b varchar(20)",
+				"alter table t_folded modify column a varchar(20)",
+				"alter table t_folded drop column a",
+			} {
+				tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
+			}
+		}
 	})
 
 	t.Run("concurrent with add partial index", func(t *testing.T) {
 		if *testkit.WithTiKV == "" {
-			if model.GetJobVerInUse() == model.JobVersion1 {
+			if kerneltype.IsClassic() && testargsv1.ForceV1 {
 				t.Skip("standalone TiDB uses DDL job v2")
 			}
 			standalone := kv.StandAloneTiDB
@@ -438,12 +455,16 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 			})
 		}
 
-		const addPartialSQL = "alter table t add index idx_partial(v) where a > 0"
+		const defaultAddPartialSQL = "alter table t add index idx_partial(v) where a > 0"
+		const defaultInsertSQL = "insert into t values (1, 1, 10, 'x'), (2, 0, 20, 'y')"
 		cases := []struct {
-			name      string
-			createSQL string
-			secondSQL string
-			forbidSub string
+			name           string
+			createSQL      string
+			insertSQL      string
+			addPartialSQL  string
+			secondSQL      string
+			forbidSub      string
+			skipAdminCheck bool
 		}{
 			{
 				name:      "reorg change column",
@@ -451,9 +472,21 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 				secondSQL: "alter table t change column a b varchar(20)",
 			},
 			{
-				name:      "index-reorg change column",
-				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64), index idx_a(a))",
-				secondSQL: "alter table t change column a b int unsigned",
+				name:          "folded predicate reorg change column",
+				createSQL:     "create table t (id int primary key, a int not null, v int, pad varchar(64))",
+				addPartialSQL: "alter table t add index idx_partial(v) where a is not null",
+				secondSQL:     "alter table t change column a b varchar(20)",
+				// Pre-existing planner/fast-check-table bugs panic on constant-folded
+				// IS NOT NULL partial indexes on NOT NULL columns
+				// (partidx.canBeImpliedFromExprs / quickPassGlobalChecksum).
+				skipAdminCheck: true,
+			},
+			{
+				name:          "index-reorg change column",
+				createSQL:     "create table t (id int primary key, a char(10) collate utf8mb4_bin, v int, pad varchar(64), index idx_a(a))",
+				insertSQL:     "insert into t values (1, 'x', 10, 'p'), (2, null, 20, 'q')",
+				addPartialSQL: "alter table t add index idx_partial(v) where a is not null",
+				secondSQL:     "alter table t change column a b varchar(20) collate utf8mb4_bin",
 			},
 			{
 				name:      "no-reorg change column",
@@ -480,6 +513,15 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				addPartialSQL := tc.addPartialSQL
+				if addPartialSQL == "" {
+					addPartialSQL = defaultAddPartialSQL
+				}
+				insertSQL := tc.insertSQL
+				if insertSQL == "" {
+					insertSQL = defaultInsertSQL
+				}
+
 				store := testkit.CreateMockStore(t)
 				tk := testkit.NewTestKit(t, store)
 				other := testkit.NewTestKit(t, store)
@@ -492,12 +534,14 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 					cleanupTK.MustExec("drop table if exists t")
 				})
 				tk.MustExec(tc.createSQL)
-				tk.MustExec("insert into t values (1, 1, 10, 'x'), (2, 0, 20, 'y')")
+				tk.MustExec(insertSQL)
 
 				submitted := make(chan struct{}, 2)
 				runAddPartial, runSecond := make(chan struct{}), make(chan struct{})
 				releaseAddPartial := sync.OnceFunc(func() { close(runAddPartial) })
 				releaseSecond := sync.OnceFunc(func() { close(runSecond) })
+				var wg sync.WaitGroup
+				defer wg.Wait()
 				defer releaseAddPartial()
 				defer releaseSecond()
 
@@ -524,9 +568,17 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 				}
 
 				addDone, secondDone := make(chan error, 1), make(chan error, 1)
-				go func() { addDone <- tk.ExecToErr(addPartialSQL) }()
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					addDone <- tk.ExecToErr(addPartialSQL)
+				}()
 				waitSubmitted(addDone)
-				go func() { secondDone <- other.ExecToErr(tc.secondSQL) }()
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					secondDone <- other.ExecToErr(tc.secondSQL)
+				}()
 				waitSubmitted(secondDone)
 
 				releaseAddPartial()
@@ -544,8 +596,17 @@ func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
 				if tc.forbidSub != "" {
 					require.NotContains(t, showRes.Rows()[0][1], tc.forbidSub)
 				}
-				tk.MustExec("set tidb_enable_fast_table_check = on")
-				tk.MustExec("admin check table t")
+				tbl, err := domain.GetDomain(tk.Session()).InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
+				require.NoError(t, err)
+				idx := tbl.Meta().FindIndexByName("idx_partial")
+				require.NotNil(t, idx)
+				require.Len(t, idx.AffectColumn, 1)
+				require.Equal(t, "a", idx.AffectColumn[0].Name.L)
+				if !tc.skipAdminCheck {
+					tk.MustQuery("select count(*) from t").Check(testkit.Rows("2"))
+					tk.MustExec("set tidb_enable_fast_table_check = on")
+					tk.MustExec("admin check table t")
+				}
 			})
 		}
 	})
