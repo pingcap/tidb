@@ -249,6 +249,22 @@ fn add_batch_ddl_jobs<S: StoreClient>(
         add_batch_ddl_jobs(recalc_job_ws, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
         return;
     }
+    // A job creating an affinity table group fails if it would use up the
+    // global ID budget. Submit it alone so that it does not fail other jobs.
+    let mut other_job_ws = other_job_ws;
+    let group = other_job_ws
+        .iter()
+        .position(|job_w| job_w.spec.job.type_ == ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP);
+    if let Some(i) = group.filter(|_| other_job_ws.len() > 1) {
+        let after = other_job_ws.split_off(i + 1);
+        let group = other_job_ws.split_off(i);
+        for part in [other_job_ws, group, after] {
+            if !part.is_empty() {
+                add_batch_ddl_jobs(part, opener, sess_pool, timeout, ddl_job_done_ch_map, server_state);
+            }
+        }
+        return;
+    }
     let start = std::time::Instant::now();
     // Each keyspace has its own value.
     let vardef = sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process);

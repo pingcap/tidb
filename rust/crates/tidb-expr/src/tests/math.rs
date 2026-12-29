@@ -291,7 +291,7 @@ fn math_functions() {
 /// `pkg/expression/builtin_math_test.go`. The production test also counts the
 /// ETReal truncation warning for `EXP('tidb')`; `e()` evaluates against
 /// `NoColumns`, whose sink discards, so these rows pin the VALUE and
-/// `warning_sink` in `crate::ops` pins the warning.
+/// `operator_signatures` pins the warning.
 #[test]
 fn exp_matches_go_source_vectors_and_arity() {
     for (sql, want) in [

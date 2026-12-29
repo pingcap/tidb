@@ -22,7 +22,7 @@ use tidb_jemalloc as _;
 pub mod refresh_source;
 
 use tidb_ast::{JoinNode, QueryStmt};
-use tidb_model::{SchemaState, TableInfo};
+use tidb_model::{ColumnInfo, SchemaState, TableInfo};
 use tidb_terror::MysqlError;
 
 /// Go `RefreshAdvisoryLockName`: the lock shared by a materialized view's
@@ -53,8 +53,8 @@ fn unsupported(message: &str) -> MysqlError {
 ///
 /// # Errors
 ///
-/// A CTE, a locking clause, SELECT INTO, or a single table read AS OF or
-/// TABLESAMPLE.
+/// A CTE, a locking clause, SELECT INTO, DEFAULT(column), or a single table
+/// read AS OF or TABLESAMPLE.
 pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlError> {
     let QueryStmt::Select(select) = select else {
         return Ok(());
@@ -67,6 +67,12 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
     }
     if select.into_outfile.is_some() {
         return Err(unsupported("CREATE MATERIALIZED VIEW does not support SELECT INTO"));
+    }
+    // DEFAULT(col) can change without generating log rows. FAST refresh also
+    // evaluates the predicate against the log, which has its own column
+    // defaults.
+    if tidb_ast::any_expr(&**select, |expr| matches!(expr, tidb_ast::Expr::Default(_))) {
+        return Err(unsupported("CREATE MATERIALIZED VIEW does not support DEFAULT(column) expressions"));
     }
     let Some(from) = &select.from else {
         return Ok(());
@@ -82,6 +88,42 @@ pub fn check_materialized_view_select(select: &QueryStmt) -> Result<(), MysqlErr
     }
     if table.sample.is_some() {
         return Err(unsupported("CREATE MATERIALIZED VIEW does not support TABLESAMPLE"));
+    }
+    Ok(())
+}
+
+/// Go `CheckVirtualColumnDefaults`: rejects DEFAULT(column) reachable through
+/// virtual columns used by the view. Stored values are not recomputed when a
+/// default changes. `cols` are the base table's columns, `used_cols` the
+/// folded names the view reads (Go walks a map; this names the first in
+/// reference order).
+///
+/// # Errors
+///
+/// A virtual generated column whose expression has a DEFAULT(column).
+pub fn check_virtual_column_defaults(cols: &[ColumnInfo], used_cols: &[String]) -> Result<(), MysqlError> {
+    let mut checked: Vec<String> = Vec::new();
+    let mut pending: Vec<String> = used_cols.iter().rev().cloned().collect();
+    while let Some(name) = pending.pop() {
+        let Some(col) = cols.iter().find(|col| col.name.lowercase() == name).filter(|col| col.is_virtual_generated()) else {
+            continue;
+        };
+        if checked.contains(&name) {
+            continue;
+        }
+        checked.push(name);
+        // `dependences` records references to other columns but omits
+        // DEFAULT's argument.
+        let text = col.generated_expr_string.to_string();
+        let expr = tidb_model::generated_expr::parse_expression(&text)
+            .map_err(|error| MysqlError::unknown(error.compatibility_message(&text)))?;
+        if tidb_ast::any_expr(&expr, |expr| matches!(expr, tidb_ast::Expr::Default(_))) {
+            return Err(unsupported(&format!(
+                "CREATE MATERIALIZED VIEW does not support DEFAULT(column) in virtual generated column {}",
+                col.name.original()
+            )));
+        }
+        pending.extend(col.dependences.snapshot().iter().map(ToString::to_string));
     }
     Ok(())
 }

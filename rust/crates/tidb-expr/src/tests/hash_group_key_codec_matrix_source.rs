@@ -106,12 +106,12 @@ fn cases() -> Vec<Case> {
             ft: field_type(FieldTypeCode::NewDecimal),
             values: vec![
                 Datum::Null,
-                Datum::new_decimal(Decimal::from_signed_literal("0")),
-                Datum::new_decimal(Decimal::from_signed_literal("-1.250")),
-                Datum::new_decimal(Decimal::from_signed_literal("999999999.999")),
-                Datum::new_decimal(Decimal::from_signed_literal("1.500")),
+                Datum::new_decimal(Decimal::from_literal("0")),
+                Datum::new_decimal(Decimal::from_literal("-1.250")),
+                Datum::new_decimal(Decimal::from_literal("999999999.999")),
+                Datum::new_decimal(Decimal::from_literal("1.500")),
                 Datum::Null,
-                Datum::new_decimal(Decimal::from_signed_literal("-0.125")),
+                Datum::new_decimal(Decimal::from_literal("-0.125")),
             ],
         },
         Case {

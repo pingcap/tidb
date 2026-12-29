@@ -1,0 +1,4087 @@
+## a_timestamp_default
+SET time_zone = '+00:00'
+SET timestamp = 1234
+SET sql_mode = default
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:13
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:13
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '0000-00-00 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27 20:20:20
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27 20:20:20
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 51 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT FALSE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -0.4)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 50 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 50 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT NOW())
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT CURRENT_DATE)
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect datetime value: 'CURRENT_DATE'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT (CURRENT_DATE))
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect datetime value: 'CURRENT_DATE'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 58 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+SET sql_mode = ''
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:13
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:13
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '0000-00-00 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27 20:20:20
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27 20:20:20
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 51 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT FALSE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -0.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 50 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 50 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT NOW())
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT CURRENT_DATE)
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect datetime value: 'CURRENT_DATE'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT (CURRENT_DATE))
+=> ERR 1292 Incorrect datetime value: 'CURRENT_DATE'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect datetime value: 'CURRENT_DATE'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 58 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIMESTAMP NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+## a_datetime_default
+SET time_zone = '+00:00'
+SET timestamp = 1234
+SET sql_mode = default
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:13
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:13
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '0000-00-00 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27 20:20:20
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27 20:20:20
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 50 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT FALSE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -0.4)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT NOW())
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT CURRENT_TIMESTAMP)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT CURRENT_DATE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT (CURRENT_DATE))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 57 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+SET sql_mode = ''
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:13
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:13
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '0000-00-00 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27 20:20:20
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27 20:20:20
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 50 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT FALSE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -0.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 49 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT NOW())
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT CURRENT_TIMESTAMP)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT CURRENT_DATE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT (CURRENT_DATE))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 57 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00
+DROP TABLE IF EXISTS t
+## a_date_default
+SET time_zone = '+00:00'
+SET timestamp = 1234
+SET sql_mode = default
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '0000-00-00 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 46 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT FALSE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -0.4)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT NOW())
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT CURRENT_TIMESTAMP)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT CURRENT_DATE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT (CURRENT_DATE))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+SET sql_mode = ''
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '0000-00-00 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 46 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT FALSE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -0.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT NOW())
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT CURRENT_TIMESTAMP)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT CURRENT_DATE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT (CURRENT_DATE))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_DATE
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATE NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12
+DROP TABLE IF EXISTS t
+## a_datetime_3_default
+SET time_zone = '+00:00'
+SET timestamp = 1234
+SET sql_mode = default
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12.600
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12.600
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '0000-00-00 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27 20:20:20.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27 20:20:20.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -0)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT FALSE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -0.4)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT NOW())
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP(3))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP(3)
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT CURRENT_DATE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT (CURRENT_DATE))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 60 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+SET sql_mode = ''
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12.600
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12.600
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '20121212')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '0000-00-00 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2020-03-27 20:20:20.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2020-03-27 20:20:20.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 'current_timestamp')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 'x')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT '')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -1)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 10:11:12.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 10:11:12.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT +20121212)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -20121212)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 20121212.6)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 1e3)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 18446744073709551615)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 9223372036854775808)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT TRUE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT FALSE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT 0x3230)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT b'1')
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -0.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 0000-00-00 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|0000-00-00 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT +20121212.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 52 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT NOW())
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT CURRENT_TIMESTAMP(3))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS CURRENT_TIMESTAMP(3)
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|1970-01-01 00:20:34.000
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT CURRENT_DATE)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT (CURRENT_DATE))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 55 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 60 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c DATETIME(3) NULL DEFAULT _utf8mb4'2012-12-12')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 2012-12-12 00:00:00.000
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|2012-12-12 00:00:00.000
+DROP TABLE IF EXISTS t
+## a_time_default
+SET time_zone = '+00:00'
+SET timestamp = 1234
+SET sql_mode = default
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 10:11:13
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|10:11:13
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '20121212')
+=> ERR 1292 Truncated incorrect time value: '20121212'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: '20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1292 Truncated incorrect time value: '2012-13-12 00:00:00'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: '2012-13-12 00:00:00'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '0000-00-00 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 20:20:20
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|20:20:20
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 'current_timestamp')
+=> ERR 1292 Truncated incorrect time value: 'current_timestamp'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: 'current_timestamp'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 'x')
+=> ERR 1292 Truncated incorrect time value: 'x'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: 'x'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '')
+=> ERR 1292 Truncated incorrect time value: ''
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: ''
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 1)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:01
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -1)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS -00:00:01
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|-00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 20121212)
+=> ERR 1292 Incorrect time value: '20121212'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 10:11:12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|10:11:12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT +20121212)
+=> ERR 1292 Incorrect time value: '20121212'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -20121212)
+=> ERR 1292 Incorrect time value: '-20121212'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '-20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 46 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 20121212.6)
+=> ERR 1292 Incorrect time value: '20121212.6'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212.6'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 1e3)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:10:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:10:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 18446744073709551615)
+=> ERR 1690 constant 18446744073709551615 overflows bigint
+SHOW WARNINGS
+=> RS Error|1690|constant 18446744073709551615 overflows bigint
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 9223372036854775808)
+=> ERR 1690 constant 9223372036854775808 overflows bigint
+SHOW WARNINGS
+=> RS Error|1690|constant 9223372036854775808 overflows bigint
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT TRUE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:01
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT FALSE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 0x3230)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 12848
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|01:28:48
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT b'1')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 1
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -0.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT +20121212.4)
+=> ERR 1292 Incorrect time value: '20121212.4'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212.4'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT NOW())
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT CURRENT_TIMESTAMP)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT CURRENT_DATE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT (CURRENT_DATE))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT _utf8mb4'2012-12-12')
+=> ERR 1292 Truncated incorrect time value: '2012-12-12'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: '2012-12-12'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+SET sql_mode = ''
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2012-12-12 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2012-12-12 10:11:12.6')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 10:11:13
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|10:11:13
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '20121212')
+=> ERR 1292 Truncated incorrect time value: '20121212'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: '20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2012-13-12 00:00:00')
+=> ERR 1292 Truncated incorrect time value: '2012-13-12 00:00:00'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: '2012-13-12 00:00:00'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '0000-00-00 00:00:00')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '2020-03-27 20:20:20 123456')
+SHOW WARNINGS
+=> RS Warning|1292|Truncated incorrect datetime value: '2020-03-27 20:20:20 123456'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 20:20:20
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|20:20:20
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 'current_timestamp')
+=> ERR 1292 Truncated incorrect time value: 'current_timestamp'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: 'current_timestamp'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 'x')
+=> ERR 1292 Truncated incorrect time value: 'x'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: 'x'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT '')
+=> ERR 1292 Truncated incorrect time value: ''
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: ''
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 1)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:01
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -0)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -1)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS -00:00:01
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|-00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 20121212)
+=> ERR 1292 Incorrect time value: '20121212'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 20121212101112)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 10:11:12
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|10:11:12
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT +20121212)
+=> ERR 1292 Incorrect time value: '20121212'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -20121212)
+=> ERR 1292 Incorrect time value: '-20121212'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '-20121212'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -(-20121212))
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 46 near "(-20121212))" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 20121212.6)
+=> ERR 1292 Incorrect time value: '20121212.6'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212.6'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 1e3)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:10:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:10:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 18446744073709551615)
+=> ERR 1690 constant 18446744073709551615 overflows bigint
+SHOW WARNINGS
+=> RS Error|1690|constant 18446744073709551615 overflows bigint
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 9223372036854775808)
+=> ERR 1690 constant 9223372036854775808 overflows bigint
+SHOW WARNINGS
+=> RS Error|1690|constant 9223372036854775808 overflows bigint
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT NULL)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS NULL
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|NULL
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT TRUE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:01
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT FALSE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT 0x3230)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 12848
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|01:28:48
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT b'1')
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 1
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:01
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -0.4)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT +20121212.4)
+=> ERR 1292 Incorrect time value: '20121212.4'
+SHOW WARNINGS
+=> RS Error|1292|Incorrect time value: '20121212.4'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -'0')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'0')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT -'x')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "'x')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT ~0)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "~0)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT !1)
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 45 near "!1)" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT NOW())
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT CURRENT_TIMESTAMP)
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT CURRENT_TIMESTAMP(3))
+=> ERR 1067 Invalid default value for 'c'
+SHOW WARNINGS
+=> RS Error|1067|Invalid default value for 'c'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT CURRENT_DATE)
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT (CURRENT_DATE))
+SHOW WARNINGS
+=> RS 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 00:00:00
+INSERT INTO t (id) VALUES (1)
+SELECT * FROM t
+=> RS 1|00:00:00
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT DATE '2012-12-12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 48 near "DATE '2012-12-12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT TIMESTAMP '2012-12-12 10:11:12')
+=> ERR 1064 You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use line 1 column 53 near "TIMESTAMP '2012-12-12 10:11:12')" 
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t
+CREATE TABLE t (id INT, c TIME NULL DEFAULT _utf8mb4'2012-12-12')
+=> ERR 1292 Truncated incorrect time value: '2012-12-12'
+SHOW WARNINGS
+=> RS Error|1292|Truncated incorrect time value: '2012-12-12'
+SELECT column_default FROM information_schema.columns WHERE table_schema = 'test' AND table_name = 't' AND column_name = 'c'
+=> RS 
+INSERT INTO t (id) VALUES (1)
+=> ERR 1146 Table 'test.t' doesn't exist
+SELECT * FROM t
+=> ERR 1146 Table 'test.t' doesn't exist
+DROP TABLE IF EXISTS t

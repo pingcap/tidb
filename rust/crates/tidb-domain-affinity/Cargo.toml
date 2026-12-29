@@ -16,6 +16,7 @@ tidb-go-url = { path = "../tidb-go-url" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 serde.workspace = true
+serde_json.workspace = true
 tracing = "0.1"
 
 [dev-dependencies]

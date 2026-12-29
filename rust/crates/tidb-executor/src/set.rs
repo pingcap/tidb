@@ -130,6 +130,14 @@ fn set_sys_variable(
     }
     let mut is_instance = v.is_instance;
     if sys_var.has_instance_scope() && !v.is_global && enable_legacy_instance_scope(ctx) {
+        // The planner checks explicit SET INSTANCE, but the implicit instance
+        // write is only known here.
+        if !v.is_instance && !ctx.privilege_manager().request_dynamic_verification("SYSTEM_VARIABLES_ADMIN", false) {
+            return Err(DriverError::from(
+                tidb_plannererrors::ERR_SPECIFIC_ACCESS_DENIED
+                    .gen_with_stack_by_args(&["SUPER or SYSTEM_VARIABLES_ADMIN".into()]),
+            ));
+        }
         // For backward compatibility we change the assignment to INSTANCE
         // and warn that this will not be supported in future
         // (Go `ErrInstanceScope`).

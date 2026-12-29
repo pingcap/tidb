@@ -84,7 +84,7 @@ fn from_json<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T> {
 
 /// Encodes exactly as Go's `json.Marshal` does, HTML escaping and float
 /// formatting included.
-fn to_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(crate) fn to_json<T: serde::Serialize>(value: &T) -> Result<Vec<u8>> {
     tidb_model::serde_helpers::to_go_json(value)
         .map_err(|err| MetaError::InvalidJson(err.to_string()))
 }
@@ -132,10 +132,14 @@ pub fn serialize_schema_diff(diff: &SchemaDiff) -> Result<Vec<u8>> {
     to_json(diff)
 }
 
+/// The JSON object behind a stored value's magic byte.
+pub(crate) fn decode_object<T: serde::de::DeserializeOwned>(stored: &[u8]) -> Result<T> {
+    from_json(detach_magic_byte(stored)?)
+}
+
 /// Go `ListPolicies`: JSON behind the magic byte.
 pub fn parse_policy_info(value: &[u8]) -> Result<PolicyInfo> {
-    let data = detach_magic_byte(value)?;
-    from_json(data)
+    decode_object(value)
 }
 
 /// The write side of [`parse_policy_info`]. Go `Mutator.CreatePolicy`.

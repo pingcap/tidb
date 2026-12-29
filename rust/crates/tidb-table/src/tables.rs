@@ -193,46 +193,96 @@ fn extract_columns_from_expression(
     Ok(columns)
 }
 
-/// Options shared by table mutations and index writes.
-///
-/// Go stores an opaque `context.Context` handle in `commonMutateOpt`, and its
-/// source test observes that the SAME handle survives every derived option.
-/// Rust keeps its native [`crate::StmtContext`] behind `Rc` for that reason:
-/// an update can derive add-record and create-index options without replacing
-/// the statement object with a value snapshot.
-#[derive(Clone, Default)]
-struct CommonMutateOptions {
-    context: Option<std::rc::Rc<dyn tidb_tblctx::MutateContext>>,
+/// Go `table.DupKeyCheckMode`: how a record or index write checks its keys
+/// for duplicates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DupKeyCheckMode {
+    /// The keys are looked up in the storage while the row is written.
+    #[default]
+    InPlace,
+    /// Only the transaction's own writes are looked up: the pessimistic lock
+    /// or the prewrite checks the rest.
+    Lazy,
+    /// The caller checked the keys.
+    Skip,
 }
 
-/// Go `table.AddRecordOpt`, in the fields exercised by
-/// `pkg/table/table_test.go::TestOptions`.
-#[derive(Clone, Default)]
+/// Go `table.PessimisticLazyDupKeyCheckMode`: when a pessimistic transaction
+/// does the check [`DupKeyCheckMode::Lazy`] leaves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PessimisticLazyDupKeyCheckMode {
+    /// When it locks the key.
+    #[default]
+    InAcquireLock,
+    /// In the prewrite.
+    InPrewrite,
+}
+
+/// Go `commonMutateOpt`. Its context is an argument of the writers here.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CommonMutateOpt {
+    dup_key_check: DupKeyCheckMode,
+    pessimistic_lazy_dup_key_check: PessimisticLazyDupKeyCheckMode,
+}
+
+/// The setters and readers every option set has from Go's embedded
+/// `commonMutateOpt`.
+macro_rules! common_mutate_opt {
+    ($opt:ident) => {
+        impl $opt {
+            /// Creates the Go zero-value option set.
+            #[must_use]
+            pub fn new() -> Self {
+                Self::default()
+            }
+
+            /// Go `DupKeyCheckMode`, given as an option.
+            #[must_use]
+            pub const fn with_dup_key_check(mut self, mode: DupKeyCheckMode) -> Self {
+                self.common.dup_key_check = mode;
+                self
+            }
+
+            /// Go `PessimisticLazyDupKeyCheckMode`, given as an option.
+            #[must_use]
+            pub const fn with_pessimistic_lazy_dup_key_check(mut self, mode: PessimisticLazyDupKeyCheckMode) -> Self {
+                self.common.pessimistic_lazy_dup_key_check = mode;
+                self
+            }
+
+            /// Go `DupKeyCheck`.
+            #[must_use]
+            pub const fn dup_key_check(&self) -> DupKeyCheckMode {
+                self.common.dup_key_check
+            }
+
+            /// Go `PessimisticLazyDupKeyCheck`.
+            #[must_use]
+            pub const fn pessimistic_lazy_dup_key_check(&self) -> PessimisticLazyDupKeyCheckMode {
+                self.common.pessimistic_lazy_dup_key_check
+            }
+        }
+    };
+}
+
+common_mutate_opt!(AddRecordOpt);
+common_mutate_opt!(UpdateRecordOpt);
+common_mutate_opt!(CreateIdxOpt);
+
+/// Go `table.AddRecordOpt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AddRecordOpt {
-    common: CommonMutateOptions,
+    common: CommonMutateOpt,
     is_update: bool,
     generate_record_id: bool,
-    reserve_auto_id: usize,
+    reserve_auto_id: u64,
 }
 
 impl AddRecordOpt {
-    /// Creates the Go zero-value option set.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Go `WithCtx` for an add-record operation.
-    #[must_use]
-    pub fn with_ctx(mut self, context: std::rc::Rc<dyn tidb_tblctx::MutateContext>) -> Self {
-        self.common.context = Some(context);
-        self
-    }
-
     /// Go `IsUpdate`: the add is the insert half of an update and therefore
     /// allocates a replacement row id when the table has no clustered handle.
     #[must_use]
-    pub fn for_update(mut self) -> Self {
+    pub const fn for_update(mut self) -> Self {
         self.is_update = true;
         self.generate_record_id = true;
         self
@@ -240,15 +290,9 @@ impl AddRecordOpt {
 
     /// Go `WithReserveAutoIDHint`.
     #[must_use]
-    pub fn with_reserve_auto_id_hint(mut self, count: usize) -> Self {
+    pub const fn with_reserve_auto_id_hint(mut self, count: u64) -> Self {
         self.reserve_auto_id = count;
         self
-    }
-
-    /// The statement context propagated by `WithCtx`.
-    #[must_use]
-    pub fn context(&self) -> Option<&std::rc::Rc<dyn tidb_tblctx::MutateContext>> {
-        self.common.context.as_ref()
     }
 
     /// Whether this add belongs to an update.
@@ -265,46 +309,31 @@ impl AddRecordOpt {
 
     /// The auto-id batch size hinted by the caller.
     #[must_use]
-    pub const fn reserve_auto_id(&self) -> usize {
+    pub const fn reserve_auto_id(&self) -> u64 {
         self.reserve_auto_id
     }
 
     /// Go `AddRecordOpt.GetCreateIdxOpt`.
     #[must_use]
-    pub fn get_create_idx_opt(&self) -> CreateIdxOpt {
-        CreateIdxOpt {
-            common: self.common.clone(),
-            ..CreateIdxOpt::default()
-        }
+    pub const fn get_create_idx_opt(&self) -> CreateIdxOpt {
+        CreateIdxOpt { common: self.common, ignore_assertion: false, from_backfill: false }
     }
 }
 
 /// Go `table.UpdateRecordOpt`, including its conversions to the options used
 /// by the delete/add and index halves of an update.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UpdateRecordOpt {
-    common: CommonMutateOptions,
+    common: CommonMutateOpt,
     skip_write_untouched_indices: bool,
 }
 
 impl UpdateRecordOpt {
-    /// Creates the Go zero-value option set.
+    /// Go `SkipWriteUntouchedIndices`, given as an option.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Go `WithCtx` for an update-record operation.
-    #[must_use]
-    pub fn with_ctx(mut self, context: std::rc::Rc<dyn tidb_tblctx::MutateContext>) -> Self {
-        self.common.context = Some(context);
+    pub const fn with_skip_write_untouched_indices(mut self, skip: bool) -> Self {
+        self.skip_write_untouched_indices = skip;
         self
-    }
-
-    /// The statement context propagated by `WithCtx`.
-    #[must_use]
-    pub fn context(&self) -> Option<&std::rc::Rc<dyn tidb_tblctx::MutateContext>> {
-        self.common.context.as_ref()
     }
 
     /// Whether unchanged index entries may be left alone.
@@ -315,58 +344,32 @@ impl UpdateRecordOpt {
 
     /// Go `UpdateRecordOpt.GetAddRecordOpt`.
     #[must_use]
-    pub fn get_add_record_opt(&self) -> AddRecordOpt {
-        AddRecordOpt {
-            common: self.common.clone(),
-            is_update: true,
-            generate_record_id: true,
-            reserve_auto_id: 0,
-        }
+    pub const fn get_add_record_opt(&self) -> AddRecordOpt {
+        AddRecordOpt { common: self.common, is_update: true, generate_record_id: true, reserve_auto_id: 0 }
     }
 
     /// Go `UpdateRecordOpt.GetAddRecordOptKeepRecordID`.
     #[must_use]
-    pub fn get_add_record_opt_keep_record_id(&self) -> AddRecordOpt {
-        AddRecordOpt {
-            common: self.common.clone(),
-            is_update: true,
-            generate_record_id: false,
-            reserve_auto_id: 0,
-        }
+    pub const fn get_add_record_opt_keep_record_id(&self) -> AddRecordOpt {
+        AddRecordOpt { common: self.common, is_update: true, generate_record_id: false, reserve_auto_id: 0 }
     }
 
     /// Go `UpdateRecordOpt.GetCreateIdxOpt`.
     #[must_use]
-    pub fn get_create_idx_opt(&self) -> CreateIdxOpt {
-        CreateIdxOpt {
-            common: self.common.clone(),
-            ..CreateIdxOpt::default()
-        }
+    pub const fn get_create_idx_opt(&self) -> CreateIdxOpt {
+        CreateIdxOpt { common: self.common, ignore_assertion: false, from_backfill: false }
     }
 }
 
 /// Go `table.CreateIdxOpt`.
-#[derive(Clone, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CreateIdxOpt {
-    common: CommonMutateOptions,
+    common: CommonMutateOpt,
     ignore_assertion: bool,
     from_backfill: bool,
 }
 
 impl CreateIdxOpt {
-    /// Creates the Go zero-value option set.
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Go `WithCtx` for an index write.
-    #[must_use]
-    pub fn with_ctx(mut self, context: std::rc::Rc<dyn tidb_tblctx::MutateContext>) -> Self {
-        self.common.context = Some(context);
-        self
-    }
-
     /// Go `WithIgnoreAssertion`.
     #[must_use]
     pub fn with_ignore_assertion(mut self) -> Self {
@@ -381,10 +384,11 @@ impl CreateIdxOpt {
         self
     }
 
-    /// The statement context propagated by `WithCtx`.
+    /// Whether a check left to a pessimistic transaction waits for the
+    /// prewrite (`SetNeedConstraintCheckInPrewrite`).
     #[must_use]
-    pub fn context(&self) -> Option<&std::rc::Rc<dyn tidb_tblctx::MutateContext>> {
-        self.common.context.as_ref()
+    pub(crate) fn checks_in_prewrite(&self, pessimistic: bool) -> bool {
+        pessimistic && self.pessimistic_lazy_dup_key_check() == PessimisticLazyDupKeyCheckMode::InPrewrite
     }
 
     /// Whether the index write skips transaction assertions.
@@ -1659,15 +1663,6 @@ impl TableCommon {
         }
     }
 
-    /// [`TableCommon::stored_record`] without the bytes.
-    fn stored_record_key(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-    ) -> Result<Option<Key>, KvTableError> {
-        Ok(self.stored_record(store, handle)?.map(|(key, _)| key))
-    }
-
     /// One stored record per requested handle, in request order; `None`
     /// where the row is absent.
     ///
@@ -1807,6 +1802,21 @@ impl TableCommon {
             self.common_handle_offsets().to_vec(),
             self.common_handle_prefix_lengths().to_vec(),
             keep,
+            self.use_new_collation(),
+            context.clone(),
+        )
+    }
+
+    /// Go `makeupDecodeColMap`: a decoder over the writable columns, for a
+    /// backfill, whose index may be over a column the same job is adding.
+    pub fn row_decoder_writable(&self, context: &RowDecodeContext) -> Result<RowDecoder, KvTableError> {
+        let all_writable = self.writable_offsets.len() == self.columns.len();
+        RowDecoder::for_table_read(
+            Arc::clone(&self.columns),
+            self.pk_handle_offset(),
+            self.common_handle_offsets().to_vec(),
+            self.common_handle_prefix_lengths().to_vec(),
+            (!all_writable).then_some(&self.writable_offsets[..]),
             self.use_new_collation(),
             context.clone(),
         )
@@ -2082,23 +2092,15 @@ impl TableCommon {
         self.pk_handle_offset == Some(offset)
     }
 
-    /// The column offsets the handle carries, which the row value omits
-    /// (Go `CanSkip`: a PK handle column and a full-length common-handle
-    /// column are both skipped from the encoded row).
-    fn handle_column_offsets(&self) -> Vec<usize> {
-        match self.pk_handle_offset {
-            Some(offset) => vec![offset],
-            None => self.common_handle_offsets.clone(),
-        }
-    }
-
     /// Go `updateRecord`'s `handleChanged`: a column the handle is built
     /// from (`IsPKHandleColumn` / `IsCommonHandleColumn`) changed.
     #[must_use]
     pub fn handle_columns_changed(&self, old: &[Datum], new: &[Datum]) -> bool {
-        self.handle_column_offsets()
-            .into_iter()
-            .any(|offset| old.get(offset) != new.get(offset))
+        let changed = |offset: &usize| old.get(*offset) != new.get(*offset);
+        match &self.pk_handle_offset {
+            Some(offset) => changed(offset),
+            None => self.common_handle_offsets.iter().any(changed),
+        }
     }
 
     /// Builds one enforced, writable CHECK constraint from persisted metadata.
@@ -2352,9 +2354,21 @@ impl TableCommon {
         Ok((format.compose(shard, base), format.compose(shard, max)))
     }
 
+    /// Go `AllocHandle`: a new row id (`_tidb_rowid`), "first try to alloc if
+    /// the statement has reserved auto ID".
+    pub fn alloc_handle(&self, ctx: Option<&dyn tidb_tblctx::MutateContext>) -> Result<i64, KvTableError> {
+        let reserved = ctx
+            .and_then(|ctx| ctx.get_reserved_row_id_alloc())
+            .and_then(|reserved| reserved.write().consume());
+        match reserved {
+            Some(row_id) => Ok(row_id),
+            None => Ok(self.alloc_handle_ids(ctx, 1)?.1),
+        }
+    }
+
     /// Go `rebaseImplicitRowID`: a written `_tidb_rowid` lifts the counter by
     /// its incremental part, without the shard bits; a negative one never.
-    fn rebase_implicit_row_id(
+    pub fn rebase_implicit_row_id(
         &self,
         record_id: i64,
         ctx: Option<&dyn tidb_tblctx::MutateContext>,
@@ -2419,27 +2433,15 @@ impl TableCommon {
                 // future within this statement, by the following AddRecord()
                 // operation. Make the IDs continuous benefit for the
                 // performance of TiKV."
-                let reserved = ctx.and_then(|ctx| ctx.get_reserved_row_id_alloc());
                 if reserve_auto_id > 0 {
-                    if let Some(reserved) = reserved {
+                    if let Some(reserved) = ctx.and_then(|ctx| ctx.get_reserved_row_id_alloc()) {
                         let (base, max) = self.alloc_handle_ids(ctx, reserve_auto_id)?;
                         reserved
                             .write()
                             .reset(base, max);
                     }
                 }
-                // Go `AllocHandle`: "First try to alloc if the statement has
-                // reserved auto ID."
-                if let Some(reserved) = reserved {
-                    let consumed = reserved
-                        .write()
-                        .consume();
-                    if let Some(row_id) = consumed {
-                        return Ok(TableHandle::Int(row_id));
-                    }
-                }
-                let (_, row_id) = self.alloc_handle_ids(ctx, 1)?;
-                Ok(TableHandle::Int(row_id))
+                Ok(TableHandle::Int(self.alloc_handle(ctx)?))
             }
         }
     }
@@ -3571,46 +3573,48 @@ impl TableCommon {
         reserve_auto_id: u64,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<TableHandle, KvTableError> {
-        self.insert_row_in(store, row, row_id, reserve_auto_id, ctx, false, false, None, true)
+        if let Some(row_id) = row_id.filter(|row_id| *row_id != 0) {
+            self.rebase_implicit_row_id(row_id, None)?;
+        }
+        let opt = AddRecordOpt::new().with_reserve_auto_id_hint(reserve_auto_id);
+        self.table_add_record(store, row, row_id, opt, ctx, None)
     }
 
-    /// [`Self::insert_row_with_row_id`] for the INSERT executor, which names
-    /// the statement's duplicate-key mode. `lazy_dup_check` is Go
-    /// `DupKeyCheckLazy` (`pkg/executor/insert.go`'s
-    /// `optimizeDupKeyCheckForNormalInsert`, reached only by a NORMAL insert
-    /// under a pessimistic transaction): existence is consulted in the
-    /// statement's staged writes ONLY -- Go `GetLocal` -- and a miss stages
-    /// the row presumed absent (`kv.SetPresumeKeyNotExists`), deferring the
-    /// verdict to the commit's constraint check. The record key carries the
-    /// mark; distinct secondary entries use the same policy. Each deferred
-    /// key retains its own absence check and duplicate diagnostic.
-    pub fn insert_row_with_row_id_checked(
+    /// Go `Table.AddRecord`. `record_id` is the row's `_tidb_rowid` when the
+    /// caller holds it (Go passes it as the row's trailing datum,
+    /// `hasRecordID`): it is the handle as given, with no allocation and no
+    /// rebase of the table's counter, which belong to the statement that wrote
+    /// it (`adjustImplicitRowID`). `None` takes the handle from a clustered
+    /// table's key columns, or allocates one.
+    pub fn add_record(
         &self,
         store: &dyn TableStorage,
         row: &[Datum],
-        row_id: Option<i64>,
-        reserve_auto_id: u64,
+        record_id: Option<i64>,
+        opt: AddRecordOpt,
         ctx: &dyn tidb_tblctx::MutateContext,
-        lazy_dup_check: bool,
     ) -> Result<TableHandle, KvTableError> {
-        // Go `AddRecord(..., table.WithCtx(ctx))`'s region; its index
-        // writes take the caller's ctx (`GetCreateIdxOpt`), so they are its
-        // siblings.
-        let _add_record = tidb_tracing::start_thread_region("table.AddRecord");
         self.txn_ctx_add_cached_table(ctx, true)?;
         self.with_txn_staging(store, ctx, |table, store| {
-                table.insert_row_in(
-                    store,
-                    row,
-                    row_id,
-                    reserve_auto_id,
-                    ctx,
-                    lazy_dup_check,
-                    false,
-                    Some(ctx),
-                    true,
-                )
-            })
+            table.table_add_record(store, row, record_id, opt, ctx, Some(ctx))
+        })
+    }
+
+    /// Go's dispatch of `AddRecord` to `TableCommon` or `partitionedTable`.
+    fn table_add_record(
+        &self,
+        store: &dyn TableStorage,
+        row: &[Datum],
+        record_id: Option<i64>,
+        opt: AddRecordOpt,
+        ctx: &dyn tidb_exprctx::Columns,
+        stats_ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<TableHandle, KvTableError> {
+        if self.partition.is_some() {
+            self.partitioned_table_add_record(store, row, record_id, opt, ctx, stats_ctx)
+        } else {
+            self.physical_add_record(store, self.table_id, row, record_id, opt, ctx, stats_ctx)
+        }
     }
 
     /// Runs one row write with the statement's transaction staging attached
@@ -3669,244 +3673,115 @@ impl TableCommon {
             .filter(|value| !value.is_empty())
     }
 
-    /// [`Self::insert_row_with_row_id_checked`] for a normal clustered INSERT
-    /// whose caller already proved every record key absent in one batch read.
-    /// The batch proof helper refuses secondary-index tables; their ordinary
-    /// insert path chooses record and index duplicate checking together.
-    pub fn insert_row_with_row_id_checked_without_primary_duplicate_check(
-        &self,
-        store: &dyn TableStorage,
-        row: &[Datum],
-        row_id: Option<i64>,
-        reserve_auto_id: u64,
-        ctx: &dyn tidb_tblctx::MutateContext,
-        lazy_dup_check: bool,
-    ) -> Result<TableHandle, KvTableError> {
-        let _add_record = tidb_tracing::start_thread_region("table.AddRecord");
-        self.txn_ctx_add_cached_table(ctx, true)?;
-        self.with_txn_staging(store, ctx, |table, store| {
-                table.insert_row_in(
-                    store,
-                    row,
-                    row_id,
-                    reserve_auto_id,
-                    ctx,
-                    lazy_dup_check,
-                    true,
-                    Some(ctx),
-                    true,
-                )
-            })
-    }
-
-    /// Go `AddRecord` for a caller that already holds the row's record id
-    /// (Go passes it as the row's trailing datum, `hasRecordID`): the handle
-    /// is used as given, with no allocation and no rebase of the table's
-    /// counter, which belongs to the statement that wrote `_tidb_rowid`
-    /// (`adjustImplicitRowID`), not to the table. `None` derives a clustered
-    /// table's handle from its key columns. `lazy_dup_check` is the
-    /// statement's `DupKeyCheckLazy` option (Go
-    /// `optimizeDupKeyCheckForNormalInsert`). The system-table writers
-    /// (`tidb_syssession::system_row_write`) write through this.
-    pub fn add_record_with_record_id(
-        &mut self,
-        store: &dyn TableStorage,
-        row: &[Datum],
-        record_id: Option<i64>,
-        lazy_dup_check: bool,
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<TableHandle, KvTableError> {
-        let _add_record = tidb_tracing::start_thread_region("table.AddRecord");
-        self.txn_ctx_add_cached_table(ctx, true)?;
-        self.with_txn_staging(store, ctx, |table, store| {
-                table.insert_row_in(
-                    store,
-                    row,
-                    record_id,
-                    0,
-                    ctx,
-                    lazy_dup_check,
-                    false,
-                    Some(ctx),
-                    false,
-                )
-            })
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    /// Go `AddRecord`'s staging: `sh := memBuffer.Staging()`, `defer
+    /// Go's staging of one record write: `sh := memBuffer.Staging()`, `defer
     /// memBuffer.Cleanup(sh)`, and `memBuffer.Release(sh)` once the record and
     /// its indexes are written (and, with the mutation checker on, checked).
-    fn insert_row_in(
-        &self,
+    pub(crate) fn with_staging<T>(
         store: &dyn TableStorage,
-        row: &[Datum],
-        row_id: Option<i64>,
-        reserve_auto_id: u64,
-        ctx: &dyn tidb_exprctx::Columns,
-        lazy_dup_check: bool,
-        skip_primary_duplicate_check: bool,
-        stats_ctx: Option<&dyn tidb_tblctx::MutateContext>,
-        rebase_written_id: bool,
-    ) -> Result<TableHandle, KvTableError> {
+        write: impl FnOnce(tidb_kv::storage::StagingHandle) -> Result<T, KvTableError>,
+    ) -> Result<T, KvTableError> {
         let sh = store.staging();
-        let added = self.add_record_staged(
-            store,
-            row,
-            row_id,
-            reserve_auto_id,
-            ctx,
-            lazy_dup_check,
-            skip_primary_duplicate_check,
-            stats_ctx,
-            rebase_written_id,
-            sh,
-        );
-        match &added {
+        let written = write(sh);
+        match &written {
             Ok(_) => store.release(sh),
             Err(_) => store.cleanup(sh),
         }
-        added
+        written
     }
 
-    fn add_record_staged(
+    /// Go `TableCommon.addRecord` into the physical table `physical_id`.
+    /// `row` holds the public columns, or every column when it is the new row
+    /// of an update. The row is complete: evaluating it again would duplicate
+    /// warnings and could replace its converted generated values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn physical_add_record(
         &self,
         store: &dyn TableStorage,
+        physical_id: i64,
         row: &[Datum],
-        row_id: Option<i64>,
-        reserve_auto_id: u64,
+        record_id: Option<i64>,
+        opt: AddRecordOpt,
         ctx: &dyn tidb_exprctx::Columns,
-        lazy_dup_check: bool,
-        skip_primary_duplicate_check: bool,
         stats_ctx: Option<&dyn tidb_tblctx::MutateContext>,
-        rebase_written_id: bool,
-        sh: tidb_kv::storage::StagingHandle,
     ) -> Result<TableHandle, KvTableError> {
+        let _add_record = stats_ctx.map(|_| tidb_tracing::start_thread_region("table.AddRecord"));
         let zone = ctx.time_zone();
-        // Go AddRecord receives a row completed by the mutation executor.
-        // Re-evaluation here would duplicate warnings and could replace its
-        // converted/NULL-substituted generated values before index encoding.
-        //
-        // Go `partitionedTableAddRecord` finds the row's partition first, whose
-        // own `addRecord` checks the constraints.
-        let physical_id = self.locate_partition(row, ctx)?;
-        self.check_row_constraint_with_datum(row, ctx)?;
-        self.check_data_for_modify_column(row, stats_ctx)?;
-        // Go `AddRecord` writes `WritableCols`: past the public columns, the
-        // ones a DDL is adding or changing.
-        let write_row =
-            self.insert_write_row(row, ctx, stats_ctx, tidb_exprctx::Columns::type_flags(ctx), &zone)?;
-        let row = write_row.as_deref().unwrap_or(row);
-        // Go `addRecord`: every record key is unique. A clustered key derives
-        // it from visible columns; a heap table derives it from `_tidb_rowid`,
-        // which `FORCE AUTO_INCREMENT` can intentionally rewind -- or which
-        // the statement wrote itself.
-        // Go `adjustImplicitRowID`: a written `_tidb_rowid` becomes the
-        // record handle (rebasing the shared id counter), anything else asks
-        // for an allocated one. See [`Self::insert_row_with_row_id`].
-        let writes_row_id = row_id.is_some();
-        let explicit_handle = match row_id {
-            Some(0) => Some(TableHandle::Int(0)),
-            Some(value) => {
-                // Go's `adjustImplicitRowID` rebases with allocIDs=true, so an
-                // ascending run of explicit row ids crosses to the counter's
-                // home once per reserved window.
-                if rebase_written_id {
-                    self.rebase_implicit_row_id(value, stats_ctx)?;
-                }
-                Some(TableHandle::Int(value))
+        let record_id = record_id.filter(|_| !opt.generate_record_id());
+        let handle = match record_id {
+            Some(record_id) => TableHandle::Int(record_id),
+            None => self.handle_of_row(row, &zone, opt.reserve_auto_id(), stats_ctx)?,
+        };
+        Self::with_staging(store, |sh| {
+            self.check_data_for_modify_column(row, stats_ctx)?;
+            // Go writes `WritableCols`: past the public columns, the ones a
+            // DDL is adding or changing.
+            let write_row = if opt.is_update() && row.len() > self.public_columns.len() {
+                None
+            } else {
+                self.insert_write_row(row, ctx, stats_ctx, tidb_exprctx::Columns::type_flags(ctx), &zone)?
+            };
+            self.check_row_constraint_with_datum(row, ctx)?;
+            let row = write_row.as_deref().unwrap_or(row);
+            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+            // A locally staged tombstone sets no presumption: the row was
+            // deleted inside this transaction, and the reinsert overwrites it
+            // (Go's `len(v) == 0` arm).
+            let set_presume = match opt.dup_key_check() {
+                DupKeyCheckMode::Skip => false,
+                mode => self.probe_insert_key(store, &key, mode == DupKeyCheckMode::Lazy, || {
+                    primary_duplicate_hint(self, row, &handle)
+                })?,
+            };
+            let row_encoding = stats_ctx.map_or_else(
+                tidb_tblctx::RowEncodingConfig::default,
+                tidb_tblctx::MutateContext::row_encoding_config,
+            );
+            let value = self.encode_row_value(row, &zone, row_encoding, &handle)?;
+            // The presumption goes with the encoded write: a failed encode
+            // must leave none behind. A row with a written `_tidb_rowid` names
+            // no table for it.
+            if set_presume && record_id.is_none() {
+                self.cache_table_info_for(store, &key);
             }
-            _ => None,
-        };
-        let handle = match explicit_handle {
-            Some(handle) => handle,
-            None => self.handle_of_row(row, &zone, reserve_auto_id, stats_ctx)?,
-        };
-        let row_encoding = stats_ctx.map_or_else(
-            tidb_tblctx::RowEncodingConfig::default,
-            tidb_tblctx::MutateContext::row_encoding_config,
-        );
-        let key = Key::from_bytes(encode_row_key_with_handle(
-            physical_id,
-            &handle.record_handle(),
-        ));
-        let diagnostic = || primary_duplicate_hint(self, row, &handle);
-        // Go `AddRecord`'s duplicate check, in both of its modes. In place it
-        // reads the whole transaction (staged writes, then snapshot); lazily
-        // it reads the STAGED WRITES ONLY (`GetLocal`) and a miss marks the
-        // key presumed not exists so prewrite still rejects a real duplicate.
-        // A locally staged tombstone is neither: the row was deleted inside
-        // this transaction, and the reinsert overwrites it without any
-        // presumption -- Go's own `len(v) == 0` arm.
-        let set_presume = if lazy_dup_check || !skip_primary_duplicate_check {
-            // Go addRecord checks t.RecordKey(recordID), not every partition
-            // containing that handle. Hidden row IDs can repeat across physical
-            // partitions, whose record keys are distinct.
-            self.probe_insert_key(store, &key, lazy_dup_check, &diagnostic)?
-        } else {
-            false
-        };
-        let value = self.encode_row_value(row, &zone, row_encoding, &handle)?;
-        // Go attaches the presumption with the encoded write. A failed
-        // encode must leave no deferred presumption behind.
-        // `addRecord` names no table for a written `_tidb_rowid`.
-        if set_presume && !writes_row_id {
-            self.cache_table_info_for(store, &key);
-        }
-        let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
-        let check_in_prewrite =
-            stats_ctx.is_some_and(|ctx| ctx.pessimistic_check_in_prewrite());
-        // Go `addRecord`: the record (`WriteMemBufferEncoded`), then
-        // `addIndices`.
-        if let Some(stats_ctx) = stats_ctx {
-            stats_ctx.staged_writes().note_table(self.table_id);
-        }
-        store
-            .set_with_flags(
-                key,
-                value,
-                index_entries::deferred_check_flags(
-                    set_presume,
-                    pessimistic && check_in_prewrite,
-                ),
-                // Go `addRecordForceAssertExist`: "Assert the key exists
-                // while it actually doesn't", on a client connection.
-                if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/addRecordForceAssertExist").is_some()
-                    && ctx.connection_id().is_some_and(|id| id != 0)
-                {
-                    tidb_kv::AssertionOp::AssertExist
-                } else if set_presume && !pessimistic {
-                    tidb_kv::AssertionOp::AssertUnknown
-                } else {
-                    tidb_kv::AssertionOp::AssertNotExist
-                },
-            )
-            .map_err(KvTableError::from)?;
-        self.write_index_entries(store, 
-            row,
-            &handle,
-            physical_id,
-            &zone,
-            ctx.connection_id(),
-            lazy_dup_check,
-            pessimistic,
-            check_in_prewrite,
-        )?;
-        self.double_write_insert(store, 
-            physical_id,
-            row,
-            &handle,
-            &zone,
-            lazy_dup_check,
-            pessimistic,
-            check_in_prewrite,
-            ctx,
-            row_encoding,
-        )?;
-        mutation_checker::inject_mutation_error(physical_id, store, sh)?;
-        if stats_ctx.is_some_and(tidb_tblctx::MutateContext::enable_mutation_checker) {
-            self.check_data_consistency(&*store, &zone, physical_id, Some(row), None, sh)?;
-        }
+            let pessimistic = stats_ctx.is_some_and(|ctx| ctx.pessimistic_transaction());
+            if let Some(stats_ctx) = stats_ctx {
+                stats_ctx.staged_writes().note_table(self.table_id);
+            }
+            let create_idx_opt = opt.get_create_idx_opt();
+            store
+                .set_with_flags(
+                    key,
+                    value,
+                    index_entries::deferred_check_flags(set_presume, create_idx_opt.checks_in_prewrite(pessimistic)),
+                    // Go `addRecordForceAssertExist`: "Assert the key exists
+                    // while it actually doesn't", on a client connection.
+                    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/addRecordForceAssertExist").is_some()
+                        && ctx.connection_id().is_some_and(|id| id != 0)
+                    {
+                        tidb_kv::AssertionOp::AssertExist
+                    } else if set_presume && !pessimistic {
+                        tidb_kv::AssertionOp::AssertUnknown
+                    } else {
+                        tidb_kv::AssertionOp::AssertNotExist
+                    },
+                )
+                .map_err(KvTableError::from)?;
+            self.add_indices(
+                store,
+                row,
+                &handle,
+                physical_id,
+                &zone,
+                ctx.connection_id(),
+                create_idx_opt,
+                pessimistic,
+            )?;
+            mutation_checker::inject_mutation_error(physical_id, store, sh)?;
+            if stats_ctx.is_some_and(tidb_tblctx::MutateContext::enable_mutation_checker) {
+                self.check_data_consistency(store, &zone, physical_id, Some(row), None, sh)?;
+            }
+            Ok(())
+        })?;
         if let Some(stats_ctx) = stats_ctx {
             stats_ctx.update_delta_for_table(physical_id, 1, 1);
         }
@@ -4002,486 +3877,275 @@ impl TableCommon {
         PointRowDecoder::new(self, 0..self.public_columns.len()).decode(self, handle, entry, context)
     }
 
-    /// Replaces the row stored under `handle` (Go's `UPDATE` writes the new
-    /// row back under the same record key when the handle column did not
-    /// change).
+    /// [`Self::update_row`] of the row stored under `handle`, read here.
     pub fn update_row_with_context(
-        &mut self,
+        &self,
         store: &dyn TableStorage,
         handle: &TableHandle,
         row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
-        self.update_row_with_old_context(store, handle, None, row, ctx)
+        let old = self
+            .read_row(store, handle, &RowDecodeContext::for_write(ctx))?
+            .ok_or_else(|| KvTableError::Decode("the row to update does not exist".to_owned()))?;
+        self.update_row(store, handle, &old, row, UpdateRecordOpt::new(), ctx)
     }
 
-    /// Replaces a row using the selected old row when available, avoiding a
-    /// second point read. The statement owns decoding, transaction policy,
-    /// staged writes and table statistics, as Go's table mutation context does.
-    pub fn update_row_with_old_context(
+    /// The write of Go `updateRecord` (`pkg/executor/write.go`): "If handle
+    /// changed, remove the old then add the new record, otherwise update the
+    /// record." The remove and the add are staged together, so a conflict
+    /// IGNORE turns into a warning leaves the old row in place.
+    pub fn update_row(
         &self,
         store: &dyn TableStorage,
         handle: &TableHandle,
-        old_row: Option<&[Datum]>,
-        row: &[Datum],
+        old_data: &[Datum],
+        new_data: &[Datum],
+        opt: UpdateRecordOpt,
         ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        self.with_write_rows(store, handle, old_data, new_data, ctx, |store, old_data, new_data| {
+            if !self.handle_columns_changed(old_data, new_data) {
+                return self.table_update_record(store, handle, old_data, new_data, opt, ctx);
+            }
+            Self::with_staging(store, |_| {
+                self.table_remove_record(store, handle, old_data, ctx)?;
+                self.table_add_record(store, new_data, None, opt.get_add_record_opt(), ctx, Some(ctx))?;
+                Ok(())
+            })
+        })
+    }
+
+    /// Go `Table.UpdateRecord`: writes `new_data` over the row stored under
+    /// `handle`, whose key columns it leaves alone.
+    pub fn update_record(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+        old_data: &[Datum],
+        new_data: &[Datum],
+        opt: UpdateRecordOpt,
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        self.with_write_rows(store, handle, old_data, new_data, ctx, |store, old_data, new_data| {
+            self.table_update_record(store, handle, old_data, new_data, opt, ctx)
+        })
+    }
+
+    /// Runs an update's write over the rows Go's executor reads, which carry
+    /// the columns a DDL holds in an intermediate state (`WritableCols`).
+    fn with_write_rows(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+        old_data: &[Datum],
+        new_data: &[Datum],
+        ctx: &dyn tidb_tblctx::MutateContext,
+        write: impl FnOnce(&dyn TableStorage, &[Datum], &[Datum]) -> Result<(), KvTableError>,
     ) -> Result<(), KvTableError> {
         self.txn_ctx_add_cached_table(ctx, true)?;
-        self.with_txn_staging(store, ctx, |table, store| table.update_row_in(store, handle, old_row, row, ctx))
-    }
-
-    /// Go `UpdateRecord`'s staging, as [`Self::insert_row_in`]'s.
-    fn update_row_in(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        old_row: Option<&[Datum]>,
-        row: &[Datum],
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<(), KvTableError> {
-        let sh = store.staging();
-        let updated = self.update_record_staged(store, handle, old_row, row, ctx, sh);
-        match &updated {
-            Ok(()) => store.release(sh),
-            Err(_) => store.cleanup(sh),
-        }
-        updated
-    }
-
-    fn update_record_staged(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        old_row: Option<&[Datum]>,
-        row: &[Datum],
-        ctx: &dyn tidb_tblctx::MutateContext,
-        sh: tidb_kv::storage::StagingHandle,
-    ) -> Result<(), KvTableError> {
-        let zone = ctx.session_zone();
-        // The shared update owner has already completed generated values.
-        // Go `partitionedTableUpdateRecord` finds the new row's partition
-        // before that partition's own update checks the constraints.
-        let new_physical_id = self.locate_partition(row, ctx)?;
-        self.check_row_constraint_with_datum(row, ctx)?;
-        self.check_data_for_modify_column(row, Some(ctx))?;
-        // Go reads `WritableCols` for an UPDATE: the old and new rows carry
-        // the columns a DDL holds in an intermediate state.
-        let write_rows = if !self.has_nonpublic_columns() {
-            None
-        } else {
-            let old = match old_row {
-                Some(old) => Some(old.to_vec()),
-                None => self.read_row(store, handle, &RowDecodeContext::for_write(ctx))?,
+        self.with_txn_staging(store, ctx, |_, store| {
+            let write_rows = if self.has_nonpublic_columns() {
+                let physical_id = self.locate_partition(old_data, ctx)?;
+                self.update_write_rows(store, physical_id, handle, old_data, new_data, ctx)?
+            } else {
+                None
             };
-            match old {
-                Some(old) => {
-                    let physical_id = self.locate_partition(&old, ctx)?;
-                    self.update_write_rows(store, physical_id, handle, &old, row, ctx)?
-                }
-                None => None,
+            match &write_rows {
+                Some((old_data, new_data)) => write(store, old_data, new_data),
+                None => write(store, old_data, new_data),
             }
-        };
-        let (old_row, row) = match &write_rows {
-            Some((old, new)) => (Some(old.as_slice()), new.as_slice()),
-            None => (old_row, row),
-        };
-        // Go `updateRecord` (`pkg/executor/write.go`): assigning a CHANGED value
-        // to the AUTO_INCREMENT column REBASES the allocator, exactly as an
-        // explicit value on INSERT does, so later rows land past the value the
-        // UPDATE named. Without this an `UPDATE t SET id = 300` left the
-        // counter where it was and the next allocations walked back over ids
-        // the table had moved AHEAD of. An unchanged value touches no
-        // allocator, as in Go: a writer that rewrites a row's other columns
-        // (a system-table update) holds no counter at all. With no old row to
-        // compare, the value is treated as changed; a rebase only moves the
-        // counter up.
-        //
-        // The value travels as its 64-bit PATTERN, since Go's
-        // `getAutoRecordID` hands `Rebase` an `int64` that `rebase4Unsigned`
-        // reads back as `uint64` for an unsigned column.
-        let changed = |offset: usize| {
-            let record_id = |values: &[Datum]| {
-                values
-                    .get(offset)
-                    .map(|value| auto_increment::get_auto_record_id(value, false))
+        })
+    }
+
+    /// Go's dispatch of `UpdateRecord` to `TableCommon` or `partitionedTable`.
+    fn table_update_record(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+        old_data: &[Datum],
+        new_data: &[Datum],
+        opt: UpdateRecordOpt,
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        if self.partition.is_some() {
+            self.partitioned_table_update_record(store, handle, old_data, new_data, opt, ctx)
+        } else {
+            self.physical_update_record(store, self.table_id, handle, old_data, new_data, opt, ctx)
+        }
+    }
+
+    /// Go `TableCommon.updateRecord` in the physical table `physical_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn physical_update_record(
+        &self,
+        store: &dyn TableStorage,
+        physical_id: i64,
+        handle: &TableHandle,
+        old_data: &[Datum],
+        new_data: &[Datum],
+        opt: UpdateRecordOpt,
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        Self::with_staging(store, |sh| {
+            let zone = ctx.session_zone();
+            self.check_data_for_modify_column(new_data, Some(ctx))?;
+            self.check_row_constraint_with_datum(new_data, ctx)?;
+            self.rebuild_update_record_indices(store, old_data, new_data, handle, physical_id, &zone, opt, ctx)?;
+            let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+            let value = self.encode_row_value(new_data, &zone, ctx.row_encoding_config(), handle)?;
+            ctx.staged_writes().note_table(self.table_id);
+            // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
+            // exist while it actually exists", on a client connection.
+            let assertion = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/updateRecordForceAssertNotExist").is_some()
+                && ctx.connection_id().is_some_and(|id| id != 0)
+            {
+                tidb_kv::AssertionOp::AssertNotExist
+            } else {
+                self.stored_record_assertion(physical_id)
             };
-            old_row.is_none_or(|old| record_id(old) != record_id(row))
-        };
+            store.set_with_assertion(key, value, assertion).map_err(KvTableError::from)?;
+            mutation_checker::inject_mutation_error(physical_id, store, sh)?;
+            if ctx.enable_mutation_checker() {
+                self.check_data_consistency(store, &zone, physical_id, Some(new_data), Some(old_data), sh)?;
+            }
+            Ok(())
+        })?;
+        ctx.update_delta_for_table(physical_id, 0, 1);
+        Ok(())
+    }
+
+    /// The assertion on a record that is stored, unless its partition is not
+    /// public and need not hold it (Go `skipAssert`).
+    fn stored_record_assertion(&self, physical_id: i64) -> tidb_kv::AssertionOp {
+        if self.skip_assert(physical_id) {
+            tidb_kv::AssertionOp::AssertUnknown
+        } else {
+            tidb_kv::AssertionOp::AssertExist
+        }
+    }
+
+    /// Go `updateRecord`'s rebase of the counters (`pkg/executor/write.go`):
+    /// assigning a CHANGED value to the AUTO_INCREMENT column, or to the
+    /// AUTO_RANDOM key, moves its allocator past the value, as an explicit
+    /// value on INSERT does. An unchanged value touches no allocator.
+    pub fn rebase_changed_auto_ids(
+        &self,
+        old_data: &[Datum],
+        new_data: &[Datum],
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        // The value travels as its 64-bit pattern: Go's `getAutoRecordID`
+        // hands `Rebase` an `int64` that `rebase4Unsigned` reads back as
+        // `uint64` for an unsigned column.
+        let record_id =
+            |values: &[Datum], offset: usize| values.get(offset).map(|value| auto_increment::get_auto_record_id(value, false));
+        let changed = |offset: usize| record_id(old_data, offset) != record_id(new_data, offset);
         if let Some(offset) = self.auto_increment_offset.filter(|offset| changed(*offset)) {
-            let assigned = row
-                .get(offset)
-                .map_or(0, |value| auto_increment::get_auto_record_id(value, false));
-            // Same arm Go's insert arms use: the rebase reserves a window on
-            // its one store crossing, matching `Rebase(..., true)`.
             self.auto_id_allocator_in(Some(ctx))
-                .rebase_allocating_in(&ctx.auto_id_call(), assigned)
+                .rebase_allocating_in(&ctx.auto_id_call(), record_id(new_data, offset).unwrap_or(0))
                 .map_err(|error| {
                     if let Err(stop) = ctx.statement_memory().check() {
-                        return KvTableError::from(tidb_kv::storage::StorageError::Sql(
-                            stop.to_mysql_error(),
-                        ));
+                        return KvTableError::from(tidb_kv::storage::StorageError::Sql(stop.to_mysql_error()));
                     }
                     KvTableError::Mysql(error.into())
                 })?;
         }
-        // Go rebases the AUTO_RANDOM allocator under the same "changed" rule.
-        if self.auto_random.is_none_or(|spec| changed(spec.offset)) {
-            self.rebase_auto_random_from_row(row)?;
+        if self.auto_random.is_some_and(|spec| changed(spec.offset)) {
+            self.rebase_auto_random_from_row(new_data)?;
         }
-        // A clustered primary key IS the row handle, and the record value omits
-        // the handle columns entirely, so an UPDATE that assigns to the primary
-        // key MOVES the row: it is stored under the handle its new values
-        // produce, not the one it was scanned under. Go `tables.UpdateRecord`
-        // takes exactly this path -- when the handle changes it removes the old
-        // record and calls `AddRecord` for the new one.
-        //
-        // Deriving the destination handle for every update makes the move the
-        // general case; an update that leaves the key alone is the same code
-        // with `new_handle == handle`, so there is no "did the handle change"
-        // branch to get wrong. A table with no clustered key keeps the handle
-        // it was scanned under, because its handle is an allocated `_tidb_rowid`
-        // that the row's values do not determine.
-        let clustered = self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty();
-        let mut new_handle = if clustered {
-            self.handle_of_row(row, &zone, 0, None)?
+        Ok(())
+    }
+
+    /// [`Self::remove_record`] of the row stored under `handle`, read here.
+    pub fn delete_row_with_context(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        match self.read_row(store, handle, &RowDecodeContext::for_write(ctx))? {
+            Some(row) => self.remove_record(store, handle, &row, ctx),
+            None => Ok(()),
+        }
+    }
+
+    /// Go `Table.RemoveRecord`: removes `row`, stored under `handle`, and its
+    /// index entries.
+    pub fn remove_record(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+        row: &[Datum],
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        self.txn_ctx_add_cached_table(ctx, false)?;
+        self.with_txn_staging(store, ctx, |table, store| table.table_remove_record(store, handle, row, ctx))
+    }
+
+    /// Go's dispatch of `RemoveRecord` to `TableCommon` or `partitionedTable`.
+    fn table_remove_record(
+        &self,
+        store: &dyn TableStorage,
+        handle: &TableHandle,
+        row: &[Datum],
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        if self.partition.is_some() {
+            self.partitioned_table_remove_record(store, handle, row, ctx)
         } else {
-            handle.clone()
-        };
-        // The retained input row identifies its physical partition even when
-        // another partition contains the same hidden row handle.
-        let stored_in = match old_row {
-            Some(old) => Some(self.locate_partition(old, ctx)?),
-            None => self
-                .stored_record_key(store, handle)?
-                .map(|key| tidb_tablecodec::table_key::decode_table_id(key.as_bytes())),
-        };
-        if !clustered && stored_in.is_some_and(|id| id != new_physical_id) {
-            // Go partitionedTableUpdateRecord removes then AddRecords a heap
-            // row crossing partitions, allocating a fresh hidden row ID.
-            new_handle = self.handle_of_row(row, &zone, 0, Some(ctx))?;
+            self.physical_remove_record(store, self.table_id, handle, row, ctx)
         }
-        // Go `partitionedTableUpdateRecord`'s reorganization half is decided
-        // before the row's own write: a heap row whose reorganized copy
-        // diverged moves to a fresh handle in both partitions.
-        let old_physical_id = stored_in.unwrap_or(self.table_id);
-        let reorg_plan = if self.partition_reorg.is_some() {
-            let owned_old;
-            let old_for_reorg = match old_row {
-                Some(old) => Some(old),
-                None => {
-                    owned_old = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))?;
-                    owned_old.as_deref()
-                }
-            };
-            match old_for_reorg {
-                Some(old) => {
-                    let old: Vec<Datum> = old.to_vec();
-                    self.plan_reorg_update(store, 
-                        old_physical_id,
-                        new_physical_id,
-                        handle,
-                        &new_handle,
-                        &old,
-                        row,
-                        ctx,
-                    )?
-                    .map(|plan| (plan, old.clone()))
-                }
-                None => None,
+    }
+
+    /// Go `TableCommon.removeRecord` from the physical table `physical_id`.
+    /// `row` holds the public columns, or every column (`DeletableCols`).
+    pub fn physical_remove_record(
+        &self,
+        store: &dyn TableStorage,
+        physical_id: i64,
+        handle: &TableHandle,
+        row: &[Datum],
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        // Read before the record goes.
+        let write_row = self.delete_write_row(store, physical_id, handle, row, ctx)?;
+        let row = write_row.as_deref().unwrap_or(row);
+        Self::with_staging(store, |sh| {
+            let zone = ctx.session_zone();
+            ctx.staged_writes().note_table(self.table_id);
+            self.remove_row_data(store, physical_id, handle, ctx)?;
+            self.remove_row_indices(store, row, handle, physical_id, &zone, ctx.connection_id())?;
+            mutation_checker::inject_mutation_error(physical_id, store, sh)?;
+            tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
+            if ctx.enable_mutation_checker() {
+                self.check_data_consistency(store, &zone, physical_id, None, Some(row), sh)?;
             }
-        } else {
-            None
-        };
-        if let Some(moved) =
-            self.reorg_moved_handle(reorg_plan.as_ref().map(|(plan, _)| plan), handle)
-        {
-            new_handle = moved.clone();
-        }
-        // The row keeps its key: same handle, same partition.
-        let in_place = stored_in == Some(new_physical_id) && new_handle == *handle;
-        let key = Key::from_bytes(encode_row_key_with_handle(
-            new_physical_id,
-            &new_handle.record_handle(),
-        ));
-        let pessimistic = ctx.pessimistic_transaction();
-        let check_in_prewrite = ctx.pessimistic_check_in_prewrite();
-        // Go optimizeDupKeyCheckForUpdate keeps optimistic UPDATE and IGNORE
-        // eager; pessimistic writes use the selected lock/prewrite boundary.
-        let lazy_dup_check = pessimistic && !ctx.ignore_err();
-        let set_presume = if !in_place {
-            self.check_insert_key_with_hint(store, &key, lazy_dup_check, || {
-                primary_duplicate_hint(self, row, &new_handle)
-            })?
-        } else {
-            false
-        };
-        // Go removes the old index entries and writes the new ones. They point
-        // AT the handle, so a moved row needs them rewritten even when the
-        // indexed values did not change.
-        if !self.indexes.is_empty() || !self.nonpublic_indexes.is_empty() {
-            let owned_old;
-            let old = match old_row {
-                Some(old) => Some(old),
-                None => {
-                    owned_old = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))?;
-                    owned_old.as_deref()
-                }
-            };
-            // Go leaves a failed index rewrite to the statement's membuffer
-            // stage (`StmtRollback`); this stage gives a store that is not
-            // under one (a bare in-process store) the same rollback.
-            let stage = store.staging();
-            let rewritten = (|| -> Result<(), KvTableError> {
-                match &old {
-                    Some(old) if new_handle == *handle && old_physical_id == new_physical_id => {
-                        // The row keeps its key, so every entry whose indexed
-                        // columns and payload did not change would be rewritten to
-                        // its own current bytes. Go skips those rewrites
-                        // (`SkipWriteUntouchedIndices`, see
-                        // `rewrite_changed_index_entries`); this port does too.
-                        if let Err(error) = self.rewrite_changed_index_entries(store, 
-                            old,
-                            row,
-                            handle,
-                            new_physical_id,
-                            &zone,
-                            ctx.connection_id(),
-                            lazy_dup_check,
-                            pessimistic,
-                            check_in_prewrite,
-                            ctx.writes_untouched_indices(),
-                        ) {
-                            return Err(error);
-                        }
-                    }
-                    Some(old) => {
-                        self.delete_index_entries(store, old, handle, old_physical_id, &zone, ctx.connection_id())?;
-                        if let Err(error) = self.write_index_entries(store, 
-                            row,
-                            &new_handle,
-                            new_physical_id,
-                            &zone,
-                            ctx.connection_id(),
-                            lazy_dup_check,
-                            pessimistic,
-                            check_in_prewrite,
-                        ) {
-                            return Err(error);
-                        }
-                    }
-                    None => {
-                        self.write_index_entries(store, 
-                            row,
-                            &new_handle,
-                            new_physical_id,
-                            &zone,
-                            ctx.connection_id(),
-                            lazy_dup_check,
-                            pessimistic,
-                            check_in_prewrite,
-                        )?;
-                    }
-                }
-                Ok(())
-            })();
-            match rewritten {
-                Ok(()) => store.release(stage),
-                Err(error) => {
-                    store.cleanup(stage);
-                    return Err(error);
-                }
-            }
-        }
-        // The handle columns stay out of the value, as on insert.
-        let value = self.encode_row_value(row, &zone, ctx.row_encoding_config(), &new_handle)?;
-        // An update can move the row TWICE over: onto a new handle, and --
-        // when the update changes a partitioning column -- into a different
-        // partition. Both are the same move, because both change the record
-        // KEY, so the old key is removed whenever the new one differs from it
-        // and there is no "did the partition change" branch.
-        let left = stored_in.filter(|_| !in_place);
-        let record_assertion = if left.is_some()
-            // Go `updateRecordForceAssertNotExist`: "Assert the key doesn't
-            // exist while it actually exists", on a client connection.
-            || (tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/updateRecordForceAssertNotExist").is_some()
-                && ctx.connection_id().is_some_and(|id| id != 0))
+            Ok(())
+        })?;
+        ctx.update_delta_for_table(physical_id, -1, 1);
+        Ok(())
+    }
+
+    /// Go `TableCommon.removeRowData`.
+    fn remove_row_data(
+        &self,
+        store: &dyn TableStorage,
+        physical_id: i64,
+        handle: &TableHandle,
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        let key = Key::from_bytes(encode_row_key_with_handle(physical_id, &handle.record_handle()));
+        // "Assert the key doesn't exist while it actually exists", on a
+        // client connection.
+        let assertion = if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist").is_some()
+            && ctx.connection_id().is_some_and(|id| id != 0)
         {
             tidb_kv::AssertionOp::AssertNotExist
         } else {
-            tidb_kv::AssertionOp::AssertExist
+            self.stored_record_assertion(physical_id)
         };
-        if let Some(left) = left {
-            let old_key = Key::from_bytes(encode_row_key_with_handle(left, &handle.record_handle()));
-            store
-                .delete_with_assertion(old_key, tidb_kv::AssertionOp::AssertExist)
-                .map_err(KvTableError::from)?;
-        }
-        ctx.staged_writes().note_table(self.table_id);
-        store
-            .set_with_flags(
-                key,
-                value,
-                index_entries::deferred_check_flags(
-                    set_presume,
-                    pessimistic && check_in_prewrite,
-                ),
-                record_assertion,
-            )
-            .map_err(KvTableError::from)?;
-        if let Some((plan, old)) = reorg_plan {
-            self.apply_reorg_update(store, 
-                plan,
-                handle,
-                &old,
-                row,
-                lazy_dup_check,
-                pessimistic,
-                check_in_prewrite,
-                ctx,
-            )?;
-        }
-        mutation_checker::inject_mutation_error(new_physical_id, store, sh)?;
-        if ctx.enable_mutation_checker() {
-            self.check_data_consistency(&*store, &zone, new_physical_id, Some(row), old_row, sh)?;
-        }
-        if left.is_some() {
-            // Go `updateRecord`: a row that moves is `RemoveRecord` and
-            // `AddRecord`, which count one modification each.
-            ctx.update_delta_for_table(old_physical_id, -1, 1);
-            ctx.update_delta_for_table(new_physical_id, 1, 1);
-        } else {
-            ctx.update_delta_for_table(old_physical_id, 0, 1);
-        }
-        Ok(())
-    }
-
-    /// Removes the row stored under `handle` using the statement's write policy.
-    pub fn delete_row_with_context(
-        &mut self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<(), KvTableError> {
-        self.txn_ctx_add_cached_table(ctx, false)?;
-        self.with_txn_staging(store, ctx, |table, store| table.delete_row_in(store, handle, ctx))
-    }
-
-    fn delete_row_in(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<(), KvTableError> {
-        let sh = store.staging();
-        let removed = self.delete_row_staged(store, handle, ctx, sh);
-        match &removed {
-            Ok(()) => store.release(sh),
-            Err(_) => store.cleanup(sh),
-        }
-        removed
-    }
-
-    fn delete_row_staged(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        ctx: &dyn tidb_tblctx::MutateContext,
-        sh: tidb_kv::storage::StagingHandle,
-    ) -> Result<(), KvTableError> {
-        let Some(key) = self.stored_record_key(store, handle)? else {
-            return Ok(());
-        };
-        let physical_id = tidb_tablecodec::table_key::decode_table_id(key.as_bytes());
-        let mut removed_row = None;
-        if !self.indexes.is_empty()
-            || !self.nonpublic_indexes.is_empty()
-            || self.partition_reorg.is_some()
-        {
-            if let Some(row) = self.read_row(store, handle, &RowDecodeContext::for_write(ctx))? {
-                // Go removes the `DeletableCols` row.
-                let row = self.delete_write_row(store, physical_id, handle, &row, ctx)?.unwrap_or(row);
-                self.delete_index_entries(store, &row, handle, physical_id, &ctx.session_zone(), ctx.connection_id())?;
-                removed_row = Some(row);
-            }
-        }
-        ctx.staged_writes().note_table(self.table_id);
-        store
-            .delete_with_assertion(key, remove_record_assertion(ctx))
-            .map_err(KvTableError::from)?;
-        if let Some(row) = &removed_row {
-            self.double_write_remove(store, physical_id, row, handle, ctx)?;
-        }
-        mutation_checker::inject_mutation_error(physical_id, store, sh)?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
-        if ctx.enable_mutation_checker() {
-            self.check_data_consistency(&*store, &ctx.session_zone(), physical_id, None, removed_row.as_deref(), sh)?;
-        }
-        ctx.update_delta_for_table(physical_id, -1, 1);
-        Ok(())
-    }
-
-    /// Removes a row already fetched by this statement. Go `RemoveRecord`
-    /// derives its record key and index entries from the retained input row;
-    /// no second storage read is needed.
-    pub fn delete_row_with_old_context(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        old_row: &[Datum],
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<(), KvTableError> {
-        self.txn_ctx_add_cached_table(ctx, false)?;
-        self.with_txn_staging(store, ctx, |table, store| table.delete_old_row_in(store, handle, old_row, ctx))
-    }
-
-    fn delete_old_row_in(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        old_row: &[Datum],
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<(), KvTableError> {
-        let sh = store.staging();
-        let removed = self.delete_old_row_staged(store, handle, old_row, ctx, sh);
-        match &removed {
-            Ok(()) => store.release(sh),
-            Err(_) => store.cleanup(sh),
-        }
-        removed
-    }
-
-    fn delete_old_row_staged(
-        &self,
-        store: &dyn TableStorage,
-        handle: &TableHandle,
-        old_row: &[Datum],
-        ctx: &dyn tidb_tblctx::MutateContext,
-        sh: tidb_kv::storage::StagingHandle,
-    ) -> Result<(), KvTableError> {
-        let zone = ctx.session_zone();
-        let physical_id = self.locate_partition(old_row, ctx)?;
-        let key = Key::from_bytes(encode_row_key_with_handle(
-            physical_id,
-            &handle.record_handle(),
-        ));
-        // Go removes the `DeletableCols` row.
-        let write_row = self.delete_write_row(store, physical_id, handle, old_row, ctx)?;
-        let old_row = write_row.as_deref().unwrap_or(old_row);
-        if !self.indexes.is_empty() || !self.nonpublic_indexes.is_empty() {
-            self.delete_index_entries(store, old_row, handle, physical_id, &zone, ctx.connection_id())?;
-        }
-        ctx.staged_writes().note_table(self.table_id);
-        store
-            .delete_with_assertion(key, remove_record_assertion(ctx))
-            .map_err(KvTableError::from)?;
-        self.double_write_remove(store, physical_id, old_row, handle, ctx)?;
-        mutation_checker::inject_mutation_error(physical_id, store, sh)?;
-        tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/table/tables/duringTableCommonRemoveRecord", &mut self.meta.clone());
-        if ctx.enable_mutation_checker() {
-            self.check_data_consistency(&*store, &zone, physical_id, None, Some(old_row), sh)?;
-        }
-        ctx.update_delta_for_table(physical_id, -1, 1);
-        Ok(())
+        store.delete_with_assertion(key, assertion).map_err(KvTableError::from)
     }
 }
 
@@ -4679,20 +4343,6 @@ fn sync_fixture_generation(
         info.dependences.insert(dependency.go_to_lower());
     }
 }
-
-/// Go `removeRowData`'s record assertion, which `removeRecordForceAssertNotExist`
-/// forces wrong on a client connection ("Assert the key doesn't exist while
-/// it actually exists").
-fn remove_record_assertion(ctx: &dyn tidb_exprctx::Columns) -> tidb_kv::AssertionOp {
-    if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/table/tables/removeRecordForceAssertNotExist").is_some()
-        && ctx.connection_id().is_some_and(|id| id != 0)
-    {
-        tidb_kv::AssertionOp::AssertNotExist
-    } else {
-        tidb_kv::AssertionOp::AssertExist
-    }
-}
-
 
 #[cfg(any(test, feature = "test-util"))]
 static CHUNK_DECODERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

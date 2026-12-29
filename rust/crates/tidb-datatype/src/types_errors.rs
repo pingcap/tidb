@@ -188,6 +188,10 @@ pub static ERR_JSON_VACUOUS_PATH: LazyLock<TerrorError> =
 /// Source `types.ErrTimestampInDSTTransition` (`pkg/types/errors.go:103`).
 pub static ERR_TIMESTAMP_IN_DST_TRANSITION: LazyLock<TerrorError> =
     LazyLock::new(|| std_err(Class::Executor, errcode::ErrTimeStampInDSTTransition));
+/// Source `types.ErrSRSNotFound`: an SRID is not in the spatial reference
+/// system catalog.
+pub static ERR_SRS_NOT_FOUND: LazyLock<TerrorError> =
+    LazyLock::new(|| std_err(Class::Types, errcode::ErrSRSNotFound));
 
 /// The text of `ErrTruncatedWrongVal.GenWithStackByArgs(kind, value)`:
 /// "Truncated incorrect `kind` value: '`value`'", through the catalog's

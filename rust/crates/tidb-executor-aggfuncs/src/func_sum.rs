@@ -120,23 +120,26 @@ pub(crate) fn eval_my_decimal(
             }
         }
     }
-    eval_decimal(base, sctx, row)?.as_ref().map(my_decimal).transpose()
+    Ok(eval_decimal(base, sctx, row)?.as_ref().map(Decimal::to_my_decimal))
 }
 
-/// Go `types.DecimalAdd`.
-pub(crate) fn decimal_add(left: &Decimal, right: &Decimal) -> Decimal {
-    left.add_mysql(right).0
+/// Go `types.DecimalAdd` and the error every caller returns.
+pub(crate) fn decimal_add(left: &Decimal, right: &Decimal) -> Result<Decimal, ExecError> {
+    decimal_result(left.decimal_add(right))
 }
 
-/// Go `types.DecimalSub`.
-pub(crate) fn decimal_sub(left: &Decimal, right: &Decimal) -> Decimal {
-    left.sub_mysql(right).0
+/// Go `types.DecimalSub`, as [`decimal_add`].
+pub(crate) fn decimal_sub(left: &Decimal, right: &Decimal) -> Result<Decimal, ExecError> {
+    decimal_result(left.decimal_sub(right))
 }
 
-pub(crate) fn my_decimal(value: &Decimal) -> Result<MyDecimal, ExecError> {
-    value
-        .to_my_decimal()
-        .map_err(|error| ExecError::internal(format!("{error:?}")))
+fn decimal_result((value, error): (Decimal, Option<tidb_datatype::DecimalError>)) -> Result<Decimal, ExecError> {
+    error.map_or(Ok(value), |error| Err(error.into()))
+}
+
+/// Go `value.Round(value, frac, types.ModeHalfUp)`.
+pub(crate) fn round_half_up(value: &Decimal, frac: i64) -> Result<Decimal, ExecError> {
+    decimal_result(value.round(frac as i32, tidb_datatype::RoundMode::HalfUp))
 }
 
 /// Go `baseSum4Float64`.
@@ -279,14 +282,15 @@ pub struct Sum4Decimal {
 }
 
 impl Sum4Decimal {
-    fn add_input(p: &mut PartialResult4SumDecimal, input: Decimal) {
+    fn add_input(p: &mut PartialResult4SumDecimal, input: Decimal) -> Result<(), ExecError> {
         if p.not_null_row_count == 0 {
             p.val = input;
             p.not_null_row_count = 1;
-            return;
+            return Ok(());
         }
-        p.val = decimal_add(&p.val, &input);
+        p.val = decimal_add(&p.val, &input)?;
         p.not_null_row_count += 1;
+        Ok(())
     }
 }
 
@@ -310,7 +314,7 @@ impl AggFunc for Sum4Decimal {
             frac = MaxDecimalScale;
         }
         // Go `p.val.Round(&p.val, frac, types.ModeHalfUp)`.
-        p.val = p.val.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
+        p.val = round_half_up(&p.val, frac)?;
         chk.append_datum(self.base.ordinal, &Datum::Decimal(p.val.clone()));
         Ok(())
     }
@@ -321,7 +325,7 @@ impl AggFunc for Sum4Decimal {
             let Some(input) = eval_decimal(&self.base, sctx, *row)? else {
                 continue;
             };
-            Self::add_input(p, input);
+            Self::add_input(p, input)?;
         }
         Ok(0)
     }
@@ -332,14 +336,14 @@ impl AggFunc for Sum4Decimal {
             return Ok(0);
         }
         let p2 = partial::<PartialResult4SumDecimal>(dst);
-        p2.val = decimal_add(&p1.val, &p2.val);
+        p2.val = decimal_add(&p1.val, &p2.val)?;
         p2.not_null_row_count += p1.not_null_row_count;
         Ok(0)
     }
 
     fn serialize_partial_result(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
         let pr = partial::<PartialResult4SumDecimal>(partial_result).clone();
-        let value = my_decimal(&pr.val).expect("a summed decimal has Go's MyDecimal form");
+        let value = pr.val.to_my_decimal();
         let res_buf = spill_helper.serialize_partial_result_4_sum_decimal(&value, pr.not_null_row_count);
         chk.append_bytes(self.base.ordinal, res_buf);
     }
@@ -368,13 +372,13 @@ impl SlidingWindowAggFunc for Sum4Decimal {
             let Some(input) = eval_decimal(&self.base, sctx, get_row(last_end.wrapping_add(i))?)? else {
                 continue;
             };
-            Self::add_input(p, input);
+            Self::add_input(p, input)?;
         }
         for i in 0..shift_start {
             let Some(input) = eval_decimal(&self.base, sctx, get_row(last_start.wrapping_add(i))?)? else {
                 continue;
             };
-            p.val = decimal_sub(&p.val, &input);
+            p.val = decimal_sub(&p.val, &input)?;
             p.not_null_row_count -= 1;
         }
         Ok(())
@@ -409,14 +413,15 @@ impl BaseSumDistinct4Float64 {
         Ok(mem_delta)
     }
 
-    fn append_final(&self, pr: &mut PartialResult, chk: &mut Chunk) {
+    fn append_final(&self, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
         let p = partial::<PartialResult4SumDistinctFloat64>(pr);
         if p.val_set.is_empty() {
             chk.append_null(self.base.ordinal);
-            return;
+            return Ok(());
         }
         let sum: f64 = p.val_set.iter().sum();
         chk.append_float64(self.base.ordinal, sum);
+        Ok(())
     }
 
     /// Go `SerializePartialResult`.
@@ -470,32 +475,32 @@ impl BaseSumDistinct4Decimal {
             let Some(input) = eval_decimal(&self.base, sctx, *row)? else {
                 continue;
             };
-            let (hash, _) = input
-                .to_hash_key()
-                .map_err(crate::aggfuncs::bad_number)?;
-            let key_str = GoString::from(hash);
+            let hash = input
+                .to_hash_key()?;
+            let key_str = GoString::from(hash.into_vec());
             if p.val_set.get(&key_str).is_some() {
                 continue;
             }
             let key_len = key_str.len() as i64;
-            mem_delta += p.val_set.insert(key_str, Box::new(my_decimal(&input)?))
+            mem_delta += p.val_set.insert(key_str, Box::new(input.to_my_decimal()))
                 + key_len
                 + MYDECIMAL_STRUCT_SIZE as i64;
         }
         Ok(mem_delta)
     }
 
-    fn append_final(&self, pr: &mut PartialResult, chk: &mut Chunk) {
+    fn append_final(&self, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
         let p = partial::<PartialResult4SumDistinctDecimal>(pr);
         if p.val_set.is_empty() {
             chk.append_null(self.base.ordinal);
-            return;
+            return Ok(());
         }
         let mut sum = Decimal::from_int(0);
         for (_, val) in p.val_set.iter() {
-            sum = decimal_add(&sum, &Decimal::from_my_decimal(val));
+            sum = decimal_add(&sum, &Decimal::from_my_decimal(val))?;
         }
         chk.append_datum(self.base.ordinal, &Datum::Decimal(sum));
+        Ok(())
     }
 
     /// Go `SerializePartialResult`.
@@ -562,8 +567,7 @@ macro_rules! sum_distinct {
                 Ok(self.0.merge(src, dst))
             }
             fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
-                self.0.append_final(pr, chk);
-                Ok(())
+                self.0.append_final(pr, chk)
             }
             fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
                 self.0.serialize(pr, chk, spill_helper);
@@ -584,8 +588,7 @@ macro_rules! sum_distinct {
                 self.0.update(sctx, rows_in_group, pr)
             }
             fn append_final_result_2_chunk(&self, _sctx: &AggFuncUpdateContext, pr: &mut PartialResult, chk: &mut Chunk) -> Result<(), ExecError> {
-                self.0.append_final(pr, chk);
-                Ok(())
+                self.0.append_final(pr, chk)
             }
             fn serialize_partial_result(&self, pr: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
                 self.0.serialize(pr, chk, spill_helper);

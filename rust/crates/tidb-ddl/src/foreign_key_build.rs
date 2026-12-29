@@ -21,6 +21,7 @@ use tidb_model::index::{is_index_prefix_covered_for_foreign_key, IndexInfo};
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table::{FKInfo, ReferredFKInfo, FK_VERSION1};
 use tidb_model::table_info::TableInfo;
+use crate::cluster_ddl::multi_schema_change_planner::MultiSchemaPlanner;
 
 /// Go `checkTableForeignKeyValid` (submitter) and, with `in_owner`,
 /// `checkTableForeignKeyValidInOwner` for one key of `table`: the key against
@@ -270,12 +271,14 @@ pub(crate) fn check_table_has_foreign_key_referred(
 
 /// Go `checkIndexNeededInForeignKey` (`foreign_key.go:443`): an index a key
 /// of this table, or a key citing it, needs cannot be dropped unless another
-/// index (or the integer primary key) still covers the key's columns.
+/// index (or the integer primary key) still covers the key's columns. With a
+/// `planner`, `tb_info` is the table its ALTER TABLE leaves.
 pub(crate) fn check_index_needed_in_foreign_key(
     catalog: &SessionExtendedInfoSchema,
     db_name: &str,
     tb_info: &TableInfo,
     idx_info: &IndexInfo,
+    planner: Option<&MultiSchemaPlanner>,
 ) -> Refusal<()> {
     let referred_fks = catalog.get_table_referred_foreign_keys(db_name, tb_info.name.original());
     if tb_info.foreign_keys.is_empty() && referred_fks.is_empty() {
@@ -316,7 +319,8 @@ pub(crate) fn check_index_needed_in_foreign_key(
         check_fn(&fk.cols.snapshot())?;
     }
     for referred_fk in &referred_fks {
-        check_fn(&referred_fk.cols.iter().cloned().collect::<Vec<_>>())?;
+        let cols: Vec<_> = referred_fk.cols.iter().cloned().collect();
+        check_fn(&planner.map_or_else(|| cols.clone(), |planner| planner.project_foreign_key_columns(&cols)))?;
     }
     Ok(())
 }

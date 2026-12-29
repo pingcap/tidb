@@ -243,25 +243,15 @@ impl AccessPathDerivationContext<'_> {
             opt_prefix_index_single_scan: self.opt_prefix_index_single_scan,
             ..self.estimator_options.ranger_options()
         };
-        let detached = match self.range_fallback_handler {
-            Some(handler) => tidb_ranger::detacher::detach_index_range_with_fallback_handler_in(
-                conditions,
-                columns,
-                lengths,
-                self.range_max_size,
-                handler,
-                self.expression_evaluator,
-                options,
-            ),
-            None => tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
-                conditions,
-                columns,
-                lengths,
-                self.range_max_size,
-                self.expression_evaluator,
-                options,
-            ),
-        }?;
+        let detached = tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            conditions,
+            columns,
+            lengths,
+            self.range_max_size,
+            self.range_fallback_handler,
+            self.expression_evaluator,
+            options,
+        )?;
         if let (Some(marker), Some(reason)) = (
             self.plan_cache_marker,
             detached.skip_plan_cache_reason.as_deref(),

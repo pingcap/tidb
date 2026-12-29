@@ -537,7 +537,8 @@ impl EvaluatorProgram {
     pub fn new(exprs: Vec<Expression>, avoid_column_evaluator: bool) -> Self {
         let mut calculated = Vec::with_capacity(exprs.len());
         let mut calculated_outputs = Vec::with_capacity(exprs.len());
-        let mut column_mapping = HashMap::<usize, Vec<usize>>::new();
+        let mut column_mapping =
+            HashMap::<usize, Vec<usize>>::with_capacity(if avoid_column_evaluator { 0 } else { exprs.len() });
 
         for (output_index, expression) in exprs.into_iter().enumerate() {
             if !avoid_column_evaluator {
@@ -1048,31 +1049,7 @@ mod tests {
             value: Err(EvalError::Unsupported("unbound prepared parameter")),
             reads: Cell::new(0),
         };
-        let unsupported = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "abs",
-            long(),
-            vec![input_column(0)],
-        )
-        .unwrap();
-        let expression = crate::new_function::new_function_base(
-            &crate::NoColumns,
-            "plus",
-            long(),
-            vec![parameter(long()), unsupported],
-        )
-        .unwrap();
         let mut input = Chunk::new_chunk_with_capacity(&[long()], 1);
-        input.append_int64(0, 1);
-        assert_eq!(
-            crate::scalar_function::try_eval_numeric_batch(&expression, &ctx, &input).unwrap(),
-            None
-        );
-        assert_eq!(
-            ctx.reads.get(),
-            0,
-            "declining a shape must not evaluate its earlier operand"
-        );
         let expression = crate::new_function::new_function_base(
             &crate::NoColumns,
             "plus",
@@ -1082,8 +1059,8 @@ mod tests {
         .unwrap();
         input.reset();
         assert_eq!(
-            crate::scalar_function::try_eval_numeric_batch(&expression, &ctx, &input).unwrap(),
-            Some(vec![])
+            crate::expression::vec_eval_rows(&expression, &ctx, &input).unwrap(),
+            Vec::<Datum>::new()
         );
         assert_eq!(
             ctx.reads.get(),
@@ -1131,13 +1108,8 @@ mod tests {
                     };
                     Datum::Decimal(Decimal::from_literal(value))
                 };
-                let batch = crate::scalar_function::try_eval_numeric_batch(
-                    &expression,
-                    &crate::NoColumns,
-                    &input,
-                )
-                .unwrap()
-                .unwrap();
+                let batch = crate::expression::vec_eval_rows(&expression, &crate::NoColumns, &input)
+                    .unwrap();
                 assert_eq!(
                     batch,
                     vec![Datum::Null, expected.clone()],
@@ -1629,7 +1601,7 @@ mod tests {
         decimal_type.set_decimal(2);
         let mut input = Chunk::new_chunk_with_capacity(&[decimal_type.clone(), long()], 4);
         for (value, int_value) in [("313.99", 313), ("314.00", 314), ("314.01", 315)] {
-            input.append_my_decimal(0, &Decimal::from_literal(value).to_my_decimal().unwrap());
+            input.append_my_decimal(0, &Decimal::from_literal(value).to_my_decimal());
             input.append_int64(1, int_value);
         }
         input.append_null(0);
@@ -1709,7 +1681,7 @@ mod tests {
         ] {
             match value {
                 Some(text) => input
-                    .append_my_decimal(0, &Decimal::from_literal(text).to_my_decimal().unwrap()),
+                    .append_my_decimal(0, &Decimal::from_literal(text).to_my_decimal()),
                 None => input.append_null(0),
             }
             match int_value {

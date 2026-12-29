@@ -12,124 +12,70 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `LOAD DATA`: the executor builder's checks and `NewLoadDataWorker`
-//! (`pkg/executor/load_data.go`), the parts of
-//! `pkg/executor/importer/import.go` it uses (`NewPlanFromLoadDataPlan`,
-//! `checkFieldParams`, the field mappings and insert columns,
-//! `generateCSVConfig`, `HandleSkipNRows`), and the encode/commit loop.
+//! Go `LOAD DATA` (`pkg/executor/load_data.go`): [`LoadDataWorker`] over the
+//! importer's `LoadDataController`, and its encode and commit workers.
 //!
-//! [`prepare_load_data`] is everything Go decides before `LoadDataExec.Open`
-//! asks the client for its file; [`run_load_data`] is `Next` over the
-//! file's bytes. Rows are written by the INSERT executor
-//! ([`crate::driver::check_and_insert_one_batch`]), in Go's batches of 1000, inside
-//! the statement's own transaction.
+//! [`build_load_data`] is everything Go decides before `LoadDataExec.Open`
+//! asks the client for its file; [`LoadDataWorker::next`] is the rest. Go's
+//! two workers are goroutines over a channel of batches; here one batch is
+//! encoded, then committed. Rows are written as INSERT writes them
+//! ([`InsertValues`]), inside the statement's own transaction.
 
 use std::io::Read;
 
-use tidb_ast::{ColumnOrUserVar, LoadDataOnDuplicate, LoadDataStmt};
+use tidb_ast::{LoadDataOnDuplicate, LoadDataStmt};
 use tidb_datatype::Datum;
+use tidb_executor_importer::{ASTArgs, LoadDataController, LoadDataReaderInfo, Plan};
+use tidb_expr::expression::Expression;
+use tidb_gocontext::Context;
+use tidb_hack::raw_bytes::bytes_to_str;
+use tidb_lightning_mydump::{parse_compression_on_file_extension, to_storage_compress_type, CsvError, Parser};
 use tidb_log::{Field, Value};
+use tidb_objstore::objectio::Reader;
 
-use crate::{SessionExtendedInfoSchema, DriverError, TableEntry};
-use tidb_lightning_mydump::{parse_compression_on_file_extension, Compression};
-use tidb_lightning_mydump::{CharsetConvertor, CsvConfig, CsvError, CsvParser};
-use tidb_hack::GoCaseCompare;
-use tidb_hack::GoToLower;
-use tidb_privilege::PrivilegeTypeExt;
+use crate::driver::MLogTables;
+use crate::insert_common::{resolve_insert_target, InsertTargetLayout, InsertValues};
+use crate::{DriverError, SessionExtendedInfoSchema, StmtContext, TableEntry};
 
-/// Go `maxRowsInBatch` for LOAD DATA's `InsertValues`.
+/// Go `InsertValues.maxRowsInBatch` of a LOAD DATA.
 const MAX_ROWS_IN_BATCH: usize = 1000;
 
-/// Session state Go's LOAD DATA reads.
+/// Session state Go's LOAD DATA reads while it is built.
 #[derive(Clone, Debug)]
 pub struct LoadDataEnv {
     /// `character_set_database`, the default `CHARACTER SET`.
-    pub charset_database: String,
-    /// Whether the SQL mode is strict.
-    pub strict_sql_mode: bool,
-    /// Go `SessionVars.AllowWriteRowID`.
-    pub allow_write_row_id: bool,
+    pub charset_database: Option<String>,
+    /// Go `SessionVars.SQLMode`.
+    pub sql_mode: tidb_mysql::SqlMode,
     /// The session's materialized view maintenance state.
     pub mview_session_vars: tidb_planner::util::MViewSessionVars,
-}
-
-/// One input field's destination (Go `importer.FieldMapping`).
-#[derive(Clone, Debug)]
-enum FieldMapping {
-    Column {
-        /// The column's offset in the table's columns.
-        offset: usize,
-    },
-    UserVar(String),
-}
-
-/// What Go's planner and executor builder settled for one `LOAD DATA`.
-#[derive(Clone, Debug)]
-pub struct PreparedLoadData {
-    database: String,
-    table: String,
-    path: String,
-    local: bool,
-    on_duplicate: LoadDataOnDuplicate,
-    restrictive: bool,
-    charset: Option<String>,
-    csv: CsvConfig,
-    ignore_lines: u64,
-    field_mappings: Vec<FieldMapping>,
-    insert_columns: Vec<String>,
-    assignments: Vec<tidb_ast::Assignment>,
-}
-
-impl PreparedLoadData {
-    /// The `INFILE` path the client is asked for.
-    #[must_use]
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-}
-
-fn wrong_format_config_by_args(detail: &str) -> DriverError {
-    // `ErrLoadDataWrongFormatConfig`'s message is empty, so Go's
-    // `GenWithStackByArgs` renders its argument as an extra.
-    DriverError::from(
-        (&tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG)
-            .gen_with_stack(format!("%!(EXTRA string={detail})")),
-    )
-}
-
-fn wrong_format_config(detail: String) -> DriverError {
-    DriverError::from(
-        (&tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG)
-            .gen_with_stack(detail),
-    )
 }
 
 fn plain_error(message: impl Into<String>) -> DriverError {
     DriverError::Mysql(crate::MysqlError::unknown(message.into()))
 }
 
-/// Go `buildLoadData`, `executorBuilder.buildLoadData` and
-/// `NewLoadDataWorker`, up to the point `LoadDataExec.Open` requests the
-/// file. `check_privileges` is the planner's visit-info check, run after the
-/// table resolves and before the executor builder's own checks.
+/// Go `PlanBuilder.buildLoadData` and `executorBuilder.buildLoadData`.
+/// `check_privileges` is the planner's visit-info check, run after the table
+/// resolves and before the executor builder's own checks.
 pub fn build_load_data(
     load: &LoadDataStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     env: &LoadDataEnv,
     check_privileges: impl FnOnce(&str, &str) -> Result<(), DriverError>,
-) -> Result<PreparedLoadData, DriverError> {
+) -> Result<LoadDataWorker, DriverError> {
     let (database, name) = match load.table.as_slice() {
-        [database, name] => (database.to_string(), name.to_string()),
+        [database, name] => (database.as_str(), name.as_str()),
         [_] if current_db.is_empty() => {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
             ));
         }
-        [name] => (current_db.to_owned(), name.to_string()),
+        [name] => (current_db, name.as_str()),
         _ => return Err(DriverError::unsupported("LOAD DATA names a table path")),
     };
-    let entry = catalog.table_by_name(&database, &name)?;
+    let entry = catalog.table_by_name(database, name)?;
     // Go master `buildLoadData`: the plan's guard, before its visit infos.
     if let TableEntry::Kv(table) = entry {
         let info = table.meta();
@@ -137,169 +83,14 @@ pub fn build_load_data(
         tidb_planner::util::check_mview_updatable(&env.mview_session_vars, &info, info.name.original(), "LOAD")
             .map_err(crate::driver::planner_error_to_driver)?;
     }
-    check_privileges(&database, &name)?;
+    check_privileges(database, name)?;
     let TableEntry::Kv(table) = entry else {
         return Err(DriverError::from(
             tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
                 .gen_with_stack_by_args(&[name.into(), "LOAD".into()]),
         ));
     };
-
-    // Go `NewPlanFromLoadDataPlan`.
-    let charset = load
-        .charset
-        .clone()
-        .or_else(|| Some(env.charset_database.clone()));
-    let restrictive = env.strict_sql_mode && load.on_duplicate != LoadDataOnDuplicate::Ignore;
-    // Go `NewLineFieldsInfo`.
-    let tidb_planner::explain::LineFieldsInfo {
-        fields_terminated_by,
-        fields_enclosed_by,
-        fields_escaped_by,
-        lines_starting_by,
-        lines_terminated_by,
-        ..
-    } = tidb_planner::explain::new_line_fields_info(Some(&load.fields), Some(&load.lines));
-    let mut null_defs: Vec<Vec<u8>> = Vec::new();
-    let mut null_value_opt_enclosed = false;
-    if let Some(defined) = &load.fields.defined_null_by {
-        null_defs.push(tidb_hack::raw_bytes::str_to_bytes(defined).into_owned());
-        null_value_opt_enclosed = load.fields.null_optionally_enclosed;
-    } else if !fields_enclosed_by.is_empty() {
-        null_defs.push(b"NULL".to_vec());
-    }
-    if !fields_escaped_by.is_empty() {
-        null_defs.push(vec![fields_escaped_by[0], b'N']);
-    }
-
-    // Go `LoadDataController.checkFieldParams`.
-    if load.path.is_empty() {
-        return Err(DriverError::from(
-            (&tidb_exeerrors::ERR_LOAD_DATA_EMPTY_PATH).gen_with_stack(
-                "The value of INFILE must not be empty when LOAD DATA from LOCAL".to_owned(),
-            ),
-        ));
-    }
-    if null_value_opt_enclosed && fields_enclosed_by.is_empty() {
-        return Err(wrong_format_config_by_args(
-            "must specify FIELDS [OPTIONALLY] ENCLOSED BY when use NULL DEFINED BY OPTIONALLY ENCLOSED",
-        ));
-    }
-    if lines_terminated_by.is_empty() {
-        return Err(wrong_format_config_by_args("LINES TERMINATED BY is empty"));
-    }
-    if fields_terminated_by.is_empty() {
-        return Err(wrong_format_config_by_args(
-            "load data with empty field terminator",
-        ));
-    }
-    if !fields_enclosed_by.is_empty()
-        && (fields_enclosed_by.starts_with(&fields_terminated_by)
-            || fields_terminated_by.starts_with(&fields_enclosed_by))
-    {
-        return Err(wrong_format_config_by_args(
-            "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
-        ));
-    }
-
-    // Go `buildFieldMappings`: an unknown column maps to nothing here and
-    // fails in `buildInsertColumns`.
-    let visible = table.visible_columns();
-    let find_visible = |wanted: &str| {
-        visible
-            .iter()
-            .find(|(_, column)| column.read().name.original().go_equal_fold(wanted))
-    };
-    let mut field_mappings = Vec::new();
-    let mut column_names: Vec<String> = Vec::new();
-    if load.columns_and_user_vars.is_empty() {
-        for (offset, column) in &visible {
-            field_mappings.push(FieldMapping::Column { offset: *offset });
-            column_names.push(column.read().name.original().to_owned());
-        }
-    } else {
-        for item in &load.columns_and_user_vars {
-            match item {
-                ColumnOrUserVar::Column(path) => {
-                    let name = path.last().expect("a column name has a part").as_str();
-                    if let Some((offset, _)) = find_visible(name) {
-                        field_mappings.push(FieldMapping::Column { offset: *offset });
-                    } else {
-                        field_mappings.push(FieldMapping::UserVar(String::new()));
-                    }
-                    column_names.push(name.to_owned());
-                }
-                ColumnOrUserVar::UserVar(name) => {
-                    field_mappings.push(FieldMapping::UserVar(name.clone()));
-                }
-            }
-        }
-    }
-    // Go `buildInsertColumns`: the SET columns join only when the mapped
-    // columns are not already the whole visible table.
-    if column_names.len() != visible.len() {
-        for assignment in &load.column_assignments {
-            column_names.push(assignment.col.last().map(ToString::to_string).unwrap_or_default());
-        }
-    }
-    let pk_is_handle = table.pk_handle_offset().is_some();
-    let mut seen: Vec<String> = Vec::with_capacity(column_names.len());
-    for name in &column_names {
-        // Go `table.FindCols`: `_tidb_rowid` is the extra handle column of a
-        // table without an integer primary-key handle.
-        let found = find_visible(name)
-            .map(|(_, column)| column.read().name.original().to_owned())
-            .or_else(|| {
-                (!pk_is_handle && name.eq_ignore_ascii_case("_tidb_rowid"))
-                    .then(|| "_tidb_rowid".to_owned())
-            });
-        let Some(found) = found else {
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    tidb_hack::go_to_lower(&name.clone()).into(),
-                    ("field list".to_owned()).into(),
-                ]),
-            ));
-        };
-        // Go `table.CheckOnce`.
-        if seen.iter().any(|earlier| earlier.go_lower_eq(&found)) {
-            return Err(DriverError::from(
-                (&tidb_table::table_errors::ERR_DUPLICATE_COLUMN)
-                    .gen_with_stack(format!("Column '{found}' specified twice")),
-            ));
-        }
-        seen.push(found);
-    }
-
-    // Go `generateCSVConfig` for LOAD DATA.
-    let csv = CsvConfig {
-        fields_terminated_by,
-        fields_enclosed_by,
-        lines_terminated_by,
-        not_null: false,
-        field_null_defined_by: null_defs,
-        trim_last_empty_field: false,
-        fields_escaped_by,
-        lines_starting_by,
-        allow_empty_line: true,
-        quoted_null_is_text: !null_value_opt_enclosed,
-        unescaped_quote: true,
-        ..CsvConfig::default()
-    };
-    Ok(PreparedLoadData {
-        database,
-        table: name,
-        path: load.path.clone(),
-        local: load.local,
-        on_duplicate: load.on_duplicate,
-        restrictive,
-        charset,
-        csv,
-        ignore_lines: load.ignore_lines.unwrap_or(0),
-        field_mappings,
-        insert_columns: seen,
-        assignments: load.column_assignments.clone(),
-    })
+    LoadDataWorker::new(load, database, table, env)
 }
 
 /// Go `LoadDataReaderBuilder`: asks the client for its file and reads it from
@@ -333,20 +124,20 @@ pub fn get_data_from_path(builder: &dyn LoadDataReaderBuilder, path: &str) -> st
 }
 
 /// Go `SimpleSeekerOnReadCloser`: answers its position, and seeks nowhere.
-struct SimpleSeekerOnRead<R> {
-    reader: R,
+struct SimpleSeekerOnReadCloser {
+    r: Box<dyn Read + Send>,
     pos: u64,
 }
 
-impl<R: Read> Read for SimpleSeekerOnRead<R> {
+impl Read for SimpleSeekerOnReadCloser {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.reader.read(buf)?;
+        let n = self.r.read(buf)?;
         self.pos += n as u64;
         Ok(n)
     }
 }
 
-impl<R> std::io::Seek for SimpleSeekerOnRead<R> {
+impl std::io::Seek for SimpleSeekerOnReadCloser {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         if pos == std::io::SeekFrom::Current(0) {
             return Ok(self.pos);
@@ -355,471 +146,548 @@ impl<R> std::io::Seek for SimpleSeekerOnRead<R> {
     }
 }
 
-/// Go `LoadLocal`'s reader: `ToStorageCompressType` and the decompressing
-/// reader over the client's file.
-fn decompress_reader(
-    path: &str,
-    file: Box<dyn Read + Send>,
-) -> Result<Box<dyn tidb_lightning_mydump::ReadSeek>, DriverError> {
-    // Go's gzip reader reads the header when it is made, so a file that is
-    // not compressed fails before the first row.
-    fn opened<R: Read + Send + 'static>(reader: R) -> Result<Box<dyn tidb_lightning_mydump::ReadSeek>, DriverError> {
-        let mut reader = std::io::BufReader::new(reader);
-        std::io::BufRead::fill_buf(&mut reader).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                plain_error("unexpected EOF")
-            } else {
-                plain_error(error.to_string())
-            }
-        })?;
-        Ok(Box::new(SimpleSeekerOnRead { reader, pos: 0 }))
-    }
-    match parse_compression_on_file_extension(path) {
-        Compression::None => Ok(Box::new(SimpleSeekerOnRead { reader: file, pos: 0 })),
-        Compression::GZ => opened(flate2::read::MultiGzDecoder::new(file)),
-        Compression::ZStd => {
-            opened(zstd::stream::read::Decoder::new(file).map_err(|error| plain_error(error.to_string()))?)
-        }
-        Compression::Snappy => opened(snap::read::FrameDecoder::new(file)),
-        compression @ (Compression::LZ4 | Compression::XZ | Compression::LZO) => Err(plain_error(format!(
-            "compression {} doesn't have related storage compressType",
-            compression as u8
-        ))),
+impl Reader for SimpleSeekerOnReadCloser {
+    fn get_file_size(&self) -> tidb_objstore::error::Result<i64> {
+        Err(tidb_objstore::Error::other("unsupported GetFileSize on SimpleSeekerOnReadCloser"))
     }
 }
 
-fn read_failure(error: &CsvError) -> DriverError {
-    DriverError::from((&tidb_exeerrors::ERR_LOAD_DATA_CANT_READ).gen_with_stack(format!(
-            "Failed to read source files. Reason: {error}. Only the following formats delimited text file (csv, tsv), parquet, sql are supported. Please provide the valid source file(s)"
-        )))
-}
-
-/// Go `LoadDataReaderInfo.Opener`.
-type LoadDataReaderOpener<'a> = Box<dyn FnOnce() -> Result<Box<dyn tidb_lightning_mydump::ReadSeek>, DriverError> + 'a>;
-
-/// Where a LOAD DATA reads its rows from (Go `FileLocRef`).
-pub enum LoadDataSource<'a> {
-    /// Go `FileLocClient`: the file the client sends.
-    Client(&'a dyn LoadDataReaderBuilder),
-    /// Go `FileLocServerOrRemote`: the files [`load_remote`] found.
-    Remote(&'a tidb_executor_importer::LoadDataController),
-}
-
-/// Go `LoadDataExec.loadRemote` up to its reader infos: opens the object store of the
-/// statement's URL and lists its files. A path on the server is refused.
-///
-/// # Errors
-///
-/// When the path is the server's, or the store or its files cannot be read.
-pub fn load_remote(
-    prepared: &PreparedLoadData,
-    catalog: &SessionExtendedInfoSchema,
-) -> Result<tidb_executor_importer::LoadDataController, DriverError> {
-    let table = catalog.base_table_by_name(&prepared.database, &prepared.table)?;
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    let plan = tidb_executor_importer::Plan {
-        path: prepared.path.clone(),
-        format: "delimited data".to_owned(),
+/// Go `NewPlanFromLoadDataPlan`.
+fn new_plan_from_load_data_plan(load: &LoadDataStmt, database: &str, env: &LoadDataEnv) -> Plan {
+    let info = tidb_planner::explain::new_line_fields_info(Some(&load.fields), Some(&load.lines));
+    let text = |bytes: &[u8]| bytes_to_str(bytes).into_owned();
+    let mut field_null_def = Vec::new();
+    let mut null_value_opt_enclosed = false;
+    if let Some(defined) = &load.fields.defined_null_by {
+        field_null_def.push(defined.clone());
+        null_value_opt_enclosed = load.fields.null_optionally_enclosed;
+    } else if !info.fields_enclosed_by.is_empty() {
+        field_null_def.push("NULL".to_owned());
+    }
+    if let Some(&escape) = info.fields_escaped_by.first() {
+        field_null_def.push(text(&[escape, b'N']));
+    }
+    Plan {
+        db_name: tidb_hack::go_to_lower(database),
+        path: load.path.clone(),
+        format: tidb_executor_importer::DATA_FORMAT_DELIMITED_DATA.to_owned(),
         data_source_type: "file".to_owned(),
-        fields_terminated_by: text(&prepared.csv.fields_terminated_by),
-        fields_enclosed_by: text(&prepared.csv.fields_enclosed_by),
-        lines_terminated_by: text(&prepared.csv.lines_terminated_by),
-        ..Default::default()
-    };
-    let ast_args = tidb_executor_importer::ASTArgs { columns_and_user_vars: Vec::new(), column_assignments: Vec::new() };
-    let mut controller = tidb_executor_importer::LoadDataController::new(plan, table.as_ref().clone(), ast_args)?;
-    let found = controller.init_data_files(&tidb_gocontext::Context::background());
-    if let Err(error) = found {
-        controller.close();
-        return Err(error);
+        restrictive: env.sql_mode.has_strict_mode() && load.on_duplicate != LoadDataOnDuplicate::Ignore,
+        field_null_def,
+        null_value_opt_enclosed,
+        fields_terminated_by: text(&info.fields_terminated_by),
+        fields_enclosed_by: text(&info.fields_enclosed_by),
+        fields_escaped_by: text(&info.fields_escaped_by),
+        fields_opt_enclosed: info.fields_opt_enclosed,
+        lines_starting_by: text(&info.lines_starting_by),
+        lines_terminated_by: text(&info.lines_terminated_by),
+        ignore_lines: load.ignore_lines.unwrap_or(0),
+        sql_mode: env.sql_mode.0,
+        charset: load.charset.clone().or_else(|| env.charset_database.clone()),
+        ..Plan::default()
     }
-    Ok(controller)
 }
 
-/// Go `LoadDataController.GetLoadDataReaderInfos`: one opener for each file.
-fn get_load_data_reader_infos(controller: &tidb_executor_importer::LoadDataController) -> Vec<LoadDataReaderOpener<'_>> {
-    let Some(store) = &controller.data_store else { return Vec::new() };
-    controller
-        .data_files
-        .iter()
-        .map(|file| -> LoadDataReaderOpener<'_> {
-            Box::new(move || {
-                let reader = tidb_lightning_mydump::open_reader(
-                    &tidb_gocontext::Context::background(),
-                    file,
-                    store,
-                    tidb_objstore::compressedio::DecompressConfig::default(),
-                )
-                .map_err(|error| {
-                    DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_CANT_READ.gen_with_stack_by_args(&[
-                        error.into(),
-                        "Please check the INFILE path is correct".into(),
-                    ]))
-                })?;
-                Ok(Box::new(reader) as Box<dyn tidb_lightning_mydump::ReadSeek>)
-            })
+/// Go `ASTArgsFromPlan`.
+fn ast_args_from_plan(load: &LoadDataStmt) -> ASTArgs {
+    ASTArgs {
+        columns_and_user_vars: load.columns_and_user_vars.clone(),
+        column_assignments: load.column_assignments.clone(),
+    }
+}
+
+/// Go `LoadDataWorker`: does a LOAD DATA job.
+#[derive(Debug)]
+pub struct LoadDataWorker {
+    controller: LoadDataController,
+    database: String,
+    /// Go `LoadDataController.OnDuplicate`.
+    on_duplicate: LoadDataOnDuplicate,
+    /// Go `LoadDataExec.FileLocRef` is `FileLocClient`.
+    local: bool,
+}
+
+/// What [`InsertValues`] borrows while a load runs.
+struct InsertTarget {
+    insert: tidb_ast::InsertStmt,
+    layout: InsertTargetLayout,
+    mlogs: MLogTables,
+    /// Go's LOAD DATA `InsertValues` carries no foreign-key checks.
+    fk: std::cell::RefCell<crate::foreign_key::WithForeignKeyTrigger>,
+}
+
+impl LoadDataWorker {
+    /// Go `NewLoadDataWorker`. The statement's context takes
+    /// `setNonRestrictiveFlags` when it is made, from [`Self::restrictive`].
+    fn new(
+        load: &LoadDataStmt,
+        database: &str,
+        table: &tidb_table::tables::TableCommon,
+        env: &LoadDataEnv,
+    ) -> Result<Self, DriverError> {
+        let import_plan = new_plan_from_load_data_plan(load, database, env);
+        let controller = LoadDataController::new(import_plan, table.clone(), ast_args_from_plan(load))?;
+        Ok(Self {
+            controller,
+            database: database.to_owned(),
+            on_duplicate: load.on_duplicate,
+            local: load.local,
         })
-        .collect()
-}
-
-/// Go `createColAssignExprs`: the SET expressions, built once against no
-/// schema, and what building them warns, which is kept for `setResult`.
-fn create_col_assign_exprs(
-    prepared: &PreparedLoadData,
-    ctx: &crate::StmtContext,
-) -> Result<(Vec<tidb_expr::expression::Expression>, Vec<tidb_context::SqlWarn>), DriverError> {
-    let warnings_before = ctx.warning_count();
-    let resolver = crate::driver::TableResolver {
-        database: None,
-        table_name: "",
-        columns: &[],
-        constant_context: ctx.clone(),
-        zone: ctx.session_zone(),
-        no_unsigned_subtraction: ctx.no_unsigned_subtraction(),
-        div_precision_increment: ctx.div_precision_increment(),
-        clause_message: "expression",
-        subquery_constants: &[],
-    };
-    let mut assignment_exprs = Vec::with_capacity(prepared.assignments.len());
-    for assignment in &prepared.assignments {
-        let expr = tidb_expr::column_resolver::rewrite_expr_resolved(&assignment.value, &resolver)
-            .map_err(|error| match error {
-                tidb_exprctx::EvalError::UnknownColumn(column) => DriverError::from(
-                    tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                        tidb_hack::go_to_lower(&column.go_to_lower()).into(),
-                        ("expression".to_owned()).into(),
-                    ]),
-                ),
-                other => DriverError::Exec(crate::ExecError::Eval(other)),
-            })?;
-        assignment_exprs.push(expr);
     }
-    ctx.drain_fold_warnings();
-    Ok((assignment_exprs, ctx.split_off_warnings(warnings_before)))
-}
 
-/// Go `LoadDataController.GetParser` and `HandleSkipNRows`.
-fn get_parser(prepared: &PreparedLoadData, source: Box<dyn tidb_lightning_mydump::ReadSeek>) -> Result<CsvParser, DriverError> {
-    let convertor = match &prepared.charset {
-        Some(charset) => Some(CharsetConvertor::new(charset, "\u{FFFD}").map_err(wrong_format_config)?),
-        None => None,
-    };
-    let mut parser = CsvParser::from_reader(&prepared.csv, source, convertor)
-        .map_err(|error| wrong_format_config(error.to_string()))?;
-    for _ in 0..prepared.ignore_lines {
-        match parser.read_until_terminator() {
-            Ok(_) => {}
-            Err(CsvError::Eof) => break,
-            Err(error) => return Err(plain_error(error.to_string())),
+    /// Go `Plan.Restrictive`: a strict SQL mode without `IGNORE`. Otherwise
+    /// every value-level error is a warning.
+    #[must_use]
+    pub fn restrictive(&self) -> bool {
+        self.controller.plan.restrictive
+    }
+
+    /// Go `GetInfilePath`: the `INFILE` path the client is asked for.
+    #[must_use]
+    pub fn get_infile_path(&self) -> &str {
+        &self.controller.plan.path
+    }
+
+    /// Go `LoadDataExec.Open` and `Next`; `reader_builder` is the
+    /// connection's, for a LOCAL load.
+    ///
+    /// # Errors
+    ///
+    /// The source's, or of a row that cannot be encoded or written.
+    pub fn next(
+        &mut self,
+        reader_builder: Option<&dyn LoadDataReaderBuilder>,
+        catalog: &mut SessionExtendedInfoSchema,
+        ctx: &StmtContext,
+    ) -> Result<(), DriverError> {
+        if !self.local {
+            return self.load_remote(catalog, ctx);
         }
+        let reader = reader_builder
+            .ok_or_else(|| plain_error("load local data, reader is nil"))?
+            .build(self.get_infile_path())
+            .map_err(|error| plain_error(error.to_string()))?;
+        self.load_local(reader, catalog, ctx)
     }
-    Ok(parser)
+
+    /// Go `LoadDataWorker.Close`.
+    pub fn close(&self) {
+        self.controller.close();
+    }
+
+    /// Go `LoadDataWorker.loadRemote`: every file of the statement's URL. A
+    /// path on the server is refused.
+    fn load_remote(&mut self, catalog: &mut SessionExtendedInfoSchema, ctx: &StmtContext) -> Result<(), DriverError> {
+        self.controller.init_data_files(&Context::background())?;
+        self.load(self.controller.get_load_data_reader_infos(), catalog, ctx)
+    }
+
+    /// Go `LoadDataWorker.LoadLocal`: reads from the client's connection.
+    fn load_local(
+        &self,
+        r: Box<dyn Read + Send>,
+        catalog: &mut SessionExtendedInfoSchema,
+        ctx: &StmtContext,
+    ) -> Result<(), DriverError> {
+        let compress_tp = to_storage_compress_type(parse_compression_on_file_extension(self.get_infile_path()))
+            .map_err(plain_error)?;
+        let reader = LoadDataReaderInfo {
+            opener: Box::new(move |_| {
+                tidb_objstore::compress::intercept_decompress_reader(
+                    Box::new(SimpleSeekerOnReadCloser { r, pos: 0 }),
+                    compress_tp,
+                    tidb_objstore::compressedio::DecompressConfig { zstd_decode_concurrency: 1 },
+                )
+                .map_err(|error| plain_error(error.to_string()))
+            }),
+            remote: None,
+        };
+        self.load(vec![reader], catalog, ctx)
+    }
+
+    /// Go `LoadDataWorker.load`.
+    fn load(
+        &self,
+        reader_infos: Vec<LoadDataReaderInfo<'_>>,
+        catalog: &mut SessionExtendedInfoSchema,
+        ctx: &StmtContext,
+    ) -> Result<(), DriverError> {
+        // Go `initEncodeCommitWorkers`.
+        let target = self.create_insert_values(catalog, ctx)?;
+        let (col_assign_exprs, expr_warnings) = self.create_col_assign_exprs(catalog, ctx)?;
+        let mut values = InsertValues::new(
+            &target.insert,
+            &target.layout,
+            None,
+            Some(self.restrictive()),
+            catalog,
+            ctx,
+            &target.fk,
+            &target.mlogs,
+            None,
+        )?;
+        let mut encoder =
+            EncodeWorker { controller: &self.controller, col_assign_exprs, rows: Vec::new(), cur_batch_cnt: 0 };
+        let mut committer = CommitWorker { on_duplicate: self.on_duplicate, task_cnt: 0 };
+        tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/BeforeCommitWork", |_| {});
+        let result = encoder.process_stream(&Context::background(), reader_infos, &mut values, &mut committer);
+        set_result(&values, &expr_warnings);
+        result
+    }
+
+    /// Go `createInsertValues`.
+    fn create_insert_values(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+        ctx: &StmtContext,
+    ) -> Result<InsertTarget, DriverError> {
+        let insert_columns: Vec<String> = self
+            .controller
+            .insert_columns
+            .iter()
+            .map(|column| column.read().name.original().to_owned())
+            .collect();
+        if insert_columns.iter().any(|column| column == tidb_model::column::EXTRA_HANDLE_NAME)
+            && !ctx.allow_write_row_id()
+        {
+            return Err(plain_error("load data statement for _tidb_rowid are not supported"));
+        }
+        let table = self.controller.table.name();
+        let insert = tidb_ast::InsertStmt {
+            hints: Default::default(),
+            priority: tidb_ast::StatementPriority::None,
+            ignore: self.on_duplicate == LoadDataOnDuplicate::Ignore,
+            table: tidb_ast::name_path([self.database.as_str(), table.as_str()]),
+            partitions: Vec::new(),
+            columns: insert_columns.iter().map(|column| tidb_ast::name_path([column])).collect(),
+            columns_specified: true,
+            set_columns: Vec::new(),
+            rows: Vec::new(),
+            source: None,
+            on_duplicate: Vec::new(),
+            row_alias: None,
+            column_aliases: Vec::new(),
+            returning: Default::default(),
+            set_syntax: false,
+            replace: self.on_duplicate == LoadDataOnDuplicate::Replace,
+        };
+        let layout = resolve_insert_target(&insert, catalog, &self.database, ctx)?;
+        let mlogs = MLogTables::wrap(
+            catalog,
+            [(layout.database.as_str(), layout.table_name.as_str())],
+            tidb_table::tables::mview_log::MLogSourceStmt::LoadData,
+        )?;
+        let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::empty());
+        Ok(InsertTarget { insert, layout, mlogs, fk })
+    }
+
+    /// Go `createColAssignExprs`: the SET expressions, built once, and the
+    /// statement's warnings so far, which count for each row encoded.
+    fn create_col_assign_exprs(
+        &self,
+        catalog: &SessionExtendedInfoSchema,
+        ctx: &StmtContext,
+    ) -> Result<(Vec<Expression>, Vec<tidb_context::SqlWarn>), DriverError> {
+        let hooks = crate::driver::planner_bridge::driver_hooks(catalog);
+        let assignments = &self.controller.ast_args.column_assignments;
+        let mut all_warnings = Vec::new();
+        let mut exprs = Vec::with_capacity(assignments.len());
+        for assign in assignments {
+            let expr = tidb_planner::statement_plan::rewrite_ast_expr_with_plan_ctx(
+                &hooks,
+                &assign.value,
+                catalog,
+                &self.database,
+                ctx,
+            );
+            ctx.drain_fold_warnings();
+            all_warnings.extend(ctx.split_off_warnings(0));
+            let expr = expr.map_err(crate::driver::planner_error_to_driver)?;
+            // `1 IN (SELECT ...)` becomes a join, and the expression the join's
+            // column, which no row has: Go dereferences a nil chunk there.
+            if !tidb_expr::simple_expr::extract_columns(&expr).is_empty() {
+                return Err(DriverError::unsupported("a LOAD DATA assignment over a subquery that becomes a join"));
+            }
+            exprs.push(expr);
+        }
+        Ok((exprs, all_warnings))
+    }
 }
 
 /// Go `LoadDataWorker.setResult`: the assignment expressions' build warnings
 /// count once for each row processed.
-fn set_result(
-    totals: &crate::driver::LoadDataCounts,
-    col_assign_expr_warnings: &[tidb_context::SqlWarn],
-    ctx: &crate::StmtContext,
-) {
-    let warnings = (ctx.warning_count() as u64)
-        .saturating_add(totals.records.saturating_mul(col_assign_expr_warnings.len() as u64))
+fn set_result(values: &InsertValues<'_>, col_assign_expr_warnings: &[tidb_context::SqlWarn]) {
+    let ctx = values.ctx;
+    let num_records = values.record_rows;
+    let num_warnings = (ctx.warning_count() as u64)
+        .saturating_add(num_records.saturating_mul(col_assign_expr_warnings.len() as u64))
         .min(u64::from(u16::MAX));
     if !col_assign_expr_warnings.is_empty() {
-        let room = (warnings as usize).saturating_sub(ctx.warning_count());
+        let room = (num_warnings as usize).saturating_sub(ctx.warning_count());
         ctx.extend_warnings(col_assign_expr_warnings.iter().cycle().take(room).cloned().collect());
     }
     ctx.set_message(format!(
-        "Records: {}  Deleted: {}  Skipped: {}  Warnings: {}",
-        totals.records,
-        totals.deleted,
-        totals.records.saturating_sub(totals.copied),
-        warnings
+        "Records: {num_records}  Deleted: {}  Skipped: {}  Warnings: {num_warnings}",
+        values.deleted_rows,
+        num_records.saturating_sub(values.copied_rows),
     ));
 }
 
-/// Go `LoadDataExec.Open` and `Next`: decodes each file, encodes every
-/// row and writes it through the INSERT executor, then sets Go's
-/// `Records: ...  Deleted: ...  Skipped: ...  Warnings: ...` message.
-/// Answers the affected rows and the first allocated id.
-pub fn run_load_data(
-    prepared: &PreparedLoadData,
-    source: LoadDataSource<'_>,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    env: &LoadDataEnv,
-) -> Result<(u64, Option<u64>), DriverError> {
-    let _ = current_db;
-    let readers = match source {
-        LoadDataSource::Client(builder) => {
-            // Go `LoadDataExec.Open`.
-            let file = builder
-                .build(&prepared.path)
-                .map_err(|error| plain_error(error.to_string()))?;
-            vec![Box::new(move || decompress_reader(&prepared.path, file)) as LoadDataReaderOpener<'_>]
-        }
-        LoadDataSource::Remote(controller) => get_load_data_reader_infos(controller),
-    };
-    // Go `createInsertValues`.
-    if prepared
-        .insert_columns
-        .iter()
-        .any(|column| column.go_lower_eq("_tidb_rowid"))
-        && !env.allow_write_row_id
-    {
-        return Err(plain_error(
-            "load data statement for _tidb_rowid are not supported",
-        ));
-    }
-    let TableEntry::Kv(table) = catalog.table_by_name(&prepared.database, &prepared.table)? else {
-        return Err(DriverError::from(
-            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                .gen_with_stack_by_args(&[prepared.table.clone().into(), "LOAD".into()]),
-        ));
-    };
-    let columns = table.columns().to_vec();
+/// Go `encodeWorker`: a sub-worker of [`LoadDataWorker`] that encodes data.
+struct EncodeWorker<'a> {
+    controller: &'a LoadDataController,
+    col_assign_exprs: Vec<Expression>,
+    /// The batch's rows. One that could not be built counts in
+    /// `cur_batch_cnt` and is not here; Go keeps a nil row in its place.
+    rows: Vec<Vec<Datum>>,
+    /// Go `curBatchCnt`.
+    cur_batch_cnt: u64,
+}
 
-    let (assignment_exprs, col_assign_expr_warnings) = create_col_assign_exprs(prepared, ctx)?;
-
-    let eval_chunk = {
-        let mut chunk = tidb_chunk::chunk::Chunk::new_empty_chunk(&[]);
-        chunk.set_num_virtual_rows(1);
-        chunk
-    };
-    let user_vars = ctx.user_vars().cloned();
-    // Go `InsertValues.getColDefaultValue` over the table's columns: a
-    // non-expression default is computed once and reused for later rows.
-    let default_meta: Vec<crate::driver::ColumnDefaultMeta> =
-        columns.iter().map(crate::driver::kv_column_metadata).collect();
-    let mut default_cache: Vec<Option<Datum>> = vec![None; columns.len()];
-    let field_count = prepared.field_mappings.len();
-    let restrictive = prepared.restrictive;
-    let mut row_count: usize = 0;
-    let insert = tidb_ast::InsertStmt {
-        hints: Default::default(),
-        priority: tidb_ast::StatementPriority::None,
-        ignore: prepared.on_duplicate == LoadDataOnDuplicate::Ignore,
-        table: tidb_ast::name_path([prepared.database.as_str(), prepared.table.as_str()]),
-        partitions: Vec::new(),
-        columns: prepared
-            .insert_columns
-            .iter()
-            .map(|column| tidb_ast::name_path([column]))
-            .collect(),
-        columns_specified: true,
-        set_columns: Vec::new(),
-        rows: Vec::new(),
-        source: None,
-        on_duplicate: Vec::new(),
-        row_alias: None,
-        column_aliases: Vec::new(),
-        returning: Default::default(),
-        set_syntax: false,
-        replace: prepared.on_duplicate == LoadDataOnDuplicate::Replace,
-    };
-    let mut totals = crate::driver::LoadDataCounts::default();
-    let mut first_allocated = None;
-    let logger = ctx.logger();
-    let mut task_cnt = 0;
-    // Go `processOneStream` / `commitWork`: batches of `maxRowsInBatch`.
-    tidb_failpoint::inject("github.com/pingcap/tidb/pkg/executor/BeforeCommitWork", |_| {});
-    for open in readers {
-        let mut parser = get_parser(prepared, open()?)?;
-
-        let mut at_eof = false;
-        // Go `encodeWorker.parserData2TableData` for the next file row.
-        let mut encode_next = |row_count: &mut usize| -> Result<Option<Vec<Datum>>, DriverError> {
-            let parsed = match parser.read_row() {
-                Ok(parsed) => parsed,
-                Err(CsvError::Eof) => return Ok(None),
-                Err(error) => return Err(read_failure(&error)),
-            };
-            *row_count += 1;
-            let row_number = *row_count;
-            let mismatch = if parsed.len() < field_count {
-                Some((
-                    &tidb_exeerrors::ERR_WARN_TOO_FEW_RECORDS,
-                    format!("Row {row_number} doesn't contain data for all columns"),
-                ))
-            } else if parsed.len() > field_count {
-                Some((
-                    &tidb_exeerrors::ERR_WARN_TOO_MANY_RECORDS,
-                    format!(
-                        "Row {row_number} was truncated; it contained more data than there were input columns"
-                    ),
-                ))
-            } else {
-                None
-            };
-            if let Some((proto, message)) = mismatch {
-                if restrictive {
-                    return Err(DriverError::from((proto).gen_with_stack(message)));
-                }
-                ctx.append_warning_parts(proto.to_sql_error().code, &message);
-            }
-            let set_var = |name: &str, value: Option<&Datum>| {
-                if let Some(vars) = &user_vars {
-                    let name = name.to_lowercase();
-                    match value {
-                        Some(value) if !value.is_null() => vars.set_user_var_val(&name, value.clone()),
-                        _ => vars.unset_user_var(&name),
-                    }
-                }
-            };
-            let mut row = Vec::with_capacity(field_count + assignment_exprs.len());
-            for (index, mapping) in prepared.field_mappings.iter().enumerate() {
-                let value = parsed.get(index);
-                match mapping {
-                    FieldMapping::UserVar(name) => set_var(name, value),
-                    FieldMapping::Column { offset } => {
-                        let column = &columns[*offset];
-                        match value {
-                            // Missing fields use schema defaults; explicit NULL
-                            // and empty fields do not.
-                            None if column.generated.is_some() => row.push(Datum::Null),
-                            None => {
-                                let value = match &default_cache[*offset] {
-                                    Some(value) => value.clone(),
-                                    None => {
-                                        let value = crate::driver::materialize_column_default(
-                                            &default_meta[*offset],
-                                            crate::driver::DefaultUse::Insert,
-                                            ctx,
-                                            eval_chunk.get_row(0),
-                                        )?;
-                                        let is_expr = matches!(
-                                            &default_meta[*offset].default_value,
-                                            Some(tidb_table::column_default::ColumnDefault::Computed(computed))
-                                                if computed.is_expr()
-                                        );
-                                        if !is_expr {
-                                            default_cache[*offset] = Some(value.clone());
-                                        }
-                                        value
-                                    }
-                                };
-                                row.push(value);
-                            }
-                            // A generated column's value is never the file's.
-                            Some(_) if column.generated.is_some() => row.push(Datum::Null),
-                            Some(value) => row.push(value.clone()),
-                        }
-                    }
-                }
-            }
-            for expr in &assignment_exprs {
-                match expr.eval(ctx, eval_chunk.get_row(0)) {
-                    Ok(value) => row.push(value),
-                    Err(error) => {
-                        let error = DriverError::Exec(crate::ExecError::Eval(error));
-                        if restrictive {
-                            return Err(error);
-                        }
-                        let rendered = error.to_mysql_error();
-                        ctx.append_mysql_error(tidb_context::WarningLevel::Warning, &rendered);
-                        row.push(Datum::Null);
-                    }
-                }
-            }
-            // `getRow` reads only the insert columns.
-            row.truncate(prepared.insert_columns.len());
-            Ok(Some(row))
-        };
-        while !at_eof {
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/CommitWorkError").is_some() {
-                return Err(plain_error("mock commit work error"));
-            }
-            let first_row = row_count;
-            let mut in_batch = 0;
-            let mut row_failed = false;
-            let start = std::time::Instant::now();
-            let mut next_row = || -> Result<Option<Vec<Datum>>, DriverError> {
-                if in_batch == MAX_ROWS_IN_BATCH {
-                    return Ok(None);
-                }
-                match encode_next(&mut row_count).inspect_err(|_| row_failed = true)? {
-                    Some(row) => {
-                        in_batch += 1;
-                        if in_batch == MAX_ROWS_IN_BATCH {
-                            logger.info(
-                                "batch limit hit when inserting rows",
-                                &[
-                                    Field::new("maxBatchRows", Value::I64(ctx.executor_chunk_sizes().1 as i64)),
-                                    Field::new("totalRows", Value::U64(first_row as u64 + in_batch as u64)),
-                                ],
-                            );
-                        }
-                        Ok(Some(row))
-                    }
-                    None => {
-                        at_eof = true;
-                        Ok(None)
-                    }
-                }
-            };
-            let (counts, allocated) = crate::driver::check_and_insert_one_batch(
-                &insert,
-                crate::driver::LoadDataRows {
-                    next_row: &mut next_row,
-                    restrictive,
-                    first_row,
-                },
-                catalog,
-                &prepared.database,
+impl EncodeWorker<'_> {
+    /// Go `processStream`: parses each reader's file and processes it.
+    fn process_stream(
+        &mut self,
+        ctx: &Context,
+        reader_infos: Vec<LoadDataReaderInfo<'_>>,
+        values: &mut InsertValues<'_>,
+        committer: &mut CommitWorker,
+    ) -> Result<(), DriverError> {
+        let csv_config = self.controller.generate_csv_config();
+        for reader_info in reader_infos {
+            let mut data_parser = tidb_executor_importer::new_load_data_parser(
                 ctx,
-            )
-            .inspect_err(|error| {
-                // A row that cannot be read fails Go's encode worker instead.
-                if !row_failed {
-                    logger.error("commit error CheckAndInsert", &[tidb_logutil::zap_error(error.error_string())]);
-                }
-            })?;
-            // Go `commitOneTask`, after `checkAndInsertOneBatch`.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr").is_some() {
-                return Err(plain_error("mock commit one task error"));
+                &self.controller.plan,
+                &csv_config,
+                self.controller.data_store.as_ref(),
+                reader_info,
+            )?;
+            tidb_executor_importer::handle_skip_n_rows(data_parser.as_mut(), self.controller.plan.ignore_lines)
+                .map_err(|error| plain_error(error.to_string()))?;
+            self.process_one_stream(data_parser.as_mut(), values, committer)?;
+        }
+        // Go's `commitWork` waits for a task once more before it ends.
+        commit_work_error()
+    }
+
+    /// Go `processOneStream`: returns when the parser has no more rows.
+    fn process_one_stream(
+        &mut self,
+        parser: &mut dyn Parser,
+        values: &mut InsertValues<'_>,
+        committer: &mut CommitWorker,
+    ) -> Result<(), DriverError> {
+        loop {
+            self.rows = Vec::with_capacity(MAX_ROWS_IN_BATCH);
+            self.cur_batch_cnt = 0;
+            self.read_one_batch_rows(parser, values)?;
+            if self.cur_batch_cnt == 0 {
+                return Ok(());
             }
-            totals.records += counts.records;
-            totals.deleted += counts.deleted;
-            totals.copied += counts.copied;
-            first_allocated = first_allocated.or(allocated);
-            if counts.records == 0 {
-                break;
+            if let Some(error) = values.ctx.statement_memory().sql_killer().handle_signal() {
+                values.ctx.logger().info("load data query interrupted quit data processing", &[]);
+                return Err(DriverError::from(error));
             }
-            task_cnt += 1;
-            logger.info(
-                "commit one task success",
-                &[
-                    Field::duration("commit time usage", start.elapsed()),
-                    Field::new("keys processed", Value::U64(in_batch as u64)),
-                    Field::new("taskCnt processed", Value::U64(task_cnt)),
-                ],
-            );
+            committer.commit_work(values, &self.rows, self.cur_batch_cnt)?;
         }
     }
 
-    set_result(&totals, &col_assign_expr_warnings, ctx);
-    let _ = prepared.local;
-    // Go: the statement's `AffectedRows`, every batch's writes.
-    Ok((ctx.affected_rows(), first_allocated))
+    /// Go `readOneBatchRows`: `cur_batch_cnt` stays 0 at the end of the file.
+    fn read_one_batch_rows(
+        &mut self,
+        parser: &mut dyn Parser,
+        values: &mut InsertValues<'_>,
+    ) -> Result<(), DriverError> {
+        loop {
+            match parser.read_row() {
+                Ok(()) => {}
+                Err(CsvError::Eof) => return Ok(()),
+                Err(error) => {
+                    return Err(DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_CANT_READ.gen_with_stack_by_args(&[
+                        error.to_string().into(),
+                        "Only the following formats delimited text file (csv, tsv), parquet, sql are supported. Please provide the valid source file(s)".into(),
+                    ])));
+                }
+            }
+            // The first row is row 1: its number names it in errors.
+            values.row_count += 1;
+            if let Some(row) = self.parser_data_2_table_data(&parser.last_row().row, values)? {
+                self.rows.push(row);
+            }
+            self.cur_batch_cnt += 1;
+            if values.row_count % MAX_ROWS_IN_BATCH == 0 {
+                values.ctx.logger().info(
+                    "batch limit hit when inserting rows",
+                    &[
+                        Field::new("maxBatchRows", Value::I64(values.ctx.executor_chunk_sizes().1 as i64)),
+                        Field::new("totalRows", Value::U64(values.row_count as u64)),
+                    ],
+                );
+                return Ok(());
+            }
+        }
+    }
+
+    /// Go `parserData2TableData`: `None` for a row that is left out with a
+    /// warning.
+    fn parser_data_2_table_data(
+        &self,
+        parser_data: &[Datum],
+        values: &mut InsertValues<'_>,
+    ) -> Result<Option<Vec<Datum>>, DriverError> {
+        let ctx = values.ctx;
+        let restrictive = self.controller.plan.restrictive;
+        let mismatch = match parser_data.len().cmp(&self.controller.get_field_count()) {
+            std::cmp::Ordering::Less => Some(&tidb_exeerrors::ERR_WARN_TOO_FEW_RECORDS),
+            std::cmp::Ordering::Greater => Some(&tidb_exeerrors::ERR_WARN_TOO_MANY_RECORDS),
+            std::cmp::Ordering::Equal => None,
+        };
+        if let Some(mismatch) = mismatch {
+            let error = DriverError::from(mismatch.gen_with_stack_by_args(&[values.row_count.into()]));
+            if restrictive {
+                return Err(error);
+            }
+            values.handle_warning(&error.to_mysql_error());
+        }
+        let set_var = |name: Option<&str>, col: Option<&Datum>| {
+            let Some(vars) = ctx.user_vars() else { return };
+            // User variable names are not case-sensitive.
+            let name = tidb_hack::go_to_lower(name.unwrap_or_default());
+            match col {
+                Some(value) if !value.is_null() => vars.set_user_var_val(&name, value.clone()),
+                _ => vars.unset_user_var(&name),
+            }
+        };
+        let field_mappings = &self.controller.field_mappings;
+        let mut row = Vec::with_capacity(field_mappings.len() + self.col_assign_exprs.len());
+        for (i, mapping) in field_mappings.iter().enumerate() {
+            let data = parser_data.get(i);
+            let Some(column) = &mapping.column else {
+                // A `_tidb_rowid` field has neither a column nor a variable.
+                set_var(mapping.user_var.as_deref(), data);
+                continue;
+            };
+            let column = column.read();
+            row.push(match data {
+                // Don't set the value for generated columns.
+                _ if column.is_generated() => Datum::Null,
+                Some(data) => data.clone(),
+                // Missing fields use schema defaults; explicit NULL and empty
+                // fields do not.
+                None => values.get_col_default_value(column.offset as usize)?,
+            });
+        }
+        for expr in &self.col_assign_exprs {
+            // eval expression of `SET` clause
+            row.push(match expr.eval(ctx, tidb_chunk::row::Row::empty()) {
+                Ok(value) => value,
+                Err(error) => {
+                    let error = DriverError::Exec(crate::ExecError::Eval(error));
+                    if restrictive {
+                        return Err(error);
+                    }
+                    values.handle_warning(&error.to_mysql_error());
+                    Datum::Null
+                }
+            });
+        }
+        match values.get_row(row) {
+            Ok(row) => Ok(Some(row)),
+            Err(error) if restrictive || error.equal(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM) => Err(error),
+            Err(error) => {
+                values.handle_warning(&error.clone().to_mysql_error());
+                ctx.logger().error("failed to get row", &[tidb_logutil::zap_error(error.error_string())]);
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Go `commitWorker`: a sub-worker of [`LoadDataWorker`] that commits data.
+struct CommitWorker {
+    on_duplicate: LoadDataOnDuplicate,
+    task_cnt: u64,
+}
+
+/// The failpoint at the top of Go `commitWork`'s loop.
+fn commit_work_error() -> Result<(), DriverError> {
+    match tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/CommitWorkError") {
+        Some(_) => Err(plain_error("mock commit work error")),
+        None => Ok(()),
+    }
+}
+
+impl CommitWorker {
+    /// Go `commitWork`, for one task.
+    fn commit_work(&mut self, values: &mut InsertValues<'_>, rows: &[Vec<Datum>], cnt: u64) -> Result<(), DriverError> {
+        commit_work_error()?;
+        let start = std::time::Instant::now();
+        self.commit_one_task(values, rows, cnt)?;
+        self.task_cnt += 1;
+        values.ctx.logger().info(
+            "commit one task success",
+            &[
+                Field::duration("commit time usage", start.elapsed()),
+                Field::new("keys processed", Value::U64(cnt)),
+                Field::new("taskCnt processed", Value::U64(self.task_cnt)),
+            ],
+        );
+        Ok(())
+    }
+
+    /// Go `commitOneTask`.
+    fn commit_one_task(&self, values: &mut InsertValues<'_>, rows: &[Vec<Datum>], cnt: u64) -> Result<(), DriverError> {
+        self.check_and_insert_one_batch(values, rows, cnt).inspect_err(|error| {
+            values
+                .ctx
+                .logger()
+                .error("commit error CheckAndInsert", &[tidb_logutil::zap_error(error.error_string())]);
+        })?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/commitOneTaskErr").is_some() {
+            return Err(plain_error("mock commit one task error"));
+        }
+        Ok(())
+    }
+
+    /// Go `checkAndInsertOneBatch`. The transaction already has the priority
+    /// of a `LOW_PRIORITY` statement.
+    fn check_and_insert_one_batch(
+        &self,
+        values: &mut InsertValues<'_>,
+        rows: &[Vec<Datum>],
+        cnt: u64,
+    ) -> Result<(), DriverError> {
+        values.record_rows += cnt;
+        // Go `Txn(true)`. A start timestamp of zero is an activation that
+        // failed, which the second call reports.
+        let store = crate::statement_store_ref(values.ctx);
+        if store.start_ts() == 0 {
+            store.stmt_for_update_ts()?;
+        }
+        match self.on_duplicate {
+            LoadDataOnDuplicate::Replace => values.batch_check_and_insert(rows, true)?,
+            LoadDataOnDuplicate::Ignore => values.batch_check_and_insert(rows, false)?,
+            LoadDataOnDuplicate::Error => values.add_records(rows)?,
+        }
+        crate::txn_may_flush(values.ctx)
+    }
 }
 
 /// Go `buildLoadData`'s privilege check and `LoadDataExec`'s preparation,
 /// over the session.
 pub trait LoadDataExec: crate::show::exec::ShowExec {
-    /// Go `LoadDataController`'s session values.
+    /// The session's values `buildLoadData` and `NewPlanFromLoadDataPlan` read.
     fn load_data_env(&self) -> LoadDataEnv {
         LoadDataEnv {
             charset_database: self
                 .session_vars()
                 .get_system("character_set_database")
-                .unwrap_or_else(|_| "utf8mb4".to_owned()),
-            strict_sql_mode: self.session_vars().sql_mode().has_strict_mode(),
-            allow_write_row_id: self
-                .session_vars()
-                .get_system(tidb_vardef::tidb_vars::TIDB_OPT_WRITE_ROW_ID)
-                .is_ok_and(|value| tidb_vardef::option_values::tidb_opt_on(&value)),
+                .inspect_err(|error| {
+                    tidb_logutil::bg_logger()
+                        .error("LOAD DATA get charset failed", &[tidb_logutil::zap_error(error)]);
+                })
+                .ok(),
+            sql_mode: self.session_vars().sql_mode(),
             mview_session_vars: tidb_planner::util::MViewSessionVars {
                 in_mview_maintenance: self.session_vars().in_mview_maintenance,
                 in_restricted_sql: self.session_vars().restricted_sql,
@@ -844,10 +712,7 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
             required.push(tidb_mysql::DeletePriv);
         }
         for privilege in required {
-            let granted =
-                tidb_privilege::verification::mem_db_verdict_mask(schema, privilege.bit())
-                    .unwrap_or_else(|| self.has_scoped_privilege(schema, table, privilege));
-            if !granted {
+            if !self.has_scoped_privilege(schema, table, privilege) {
                 return Err(DriverError::from(
                     tidb_plannererrors::ERR_TABLEACCESS_DENIED.gen_with_stack_by_args(
                         &[
@@ -865,5 +730,5 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
 
     /// Everything Go checks before `LoadDataExec.Open`: the table, the
     /// privileges, then the executor builder and `NewLoadDataWorker`.
-    fn prepare_load_data(&mut self, load: &LoadDataStmt) -> Result<PreparedLoadData, DriverError>;
+    fn prepare_load_data(&mut self, load: &LoadDataStmt) -> Result<LoadDataWorker, DriverError>;
 }

@@ -21,6 +21,7 @@ use tidb_jemalloc as _;
 
 mod exec;
 mod merge;
+mod merge_avg;
 mod merge_count;
 mod merge_minmax;
 mod merge_sum;

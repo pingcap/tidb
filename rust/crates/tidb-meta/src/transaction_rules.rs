@@ -326,15 +326,6 @@ pub fn default_group_meta_4_test() -> Arc<ResourceGroupInfo> {
     }))
 }
 
-fn encode_resource_group(group: &ResourceGroupInfo) -> Result<Vec<u8>> {
-    tidb_model::serde_helpers::to_go_json(group)
-        .map_err(|error| MetaError::InvalidJson(error.to_string()))
-}
-
-fn decode_resource_group(encoded: &[u8]) -> Result<ResourceGroupInfo> {
-    serde_json::from_slice(encoded).map_err(|error| MetaError::InvalidJson(error.to_string()))
-}
-
 /// Go `GetSchemaDiffCommitTS`: the commit ts of an existing schema diff
 /// (written in the same transaction as the schema change).
 pub fn get_schema_diff_commit_ts(

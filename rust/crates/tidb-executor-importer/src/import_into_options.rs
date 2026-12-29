@@ -12,13 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `importer.NewImportPlan` option validation (`initOptions`) followed by
-//! `LoadDataController.checkFieldParams`' path and format checks: the part of
-//! `IMPORT INTO` that decides, before any file is touched, whether the
-//! statement's `FORMAT` and `WITH` options are acceptable.
+//! Go `Plan.initOptions`: the `WITH` options of an `IMPORT INTO`.
 
-use tidb_ast::{Expr, ImportIntoStmt, ImportSource, LoadDataOption, UnaryOp};
+use std::collections::BTreeMap;
 
+use tidb_ast::{Expr, LoadDataOption, UnaryOp};
+
+use crate::import::{ImportSessionInfo, Plan, PostOpLevel};
 use crate::DriverError;
 
 /// Go `supportedOptions`: whether the option takes a value.
@@ -48,7 +48,7 @@ const SUPPORTED_OPTIONS: &[(&str, bool)] = &[
 ];
 
 /// Go `csvOnlyOptions`.
-const CSV_ONLY_OPTIONS: &[&str] = &[
+pub(crate) const CSV_ONLY_OPTIONS: &[&str] = &[
     "character_set",
     "fields_terminated_by",
     "fields_enclosed_by",
@@ -148,7 +148,7 @@ pub(crate) fn as_int(option: &LoadDataOption) -> Result<i64, DriverError> {
 }
 
 /// Go `units.RAMInBytes`.
-pub(crate) use tidb_config_configtypes::ram_in_bytes;
+use tidb_config_configtypes::ram_in_bytes;
 
 /// Go `initOptions` for `cloud_storage_uri`: its endpoint is one
 /// `allowed_endpoints` admits, and its backend is of the S3, GCS or Azure
@@ -183,204 +183,176 @@ fn is_valid_name(name: &str, max_len: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
-/// Validates an `IMPORT INTO` statement the way Go's planner and executor do
-/// before reading its source: `initOptions` in its order, then the path and
-/// format checks of `checkFieldParams`.
-pub fn validate_import_into_options(stmt: &ImportIntoStmt, allowed_endpoints: &str) -> Result<(), DriverError> {
-    validate_import_into_options_with_cloud_storage(stmt, "", allowed_endpoints)?;
-    crate::import::Plan::new_import_plan(stmt, 1, "")?.check_field_params()
+/// `option`'s string when `accept` admits it.
+fn string_that(option: &LoadDataOption, accept: impl Fn(&str) -> bool) -> Result<String, DriverError> {
+    as_string(option).ok().filter(|value| accept(value)).ok_or_else(|| invalid(&option.name))
 }
 
-/// Go `Plan.initOptions`: validation before controller construction.
-/// `allowed_endpoints` is `@@global.tidb_cloud_storage_allowed_endpoints`.
-pub(crate) fn validate_import_into_options_with_cloud_storage(
-    stmt: &ImportIntoStmt,
-    default_cloud_storage_uri: &str,
-    allowed_endpoints: &str,
-) -> Result<(), DriverError> {
-    let (format, path) = match &stmt.source {
-        ImportSource::File { path, format } => (
-            format
-                .as_deref()
-                .map_or_else(|| "auto".to_owned(), str::to_ascii_lowercase),
-            Some(path.as_str()),
-        ),
-        ImportSource::Select(_) => ("auto".to_owned(), None),
-    };
+/// `option`'s integer when it is at least `least`.
+fn int_from(option: &LoadDataOption, least: i64) -> Result<i64, DriverError> {
+    as_int(option).ok().filter(|value| *value >= least).ok_or_else(|| invalid(&option.name))
+}
 
-    let mut specified: Vec<&LoadDataOption> = Vec::with_capacity(stmt.options.len());
-    for option in &stmt.options {
-        let Some((_, has_value)) = SUPPORTED_OPTIONS
-            .iter()
-            .find(|(name, _)| *name == option.name)
-        else {
-            return Err(code(
-                &tidb_exeerrors::ERR_UNKNOWN_OPTION,
-                format!("Unknown option {}", option.name),
-            ));
-        };
-        if *has_value != option.value.is_some() {
-            return Err(invalid(&option.name));
-        }
-        if specified.iter().any(|seen| seen.name == option.name) {
-            return Err(code(
-                &tidb_exeerrors::ERR_DUPLICATE_OPTION,
-                format!("Option {} specified more than once", option.name),
-            ));
-        }
-        specified.push(option);
-    }
-    let find = |name: &str| specified.iter().copied().find(|option| option.name == name);
+/// `option`'s byte size (Go `config.ByteSize.UnmarshalText`) when it is at
+/// least `least`.
+fn byte_size_from(option: &LoadDataOption, least: i64) -> Result<i64, DriverError> {
+    ram_in_bytes(&as_string(option)?).ok().filter(|bytes| *bytes >= least).ok_or_else(|| invalid(&option.name))
+}
 
-    if tidb_planner::import_into::sem_is_enabled() {
-        if tidb_config_kerneltype::is_next_gen() {
-            // Checked here, not in the planner, so the cloud storage URI
-            // cannot change in between.
-            if default_cloud_storage_uri.is_empty() {
-                return Err(DriverError::from(
-                    tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
-                        .gen_with_stack_by_args(&["IMPORT INTO with local sort".into()]),
+impl Plan {
+    /// Go `Plan.initOptions`. `cloud_storage_uri` is the URI DXF's
+    /// `handle.GetCloudStorageURI` answers.
+    pub(crate) fn init_options(
+        &mut self,
+        options: &[LoadDataOption],
+        target_node_cpu_cnt: usize,
+        cloud_storage_uri: &str,
+        session: &ImportSessionInfo,
+    ) -> Result<(), DriverError> {
+        self.init_default_options(target_node_cpu_cnt, cloud_storage_uri);
+
+        let mut specified_options: BTreeMap<&str, &LoadDataOption> = BTreeMap::new();
+        for option in options {
+            let Some((_, has_value)) = SUPPORTED_OPTIONS.iter().find(|(name, _)| *name == option.name) else {
+                return Err(code(&tidb_exeerrors::ERR_UNKNOWN_OPTION, format!("Unknown option {}", option.name)));
+            };
+            if *has_value != option.value.is_some() {
+                return Err(invalid(&option.name));
+            }
+            if specified_options.insert(&option.name, option).is_some() {
+                return Err(code(
+                    &tidb_exeerrors::ERR_DUPLICATE_OPTION,
+                    format!("Option {} specified more than once", option.name),
                 ));
             }
-            for name in DISALLOWED_OPTIONS_OF_NEXT_GEN {
-                if find(name).is_some() {
-                    return Err(unsupported_option(name, "nextgen kernel"));
+        }
+        self.specified_option_names = specified_options.keys().map(|name| (*name).to_owned()).collect();
+        let find = |name: &str| specified_options.get(name).copied();
+        let refuse = |names: &[&str], reason: &str| match names.iter().find(|name| find(name).is_some()) {
+            Some(name) => Err(unsupported_option(name, reason)),
+            None => Ok(()),
+        };
+
+        if tidb_planner::import_into::sem_is_enabled() {
+            if tidb_config_kerneltype::is_next_gen() {
+                // Checked here, not in the planner, so the cloud storage URI
+                // cannot change in between.
+                if self.is_local_sort() {
+                    return Err(DriverError::from(
+                        tidb_plannererrors::ERR_NOT_SUPPORTED_WITH_SEM
+                            .gen_with_stack_by_args(&["IMPORT INTO with local sort".into()]),
+                    ));
+                }
+                refuse(DISALLOWED_OPTIONS_OF_NEXT_GEN, "nextgen kernel")?;
+            }
+            refuse(DISALLOWED_OPTIONS_FOR_SEM, "SEM enabled")?;
+        }
+
+        // "auto" is a format the statement left out: the CSV options are
+        // checked again once the data files tell it.
+        if self.format != "csv" && self.format != "auto" {
+            refuse(CSV_ONLY_OPTIONS, "non-CSV format")?;
+        }
+        if self.data_source_type == "query" {
+            for option in options {
+                if !QUERY_ALLOWED_OPTIONS.contains(&option.name.as_str()) {
+                    return Err(unsupported_option(&option.name, "import from query"));
                 }
             }
         }
-        for name in DISALLOWED_OPTIONS_FOR_SEM {
-            if find(name).is_some() {
-                return Err(unsupported_option(name, "SEM enabled"));
-            }
-        }
-    }
 
-    if format != "csv" && format != "auto" {
-        for name in CSV_ONLY_OPTIONS {
-            if find(name).is_some() {
-                return Err(unsupported_option(name, "non-CSV format"));
-            }
+        if let Some(option) = find("character_set") {
+            self.charset =
+                Some(string_that(option, |value| !value.is_empty() && is_supported_data_charset(value))?);
         }
-    }
-    if path.is_none() {
-        for option in &specified {
-            if !QUERY_ALLOWED_OPTIONS.contains(&option.name.as_str()) {
-                return Err(unsupported_option(&option.name, "import from query"));
-            }
+        if let Some(option) = find("fields_terminated_by") {
+            self.fields_terminated_by = string_that(option, |value| !value.is_empty())?;
         }
-    }
-
-    if let Some(option) = find("character_set") {
-        let value = as_string(option)?;
-        if value.is_empty() || !is_supported_data_charset(&value) {
-            return Err(invalid(&option.name));
+        if let Some(option) = find("fields_enclosed_by") {
+            self.fields_enclosed_by = string_that(option, |value| value.len() <= 1)?;
         }
-    }
-    if let Some(option) = find("fields_terminated_by") {
-        if as_string(option)?.is_empty() {
-            return Err(invalid(&option.name));
+        if let Some(option) = find("fields_escaped_by") {
+            self.fields_escaped_by = string_that(option, |value| value.len() <= 1)?;
         }
-    }
-    for name in ["fields_enclosed_by", "fields_escaped_by"] {
-        if let Some(option) = find(name) {
-            if as_string(option)?.len() > 1 {
+        if let Some(option) = find("fields_defined_null_by") {
+            self.field_null_def = vec![as_string(option)?];
+        }
+        if let Some(option) = find("lines_terminated_by") {
+            // The terminator cannot be set to the empty string explicitly.
+            self.lines_terminated_by = string_that(option, |value| !value.is_empty())?;
+        }
+        if let Some(option) = find("skip_rows") {
+            self.ignore_lines = int_from(option, 0)? as u64;
+        }
+        self.split_file |= find("split_file").is_some();
+        if let Some(option) = find("disk_quota") {
+            self.disk_quota = byte_size_from(option, 1)?;
+        }
+        if let Some(option) = find("thread") {
+            self.thread_cnt = int_from(option, 1)? as usize;
+        }
+        if let Some(option) = find("max_write_speed") {
+            self.max_write_speed = byte_size_from(option, 0)?;
+        }
+        if let Some(option) = find("checksum_table") {
+            self.checksum = PostOpLevel::from_string_value(&as_string(option)?).map_err(|_| invalid(&option.name))?;
+        }
+        if let Some(option) = find("on_duplicate_key") {
+            let mode = as_string(option)?.to_ascii_lowercase();
+            if mode != "capture" && mode != "error" {
                 return Err(invalid(&option.name));
             }
+            self.on_dup_key = mode;
         }
-    }
-    if let Some(option) = find("fields_defined_null_by") {
-        as_string(option)?;
-    }
-    // `newDefaultLineFieldsInfo` leaves IMPORT INTO's line terminator empty
-    // (the CSV parser detects it).
-    let mut lines_terminated_by = String::new();
-    if let Some(option) = find("lines_terminated_by") {
-        lines_terminated_by = as_string(option)?;
-        if lines_terminated_by.is_empty() {
-            return Err(invalid(&option.name));
+        if let Some(option) = find("group_key") {
+            self.group_key = string_that(option, |value| !value.is_empty() && is_valid_name(value, 256))?;
         }
-    }
-    let mut skip_rows = 0;
-    if let Some(option) = find("skip_rows") {
-        skip_rows = as_int(option)?;
-        if skip_rows < 0 {
-            return Err(invalid(&option.name));
+        if let Some(option) = find("record_errors") {
+            self.max_recorded_errors = int_from(option, -1)?;
         }
-    }
-    let split_file = find("split_file").is_some();
-    if let Some(option) = find("disk_quota") {
-        match ram_in_bytes(&as_string(option)?) {
-            Ok(bytes) if bytes > 0 => {}
-            _ => return Err(invalid(&option.name)),
+        self.detached |= find("detached").is_some();
+        self.disable_tikv_import_mode |= find("disable_tikv_import_mode").is_some();
+        if let Some(option) = find("cloud_storage_uri") {
+            let uri = as_string(option)?;
+            // The empty string forces local sort when the global variable is
+            // set.
+            if !uri.is_empty() {
+                check_cloud_storage_uri(&option.name, &uri, &session.cloud_storage_allowed_endpoints)?;
+            }
+            self.cloud_storage_uri = uri;
         }
-    }
-    if let Some(option) = find("thread") {
-        if as_int(option)? <= 0 {
-            return Err(invalid(&option.name));
+        if let Some(option) = find("__max_engine_size") {
+            self.max_engine_size = byte_size_from(option, 0)?;
         }
-    }
-    if let Some(option) = find("max_write_speed") {
-        match ram_in_bytes(&as_string(option)?) {
-            Ok(bytes) if bytes >= 0 => {}
-            _ => return Err(invalid(&option.name)),
-        }
-    }
-    if let Some(option) = find("checksum_table") {
-        let level = as_string(option)?.to_ascii_lowercase();
-        if !matches!(
-            level.as_str(),
-            "off" | "false" | "required" | "true" | "optional"
-        ) {
-            return Err(invalid(&option.name));
-        }
-    }
-    let mut on_duplicate_key = false;
-    if let Some(option) = find("on_duplicate_key") {
-        on_duplicate_key = true;
-        let mode = as_string(option)?.to_ascii_lowercase();
-        if mode != "capture" && mode != "error" {
-            return Err(invalid(&option.name));
-        }
-    }
-    if let Some(option) = find("group_key") {
-        let value = as_string(option)?;
-        if value.is_empty() || !is_valid_name(&value, 256) {
-            return Err(invalid(&option.name));
-        }
-    }
-    if let Some(option) = find("record_errors") {
-        if as_int(option)? < -1 {
-            return Err(invalid(&option.name));
-        }
-    }
-    // An empty `cloud_storage_uri` forces local sort; otherwise the global
-    // `tidb_cloud_storage_uri` (empty by default) decides.
-    let mut cloud_storage_uri = default_cloud_storage_uri.to_owned();
-    if let Some(option) = find("cloud_storage_uri") {
-        cloud_storage_uri = as_string(option)?;
-        if !cloud_storage_uri.is_empty() {
-            check_cloud_storage_uri(&option.name, &cloud_storage_uri, allowed_endpoints)?;
-        }
-    }
-    if let Some(option) = find("__max_engine_size") {
-        match ram_in_bytes(&as_string(option)?) {
-            Ok(bytes) if bytes >= 0 => {}
-            _ => return Err(invalid(&option.name)),
-        }
-    }
-    if on_duplicate_key && cloud_storage_uri.is_empty() {
-        return Err(unsupported_option("on_duplicate_key", "local sort"));
-    }
-    if split_file && skip_rows > 1 {
-        return Err(invalid(
-            "skip_rows, should be <= 1 when split-file is enabled",
-        ));
-    }
-    if split_file && lines_terminated_by.is_empty() {
-        return Err(invalid(
-            "lines_terminated_by, should not be empty when use split_file",
-        ));
-    }
+        self.disable_precheck |= find("disable_precheck").is_some();
+        self.force_merge_step |= find("__force_merge_step").is_some();
+        self.manual_recovery |= find("__manual_recovery").is_some();
 
-    Ok(())
+        if find("on_duplicate_key").is_some() && self.is_local_sort() {
+            return Err(unsupported_option("on_duplicate_key", "local sort"));
+        }
+
+        if !tidb_config_kerneltype::is_next_gen() {
+            if let Some(value) = &session.max_dist_task_nodes {
+                let count = tidb_variable::varsutil::tidb_opt_int(value, 0);
+                self.max_node_cnt = if count == -1 {
+                    session.max_node_count_by_stores
+                } else {
+                    usize::try_from(count).unwrap_or(0)
+                };
+            }
+        }
+
+        // A split file is read in chunks of 256 MiB: `skip_rows` of 0 or 1
+        // concerns the first chunk of each file alone.
+        if self.split_file && self.ignore_lines > 1 {
+            return Err(invalid("skip_rows, should be <= 1 when split-file is enabled"));
+        }
+        if self.split_file && self.lines_terminated_by.is_empty() {
+            return Err(invalid("lines_terminated_by, should not be empty when use split_file"));
+        }
+
+        self.adjust_options(target_node_cpu_cnt);
+        Ok(())
+    }
 }

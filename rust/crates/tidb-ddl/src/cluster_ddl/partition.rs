@@ -1587,13 +1587,6 @@ fn convert_truncate_table_partition_job2_rollback_job(
     Err(cancel_ddl_job(active, otherwise_err))
 }
 
-/// Go `dbterror.ErrCancelledDDLJob`.
-fn cancelled_ddl_job_error() -> DdlPlanError {
-    DdlPlanError::from(
-        tidb_dbterror::ERR_CANCELLED_DDL_JOB.generate(tidb_errno::errname::ErrCancelledDDLJob.raw),
-    )
-}
-
 /// Go `tiflashCheckTiDBHTTPAPIHalfInterval`.
 pub(super) const TIFLASH_CHECK_TIDB_HTTP_API_HALF_INTERVAL: std::time::Duration =
     std::time::Duration::from_millis(2500);

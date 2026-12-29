@@ -27,7 +27,6 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-mod chblock;
 mod chunk_decode;
 mod context;
 pub mod select_result_stats;
@@ -41,11 +40,7 @@ pub mod select_response;
 mod table_handle_ranges;
 mod transport;
 
-pub use chblock::{decode_ch_block, RawChBlockChunk};
-pub use chunk_decode::{
-    decode_chunk, decode_response_chunks, decode_select_response, ChunkDecodeError, RawChunk,
-    RawChunkRow, RawColumnarChunk, TypedColumnarChunk,
-};
+pub use chunk_decode::decode_default_rows;
 pub use context::{set_tiflash_conf_vars_in_context, DistSQLContext, DistSqlContext, PagingConfig, SessionContext, TiFlashConfVars, DEFAULT_DIST_SQL_CONCURRENCY};
 #[cfg(test)]
 use tidb_mysql::Priority;

@@ -23,6 +23,7 @@
 //! each chunk in turn, which writes the same rows.
 
 
+use tidb_executor_mviewdeltamergeagg::MergeWriterStats;
 use tidb_planner::common_plans::{DataReaderSnapshot, MViewDeltaMerge, MViewDeltaMergePlanned, MViewFullUpdateLookup};
 use tidb_planner::mview::{AggInfo, AggKind, BuildResult};
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
@@ -31,37 +32,6 @@ use super::{DriverError, SessionExtendedInfoSchema};
 
 fn plain(message: impl Into<String>) -> DriverError {
     DriverError::Mysql(tidb_terror::MysqlError::unknown(message.into()))
-}
-
-/// Go master `mergeWriterStats`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DeltaMergeWriterStats {
-    /// Chunks written.
-    pub chunks: i64,
-    /// Row operations planned.
-    pub row_ops: i64,
-    /// Updates that changed nothing.
-    pub noop_rows: i64,
-    /// Rows inserted into the view.
-    pub insert_rows: i64,
-    /// Rows updated in the view.
-    pub update_rows: i64,
-    /// Rows deleted from the view.
-    pub delete_rows: i64,
-}
-
-impl DeltaMergeWriterStats {
-    /// Go `affectedRows`.
-    #[must_use]
-    pub fn affected_rows(self) -> u64 {
-        u64::try_from(self.insert_rows + self.update_rows + self.delete_rows).unwrap_or_default()
-    }
-
-    /// Go `stmtMessage`.
-    #[must_use]
-    pub fn stmt_message(self) -> String {
-        format!("Rows inserted: {}  Updated: {}  Deleted: {}", self.insert_rows, self.update_rows, self.delete_rows)
-    }
 }
 
 /// Go `mview.Build` over the plan's window, with the catalog's view, base
@@ -97,6 +67,7 @@ fn format_agg_dependency(info: &AggInfo) -> String {
             let kind = match kind {
                 AggKind::Count => "count",
                 AggKind::Sum => "sum",
+                AggKind::Avg => "avg",
                 AggKind::Min => "min",
                 AggKind::Max => "max",
                 AggKind::CountStar => unreachable!(),
@@ -447,7 +418,7 @@ pub fn run_mview_delta_merge(
     catalog: &mut SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
     snapshot_reader: &SnapshotReaderContext<'_>,
-) -> Result<DeltaMergeWriterStats, DriverError> {
+) -> Result<MergeWriterStats, DriverError> {
     let planned = planned(plan)?;
     let build = &planned.build;
     let (mut root, mlog_empty, full_update) = (planned.root.clone(), planned.mlog_empty, planned.full_update.as_ref());
@@ -473,7 +444,7 @@ pub fn run_mview_delta_merge(
         if let Some(runtime) = ctx.executor_runtime_stats_source() {
             runtime.register_stats(root_id, Box::new(tidb_executor_mviewdeltamergeagg::MergeRuntimeStats::new(0)));
         }
-        return Ok(DeltaMergeWriterStats::default());
+        return Ok(MergeWriterStats::default());
     }
     let delta = build.delta_column_count;
     let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root_plan) = &mut root else {
@@ -501,6 +472,7 @@ pub fn run_mview_delta_merge(
     let mut exec = tidb_executor_mviewdeltamergeagg::Exec::new(source);
     exec.agg_mappings = agg_mappings;
     exec.delta_agg_col_count = delta as i64;
+    exec.div_precision_increment = ctx.div_precision_increment();
     exec.min_max_recompute = min_max_recompute;
     exec.target_table = Some(Box::new(target));
     exec.target_handle_cols = Some(build.mv_table_pk_cols.clone());
@@ -520,7 +492,7 @@ pub fn run_mview_delta_merge(
     }
     result?;
     closed?;
-    Ok(DeltaMergeWriterStats {
+    Ok(MergeWriterStats {
         chunks: writer.chunks,
         row_ops: writer.row_ops,
         noop_rows: writer.noop_rows,

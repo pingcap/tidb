@@ -28,6 +28,10 @@ impl EnteredAffinityClient {
 }
 
 impl PdAffinityClient for EnteredAffinityClient {
+    fn get_region_label_rules_by_ids(&self, ids: &[String]) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, PdHttpError> {
+        self.client().get_region_label_rules_by_ids(ids)
+    }
+
     fn create_affinity_groups(
         &self,
         groups: &AffinityGroups,

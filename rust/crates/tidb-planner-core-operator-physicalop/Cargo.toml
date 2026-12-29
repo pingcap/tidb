@@ -53,6 +53,7 @@ tidb-distsql = { path = "../tidb-distsql" }
 tidb-proto = { path = "../tidb-proto" }
 prost.workspace = true
 tidb-variable = { path = "../tidb-variable" }
+tidb-logutil = { path = "../tidb-logutil" }
 
 [dev-dependencies]
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }

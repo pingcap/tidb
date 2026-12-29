@@ -14,6 +14,7 @@
 
 use tidb_kv::staged_writes::{StagedKey, StagedWrites};
 use super::*;
+use tidb_table::tables::{DupKeyCheckMode, PessimisticLazyDupKeyCheckMode};
 use tidb_tablecodec::table_key::{get_table_handle_key_range, RecordHandle};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
@@ -185,93 +186,58 @@ fn writable_check_constraints_guard_insert_and_update() {
 
 #[test]
 fn test_options() {
-    // Direct port of pkg/table/table_test.go::TestOptions. Rust builders
-    // replace Go's variadic functional options, but the zero values and
-    // every conversion retain the same observable fields.
+    // Go `pkg/table/table_test.go::TestOptions`: the zero values, the setters
+    // and every conversion. Go's `WithCtx` is an argument of the writers here.
     let add = AddRecordOpt::new();
-    assert!(add.context().is_none());
     assert!(!add.is_update());
     assert!(!add.generate_record_id());
     assert_eq!(add.reserve_auto_id(), 0);
-    let create = add.get_create_idx_opt();
-    assert!(create.context().is_none());
-    assert!(!create.ignore_assertion());
-    assert!(!create.from_backfill());
+    assert_eq!(add.dup_key_check(), DupKeyCheckMode::InPlace);
+    assert_eq!(add.pessimistic_lazy_dup_key_check(), PessimisticLazyDupKeyCheckMode::InAcquireLock);
+    assert_eq!(add.get_create_idx_opt(), CreateIdxOpt::new());
 
-    let context: std::rc::Rc<dyn tidb_tblctx::MutateContext> =
-        std::rc::Rc::new(crate::StmtContext::default());
     let add = AddRecordOpt::new()
-        .with_ctx(context.clone())
+        .with_dup_key_check(DupKeyCheckMode::Lazy)
+        .with_pessimistic_lazy_dup_key_check(PessimisticLazyDupKeyCheckMode::InPrewrite)
         .for_update()
         .with_reserve_auto_id_hint(12);
-    assert!(add.context().is_some());
     assert!(add.is_update());
     assert!(add.generate_record_id());
     assert_eq!(add.reserve_auto_id(), 12);
-    assert!(std::rc::Rc::ptr_eq(
-        add.get_create_idx_opt().context().unwrap(),
-        &context
-    ));
+    let common_create = CreateIdxOpt::new()
+        .with_dup_key_check(DupKeyCheckMode::Lazy)
+        .with_pessimistic_lazy_dup_key_check(PessimisticLazyDupKeyCheckMode::InPrewrite);
+    assert_eq!(add.get_create_idx_opt(), common_create);
 
     let update = UpdateRecordOpt::new();
-    assert!(update.context().is_none());
+    assert_eq!(update.dup_key_check(), DupKeyCheckMode::InPlace);
     assert!(!update.skip_write_untouched_indices());
+    assert_eq!(update.get_add_record_opt(), AddRecordOpt::new().for_update());
+    assert_eq!(update.get_create_idx_opt(), CreateIdxOpt::new());
+
+    let update = update
+        .with_dup_key_check(DupKeyCheckMode::Lazy)
+        .with_pessimistic_lazy_dup_key_check(PessimisticLazyDupKeyCheckMode::InPrewrite)
+        .with_skip_write_untouched_indices(true);
+    assert!(update.skip_write_untouched_indices());
     let generated = update.get_add_record_opt();
     assert!(generated.is_update());
     assert!(generated.generate_record_id());
     let kept = update.get_add_record_opt_keep_record_id();
     assert!(kept.is_update());
     assert!(!kept.generate_record_id());
-    assert!(update.get_create_idx_opt().context().is_none());
-
-    let update = UpdateRecordOpt::new().with_ctx(context.clone());
-    assert!(std::rc::Rc::ptr_eq(update.context().unwrap(), &context));
-    assert!(std::rc::Rc::ptr_eq(
-        update.get_add_record_opt().context().unwrap(),
-        &context
-    ));
-    assert!(std::rc::Rc::ptr_eq(
-        update
-            .get_add_record_opt_keep_record_id()
-            .context()
-            .unwrap(),
-        &context
-    ));
-    assert!(std::rc::Rc::ptr_eq(
-        update.get_create_idx_opt().context().unwrap(),
-        &context
-    ));
+    for add in [generated, kept] {
+        assert_eq!(add.reserve_auto_id(), 0);
+        assert_eq!(add.get_create_idx_opt(), common_create);
+    }
+    assert_eq!(update.get_create_idx_opt(), common_create);
 
     let create = CreateIdxOpt::new();
-    assert!(create.context().is_none());
     assert!(!create.ignore_assertion());
     assert!(!create.from_backfill());
-    let create = create
-        .with_ctx(context.clone())
-        .with_ignore_assertion()
-        .with_backfill_source();
-    assert!(std::rc::Rc::ptr_eq(create.context().unwrap(), &context));
+    let create = create.with_ignore_assertion().with_backfill_source();
     assert!(create.ignore_assertion());
     assert!(create.from_backfill());
-
-    // The source context remains live through each of those same handles.
-    context.append_warning_parts(1105, "source context marker");
-    assert_eq!(create.context().unwrap().warning_count(), 1);
-    assert_eq!(
-        add.get_create_idx_opt()
-            .context()
-            .unwrap()
-            .warning_count(),
-        1
-    );
-    assert_eq!(
-        update
-            .get_add_record_opt()
-            .context()
-            .unwrap()
-            .warning_count(),
-        1
-    );
 }
 
 #[test]
@@ -666,9 +632,12 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
     // Update a NON-indexed column only: the index entry must survive
     // byte-identical.
     table
-        .update_row_with_old_context(&mut store, &handle,
-            Some(&[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(10)]),
+        .update_row(
+            &store,
+            &handle,
+            &[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(10)],
             &[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(11)],
+            UpdateRecordOpt::new(),
             &crate::StmtContext::for_dml(false, false, false),
         )
         .unwrap();
@@ -679,9 +648,12 @@ fn update_rewrites_only_index_entries_whose_bytes_change() {
 
     // Update the INDEXED column: the entry moves to the new key.
     table
-        .update_row_with_old_context(&mut store, &handle,
-            Some(&[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(11)]),
+        .update_row(
+            &store,
+            &handle,
+            &[Datum::Int(1), Datum::Bytes(b"s0".to_vec()), Datum::Int(11)],
             &[Datum::Int(1), Datum::Bytes(b"s9".to_vec()), Datum::Int(11)],
+            UpdateRecordOpt::new(),
             &crate::StmtContext::for_dml(false, false, false),
         )
         .unwrap();
@@ -1234,6 +1206,42 @@ fn a_short_common_handle_indexes_under_the_key_the_delete_path_computes() {
         Vec::<Vec<u8>>::new(),
         "the delete left orphaned index entries behind"
     );
+}
+
+/// Go `updateRecord`'s `handleChanged` compares the key columns' values, not
+/// the encoded handle: `'ABC'` -> `'abc'` keeps the handle under a
+/// case-insensitive collation, and Go still removes the row and adds it, two
+/// modifications in the statistics delta.
+#[test]
+fn a_key_changed_only_in_letter_case_is_removed_and_added() {
+    use tidb_table::tables::{TableHandle, UpdateRecordOpt};
+    let column = |id: i64, name: &str, field_type: FieldType| tidb_table::column::Column {
+        info: tidb_model::GoShared::new(tidb_model::ColumnInfo {
+            id,
+            name: tidb_ast::CiString::new(name),
+            field_type,
+            version: tidb_model::column::CURR_LATEST_COLUMN_INFO_VERSION,
+            state: tidb_model::SchemaState::PUBLIC,
+            ..tidb_model::ColumnInfo::default()
+        }),
+        generated: None,
+        default_value: None,
+        origin_default: None,
+    };
+    let store = tidb_store_driver_txn::cluster_storage_test_util::storage(&[]).0;
+    let text = FieldType::new(FieldTypeCode::Varchar).with_collation_name("utf8mb4_general_ci");
+    let mut table = TableCommon::new(78, vec![column(1, "a", text), column(2, "b", long())]);
+    table.set_common_handle_offsets(vec![0]);
+    let writes = std::sync::Arc::new(tidb_variable::table_delta::TxnWrites::default());
+    let ctx = crate::StmtContext::for_dml(false, false, false).with_txn_writes(std::sync::Arc::clone(&writes));
+    let row = |key: &str, b: i64| [Datum::new_collation_string_datum(key, tidb_charset::Collation::Utf8Mb4GeneralCi), Datum::Int(b)];
+    let delta = || writes.table_delta_map.snapshot().get(&78).map(|delta| (delta.delta, delta.count));
+    let handle: TableHandle = table.add_record(&store, &row("ABC", 1), None, AddRecordOpt::new(), &ctx).unwrap();
+    assert_eq!(delta(), Some((1, 1)));
+    table.update_row(&store, &handle, &row("ABC", 1), &row("abc", 1), UpdateRecordOpt::new(), &ctx).unwrap();
+    assert_eq!(delta(), Some((1, 3)));
+    table.update_row(&store, &handle, &row("abc", 1), &row("abc", 2), UpdateRecordOpt::new(), &ctx).unwrap();
+    assert_eq!(delta(), Some((1, 4)));
 }
 
 /// The planner's question (which tables) and a write-through store's (which

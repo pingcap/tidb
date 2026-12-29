@@ -106,7 +106,13 @@ pub trait StatsInfoScale {
 
 impl StatsInfoScale for StatsInfo {
     fn scale(&self, factor: f64, skew_ratio: f64) -> StatsInfo {
-        self.scale_with(factor, skew_ratio, crate::ndv::scale_ndv)
+        let scaled = self.scale_with(factor, skew_ratio, crate::ndv::scale_ndv);
+        // The scaled NDVs are computed by their first reader; Go computes
+        // them, and so records the variable, here.
+        if scaled.row_count() != self.row_count() && !self.col_ndvs().is_empty() {
+            crate::ndv::record_scale_ndv_skew_ratio();
+        }
+        scaled
     }
 }
 

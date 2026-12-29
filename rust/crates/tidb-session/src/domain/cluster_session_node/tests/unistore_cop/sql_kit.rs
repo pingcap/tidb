@@ -212,14 +212,16 @@ pub(super) fn answer(tk: &mut Session, sql: &str) -> String {
     rows.join(";").replace('\n', "\\n")
 }
 
-/// `text` with the digits after each `ts: ` replaced by `N`.
+/// `text` with the digits after each `ts: ` replaced by `N` (`arguments: ` is
+/// another word).
 fn mask_timestamps(text: &str) -> String {
     let mut parts = text.split("ts: ");
     let mut masked = parts.next().unwrap_or_default().to_owned();
     for part in parts {
         let rest = part.trim_start_matches(|c: char| c.is_ascii_digit());
-        masked.push_str(if rest.len() < part.len() { "ts: N" } else { "ts: " });
-        masked.push_str(rest);
+        let timestamp = !masked.ends_with(|c: char| c.is_ascii_alphabetic()) && rest.len() < part.len();
+        masked.push_str(if timestamp { "ts: N" } else { "ts: " });
+        masked.push_str(if timestamp { rest } else { part });
     }
     masked
 }
@@ -314,6 +316,10 @@ pub(super) fn replay_go_answers(recorded: &str, name: &str) {
     const TIFLASH_REPLICA: &str = "tiflash replica ";
     let mut lines = recorded.lines().skip_while(|line| line.strip_prefix("## ") != Some(name)).skip(1).peekable();
     let mut section = lines.clone().take_while(|line| !line.starts_with("## "));
+    // As Go's recovery tests do: the emulated GC deletes a dropped object's
+    // ranges at any moment, and a recovery that removes the same rows then
+    // conflicts, is retried and skips a schema version.
+    tidb_ddl_util::emulator_gc_disable();
     let stack = if section.any(|line| line.starts_with(TIFLASH_REPLICA)) {
         super::tiflash_partition::tiflash_stack(1)
     } else {

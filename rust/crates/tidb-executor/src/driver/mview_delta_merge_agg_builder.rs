@@ -19,6 +19,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use tidb_table::tables::{AddRecordOpt, DupKeyCheckMode, UpdateRecordOpt};
 use tidb_datatype::{Datum, FieldType, FieldTypeFlags, SessionTimeZone};
 use tidb_driver_error::ExecError;
 use tidb_executor_mviewdeltamergeagg::{
@@ -45,6 +46,7 @@ fn mview_delta_merge_agg_func_name(kind: AggKind) -> &'static str {
     match kind {
         AggKind::CountStar | AggKind::Count => names::COUNT,
         AggKind::Sum => names::SUM,
+        AggKind::Avg => names::AVG,
         AggKind::Min => names::MIN,
         AggKind::Max => names::MAX,
     }
@@ -385,14 +387,17 @@ impl TargetTable for SessionTargetTable<'_> {
         let ctx = self.ctx;
         self.kv()?
             .with_statement_store(ctx, |table, store| {
-                table.insert_row_with_row_id_checked(store, row, None, reserve_auto_id_hint as u64, ctx, true)
+                let opt = AddRecordOpt::new()
+                    .with_reserve_auto_id_hint(reserve_auto_id_hint as u64)
+                    .with_dup_key_check(DupKeyCheckMode::Lazy);
+                table.add_record(store, row, None, opt, ctx)
             })
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
             let store = crate::statement_store(ctx);
             let mut mlog = mlog.borrow_mut();
             let had_removed_conflict = mlog.take_removed_conflict();
-            mlog.add_record(&*store, row, false, had_removed_conflict, true, ctx).map_err(write_error)?;
+            mlog.add_record(&*store, row, false, had_removed_conflict, ctx).map_err(write_error)?;
         }
         Ok(())
     }
@@ -407,12 +412,12 @@ impl TargetTable for SessionTargetTable<'_> {
         let ctx = self.ctx;
         let handle = table_handle(handle)?;
         self.kv()?
-            .with_statement_store(ctx, |table, store| table.update_row_with_old_context(store, &handle, Some(old_row), new_row, ctx))
+            .with_statement_store(ctx, |table, store| table.update_record(store, &handle, old_row, new_row, UpdateRecordOpt::new(), ctx))
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
             let store = crate::statement_store(ctx);
             mlog.borrow_mut()
-                .update_record(&*store, old_row, new_row, &|offset| touched.get(offset).copied().unwrap_or(false), true, ctx)
+                .update_record(&*store, old_row, new_row, &|offset| touched.get(offset).copied().unwrap_or(false), ctx)
                 .map_err(write_error)?;
         }
         Ok(())
@@ -422,7 +427,7 @@ impl TargetTable for SessionTargetTable<'_> {
         let ctx = self.ctx;
         let handle = table_handle(handle)?;
         self.kv()?
-            .with_statement_store(ctx, |table, store| table.delete_row_with_old_context(store, &handle, old_row, ctx))
+            .with_statement_store(ctx, |table, store| table.remove_record(store, &handle, old_row, ctx))
             .map_err(write_error)?;
         if let Some(mlog) = self.mlog {
             let store = crate::statement_store(ctx);

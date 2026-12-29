@@ -148,9 +148,8 @@ fn a_partial_index_holds_only_the_rows_its_condition_admits() {
 /// oracle for the same script: `AlterTable` names every anonymous key of one
 /// ALTER before any spec runs (`fk_1`, `fk_2`); `checkDropColumnWithForeignKeyConstraint`
 /// keeps a key's columns, on either side (1828, 1829); and
-/// `checkIndexNeededInForeignKey` / `checkOperateDropIndexUseByForeignKey`
-/// keep the index a key needs, however the ALTER is bundled (1553). This node
-/// refused the bundled ALTER and accepted every drop.
+/// `checkIndexNeededInForeignKey` keeps the index a key needs (1553) until the
+/// same ALTER adds another one that serves it (Go master 95f8ee9f55).
 #[test]
 fn foreign_keys_guard_their_columns_and_indexes_as_go_does() {
     let (stack, _users) = cop_backed_stack();
@@ -194,16 +193,6 @@ fn foreign_keys_guard_their_columns_and_indexes_as_go_does() {
             1553,
             "Cannot drop index 'fk_1': needed in a foreign key constraint",
         ),
-        (
-            "ALTER TABLE test.c ADD INDEX ia (a), DROP INDEX fk_1",
-            1553,
-            "Cannot drop index 'fk_1': needed in a foreign key constraint",
-        ),
-        (
-            "ALTER TABLE test.c DROP FOREIGN KEY fk_1, DROP INDEX fk_1",
-            1553,
-            "Cannot drop index 'fk_1': needed in a foreign key constraint",
-        ),
     ] {
         let error = session.node_conn().execute_write(sql).unwrap_err();
         assert_eq!(
@@ -216,6 +205,15 @@ fn foreign_keys_guard_their_columns_and_indexes_as_go_does() {
     assert!(created[0][1].contains(keys), "{}", created[0][1]);
     session
         .node_conn()
+        .execute_write("ALTER TABLE test.c ADD INDEX ia (a), DROP INDEX fk_1")
+        .unwrap();
+    let error = session
+        .node_conn()
+        .execute_write("ALTER TABLE test.c DROP FOREIGN KEY fk_1, DROP INDEX fk_1")
+        .unwrap_err();
+    assert_eq!((error.code, error.message.as_str()), (1091, "index fk_1 doesn't exist"));
+    session
+        .node_conn()
         .execute_write(
             "ALTER TABLE test.c DROP FOREIGN KEY fk_2, ADD FOREIGN KEY (b) REFERENCES test.p (b)",
         )
@@ -223,7 +221,8 @@ fn foreign_keys_guard_their_columns_and_indexes_as_go_does() {
     let created = displayed(rows(&mut session, "SHOW CREATE TABLE test.c"));
     assert!(
         created[0][1].contains(
-            "  KEY `fk_2` (`b`),\n  CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`id`),\n  \
+            "  KEY `fk_2` (`b`),\n  KEY `ia` (`a`),\n  \
+             CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`id`),\n  \
              CONSTRAINT `fk_3` FOREIGN KEY (`b`) REFERENCES `p` (`b`)\n"
         ),
         "{}",

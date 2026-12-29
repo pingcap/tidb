@@ -697,7 +697,7 @@ fn reads_and_writes_take_the_same_session_settings() {
 /// UPDATE or DELETE.
 #[test]
 fn a_materialized_view_refresh_takes_the_error_levels_of_a_write() {
-    use tidb_exprctx::{Columns, ErrorLevel::{Error, Ignore, Warn}};
+    use tidb_exprctx::{Columns, Level::{Error, Ignore, Warn}};
     let mut session = Session::new();
     let Stmt::Admin(refresh) = session.parse("refresh materialized view mv fast").unwrap() else { panic!("an admin statement") };
     let tidb_ast::AdminStmt::RefreshMaterializedView(refresh_stmt) = &*refresh else { panic!("a refresh") };

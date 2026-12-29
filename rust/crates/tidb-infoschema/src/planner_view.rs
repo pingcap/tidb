@@ -69,16 +69,15 @@ pub struct DefinerVerifier {
 }
 
 impl crate::table_source::PrivilegeVerifier for DefinerVerifier {
-    fn verify_with_user(
+    fn request_verification_with_user(
         &self,
-        user: &str,
-        host: &str,
         database: &str,
         table: &str,
         column: &str,
         privilege: tidb_mysql::PrivilegeType,
+        user: &tidb_parser::auth::UserIdentity,
     ) -> bool {
-        (self.definer)(user, host, database, table, column, privilege)
+        (self.definer)(database, table, column, privilege, user)
     }
 
     fn request_verification(
@@ -504,7 +503,6 @@ fn source_view(
 ) -> SourceView {
     let table = info.read();
     let view = table.view.as_ref().expect("a view entry holds a view").read();
-    let definer = view.definer.as_deref();
     let db_name = db.read().name.original().to_owned();
     SourceView {
         db_name,
@@ -520,8 +518,7 @@ fn source_view(
                 memory_column(offset, column.name.original(), &column.field_type)
             })
             .collect(),
-        definer_user: definer.map(|definer| definer.username.clone()).unwrap_or_default(),
-        definer_host: definer.map(|definer| definer.hostname.clone()).unwrap_or_default(),
+        definer: view.definer.clone(),
         security_definer: view.security == tidb_ast::ViewSecurity::DEFINER,
         db_info: Some(db),
         table_info: Some(info.clone()),
@@ -554,14 +551,6 @@ impl PlannerSchemaView {
         if let Some(lazy) = &self.lazy { lazy.get(key).map_err(|e| e.to_mysql_error())?; }
         Ok(())
     }
-    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
-        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-            std::borrow::Cow::Borrowed(s)
-        } else {
-            std::borrow::Cow::Owned(s.go_to_lower())
-        }
-    }
-
     /// The object `db`.`table` names when it is of one kind: `held` reads
     /// that kind off the image and `loaded` off an object loaded on demand.
     fn try_find_in<'a, T>(
@@ -572,8 +561,8 @@ impl PlannerSchemaView {
         held: impl FnOnce(&'a PlannerSchemaImage, &str, &str) -> Option<&'a T>,
         loaded: impl FnOnce(&'a LazySource) -> Option<&'a T>,
     ) -> Result<Option<&'a T>, tidb_terror::MysqlError> {
-        let db_l = Self::lower_cow(db);
-        let tbl_l = Self::lower_cow(table);
+        let db_l = tidb_hack::go_to_lower_cow(db);
+        let tbl_l = tidb_hack::go_to_lower_cow(table);
         if !image.is_empty() {
             if let Some(object) = held(image, &db_l, &tbl_l) {
                 return Ok(Some(object));

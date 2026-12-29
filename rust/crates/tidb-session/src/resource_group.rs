@@ -283,6 +283,20 @@ impl Session {
         );
     }
 
+    /// Leaves the session in the `default` resource group; the answer is the
+    /// one it had.
+    pub fn take_resource_group(&mut self) -> String {
+        std::mem::replace(&mut self.vars.resource_group, DEFAULT_RESOURCE_GROUP_NAME.to_owned())
+    }
+
+    /// Go `session.ResetConnection`'s last step: the account's resource
+    /// group becomes the session's when it exists.
+    pub fn bind_resource_group(&mut self, group: String) {
+        if !group.is_empty() && self.rebind_target(&group).is_none() {
+            self.vars.resource_group = group;
+        }
+    }
+
     /// `None` when `dropped` still exists in the latest schema; otherwise
     /// the account's bound group when resource control is on and that group
     /// exists (`Some(Some(group))`), else `Some(None)` for `default`.

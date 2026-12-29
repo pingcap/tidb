@@ -62,6 +62,10 @@ macro_rules! get_global {
 }
 
 set_global! {
+    set_tidb_enable_affinity_table_group => |vd, s| vd.enable_affinity_table_group().store(on(s), SeqCst);
+    set_tidb_affinity_table_group_max_global_id => |vd, s| if let Ok(v) = s.parse::<i64>() {
+        vd.affinity_table_group_max_global_id().store(v, SeqCst);
+    };
     set_tidb_ttl_job_enable => |vd, s| vd.enable_ttl_job().store(on(s), SeqCst);
     // Go: `strconv.ParseInt(s, 10, 64)` then `Store`; the registry has
     // validated the value, so the parse cannot fail.
@@ -90,6 +94,7 @@ set_global! {
     set_tidb_enable_check_constraint => |vd, s| vd.enable_check_constraint().store(on(s), SeqCst);
     set_tidb_ddl_enable_fast_reorg => |vd, s| vd.enable_fast_reorg().store(on(s), SeqCst);
     set_tidb_enable_auto_analyze => |vd, s| vd.run_auto_analyze().store(on(s), SeqCst);
+    set_tidb_enable_dist_task_auto_analyze => |vd, s| vd.enable_dist_task_auto_analyze().store(on(s), SeqCst);
     set_tidb_enable_instance_plan_cache => |vd, s| tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.store(on(s), SeqCst);
     set_tidb_resource_control_strict_mode => |vd, s| {
         let enable = on(s);
@@ -204,6 +209,9 @@ get_global! { |vd|
     get_tidb_enable_check_constraint => on_off(vd.enable_check_constraint().load(SeqCst));
     get_tidb_ddl_enable_fast_reorg => on_off(vd.enable_fast_reorg().load(SeqCst));
     get_tidb_enable_auto_analyze => on_off(vd.run_auto_analyze().load(SeqCst));
+    get_tidb_enable_affinity_table_group => on_off(vd.enable_affinity_table_group().load(SeqCst));
+    get_tidb_affinity_table_group_max_global_id => vd.affinity_table_group_max_global_id().load(SeqCst).to_string();
+    get_tidb_enable_dist_task_auto_analyze => on_off(vd.enable_dist_task_auto_analyze().load(SeqCst));
     get_tidb_enable_instance_plan_cache => on_off(tidb_vardef::ENABLE_INSTANCE_PLAN_CACHE.load(SeqCst));
     get_tidb_resource_control_strict_mode => on_off(vd.enable_resource_control_strict_mode().load(SeqCst));
     get_tidb_enable_fast_create_table => on_off(vd.enable_fast_create_table().load(SeqCst));
@@ -866,4 +874,29 @@ pub(super) fn set_tidb_external_ts(vars: &mut SessionVars, value: &str) -> Resul
 /// Go `tidb_external_ts`' `GetGlobal`: `GetExternalTimestamp`.
 pub(super) fn get_tidb_external_ts(_vardef: &tidb_vardef::VardefSnapshot) -> Result<String, VarError> {
     crate::domain_slots::get_external_timestamp().map(|ts| ts.to_string())
+}
+
+/// Go `sysvar.go`'s `GetGlobal` of the GC variables, which read the
+/// `tikv_gc_*` rows of `mysql.tidb` through the session's accessor
+/// (`getTiDBTableValue`); `None` for any other variable.
+/// `get_tidb_table_value` is Go `GlobalVarAccessor.GetTiDBTableValue`.
+pub fn get_gc_global<E>(name: &str, get_tidb_table_value: impl Fn(&str) -> Result<String, E>) -> Option<String> {
+    use tidb_vardef::tidb_vars as vardef;
+    // Go `getTiDBTableValue`: the default on an empty result or an error.
+    let value = |row: &str, default: &str| {
+        get_tidb_table_value(row).map_or_else(
+            |_| default.to_owned(),
+            |value| tidb_vardef::option_values::true_false_to_on_off(&value).into_owned(),
+        )
+    };
+    Some(match name {
+        vardef::TIDB_GC_ENABLE => value("tikv_gc_enable", "ON"),
+        vardef::TIDB_GC_RUN_INTERVAL => value("tikv_gc_run_interval", "10m0s"),
+        vardef::TIDB_GC_LIFETIME => value("tikv_gc_life_time", "10m0s"),
+        // The convention for "AUTO".
+        vardef::TIDB_GC_CONCURRENCY if value("tikv_gc_auto_concurrency", "ON") == "ON" => "-1".to_owned(),
+        vardef::TIDB_GC_CONCURRENCY => value("tikv_gc_concurrency", "-1"),
+        vardef::TIDB_GC_SCAN_LOCK_MODE => value("tikv_gc_scan_lock_mode", "LEGACY"),
+        _ => return None,
+    })
 }

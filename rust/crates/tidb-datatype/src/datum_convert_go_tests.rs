@@ -827,7 +827,7 @@ fn test_convert_to_string() {
         (Datum::new_time(timestamp), b"2011-11-10 11:11:11.999999"),
         (Datum::new_duration(duration), b"11:11:11.999999"),
         (
-            Datum::new_decimal(Decimal::from_signed_literal("3.14159")),
+            Datum::new_decimal(Decimal::from_literal("3.14159")),
             b"3.14159",
         ),
     ];
@@ -920,7 +920,7 @@ fn test_to_int64() {
     let duration = MySqlDuration::from_nanoseconds(parsed.nanoseconds(), parsed.fsp()).unwrap();
     // Go's row is `Convert(3.1415926, decimal(_,5))`, whose stored value is
     // 3.14159.
-    let decimal = Decimal::from_signed_literal("3.14159");
+    let decimal = Decimal::from_literal("3.14159");
 
     let rows = [
         (Datum::new_string_datum("0"), 0_i64),

@@ -67,8 +67,8 @@ impl Columns for PacketWarnCtx {
 
     // Go's mock context answers best-effort values plus a warning under
     // `WithIgnoreTruncateErr`; Warn is this crate's matching level.
-    fn truncate_level(&self) -> ErrorLevel {
-        ErrorLevel::Warn
+    fn truncate_level(&self) -> Level {
+        Level::Warn
     }
 
     fn strict_sql_mode(&self) -> bool {
@@ -124,8 +124,8 @@ impl Columns for UtcClockCtx {
         self.warnings.borrow_mut().push((code, message.to_owned()));
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
-        ErrorLevel::Warn
+    fn truncate_level(&self) -> Level {
+        Level::Warn
     }
 
     fn strict_sql_mode(&self) -> bool {

@@ -34,6 +34,7 @@ use super::PlanBuilder;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::sort::LogicalSort;
+use crate::calc_found_rows::not_supported_yet;
 use crate::common_plans::{Plan, ShowNextRowID};
 use tidb_planner_core_operator_logicalop::show_ddl_jobs::LogicalShowDDLJobs;
 use tidb_planner_core_operator_logicalop::{LogicalPlan, LogicalShow, ShowContents};
@@ -76,27 +77,6 @@ fn show_contents(show: &ShowStmt) -> ShowContents {
 }
 
 impl<S: TableSource> PlanBuilder<'_, S> {
-    /// Go `appendVisitInfo(b.visitInfo, priv, db, table, "", err)`.
-    fn append_show_visit(
-        &mut self,
-        privilege: tidb_mysql::PrivilegeType,
-        database: &str,
-        table: &str,
-        error: VisitAuthError,
-    ) {
-        self.visit_info.push(super::stmt_build::visit(privilege, database, table, error));
-    }
-
-    /// Go `appendDynamicVisitInfo(b.visitInfo, privs, withGrant, err)`.
-    pub(crate) fn append_dynamic_visit(
-        &mut self,
-        privs: &[&str],
-        with_grant: bool,
-        error: VisitAuthError,
-    ) {
-        self.visit_info.push(super::stmt_build::dynamic_visit(privs, with_grant, error));
-    }
-
     /// Go master `materializedViewLogNameForBaseTable`, lowercased: the log
     /// of the base table as the schema spells it, else of the written name.
     fn materialized_view_log_name_for_base_table(&self, schema_l: &str, show: &ShowStmt) -> String {
@@ -137,6 +117,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let (schema_l, table_l) = table_names(show);
 
         match show.tp {
+            // TODO: replace this case when the affinity table group SHOW
+            // statements are implemented.
+            T::AffinityTableGroups | T::AffinityTableGroupStatus | T::CreateAffinityTableGroup => {
+                return Err(not_supported_yet(show.tp.sem_command()));
+            }
             T::Databases | T::Variables | T::Tables | T::MaterializedViews | T::MaterializedViewLogs
             | T::Columns | T::TableStatus | T::Collation | T::Affinity => {
                 if matches!(show.tp, T::Tables | T::TableStatus | T::MaterializedViews | T::MaterializedViewLogs)
@@ -170,7 +155,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     is_sequence = true;
                 }
                 if is_view {
-                    self.append_show_visit(
+                    self.append_visit_info(
                         tidb_mysql::ShowViewPriv,
                         &schema_l,
                         &table_l,
@@ -185,7 +170,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     } else {
                         tidb_mysql::PrivilegeType(tidb_mysql::AllPrivMask.0 & !tidb_mysql::CreateTMPTablePriv.0)
                     };
-                    self.append_show_visit(
+                    self.append_visit_info(
                         privilege,
                         &schema_l,
                         &table_l,
@@ -196,7 +181,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     );
                 }
             }
-            T::Config => self.append_show_visit(
+            T::Config => self.append_visit_info(
                 tidb_mysql::ConfigPriv,
                 "",
                 "",
@@ -206,7 +191,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             T::CreateMaterializedViewLog => {
                 let mlog = self.materialized_view_log_name_for_base_table(&schema_l, show);
                 for (privilege, command) in [(tidb_mysql::ShowViewPriv, "SHOW VIEW"), (tidb_mysql::SelectPriv, "SELECT")] {
-                    self.append_show_visit(
+                    self.append_visit_info(
                         privilege,
                         &schema_l,
                         &mlog,
@@ -216,7 +201,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
             T::CreateMaterializedView => {
                 for (privilege, command) in [(tidb_mysql::SelectPriv, "SELECT"), (tidb_mysql::ShowViewPriv, "SHOW VIEW")] {
-                    self.append_show_visit(
+                    self.append_visit_info(
                         privilege,
                         &schema_l,
                         &table_l,
@@ -224,7 +209,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     );
                 }
             }
-            T::MaterializedViewRemainLogs => self.append_show_visit(
+            T::MaterializedViewRemainLogs => self.append_visit_info(
                 tidb_mysql::ShowViewPriv,
                 &schema_l,
                 &table_l,
@@ -232,7 +217,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             ),
             T::MaterializedViewLogWaitPurge => {
                 let mlog = self.materialized_view_log_name_for_base_table(&schema_l, show);
-                self.append_show_visit(
+                self.append_visit_info(
                     tidb_mysql::ShowViewPriv,
                     &schema_l,
                     &mlog,
@@ -240,7 +225,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 );
             }
             T::CreateView => {
-                self.append_show_visit(
+                self.append_visit_info(
                     tidb_mysql::SelectPriv,
                     &schema_l,
                     &table_l,
@@ -249,7 +234,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         table: table_l.clone().into(),
                     },
                 );
-                self.append_show_visit(
+                self.append_visit_info(
                     tidb_mysql::ShowViewPriv,
                     &schema_l,
                     &table_l,
@@ -259,14 +244,14 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     },
                 );
             }
-            T::Backups => self.append_dynamic_visit(
+            T::Backups => self.append_dynamic_visit_info(
                 &["BACKUP_ADMIN"],
                 false,
                 VisitAuthError::SpecificAccessDenied {
                     privilege: "SUPER or BACKUP_ADMIN",
                 },
             ),
-            T::Restores => self.append_dynamic_visit(
+            T::Restores => self.append_dynamic_visit_info(
                 &["RESTORE_ADMIN"],
                 false,
                 VisitAuthError::SpecificAccessDenied {
@@ -275,7 +260,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             ),
             T::TableNextRowId => {
                 let (schema, names) = build_show_next_row_id();
-                self.append_show_visit(
+                self.append_visit_info(
                     tidb_mysql::SelectPriv,
                     &schema_l,
                     &table_l,
@@ -289,7 +274,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
             T::StatsExtended | T::StatsHealthy | T::StatsTopN | T::HistogramsInFlight
             | T::ColumnStatsUsage => {
-                self.append_show_visit(
+                self.append_visit_info(
                     tidb_mysql::SelectPriv,
                     "mysql",
                     "",
@@ -305,7 +290,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
             }
             T::StatsBuckets | T::StatsHistograms | T::StatsMeta | T::StatsLocked => {
-                self.append_show_visit(
+                self.append_visit_info(
                     tidb_mysql::SelectPriv,
                     &schema_l,
                     &table_l,

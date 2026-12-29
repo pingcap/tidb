@@ -20,8 +20,7 @@
 //! [LIMIT ...]` over a single in-memory [`SessionExtendedInfoSchema`] table or the implicit dual
 //! row. It parses via `tidb-parser`, resolves `FROM` against the catalog,
 //! rewrites fields/predicates/by-items through
-//! [`tidb_expr::column_resolver::rewrite_expr_resolved`] (columns bound by the
-//! [`TableResolver`]), and wires `MemTableSource|TableDual ->
+//! [`tidb_expr::column_resolver::rewrite_expr_resolved`], and wires `MemTableSource|TableDual ->
 //! [Selection] -> [Sort] -> Projection -> [Limit]`.
 //!
 //! Storage-backed reads use [`TableScanExec`] and [`crate::remote_scan`];
@@ -35,7 +34,6 @@ use tidb_table::tables::TableHandle;
 use tidb_ast::{QueryStmt, Stmt};
 use tidb_datatype::{Datum, FieldType};
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::ColumnResolver;
 
 
 use tidb_planner::point_get_plan;
@@ -47,20 +45,16 @@ mod planner_mview_tests;
 mod casetest_mview_tests;
 #[cfg(test)]
 mod catalog_statistics_tests;
-mod table_resolver;
-pub(crate) use table_resolver::TableResolver;
 pub mod batch_dml;
 pub(crate) mod dml;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::insert_common::insert_target_layout_builds;
 #[cfg(any(test, feature = "test-util"))]
 pub use crate::update::update_table_meta_builds;
-pub(crate) use tidb_planner::from_scope as from;
 pub(crate) mod mview_cast;
 pub mod mview_complete_delta_apply;
 pub mod mview_delta_merge;
 pub(crate) mod mview_delta_merge_agg_builder;
-pub(crate) use tidb_planner::dml_optimize::MultiDmlRef;
 
 pub use dml::dml_visit_info;
 /// Go `PlanBuilder.Build` for a query whose plan is discarded: the visit
@@ -93,7 +87,6 @@ pub(crate) mod write_cast;
 // `driver::…` exactly as before the split.
 use tidb_infoschema::*;
 pub use dml::*;
-pub(crate) use from::*;
 pub use tidb_planner::plan_cache::*;
 pub use set_opr::*;
 pub(crate) use write_cast::*;
@@ -172,6 +165,29 @@ pub(crate) fn build_create_view(
         .map_err(planner_error_to_driver)
 }
 
+/// Go `plannercore.InferMaterializedViewSchema`, which the session layer sets
+/// as `ddl.InferMaterializedViewSchema`: the output types of the logical plan
+/// of a stored definition, which its CREATE preprocessed.
+///
+/// # Errors
+///
+/// The preprocessor's or the planner's.
+pub fn infer_materialized_view_schema(
+    ctx: &crate::StmtContext,
+    catalog: &SessionExtendedInfoSchema,
+    select: &tidb_ast::SelectStmt,
+    base: &tidb_model::TableInfo,
+) -> Result<Vec<FieldType>, tidb_terror::MysqlError> {
+    tidb_planner::statement_plan::infer_materialized_view_schema(
+        &crate::driver::planner_bridge::driver_hooks(catalog),
+        ctx,
+        catalog,
+        select,
+        base,
+    )
+    .map_err(|error| planner_error_to_driver(error).to_mysql_error())
+}
+
 /// Go's expression builder resolves the name argument of every sequence
 /// builtin before it constructs a physical executor. Keep that ordering for
 /// Rust's row/chunk evaluators: a later invalid projection item must not allow
@@ -203,7 +219,7 @@ pub(crate) fn run_query_stmt(
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<SelectMeta, DriverError> {
-    open_query_meta_stmt_with_physical(query, None, catalog, current_db, ctx)?.collect()
+    open_query_stmt(query, catalog, current_db, ctx)?.collect()
 }
 
 // An EXECUTE's `planner.Optimize`: Go plans the prepared statement inside
@@ -331,23 +347,38 @@ pub(crate) fn optimize_query_stmt_with_scalar_subqueries(
 /// statement's one build and optimization; its plan and the scalar subqueries
 /// the build evaluated.
 pub(crate) fn optimize_dml_stmt(
-    write: MultiDmlRef<'_>,
+    write: tidb_planner::dml_optimize::DmlWrite<'_>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner_core_operator_physicalop::PhysicalPlan,
-        Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
-    ),
-    DriverError,
-> {
+) -> Result<OptimizedWrite, DriverError> {
     let state = tidb_planner::optimize::PlanState::default();
     let hooks = planner_bridge::driver_hooks(catalog);
     let parts = state.parts(&hooks, catalog, current_db, ctx);
     let physical = tidb_planner::dml_optimize::optimize_dml(&parts, write, planner_bridge::BuildVisits::Check)?;
     Ok((physical, state.into_scalar_subqueries()))
 }
+
+/// [`optimize_dml_stmt`] for an INSERT, which has no fast plan.
+pub(crate) fn optimize_insert_stmt(
+    insert: &tidb_ast::InsertStmt,
+    catalog: &SessionExtendedInfoSchema,
+    current_db: &str,
+    ctx: &crate::StmtContext,
+) -> Result<OptimizedWrite, DriverError> {
+    let state = tidb_planner::optimize::PlanState::default();
+    let hooks = planner_bridge::driver_hooks(catalog);
+    let parts = state.parts(&hooks, catalog, current_db, ctx);
+    let physical = tidb_planner::dml_optimize::optimize_insert(&parts, insert, planner_bridge::BuildVisits::Check)?;
+    Ok((physical, state.into_scalar_subqueries()))
+}
+
+/// A write's plan and the scalar subqueries its build evaluated, which
+/// EXPLAIN renders after it.
+pub(crate) type OptimizedWrite = (
+    tidb_planner_core_operator_physicalop::PhysicalPlan,
+    Vec<std::sync::Arc<planner_bridge::ScalarSubqueryPlan>>,
+);
 
 pub(super) fn run_physical_set_opr_stmt(
     set_opr: &tidb_ast::SetOprStmt,
@@ -365,69 +396,21 @@ pub(super) fn run_physical_set_opr_stmt(
 
 pub use tidb_planner::optimize::planner_error_to_driver;
 
-/// Runs one parsed `SELECT` against the catalog, for a caller that has
-/// already rewritten the statement (session-variable binding, for instance)
-/// and must not go back through SQL text.
-pub fn run_select_meta_stmt(
-    select: &tidb_ast::SelectStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    run_select_meta_stmt_with_physical(select, None, catalog, current_db, ctx)
-}
-
-/// Runs one parsed `SELECT` through the ordinary executor builder, optionally
-/// consuming a physical tree already selected by the planner. Go's fresh and
-/// cached plans both enter `executorBuilder.build`; this is that common seam.
-pub fn run_select_meta_stmt_with_physical(
-    select: &tidb_ast::SelectStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    run_query_meta_stmt_with_physical(
-        &QueryStmt::Select(Box::new(select.clone())),
-        physical,
-        catalog,
-        current_db,
-        ctx,
-    )
-}
-
-/// Runs one parsed query through the ordinary physical executor builder,
-/// optionally consuming a cache-rebuilt tree selected by the planner.
-pub fn run_query_meta_stmt_with_physical(
+/// Compiles a query and opens it without draining its result. The statement
+/// owner retains its snapshot until this record set finishes.
+///
+/// # Errors
+///
+/// The query's compile, build and open errors.
+pub fn open_query_stmt(
     query: &QueryStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<SelectMeta, DriverError> {
-    open_query_meta_stmt_with_physical(query, physical, catalog, current_db, ctx)?.collect()
-}
-
-/// Opens a fresh or cache-rebuilt query without draining its result. The
-/// statement owner retains its snapshot until this record set finishes.
-pub fn open_query_meta_stmt_with_physical(
-    query: &QueryStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
 ) -> Result<RecordSet, DriverError> {
-    match physical {
-        Some(physical) => {
-            validate_sequence_names(query, ctx)?;
-            crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
-        }
-        None => {
-            tidb_planner::preprocess::validate_query_usage(query, ctx)?;
-            let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
-            crate::adapter::exec_stmt::open_query(query, &mut physical, catalog, ctx)
-        }
-    }
+    tidb_planner::preprocess::validate_query_usage(query, ctx)?;
+    let mut physical = std::sync::Arc::new(compile_query_plan(query, catalog, current_db, ctx)?);
+    open_compiled_query(query, &mut physical, catalog, ctx)
 }
 
 /// Go `Compiler.Compile` for a preprocessed query: its sequence names are
@@ -465,40 +448,18 @@ pub fn open_compiled_query(
     crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx)
 }
 
-/// Opens a prepared query whose sequence expressions were checked when the
-/// cache plan was created. Non-sequence prepared statements skip the AST copy
-/// and visitor walk on every cache hit.
-pub fn open_query_meta_stmt_with_physical_without_sequence_validation(
-    query: &QueryStmt,
-    physical: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<RecordSet, DriverError> {
-    match physical {
-        Some(physical) => crate::adapter::exec_stmt::open_query(query, physical, catalog, ctx),
-        None => open_query_meta_stmt_with_physical(query, None, catalog, current_db, ctx),
-    }
-}
-
 /// Go `planner.Optimize` for a `ShowStmt` the preprocess walk resolved
 /// (`resolveShowStmt`).
 ///
 /// # Errors
 ///
-/// `buildShow`'s errors and any optimization failure.
+/// `buildShow`'s errors, a denied privilege and any optimization failure.
 pub fn plan_show_stmt(
     show: &tidb_ast::ShowStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner::common_plans::Plan,
-        Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-    ),
-    DriverError,
-> {
+) -> Result<tidb_planner::common_plans::Plan, DriverError> {
     planner_bridge::physical_show_plan(&crate::driver::planner_bridge::driver_hooks(catalog), show, catalog, current_db, ctx)
         .map_err(planner_error_to_driver)
 }
@@ -529,7 +490,7 @@ pub fn plan_admin_check(
 
 /// Go `Compile`'s build for a statement that is not a query or DML:
 /// `PlanBuilder.Build` over this catalog, answering Go's common plan and the
-/// visit infos `CheckPrivilege` reads.
+/// visit infos `CheckPrivilege` reads, checked when `check_privileges` is set.
 ///
 /// # Errors
 ///
@@ -540,6 +501,7 @@ pub fn plan_statement(
     current_db: &str,
     ctx: &crate::StmtContext,
     session_ctx: &dyn tidb_planner::plan_builder::stmt_build::SessionPlanContext,
+    check_privileges: bool,
 ) -> Result<
     (
         tidb_planner::common_plans::Plan,
@@ -547,7 +509,7 @@ pub fn plan_statement(
     ),
     DriverError,
 > {
-    planner_bridge::statement_plan(&crate::driver::planner_bridge::driver_hooks(catalog), stmt, catalog, current_db, ctx, session_ctx)
+    planner_bridge::statement_plan(&crate::driver::planner_bridge::driver_hooks(catalog), stmt, catalog, current_db, ctx, session_ctx, check_privileges)
         .map_err(planner_error_to_driver)
 }
 
@@ -600,29 +562,22 @@ pub fn plan_import_query(
     ctx: &crate::StmtContext,
     session_ctx: &dyn tidb_planner::plan_builder::stmt_build::SessionPlanContext,
 ) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    planner_bridge::import_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx, session_ctx).map_err(planner_error_to_driver)
+    planner_bridge::import_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx, session_ctx)
 }
 
-/// Go `Compile` for `SET`: `buildSet` over this catalog, with the
-/// statement's visit infos (Go `CheckPrivilege` reads them before the
-/// executor runs). `set` is the statement with its system variables already
+/// Go `Compile` for `SET`: `buildSet` over this catalog and `CheckPrivilege`
+/// over its visit infos, before the executor runs. `set` is the statement with its system variables already
 /// read, as Go's `rewriteSystemVariable` reads them while building.
 ///
 /// # Errors
 ///
-/// A value's rewrite or subquery-evaluation error.
+/// A value's rewrite or subquery-evaluation error, or a denied privilege.
 pub fn plan_set_stmt(
     set: &tidb_ast::SetStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner::common_plans::Set,
-        Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-    ),
-    DriverError,
-> {
+) -> Result<tidb_planner::common_plans::Set, DriverError> {
     planner_bridge::set_plan(&crate::driver::planner_bridge::driver_hooks(catalog), set, catalog, current_db, ctx).map_err(planner_error_to_driver)
 }
 
@@ -656,27 +611,6 @@ pub fn physical_show_of(
         tidb_planner_core_operator_physicalop::PhysicalPlan::Show(show) => Some(show),
         other => other.children().iter().find_map(physical_show_of),
     }
-}
-
-/// Go `Compile` for `ADMIN SHOW DDL JOBS [n] [WHERE ...]`.
-///
-/// # Errors
-///
-/// The WHERE's build error and any optimization failure.
-pub fn plan_admin_show_ddl_jobs(
-    job_number: i64,
-    where_clause: Option<&tidb_ast::Expr>,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
-    planner_bridge::physical_admin_show_ddl_jobs_plan(&crate::driver::planner_bridge::driver_hooks(catalog), job_number,
-        where_clause,
-        catalog,
-        current_db,
-        ctx,
-    )
-    .map_err(planner_error_to_driver)
 }
 
 /// The `PhysicalShowDDLJobs` a planned ADMIN SHOW DDL JOBS reads, whose rows

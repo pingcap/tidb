@@ -23,6 +23,7 @@ use tidb_jemalloc as _;
 
 pub use gostd::base64 as go_base64;
 pub mod go_bytes;
+pub mod go_cmp;
 pub mod go_crc64;
 pub mod go_duration;
 pub use gostd::filepath as go_filepath;
@@ -30,6 +31,7 @@ pub mod go_heap;
 pub mod go_hex;
 pub mod go_json;
 pub mod go_json_scanner;
+pub mod go_os;
 pub mod go_pdqsort;
 pub mod worker_pool;
 pub mod wait_group;

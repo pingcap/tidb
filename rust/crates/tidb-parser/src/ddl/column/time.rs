@@ -37,7 +37,7 @@ impl<'sql> Parser<'sql> {
             if name || super::alter::starts_signed_literal(self, 1) {
                 self.advance();
                 let expression = if name {
-                    self.parse_expr(prec::NONE)?
+                    self.parse_expression(prec::NONE)?
                 } else {
                     super::alter::parse_signed_literal(self)?
                 };
@@ -75,7 +75,7 @@ impl<'sql> Parser<'sql> {
             }
             kw::NEXT if !self.is_kw_at(1, kw::VALUE) => Err(self.err_at(1, "expected VALUE FOR after NEXT")),
             kw::NEXTVAL if !self.is_op_at(1, "(") => Err(self.err_at(1, "expected '('")),
-            kw::NEXT | kw::NEXTVAL => self.parse_prefix(prec::NONE),
+            kw::NEXT | kw::NEXTVAL => self.parse_prefix_expr(prec::NONE),
             _ => self.parse_builtin_function(),
         }
     }

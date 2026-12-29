@@ -198,11 +198,7 @@ impl<'a> JobTxn<'a> {
     }
 
     fn read<R>(&mut self, result: Result<R, ClusterCatalogError>) -> tidb_meta::Result<R> {
-        result.map_err(|error| {
-            let message = error.to_string();
-            self.failed.get_or_insert(error);
-            tidb_meta::MetaError::Storage(message)
-        })
+        tidb_infoschema::cluster_catalog::keep_storage_error(&mut self.failed, result)
     }
 
     /// The pairs `inner` returned for `[start, end)` with this step's writes
@@ -438,6 +434,24 @@ impl tidb_meta::transaction::MetaTransaction for JobTxn<'_> {
     /// Go `NewMutator`'s priority and disk-full options are the worker
     /// transaction's own here.
     fn configure_meta_mutator(&mut self) {}
+}
+
+/// A store without any metadata.
+#[cfg(test)]
+pub(crate) struct EmptySnapshot;
+
+#[cfg(test)]
+impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
+    fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        Ok(None)
+    }
+
+    fn scan_prefix(
+        &mut self,
+        _: &[u8],
+    ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
+        Ok(Vec::new())
+    }
 }
 
 /// A step session over a pool no statement reaches, for a test that drives a

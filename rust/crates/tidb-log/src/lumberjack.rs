@@ -295,12 +295,7 @@ fn log_dir(path: &Path) -> &Path {
 
 /// Go `os.MkdirAll(dir, 0755)`.
 fn make_dirs(dir: &Path) -> io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o755);
-    builder
-        .create(dir)
+    tidb_goruntime::go_os::mkdir_all(dir, 0o755)
         .map_err(|error| io::Error::new(error.kind(), format!("mkdir {}: {}", dir.display(), errno_text(&error))))
 }
 

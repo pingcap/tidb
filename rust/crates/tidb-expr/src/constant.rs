@@ -20,13 +20,12 @@
 //! conversion flags and warnings. Typed evaluation, contextual type inference,
 //! comparison, display and memory accounting remain incomplete.
 
-use crate::column::Fnv64;
+use crate::column::{expression_hash64, optional_expression_equals, Fnv64};
 use tidb_datatype::RuntimeCollator;
 use std::hash::{Hash, Hasher};
 
 use tidb_exprctx::context::EvalError;
 use crate::expr_collation::CollationInfo;
-use crate::column::optional_expression_equals;
 use crate::expression::{ConstLevel, Expression, CONSTANT_FLAG, PARAMETER_FLAG};
 use tidb_codec::{encode_int, hash_code};
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
@@ -166,6 +165,13 @@ impl Constant {
             let order = usize::try_from(marker.order)
                 .map_err(|_| EvalError::Unsupported("unbound prepared parameter"))?;
             let value = ctx.param_value(order)?;
+            // A number's inferred type is its own: neither NULL nor hybrid,
+            // so its value is its `EvalInt` or `EvalReal`.
+            match (target, &value) {
+                (EvalType::Int, Datum::Int(_) | Datum::UInt(_)) => return Ok(Datum::Int(value.get_int64())),
+                (EvalType::Real, Datum::Real(value) | Datum::Float32(value)) => return Ok(Datum::Real(*value)),
+                _ => {}
+            }
             (std::borrow::Cow::Owned(tidb_datatype::infer_param_type_from_datum(&value)), value)
         } else {
             let field = self.get_type(ctx)?;
@@ -467,17 +473,15 @@ impl Constant {
             && self.collation == other.collation
             && optional_expression_equals(&self.deferred_expr, &other.deferred_expr)
             && self.param_marker == other.param_marker
-            && datum_equals(&self.value, &other.value)
+            && self.value.equals(&other.value)
     }
 }
 
 pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> EvalError {
     use tidb_datatype::DecimalError;
     EvalError::Conversion(match error {
-        DecimalError::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-        DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-        DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
         DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.clone(),
+        error => error.to_error(),
     })
 }
 
@@ -487,22 +491,19 @@ pub(crate) fn constant_decimal_error(error: tidb_datatype::DecimalError) -> Eval
 fn adjust_decimal(value: Datum, target: Option<&FieldType>) -> Result<Datum, EvalError> {
     match (value, target) {
         (Datum::Decimal(value), Some(target)) if i64::from(value.precision_and_frac().1) < target.decimal() => {
-            round_decimal(&value, target.decimal() as i32, true).map(Datum::Decimal)
+            round_decimal(&value, target.decimal() as i32, tidb_datatype::RoundMode::HalfUp).map(Datum::Decimal)
         }
         (value, _) => Ok(value),
     }
 }
 
-/// [`tidb_datatype::Decimal::round_with_error`] with its error as the
+/// [`tidb_datatype::Decimal::round`] with its error as the
 /// expression's.
-pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, round: bool) -> Result<tidb_datatype::Decimal, EvalError> {
-    use tidb_datatype::{DecimalCodecWarning, DecimalError};
-    value.round_with_error(scale, round).map_err(|error| {
-        constant_decimal_error(match error {
-            DecimalCodecWarning::Truncated => DecimalError::Truncated,
-            DecimalCodecWarning::Overflow => DecimalError::Overflow,
-        })
-    })
+pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, mode: tidb_datatype::RoundMode) -> Result<tidb_datatype::Decimal, EvalError> {
+    match value.round(scale, mode) {
+        (rounded, None) => Ok(rounded),
+        (_, Some(error)) => Err(constant_decimal_error(error)),
+    }
 }
 
 /// Borrow the active evaluator's warning sink; no per-conversion warning store.
@@ -523,96 +524,17 @@ impl<C: crate::Columns + ?Sized> tidb_context::ConversionWarningAppender
 }
 
 fn hash_constant(constant: &Constant, hasher: &mut Fnv64) {
-    hash_optional_field_type(constant.ret_type.as_deref(), hasher);
-    hash_collation(&constant.collation, hasher);
+    constant.ret_type.hash(hasher);
+    constant.collation.hash64().hash(hasher);
     if let Some(deferred) = &constant.deferred_expr {
         1_u8.hash(hasher);
-        hash_expression(deferred, hasher);
+        expression_hash64(deferred).hash(hasher);
     } else if let Some(param) = constant.param_marker {
         PARAMETER_FLAG.hash(hasher);
         param.order.hash(hasher);
     } else {
         CONSTANT_FLAG.hash(hasher);
         hash_code(&constant.value).hash(hasher);
-    }
-}
-
-fn hash_expression(expression: &Expression, hasher: &mut Fnv64) {
-    match expression {
-        Expression::Constant(constant) => {
-            0_u8.hash(hasher);
-            hash_constant(constant, hasher);
-        }
-        Expression::Column(column) => {
-            1_u8.hash(hasher);
-            hash_column(column, hasher);
-        }
-        Expression::CorrelatedColumn(column) => {
-            2_u8.hash(hasher);
-            hash_column(&column.column, hasher);
-        }
-        Expression::ScalarFunction(function) => {
-            3_u8.hash(hasher);
-            function.func_name.lowercase().hash(hasher);
-            hash_optional_field_type(function.ret_type.as_deref(), hasher);
-            function.args.len().hash(hasher);
-            for argument in &function.args {
-                hash_expression(argument, hasher);
-            }
-        }
-        Expression::ScalarSubQuery(subquery) => {
-            crate::expression::SCALAR_SUB_Q_FLAG.hash(hasher);
-            subquery.scalar_subquery_col_id.hash(hasher);
-        }
-    }
-}
-
-fn hash_column(column: &crate::column::Column, hasher: &mut Fnv64) {
-    hash_optional_field_type(column.ret_type.as_deref(), hasher);
-    column.id.hash(hasher);
-    column.unique_id.hash(hasher);
-    column.index.hash(hasher);
-    match &column.virtual_expr {
-        Some(expression) => {
-            1_u8.hash(hasher);
-            hash_expression(expression, hasher);
-        }
-        None => 0_u8.hash(hasher),
-    }
-    column.orig_name.hash(hasher);
-    column.is_hidden.hash(hasher);
-    column.is_prefix.hash(hasher);
-    column.in_operand.hash(hasher);
-    hash_collation(&column.collation, hasher);
-    column.correlated_col_unique_id.hash(hasher);
-}
-
-fn hash_optional_field_type(field_type: Option<&FieldType>, hasher: &mut Fnv64) {
-    match field_type {
-        Some(field_type) => {
-            1_u8.hash(hasher);
-            field_type.hash(hasher);
-        }
-        None => 0_u8.hash(hasher),
-    }
-}
-
-fn hash_collation(collation: &CollationInfo, hasher: &mut Fnv64) {
-    collation.coercibility().0.hash(hasher);
-    collation.has_coercibility().hash(hasher);
-    collation.repertoire().0.hash(hasher);
-    let (charset, name) = collation.charset_and_collation();
-    charset.hash(hasher);
-    name.hash(hasher);
-    collation.is_explicit_charset().hash(hasher);
-}
-
-fn datum_equals(left: &Datum, right: &Datum) -> bool {
-    match (left, right) {
-        (Datum::Real(left), Datum::Real(right)) | (Datum::Float32(left), Datum::Float32(right)) => {
-            left.to_bits() == right.to_bits()
-        }
-        _ => left == right,
     }
 }
 

@@ -323,14 +323,7 @@ impl tidb_stats_handle_util::AutoAnalyzeProcIdGenerator for DomainMvStatsHandle 
 impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
     /// Go `GetNonPseudoPhysicalTableStats`.
     fn get_non_pseudo_physical_table_stats(&self, physical_table_id: i64) -> Option<tidb_mvservice::MLogStats> {
-        let domain = self.0.upgrade()?;
-        let statistics = domain.stats.load();
-        let table = statistics
-            .get(&physical_table_id)
-            .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)?;
-        if table.hist_coll.pseudo {
-            return None;
-        }
+        let table = self.0.upgrade()?.get_non_pseudo_physical_table_stats(physical_table_id)?;
         Some(tidb_mvservice::MLogStats {
             pseudo: table.hist_coll.pseudo,
             stats_ver: table.hist_coll.stats_version,
@@ -343,16 +336,16 @@ impl tidb_mvservice::MVServiceStatsHandle for DomainMvStatsHandle {
 }
 
 /// Go `RegisterMVService`'s statistics arguments: `do.StatsHandle()`,
-/// `&do.sysProcesses` and `do.stopAutoAnalyze.Load` (the domain gone).
+/// `&do.sysProcesses` and `do.stopAutoAnalyze.Load` (a domain that is gone
+/// has stopped too).
 fn mv_service_stats_seams(
     domain: &Arc<Domain>,
-) -> (tidb_mvservice::StatsHandleGetter, tidb_mvservice::SysProcTracker, Arc<dyn Fn() -> bool + Send + Sync>) {
+) -> (tidb_mvservice::StatsHandleGetter, Arc<dyn tidb_sqlexec::Tracker>, Arc<dyn Fn() -> bool + Send + Sync>) {
     let handle: Arc<dyn tidb_mvservice::MVServiceStatsHandle> = Arc::new(DomainMvStatsHandle(Arc::downgrade(domain)));
-    let (track, untrack) = crate::sys_session::system_process_trackers(domain.processes());
     let weak = Arc::downgrade(domain);
     (
         Arc::new(move || Some(Arc::clone(&handle))),
-        tidb_mvservice::SysProcTracker { track, untrack },
-        Arc::new(move || weak.strong_count() == 0),
+        Arc::new(crate::sys_session::SysProcesses(domain.processes())),
+        Arc::new(move || weak.upgrade().is_none_or(|domain| domain.auto_analyze_stopped())),
     )
 }

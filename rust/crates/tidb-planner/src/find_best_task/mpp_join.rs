@@ -14,7 +14,9 @@
 //! Go `tryToGetMppHashJoin` (`pkg/planner/core/exhaust_physical_plans.go`):
 //! the TiFlash hash joins a join enumerates before its TiDB-side candidates.
 
+use crate::stmt_ctx::PlannerStmtCtx as _;
 use tidb_hint::join_hint_flags;
+use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_core_operator_logicalop::{LogicalJoin, LogicalPlan};
 use tidb_planner_core_operator_physicalop::{new_physical_hash_join, PhysicalHashJoin, PhysicalPlan, PlanBox};
@@ -26,15 +28,11 @@ use tidb_planner_property::{
 use super::dispatch::DispatchContext;
 
 fn raise(ctx: &DispatchContext<'_>, message: &str) {
-    if let Some(sink) = ctx.mpp_warning_sink {
-        sink.raise_mpp_warning(format_args!("{message}"));
-    }
+    ctx.sctx.raise_warning_when_mpp_enforced(format_args!("{message}"));
 }
 
 fn hint_warning(ctx: &DispatchContext<'_>, message: &str) {
-    if let Some(sink) = ctx.mpp_warning_sink {
-        sink.set_hint_warning(message);
-    }
+    MppWarningSink::set_hint_warning(ctx.sctx, message);
 }
 
 /// Go `hasMPPJoinHints`.
@@ -63,8 +61,8 @@ pub(super) const fn is_join_hint_supported_in_mpp_mode(prefer: u32) -> bool {
 /// sources that do have TiFlash replicas.
 pub(super) fn can_try_mpp_join_for_join(plan: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
     let has_tiflash = plan.base().has_tiflash();
-    (has_tiflash && ctx.tiflash_in_isolation_read)
-        || (ctx.tiflash_engine_removed_due_to_strict_sql_mode && has_tiflash_replica_for_mpp(plan, ctx))
+    (has_tiflash && ctx.isolation_read.tiflash)
+        || (ctx.sctx.tiflash_engine_removed_due_to_strict_sql_mode() && has_tiflash_replica_for_mpp(plan, ctx))
 }
 
 /// Go `hasTiFlashReplicaForMPP`.
@@ -72,7 +70,7 @@ fn has_tiflash_replica_for_mpp(plan: &LogicalPlan, ctx: &DispatchContext<'_>) ->
     use tidb_planner_core_operator_logicalop::data_source::{PREFER_TIFLASH, PREFER_TIKV};
     if let LogicalPlan::DataSource(ds) = plan {
         let prefer_tikv_only = ds.prefer_store_type & PREFER_TIKV != 0 && ds.prefer_store_type & PREFER_TIFLASH == 0;
-        return ds.has_tiflash() && !prefer_tikv_only && ctx.mpp_allowed;
+        return ds.has_tiflash() && !prefer_tikv_only && ctx.session.mpp_allowed;
     }
     let children = plan.children();
     !children.is_empty() && children.iter().all(|child| has_tiflash_replica_for_mpp(child, ctx))
@@ -90,7 +88,7 @@ fn child_avg_row_size(child: &LogicalPlan, ctx: &DispatchContext<'_>) -> Option<
         .flat_map(|schema| &schema.columns)
         .map(|column| RowSizeColumn::of(column, Some(hist)))
         .collect();
-    Some(get_avg_row_size(&columns, hist.pseudo(), hist.realtime_count(), false, false, ctx.enable_chunk_rpc))
+    Some(get_avg_row_size(&columns, hist.pseudo(), hist.realtime_count(), false, false, ctx.session.enable_chunk_rpc))
 }
 
 /// Go `checkChildFitBC`: a side small enough to broadcast.
@@ -98,7 +96,7 @@ fn check_child_fit_bc(child: &LogicalPlan, ctx: &DispatchContext<'_>) -> bool {
     let Some(stats) = child.stats_info() else {
         return false;
     };
-    let session = &ctx.mpp_join;
+    let session = &ctx.session.mpp_join;
     let count = stats.count();
     let Some(avg) = child_avg_row_size(child, ctx) else {
         return session.bcj_threshold_count == -1 || count < session.bcj_threshold_count;
@@ -188,8 +186,11 @@ pub(super) fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &Dispatc
     if op.join_type == LogicalJoinType::FullOuter {
         return false;
     }
-    if op.equal_conditions.is_empty() && !op.is_naaj() && ctx.mpp_join.allow_cartesian_bcj == 2 {
-        return true;
+    if op.equal_conditions.is_empty() && !op.is_naaj() {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CARTESIAN_BCJ);
+        if ctx.session.mpp_join.allow_cartesian_bcj == 2 {
+            return true;
+        }
     }
     let [left, right] = plan.children() else {
         return false;
@@ -202,10 +203,10 @@ pub(super) fn prefer_mpp_bcj(op: &LogicalJoin, plan: &LogicalPlan, ctx: &Dispatc
         _ => None,
     };
 
-    if ctx.mpp_join.prefer_bcj_by_exchange_data_size {
+    if ctx.session.mpp_join.prefer_bcj_by_exchange_data_size {
         // No need to exchange data if there is only ONE mpp store. But the behavior of optimizer is unexpected if use broadcast way forcibly, such as tpch q4.
         // TODO: always use broadcast way to exchange data if there is only ONE mpp store.
-        match ((ctx.get_mpp_store_count)(), only_check_child) {
+        match (ctx.sctx.get_mpp_store_count(), only_check_child) {
             (Ok(mpp_store_cnt), None) if mpp_store_cnt > 0 => {
                 // Go `isJoinFitMPPBCJ`.
                 return calc_broadcast_exchange_size_by_child(left, right, mpp_store_cnt, ctx).fits(
@@ -244,12 +245,12 @@ fn can_exprs_in_join_pushdown(op: &LogicalJoin, ctx: &DispatchContext<'_>) -> bo
         .cloned()
         .map(Expression::from)
         .collect();
-    let report = tidb_planner_core_operator_physicalop::enforce::push_down_reporter(ctx.mpp_warning_sink);
+    let report = tidb_planner_core_operator_physicalop::enforce::push_down_reporter(Some(ctx.sctx));
     let pushable = |conditions: &[Expression]| {
         tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             conditions,
             StoreType::TiFlash,
-            &ctx.expr_pushdown_blacklist,
+            ctx.sctx.expr_pushdown_blacklist(),
             &report,
         )
     };
@@ -300,7 +301,7 @@ pub(super) fn try_to_get_mpp_hash_join(
     }
     let join_type_name = op.join_type.string();
     if !tidb_expr::infer_pushdown::is_push_down_enabled(
-        &ctx.expr_pushdown_blacklist,
+        ctx.sctx.expr_pushdown_blacklist(),
         join_type_name,
         tidb_kv::store_type::StoreType::TiFlash,
     ) {
@@ -338,7 +339,8 @@ pub(super) fn try_to_get_mpp_hash_join(
             raise(ctx, "MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variables `tidb_broadcast_join_threshold_size` and `tidb_broadcast_join_threshold_count`.");
             return Vec::new();
         }
-        if ctx.mpp_join.allow_cartesian_bcj == 0 {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CARTESIAN_BCJ);
+        if ctx.session.mpp_join.allow_cartesian_bcj == 0 {
             raise(ctx, "MPP mode may be blocked because `Cartesian Product` is only supported by broadcast join, check value and documents of variable `tidb_opt_broadcast_cartesian_join`.");
             return Vec::new();
         }
@@ -398,7 +400,8 @@ pub(super) fn try_to_get_mpp_hash_join(
             // TiFlash builds either side of a non-null-aware, non-cross
             // semi/anti-semi join.
             preferred_build_index = 1;
-            if !ctx.mpp_join.outer_join_fixed_build_side && count1 > count0 {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_MPP_OUTER_JOIN_FIXED_BUILD_SIDE);
+            if !ctx.session.mpp_join.outer_join_fixed_build_side && count1 > count0 {
                 preferred_build_index = 0;
             }
         } else {
@@ -407,8 +410,9 @@ pub(super) fn try_to_get_mpp_hash_join(
         }
     }
     if matches!(op.join_type, LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter | LogicalJoinType::FullOuter) {
-        if use_bcj || op.is_naaj() || op.equal_conditions.is_empty() || ctx.mpp_join.outer_join_fixed_build_side {
-            if !ctx.mpp_join.outer_join_fixed_build_side {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_MPP_OUTER_JOIN_FIXED_BUILD_SIDE);
+        if use_bcj || op.is_naaj() || op.equal_conditions.is_empty() || ctx.session.mpp_join.outer_join_fixed_build_side {
+            if !ctx.session.mpp_join.outer_join_fixed_build_side {
                 fixed_build_side = true;
             }
             if op.join_type == LogicalJoinType::LeftOuter {
@@ -435,7 +439,7 @@ pub(super) fn try_to_get_mpp_hash_join(
 
     // set preferredBuildIndex for test
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/mockPreferredBuildIndex", |value| {
-        if !ctx.in_restricted_sql {
+        if !tidb_exprctx::Columns::in_restricted_sql(ctx.sctx) {
             preferred_build_index = usize::try_from(value.int()).unwrap_or(0);
         }
     });
@@ -510,7 +514,7 @@ pub(super) fn try_to_get_mpp_hash_join(
         &ctx.exhaust_context(),
     );
     vec![PhysicalPlan::HashJoin(PlanBox::new(PhysicalHashJoin {
-        concurrency: ctx.mpp_join.tiflash_concurrency_factor as usize,
+        concurrency: ctx.session.mpp_join.tiflash_concurrency_factor as usize,
         store_tp: tidb_kv::store_type::StoreType::TiFlash,
         mpp_shuffle_join: !use_bcj,
         ..hash_join

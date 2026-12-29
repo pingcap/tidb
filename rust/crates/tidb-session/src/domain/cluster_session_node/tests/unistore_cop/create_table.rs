@@ -128,10 +128,19 @@ fn binary_column_zero_pads_to_its_length() {
     assert_eq!(q(&mut tk, "SELECT HEX(b), HEX(vb) FROM tb"), [["616200", "6162"]]);
 }
 
+/// Go `TestGeometryColumnNotSupported` (`pkg/ddl/db_integration_test.go`) and
+/// the spatial rows of `TestValidator` (`preprocess_test.go`): with the gate
+/// closed, as in a production build, geometry columns are refused.
+#[test]
+fn test_geometry_column_not_supported() {
+    tidb_datatype::set_geometry_enabled(false);
+    super::sql_kit::replay_go_answers(
+        include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/grammar_answers_go.txt")),
+        "geometry_columns",
+    );
+}
+
 go_answers! { "grammar_answers_go.txt":
-    /// Go `TestGeometryColumnNotSupported` (`pkg/ddl/db_integration_test.go`)
-    /// and the spatial rows of `TestValidator` (`preprocess_test.go`).
-    geometry_columns,
     statistics_extended_columns,
     words_added_to_the_grammar,
     binary_password_hashes,

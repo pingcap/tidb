@@ -22,15 +22,9 @@
 //!
 //! * `Ranges []*ranger.Range` is `pkg/util/ranger`'s range type, which is not
 //!   transcreated; the field is ABSENT rather than stubbed.
-//! * `Index *model.IndexInfo` and `Columns []*model.ColumnInfo` are
-//!   `pkg/meta/model`, not a dependency of this crate. The parts every body
-//!   below reads — the index's COLUMN NAMES for `ExplainInfo` — are carried as
-//!   [`LogicalIndexScan::index_column_names`].
-//! * `BuildKeyInfo` calls `ruleutil.CheckIndexCanBeKey(path.Index, is.Columns,
-//!   selfSchema)` per non-table access path, which needs those model types;
-//!   the keys are therefore the caller's to supply, exactly as
-//!   [`crate::DataSource::build_key_info`] already decided. The
-//!   `PKIsHandle` half IS ported.
+//! * `Index *model.IndexInfo` is carried as its column names
+//!   ([`LogicalIndexScan::index_column_names`], for `ExplainInfo`), and
+//!   `Columns []*model.ColumnInfo` is the source's.
 //! * `DeriveStats` is `utilfuncp.DeriveStats4LogicalIndexScan(is, selfSchema)`.
 //! * `MatchIndexProp` needs `property.PhysicalProperty.AllSameOrder`, which
 //!   this crate's [`PhysicalProperty`] does not carry; the dependency-closed
@@ -42,7 +36,7 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
-use crate::data_source::DataSource;
+use crate::data_source::{add_index_key, DataSource};
 use crate::BaseLogicalPlan;
 use tidb_planner_property::SortItem;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -98,21 +92,16 @@ impl LogicalIndexScan {
         }
     }
 
-    /// Go `LogicalIndexScan.BuildKeyInfo(selfSchema, _)`'s PORTABLE half
-    /// (`logical_index_scan.go:88`): the keys the caller derived from the
-    /// non-table access paths, plus the `PKIsHandle` column when the schema
-    /// still carries it.
-    ///
-    /// See this module's header for `ruleutil.CheckIndexCanBeKey`, which is
-    /// what produces `index_keys` and `nullable_unique_keys` in Go.
-    pub fn build_key_info(
-        &self,
-        self_schema: &mut Schema,
-        index_keys: Vec<Vec<Column>>,
-        nullable_unique_keys: Vec<Vec<Column>>,
-    ) {
-        self_schema.pk_or_uk = index_keys;
-        self_schema.nullable_uk.extend(nullable_unique_keys);
+    /// Go `LogicalIndexScan.BuildKeyInfo(selfSchema, _)`
+    /// (`logical_index_scan.go:88`): the keys of the source's index paths,
+    /// and the integer primary key when the schema still carries it.
+    pub fn build_key_info(&self, self_schema: &mut Schema) {
+        self_schema.pk_or_uk = Vec::new();
+        self_schema.nullable_uk = Vec::new();
+        let source = self.source.as_ref().expect("an index scan has a source");
+        for index in source.all_possible_access_paths.iter().filter_map(|path| path.index.as_ref()) {
+            add_index_key(index, &source.columns, self_schema);
+        }
         if let Some(handle) = self.get_pk_is_handle_col(self_schema) {
             self_schema.pk_or_uk.push(vec![handle]);
         }

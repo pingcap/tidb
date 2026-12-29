@@ -24,6 +24,8 @@
 
 use tidb_mysql::PrivilegeType;
 
+use super::{PlanBuilder, TableSource};
+
 /// The error Go attaches to a [`VisitInfo`] (`authErr`), reported when the
 /// check fails. Without one a failed check is `ErrPrivilegeCheckFail` (8121).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,3 +80,38 @@ pub struct VisitInfo {
     pub alter_writable: bool,
 }
 
+impl<S: TableSource> PlanBuilder<'_, S> {
+    /// Go `appendVisitInfo(b.visitInfo, priv, db, tbl, "", err)`.
+    pub(crate) fn append_visit_info(
+        &mut self,
+        privilege: PrivilegeType,
+        database: impl Into<tidb_ast::Name>,
+        table: impl Into<tidb_ast::Name>,
+        error: VisitAuthError,
+    ) {
+        self.visit_info.push(VisitInfo {
+            privilege,
+            database: database.into(),
+            table: table.into(),
+            column: tidb_ast::Name::default(),
+            error,
+            dynamic_privs: Vec::new(),
+            dynamic_with_grant: false,
+            alter_writable: false,
+        });
+    }
+
+    /// Go `appendDynamicVisitInfo(b.visitInfo, privs, withGrant, err)`.
+    pub(crate) fn append_dynamic_visit_info(&mut self, privs: &[&str], with_grant: bool, error: VisitAuthError) {
+        self.visit_info.push(VisitInfo {
+            privilege: tidb_mysql::ExtendedPriv,
+            database: tidb_ast::Name::default(),
+            table: tidb_ast::Name::default(),
+            column: tidb_ast::Name::default(),
+            error,
+            dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
+            dynamic_with_grant: with_grant,
+            alter_writable: false,
+        });
+    }
+}

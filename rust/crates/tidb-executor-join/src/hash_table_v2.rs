@@ -615,13 +615,6 @@ impl HashTableV2 {
             .map_or(0, SubTable::get_total_memory_usage)
     }
 
-    /// `clearPartitionSegments`.
-    pub fn clear_partition_segments(&mut self, part_id: usize) {
-        if let Some(table) = self.tables[part_id].as_mut() {
-            table.clear_segments();
-        }
-    }
-
     /// Borrows one partition's sub table.
     ///
     /// # Panics

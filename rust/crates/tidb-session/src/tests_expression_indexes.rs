@@ -1348,26 +1348,26 @@ fn a_string_builtins_argument_width_reaches_the_index_type_gate() {
     }
 }
 
-/// Go builds index sub-jobs against the original table, before applying any
-/// ADD COLUMN job. Only keys over existing columns can be grouped with ADD.
+/// Go master 95f8ee9f55: a key grouped with ADD COLUMN may be over the column
+/// the same statement adds.
 #[test]
-fn grouped_add_columns_validates_its_index_against_the_original_table() {
+fn a_key_grouped_with_add_columns_may_use_the_added_column() {
     let mut session = Session::new();
     session.run("CREATE TABLE grouped (a INT)").unwrap();
     session.run("INSERT INTO grouped VALUES (1), (2)").unwrap();
-    let original = show_create(&mut session, "grouped");
     for sql in [
         "ALTER TABLE grouped ADD (b INT DEFAULT 7, KEY kb(b))",
         "ALTER TABLE grouped ADD COLUMN b INT DEFAULT 7, ADD KEY kb(b)",
     ] {
-        let error = session.run(sql).unwrap_err().to_mysql_error();
-        assert_eq!(error.code, 1072, "{sql}");
-        assert_eq!(error.message, "column does not exist: b", "{sql}");
-        assert_eq!(show_create(&mut session, "grouped"), original);
+        session.run(sql).unwrap();
+        assert!(show_create(&mut session, "grouped").contains("KEY `kb` (`b`)"), "{sql}");
         assert_eq!(
-            rows(&mut session, "SELECT * FROM grouped ORDER BY a"),
-            [["1"], ["2"]]
+            rows(&mut session, "SELECT a, b FROM grouped USE INDEX (kb) WHERE b = 7 ORDER BY a"),
+            [["1", "7"], ["2", "7"]],
+            "{sql}"
         );
+        admin_check(&mut session, "grouped", sql);
+        session.run("ALTER TABLE grouped DROP COLUMN b").unwrap();
     }
     session
         .run("ALTER TABLE grouped ADD (b INT DEFAULT 7, KEY ka(a))")

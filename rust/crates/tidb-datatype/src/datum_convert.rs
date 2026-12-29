@@ -53,6 +53,201 @@ pub enum RoundingType {
     Floor,
 }
 
+/// The type, scale and policy of one conversion to a time.
+struct MysqlTimeTarget<'a> {
+    kind: TimeType,
+    fsp: i64,
+    flags: ConversionFlags,
+    zone: &'a SessionTimeZone,
+}
+
+impl MysqlTimeTarget<'_> {
+    fn finish(&self, time: Time, event: Option<ScalarConversionEvent>) -> Result<Converted<Datum>, DatumValueError> {
+        // Datum's DATE conversion clears the clock after conversion.
+        let time = time.truncated_for(self.kind);
+        Ok(Converted { value: Datum::Time(time), event })
+    }
+
+    fn failure(
+        &self,
+        fallback: Time,
+        text: &dyn Fn() -> String,
+        diagnostics: &mut Diagnostics<'_, '_>,
+    ) -> Result<Converted<Datum>, DatumValueError> {
+        if !diagnostics.enabled() {
+            return Err(DatumValueError::IncorrectTemporal(fallback));
+        }
+        diagnostics.error(|| crate::types_errors::ERR_WRONG_VALUE.generate(text()));
+        self.finish(fallback, Some(ScalarConversionEvent::Truncated))
+    }
+
+    fn dst_transition(&self, text: &str) -> TerrorError {
+        crate::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
+            .fast_gen_by_args(&[text.into(), self.zone.dag_zone().0.into()])
+    }
+
+    /// `KindMysqlTime`.
+    fn convert_time(&self, value: &Time, diagnostics: &mut Diagnostics<'_, '_>) -> Result<Converted<Datum>, DatumValueError> {
+        use crate::types_errors::wrong_value_text;
+        let (converted, adjusted) =
+            match value.convert_kind(self.kind, self.flags.ignore_zero_in_date_err(), self.flags.ignore_invalid_date_err(), self.zone) {
+                Ok(value) => value,
+                Err(_) => {
+                    let mut fallback = *value;
+                    fallback.set_kind(self.kind);
+                    let label = if self.kind == TimeType::Timestamp {
+                        "timestamp"
+                    } else {
+                        "datetime"
+                    };
+                    return self.failure(fallback, &|| wrong_value_text(label, fallback), diagnostics);
+                }
+            };
+        if adjusted {
+            diagnostics.warn(|| self.dst_transition(&format!("{:?}", value.core_time())));
+        }
+        let mut rounded = match converted.round_frac(self.fsp, self.zone) {
+            Ok(value) => value,
+            Err(_) => return self.failure(converted, &|| wrong_value_text("datetime", value), diagnostics),
+        };
+        // convertToMysqlTimestamp reimposes its target after Convert,
+        // including Convert's adjusted DATETIME result.
+        if self.kind == TimeType::Timestamp {
+            rounded.set_kind(self.kind);
+        }
+        self.finish(
+            rounded,
+            adjusted.then_some(ScalarConversionEvent::TimestampInDSTTransition),
+        )
+    }
+
+    /// `KindMysqlDuration`.
+    fn convert_duration(&self, value: &MySqlDuration, diagnostics: &mut Diagnostics<'_, '_>) -> Result<Converted<Datum>, DatumValueError> {
+        use crate::types_errors::wrong_value_text;
+        let zero = Time::new(CoreTime::default(), self.kind, 0).map_err(conversion_error)?;
+        let time = value
+            .convert_to_time(session_now(self.zone), self.kind, self.flags.ignore_zero_in_date_err(), self.flags.ignore_invalid_date_err())
+            .and_then(|time| time.round_frac(self.fsp, self.zone));
+        match time {
+            Ok(time) => self.finish(time, None),
+            Err(_) => self.failure(zero, &|| wrong_value_text("datetime", value), diagnostics),
+        }
+    }
+
+    /// The kinds Go parses, from the text or the number `value` holds.
+    fn parse(&self, value: &Datum, text: &[u8], diagnostics: &mut Diagnostics<'_, '_>) -> Result<Converted<Datum>, DatumValueError> {
+        use crate::types_errors::wrong_value_text;
+        let zero = Time::new(CoreTime::default(), self.kind, 0).map_err(conversion_error)?;
+        let shown = || String::from_utf8_lossy(text);
+        // `parseDatetime` appends this directly, including in strict mode and
+        // beside a later error.
+        let truncated = |diagnostics: &mut Diagnostics<'_, '_>| {
+            diagnostics.warn(|| {
+                ERR_TRUNCATED_WRONG_VALUE
+                    .generate(crate::types_errors::truncated_wrong_value_text("datetime", shown()))
+            });
+        };
+        let parsed = match value {
+            Datum::Int(value) => parse_time_from_num(
+                *value,
+                self.kind,
+                self.fsp,
+                self.flags.ignore_zero_in_date_err(),
+                self.flags.ignore_invalid_date_err(),
+                self.flags.ignore_zero_date_err(),
+                self.zone,
+            ),
+            Datum::UInt(value) => {
+                if *value > i64::MAX as u64 {
+                    let zero_date = Time::new(CoreTime::default(), TimeType::Date, 0)
+                        .map_err(conversion_error)?;
+                    return self.failure(zero_date, &|| wrong_value_text("time", shown()), diagnostics);
+                }
+                parse_time_from_num(
+                    *value as i64,
+                    self.kind,
+                    self.fsp,
+                    self.flags.ignore_zero_in_date_err(),
+                    self.flags.ignore_invalid_date_err(),
+                    self.flags.ignore_zero_date_err(),
+                    self.zone,
+                )
+            }
+            _ => crate::time_parse::parse_time_with_flags(
+                text,
+                self.kind,
+                self.fsp,
+                matches!(value, Datum::Decimal(_)),
+                self.flags,
+                self.zone,
+            ),
+        };
+        let parsed = match parsed {
+            Ok(parsed) => parsed,
+            // Go `ParseTimeFromNum` has the zero time beside this error.
+            Err(crate::TimeError::TimestampInDSTTransition(_)) => {
+                diagnostics.error(|| match value {
+                    Datum::Int(value) => self.dst_transition(&crate::numeric_dst_clock_text(*value)),
+                    Datum::UInt(value) => self.dst_transition(&crate::numeric_dst_clock_text(*value as i64)),
+                    _ => self.dst_transition(&shown()),
+                });
+                return self.finish(zero, Some(ScalarConversionEvent::TimestampInDSTTransition));
+            }
+            Err(error) => {
+                let message = || match value {
+                    Datum::Int(value) => crate::parse_time_num_error_text(*value, self.kind, self.flags, self.zone),
+                    Datum::UInt(value) => {
+                        crate::parse_time_num_error_text(*value as i64, self.kind, self.flags, self.zone)
+                    }
+                    _ => crate::parse_time_error_text(
+                        text,
+                        self.kind,
+                        self.fsp,
+                        matches!(value, Datum::Decimal(_)),
+                        self.flags,
+                        self.zone,
+                    ),
+                };
+                if !matches!(value, Datum::Int(_) | Datum::UInt(_))
+                    && crate::time_parse::truncates_datetime(
+                        text,
+                        matches!(value, Datum::Decimal(_)),
+                        self.flags,
+                        self.zone,
+                    )
+                {
+                    truncated(diagnostics);
+                }
+                // Go `scanTimeArgs` returns the strconv error as is, which
+                // `ErrWrongValue.Equal` does not match.
+                if let (crate::TimeError::Syntax(text), true) = (&error, diagnostics.enabled()) {
+                    diagnostics.error(|| {
+                        TerrorError::compatible(tidb_terror::CODE_UNKNOWN, text.clone())
+                    });
+                    return self.finish(zero, Some(ScalarConversionEvent::Truncated));
+                }
+                return self.failure(zero, &message, diagnostics);
+            }
+        };
+        if parsed.truncated {
+            truncated(diagnostics);
+        }
+        if parsed.dst_adjusted {
+            diagnostics.error(|| self.dst_transition(&shown()));
+        }
+        self.finish(
+            parsed.time,
+            if parsed.dst_adjusted {
+                Some(ScalarConversionEvent::TimestampInDSTTransition)
+            } else if parsed.truncated {
+                Some(ScalarConversionEvent::Truncated)
+            } else {
+                None
+            },
+        )
+    }
+}
+
 impl Datum {
     /// Converts this datum into the target MySQL field domain.
     ///
@@ -93,11 +288,7 @@ impl Datum {
             FieldTypeCode::Year | FieldTypeCode::Enum | FieldTypeCode::Set | FieldTypeCode::Bit
         )
         .then(|| {
-            crate::ConversionContext::new(
-                flags,
-                crate::ConversionLocation::from_time_zone(zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            )
+            crate::ConversionContext::without_warnings(flags, zone)
         });
         self.convert_to_reported(target, flags, zone, &mut Diagnostics::new(context.as_ref()))
     }
@@ -258,7 +449,7 @@ impl Datum {
             }
             FieldTypeCode::NewDecimal => self.convert_to_decimal_target(target, flags, diagnostics),
             FieldTypeCode::Date | FieldTypeCode::Datetime | FieldTypeCode::Timestamp => {
-                self.convert_to_time_target(target, flags, zone, diagnostics)
+                self.convert_to_mysql_time(target, flags, zone, diagnostics)
             }
             FieldTypeCode::Duration => {
                 self.convert_to_duration_target(target, flags, zone, diagnostics)
@@ -350,10 +541,10 @@ impl Datum {
         let lower = integer_signed_lower_bound(target);
         let upper = integer_signed_upper_bound(target);
         let converted = match self {
-            Self::Int(value) => numeric_outcome(convert_int_to_int(*value, lower, upper, target)),
-            Self::UInt(value) => numeric_outcome(convert_uint_to_int(*value, upper, target)),
+            Self::Int(value) => crate::convert::converted_result(convert_int_to_int(*value, lower, upper, target)),
+            Self::UInt(value) => crate::convert::converted_result(convert_uint_to_int(*value, upper, target)),
             Self::Real(value) | Self::Float32(value) => {
-                numeric_outcome(convert_float_to_int(*value, lower, upper, target))
+                crate::convert::converted_result(convert_float_to_int(*value, lower, upper, target))
             }
             Self::String(_) | Self::Bytes(_) => {
                 let parsed = crate::convert::str_to_int_reported(
@@ -363,7 +554,7 @@ impl Datum {
                     diagnostics,
                 );
                 let bounded =
-                    numeric_outcome(convert_int_to_int(parsed.value, lower, upper, target));
+                    crate::convert::converted_result(convert_int_to_int(parsed.value, lower, upper, target));
                 diagnostics.numeric_overflow(bounded.event.as_ref());
                 Converted {
                     value: bounded.value,
@@ -404,13 +595,13 @@ impl Datum {
                 target,
             ),
             Self::Decimal(value) => decimal_to_signed(value, lower, upper, target),
-            Self::Enum(value, _) => numeric_outcome(convert_float_to_int(
+            Self::Enum(value, _) => crate::convert::converted_result(convert_float_to_int(
                 value.to_number(),
                 lower,
                 upper,
                 target,
             )),
-            Self::Set(value, _) => numeric_outcome(convert_float_to_int(
+            Self::Set(value, _) => crate::convert::converted_result(convert_float_to_int(
                 value.to_number(),
                 lower,
                 upper,
@@ -425,7 +616,7 @@ impl Datum {
                         event: Some(ScalarConversionEvent::Truncated),
                     }
                 } else {
-                    let bounded = numeric_outcome(convert_uint_to_int(integer, upper, target));
+                    let bounded = crate::convert::converted_result(convert_uint_to_int(integer, upper, target));
                     diagnostics.numeric_overflow(bounded.event.as_ref());
                     bounded
                 }
@@ -472,7 +663,7 @@ impl Datum {
                 });
             }
             Self::Decimal(value) if converted.event.is_some() => {
-                if value.round_to_i64().is_none() {
+                if value.round_to_int().1.is_some() {
                     diagnostics.error(|| ERR_OVERFLOW.clone());
                 } else {
                     diagnostics.numeric_overflow(converted.event.as_ref());
@@ -491,10 +682,10 @@ impl Datum {
     ) -> Result<Converted<u64>, DatumValueError> {
         let upper = integer_unsigned_upper_bound(target);
         let converted = match self {
-            Self::Int(value) => numeric_outcome(convert_int_to_uint(flags, *value, upper, target)),
-            Self::UInt(value) => numeric_outcome(convert_uint_to_uint(*value, upper, target)),
+            Self::Int(value) => crate::convert::converted_result(convert_int_to_uint(flags, *value, upper, target)),
+            Self::UInt(value) => crate::convert::converted_result(convert_uint_to_uint(*value, upper, target)),
             Self::Real(value) | Self::Float32(value) => {
-                numeric_outcome(convert_float_to_uint(flags, *value, upper, target))
+                crate::convert::converted_result(convert_float_to_uint(flags, *value, upper, target))
             }
             Self::String(_) | Self::Bytes(_) => {
                 let parsed = crate::convert::str_to_uint_reported(
@@ -503,7 +694,7 @@ impl Datum {
                     flags.truncate_as_warning() || flags.ignore_truncate_err(),
                     diagnostics,
                 );
-                let bounded = numeric_outcome(convert_uint_to_uint(parsed.value, upper, target));
+                let bounded = crate::convert::converted_result(convert_uint_to_uint(parsed.value, upper, target));
                 // Go unsigned conversion gives a width error precedence over
                 // the prefix/parser error, while preserving any warning.
                 if let Some(ScalarConversionEvent::Overflow(ScalarConversionError::Overflow {
@@ -526,13 +717,13 @@ impl Datum {
             Self::Time(value) => decimal_to_unsigned(&value.to_number(), upper, target),
             Self::Duration(value) => decimal_to_unsigned(&value.to_number(), upper, target),
             Self::Decimal(value) => decimal_to_unsigned(value, upper, target),
-            Self::Enum(value, _) => numeric_outcome(convert_float_to_uint(
+            Self::Enum(value, _) => crate::convert::converted_result(convert_float_to_uint(
                 flags,
                 value.to_number(),
                 upper,
                 target,
             )),
-            Self::Set(value, _) => numeric_outcome(convert_float_to_uint(
+            Self::Set(value, _) => crate::convert::converted_result(convert_float_to_uint(
                 flags,
                 value.to_number(),
                 upper,
@@ -547,7 +738,7 @@ impl Datum {
                         event: Some(ScalarConversionEvent::Truncated),
                     }
                 } else {
-                    let bounded = numeric_outcome(convert_uint_to_uint(integer, upper, target));
+                    let bounded = crate::convert::converted_result(convert_uint_to_uint(integer, upper, target));
                     diagnostics.numeric_overflow(bounded.event.as_ref());
                     bounded
                 }
@@ -704,107 +895,32 @@ impl Datum {
         })
     }
 
-    /// Go Datum.convertToMysqlTime / convertToMysqlTimestamp. Calendar
-    /// parser warnings and the final error have different owners: preserve
-    /// both until table or expression policy handles the returned value.
-    fn convert_to_time_target(
+    /// Go `Datum.convertToMysqlTime` and `Datum.convertToMysqlTimestamp`.
+    /// Calendar parser warnings and the final error have different owners:
+    /// preserve both until table or expression policy handles the returned
+    /// value.
+    fn convert_to_mysql_time(
         &self,
         target: &FieldType,
         flags: ConversionFlags,
         zone: &SessionTimeZone,
         diagnostics: &mut Diagnostics<'_, '_>,
     ) -> Result<Converted<Self>, DatumValueError> {
-        let kind = TimeType::from(target.code());
-        let fsp = if target.decimal() == UNSPECIFIED_LENGTH {
-            0
-        } else {
-            target.decimal()
+        let to = MysqlTimeTarget {
+            kind: TimeType::from(target.code()),
+            fsp: if target.decimal() == UNSPECIFIED_LENGTH { 0 } else { target.decimal() },
+            flags,
+            zone,
         };
-        let zero_in_date = flags.ignore_zero_in_date_err();
-        let invalid_date = flags.ignore_invalid_date_err();
-        let zero = Time::new(CoreTime::default(), kind, 0).map_err(conversion_error)?;
-        let finish = |mut time: Time, event| {
-            // Datum's DATE conversion clears the clock after conversion.
-            if kind == TimeType::Date {
-                let c = time.core_time();
-                time.set_core_time(CoreTime::from_date(
-                    c.year() as u16,
-                    c.month(),
-                    c.day(),
-                    0,
-                    0,
-                    0,
-                    0,
-                ));
-            }
-            Ok(Converted {
-                value: Self::Time(time),
-                event,
-            })
-        };
-        use crate::types_errors::wrong_value_text;
-        let failure =
-            |fallback: Time, text: &dyn Fn() -> String, diagnostics: &mut Diagnostics<'_, '_>| {
-                if !diagnostics.enabled() {
-                    return Err(DatumValueError::IncorrectTemporal(fallback));
-                }
-                diagnostics.error(|| {
-                    crate::types_errors::ERR_WRONG_VALUE.generate(text())
-                });
-                finish(fallback, Some(ScalarConversionEvent::Truncated))
-            };
-        let dst = |text: &str| {
-            crate::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-                .fast_gen_by_args(&[text.into(), zone.dag_zone().0.into()])
-        };
-        if let Self::Time(value) = self {
-            let (converted, adjusted) =
-                match value.convert_kind(kind, zero_in_date, invalid_date, zone) {
-                    Ok(value) => value,
-                    Err(_) => {
-                        let mut fallback = *value;
-                        fallback.set_kind(kind);
-                        let label = if kind == TimeType::Timestamp {
-                            "timestamp"
-                        } else {
-                            "datetime"
-                        };
-                        return failure(fallback, &|| wrong_value_text(label, fallback), diagnostics);
-                    }
-                };
-            if adjusted {
-                diagnostics.warn(|| dst(&format!("{:?}", value.core_time())));
-            }
-            let mut rounded = match converted.round_frac(fsp, zone) {
-                Ok(value) => value,
-                Err(_) => return failure(converted, &|| wrong_value_text("datetime", value), diagnostics),
-            };
-            // convertToMysqlTimestamp reimposes its target after Convert,
-            // including Convert's adjusted DATETIME result.
-            if kind == TimeType::Timestamp {
-                rounded.set_kind(kind);
-            }
-            return finish(
-                rounded,
-                adjusted.then_some(ScalarConversionEvent::TimestampInDSTTransition),
-            );
-        }
-        if let Self::Duration(value) = self {
-            let time = value
-                .convert_to_time(session_now(zone), kind, zero_in_date, invalid_date)
-                .and_then(|time| time.round_frac(fsp, zone));
-            return match time {
-                Ok(time) => finish(time, None),
-                Err(_) => failure(zero, &|| wrong_value_text("datetime", value), diagnostics),
-            };
-        }
         let text = match self {
+            Self::Time(value) => return to.convert_time(value, diagnostics),
+            Self::Duration(value) => return to.convert_duration(value, diagnostics),
             Self::String(_) | Self::Bytes(_) => Cow::Borrowed(self.go_bytes()),
             Self::Json(value) => Cow::Owned(value.unquote()?.into_bytes()),
             Self::Int(_) | Self::Decimal(_) => {
                 Cow::Owned(self.sql_string().map_err(conversion_error)?.into_bytes())
             }
-            Self::UInt(_) if kind != TimeType::Timestamp => {
+            Self::UInt(_) if to.kind != TimeType::Timestamp => {
                 Cow::Owned(self.sql_string().map_err(conversion_error)?.into_bytes())
             }
             _ => {
@@ -818,113 +934,7 @@ impl Datum {
                 });
             }
         };
-        let shown = || String::from_utf8_lossy(&text);
-        // `parseDatetime` appends this directly, including in strict mode and
-        // beside a later error.
-        let truncated = |diagnostics: &mut Diagnostics<'_, '_>| {
-            diagnostics.warn(|| {
-                ERR_TRUNCATED_WRONG_VALUE
-                    .generate(crate::types_errors::truncated_wrong_value_text("datetime", shown()))
-            });
-        };
-        let parsed = match self {
-            Self::Int(value) => parse_time_from_num(
-                *value,
-                kind,
-                fsp,
-                zero_in_date,
-                invalid_date,
-                flags.ignore_zero_date_err(),
-                zone,
-            ),
-            Self::UInt(value) => {
-                if *value > i64::MAX as u64 {
-                    let zero_date = Time::new(CoreTime::default(), TimeType::Date, 0)
-                        .map_err(conversion_error)?;
-                    return failure(zero_date, &|| wrong_value_text("time", shown()), diagnostics);
-                }
-                parse_time_from_num(
-                    *value as i64,
-                    kind,
-                    fsp,
-                    zero_in_date,
-                    invalid_date,
-                    flags.ignore_zero_date_err(),
-                    zone,
-                )
-            }
-            _ => crate::time_parse::parse_time_with_flags(
-                &text,
-                kind,
-                fsp,
-                matches!(self, Self::Decimal(_)),
-                flags,
-                zone,
-            ),
-        };
-        let parsed = match parsed {
-            Ok(parsed) => parsed,
-            // Go `ParseTimeFromNum` has the zero time beside this error.
-            Err(crate::TimeError::TimestampInDSTTransition(_)) => {
-                diagnostics.error(|| match self {
-                    Self::Int(value) => dst(&crate::numeric_dst_clock_text(*value)),
-                    Self::UInt(value) => dst(&crate::numeric_dst_clock_text(*value as i64)),
-                    _ => dst(&shown()),
-                });
-                return finish(zero, Some(ScalarConversionEvent::TimestampInDSTTransition));
-            }
-            Err(error) => {
-                let message = || match self {
-                    Self::Int(value) => crate::parse_time_num_error_text(*value, kind, flags, zone),
-                    Self::UInt(value) => {
-                        crate::parse_time_num_error_text(*value as i64, kind, flags, zone)
-                    }
-                    _ => crate::parse_time_error_text(
-                        &text,
-                        kind,
-                        fsp,
-                        matches!(self, Self::Decimal(_)),
-                        flags,
-                        zone,
-                    ),
-                };
-                if !matches!(self, Self::Int(_) | Self::UInt(_))
-                    && crate::time_parse::truncates_datetime(
-                        &text,
-                        matches!(self, Self::Decimal(_)),
-                        flags,
-                        zone,
-                    )
-                {
-                    truncated(diagnostics);
-                }
-                // Go `scanTimeArgs` returns the strconv error as is, which
-                // `ErrWrongValue.Equal` does not match.
-                if let (crate::TimeError::Syntax(text), true) = (&error, diagnostics.enabled()) {
-                    diagnostics.error(|| {
-                        TerrorError::compatible(tidb_terror::CODE_UNKNOWN, text.clone())
-                    });
-                    return finish(zero, Some(ScalarConversionEvent::Truncated));
-                }
-                return failure(zero, &message, diagnostics);
-            }
-        };
-        if parsed.truncated {
-            truncated(diagnostics);
-        }
-        if parsed.dst_adjusted {
-            diagnostics.error(|| dst(&shown()));
-        }
-        finish(
-            parsed.time,
-            if parsed.dst_adjusted {
-                Some(ScalarConversionEvent::TimestampInDSTTransition)
-            } else if parsed.truncated {
-                Some(ScalarConversionEvent::Truncated)
-            } else {
-                None
-            },
-        )
+        to.parse(self, &text, diagnostics)
     }
 
     fn convert_to_duration_target(
@@ -1347,30 +1357,25 @@ fn produce_decimal_reported(
             });
             return None;
         }
-        let original = value;
-        let rounded = original.round_to_scale(target.decimal() as i32);
-        value = match rounded.fit_precision_scale(target.flen() as u32, target.decimal() as u32) {
-            Some(value) => {
-                if value != original {
-                    diagnostics.warn(|| {
-                        ERR_TRUNCATED_WRONG_VALUE
-                            .generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", &original))
-                    });
-                    event = Some(ScalarConversionEvent::RoundedToScale);
-                }
-                value
-            }
-            None => {
-                diagnostics.error(|| decimal_target_overflow(target));
-                let value = Decimal::max_or_min(
-                    rounded.is_negative(),
-                    target.flen() as u32,
-                    target.decimal() as u32,
-                );
-                event = Some(overflow_event(value.to_string(), target.code()));
-                value
-            }
-        };
+        let (flen, decimal) = (target.flen() as i32, target.decimal() as i32);
+        let old = (value.storage_scale() as i32 > decimal).then_some(value);
+        if value.storage_scale() as i32 != decimal {
+            // Go leaves the error to the check of the integer digits below.
+            value = value.round_to_scale(decimal);
+        }
+        // The integer digits count after the rounding: "99.9999" becomes
+        // "100.000" at scale 3.
+        if flen - decimal < value.significant_integer_digits() {
+            diagnostics.error(|| decimal_target_overflow(target));
+            value = Decimal::new_max_or_min_dec(value.is_negative(), flen, decimal);
+            event = Some(overflow_event(value.to_string(), target.code()));
+        } else if let Some(old) = old.filter(|old| *old != value) {
+            diagnostics.warn(|| {
+                ERR_TRUNCATED_WRONG_VALUE
+                    .generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", &old))
+            });
+            event = Some(ScalarConversionEvent::RoundedToScale);
+        }
     }
     if target.is_unsigned() && value.is_negative() {
         value = value.unsigned_production_zero();
@@ -1595,10 +1600,7 @@ pub fn get_max_value(target: &FieldType) -> Datum {
         | FieldTypeCode::MediumBlob
         | FieldTypeCode::LongBlob => Datum::new_collation_string_datum([250], target.collation()),
         FieldTypeCode::NewDecimal => {
-            Datum::new_decimal(Decimal::from_signed_literal(&max_decimal_text(
-                target.flen().max(0) as usize,
-                target.decimal().max(0) as usize,
-            )))
+            Datum::new_decimal(max_or_min_decimal_of(false, target))
         }
         FieldTypeCode::Duration => {
             Datum::new_duration(MySqlDuration::maximum(0).expect("FSP zero is valid"))
@@ -1656,13 +1658,7 @@ pub fn get_min_value(target: &FieldType) -> Datum {
         | FieldTypeCode::TinyBlob
         | FieldTypeCode::MediumBlob
         | FieldTypeCode::LongBlob => Datum::new_collation_string_datum([1], target.collation()),
-        FieldTypeCode::NewDecimal => Datum::new_decimal(Decimal::from_signed_literal(&format!(
-            "-{}",
-            max_decimal_text(
-                target.flen().max(0) as usize,
-                target.decimal().max(0) as usize
-            )
-        ))),
+        FieldTypeCode::NewDecimal => Datum::new_decimal(max_or_min_decimal_of(true, target)),
         FieldTypeCode::Duration => Datum::new_duration(
             MySqlDuration::from_nanoseconds(crate::MIN_TIME_NANOS, 0)
                 .expect("source minimum duration is valid"),
@@ -1733,11 +1729,14 @@ fn source_kind_bound(source: &Datum, rounding: RoundingType) -> Datum {
         }),
         Datum::Real(_) => Datum::Real(if maximum { f64::MAX } else { -f64::MAX }),
         Datum::Decimal(value) => {
-            let digits = value.coefficient_digits().len().max(1);
-            let scale = value.scale() as usize;
-            let text = max_decimal_text(digits, scale);
-            let signed = if maximum { text } else { format!("-{text}") };
-            Datum::new_decimal(Decimal::from_signed_literal(&signed))
+            // Go takes the integer digits for the scale of the bound.
+            let digits_int = i32::from(value.digits_int());
+            let flen = digits_int + i32::from(value.digits_frac());
+            Datum::new_decimal(Decimal::new_max_or_min_dec(
+                !maximum,
+                flen.min(tidb_mysql::consts::MaxDecimalWidth as i32),
+                digits_int.min(tidb_mysql::consts::MaxDecimalScale as i32),
+            ))
         }
         _ => {
             if maximum {
@@ -1790,12 +1789,11 @@ fn decimal_to_signed(
     upper: i64,
     target: FieldTypeCode,
 ) -> Converted<i64> {
-    let rounded = value.round_to_i64();
-    let raw = rounded.unwrap_or_else(|| value.round_to_i64_saturating());
-    let bounded = numeric_outcome(convert_int_to_int(raw, lower, upper, target));
+    let (raw, error) = value.round_to_int();
+    let bounded = crate::convert::converted_result(convert_int_to_int(raw, lower, upper, target));
     Converted {
         value: bounded.value,
-        event: if rounded.is_none() {
+        event: if error.is_some() {
             Some(overflow_event(value.to_string(), target))
         } else {
             bounded.event
@@ -1805,7 +1803,7 @@ fn decimal_to_signed(
 
 fn decimal_to_unsigned(value: &Decimal, upper: u64, target: FieldTypeCode) -> Converted<u64> {
     let converted = convert_decimal_to_uint(value, upper, target);
-    numeric_outcome(converted)
+    crate::convert::converted_result(converted)
 }
 
 /// Go's `gotime.Now()` projected with `.In(ctx.Location())`: the one place
@@ -1862,22 +1860,9 @@ fn complete_utf8_prefix(bytes: &[u8], limit: usize) -> usize {
     end
 }
 
-fn max_decimal_text(flen: usize, scale: usize) -> String {
-    let integer = flen.saturating_sub(scale);
-    if scale == 0 {
-        return "9".repeat(integer);
-    }
-    format!("{}.{}", "9".repeat(integer.max(1)), "9".repeat(scale))
-}
-
-fn numeric_outcome<T>(result: Result<T, (T, ScalarConversionError)>) -> Converted<T> {
-    match result {
-        Ok(value) => exact(value),
-        Err((value, error)) => Converted {
-            value,
-            event: Some(ScalarConversionEvent::Overflow(error)),
-        },
-    }
+/// Go `NewMaxOrMinDec` for a column's type.
+fn max_or_min_decimal_of(negative: bool, target: &FieldType) -> Decimal {
+    Decimal::new_max_or_min_dec(negative, target.flen().max(0) as i32, target.decimal().max(0) as i32)
 }
 
 fn exact<T>(value: T) -> Converted<T> {
@@ -2147,7 +2132,7 @@ mod tests {
                         ("20240809235959.9999999", Some("2024-08-10 00:00:00")),
                         ("201705051315111.22", None),
                     ] {
-                        let input = Datum::Decimal(Decimal::parse_mysql(text).0);
+                        let input = Datum::Decimal(Decimal::from_string(text).0);
                         let target = FieldType::new(code).with_decimal(fsp);
                         let actual = input.convert_to_in(&target, crate::STRICT_FLAGS, &zone);
                         let case = format!("{zone:?} {code:?} fsp={fsp} input={text}");
@@ -2420,11 +2405,11 @@ mod tests {
             .with_flen(5)
             .with_decimal(2);
         assert_eq!(
-            Datum::new_decimal(Decimal::from_signed_literal("12.345"))
+            Datum::new_decimal(Decimal::from_literal("12.345"))
                 .convert_to(&decimal, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap()
                 .value,
-            Datum::new_decimal(Decimal::from_signed_literal("12.35"))
+            Datum::new_decimal(Decimal::from_literal("12.35"))
         );
     }
 
@@ -2885,7 +2870,7 @@ mod tests {
             let target = FieldType::new(FieldTypeCode::NewDecimal)
                 .with_flen(flen)
                 .with_decimal(scale);
-            let converted = Datum::new_decimal(Decimal::from_signed_literal(input))
+            let converted = Datum::new_decimal(Decimal::from_literal(input))
                 .convert_to(&target, crate::DEFAULT_STATEMENT_FLAGS)
                 .unwrap();
             assert_eq!(
@@ -3010,5 +2995,11 @@ mod tests {
                 converted.value
             );
         }
+        // Go `NewMaxOrMinDec(true, 3, 3)`: no integer digit.
+        let mut fraction = FieldType::new(FieldTypeCode::NewDecimal);
+        fraction.set_flen(3);
+        fraction.set_decimal(3);
+        assert_eq!(get_min_value(&fraction).as_decimal().unwrap().to_string(), "-0.999");
+        assert_eq!(get_max_value(&fraction).as_decimal().unwrap().to_string(), "0.999");
     }
 }

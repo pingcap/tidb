@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 arc-swap = "1.9.2"
+tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-util-serviceurl = { path = "../tidb-util-serviceurl" }
 foldhash.workspace = true
 tidb-keyspace = { path = "../tidb-keyspace" }

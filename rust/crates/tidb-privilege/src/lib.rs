@@ -85,7 +85,7 @@ mod password_history;
 mod password_lock;
 mod privs;
 mod registry_ops;
-pub use registry_ops::{compare_host, global_priv_require_str, host_matches};
+pub use registry_ops::{compare_host, exact_match, global_priv_require_str, host_matches};
 mod tls_policy;
 pub mod connection_verification;
 pub mod verification;
@@ -101,7 +101,7 @@ pub use password::*;
 pub use password_lock::*;
 pub use privs::*;
 use tidb_mysql::PrivilegeType;
-pub use user_privileges::{AuthPluginVerification, UserPrivileges};
+pub use user_privileges::{AuthPluginVerification, StatementAccount, UserPrivileges};
 
 /// One account identity, `(user, host)` -- the key of every table here, and
 /// the shape a role is named by too, since a role IS an account.
@@ -415,6 +415,45 @@ mod tests {
             registry.show_grants("root", "%", &[], tidb_mysql::SqlMode::default()).as_deref(),
             Some("GRANT ALL PRIVILEGES ON *.* TO `root`@`%` WITH GRANT OPTION")
         );
+    }
+
+    /// Go `RequestVerification` under SEM: `metadef.IsMemOrSysDB` names the
+    /// memory schemas and all three system databases, which an account
+    /// without RESTRICTED_TABLES_ADMIN can only read.
+    #[test]
+    fn sem_makes_every_system_database_read_only() {
+        let registry = PrivilegeRegistry::default();
+        let root = UserPrivileges {
+            user: "root",
+            host: "%",
+            handle: &registry,
+            auth_plugin: None,
+            extension_access_check_funcs: &[],
+        };
+        let allows = |db: &str, privilege| root.request_verification(&[], db, "", "", privilege);
+        let writes = [
+            tidb_mysql::CreatePriv,
+            tidb_mysql::AlterPriv,
+            tidb_mysql::DropPriv,
+            tidb_mysql::IndexPriv,
+            tidb_mysql::CreateViewPriv,
+            tidb_mysql::InsertPriv,
+            tidb_mysql::UpdatePriv,
+            tidb_mysql::DeletePriv,
+        ];
+        let system = ["mysql", "sys", "SYS", "workload_schema", "Workload_Schema"];
+        for db in system {
+            assert!(writes.iter().all(|privilege| allows(db, *privilege)), "{db} without SEM");
+        }
+        let restore = tidb_sem_compat::switch_to_sem_for_test(tidb_sem_compat::V1);
+        for db in system {
+            assert!(allows(db, tidb_mysql::SelectPriv), "{db}");
+            for privilege in writes {
+                assert!(!allows(db, privilege), "{db} {privilege:?}");
+            }
+        }
+        assert!(allows("test", tidb_mysql::InsertPriv));
+        restore();
     }
 
     #[test]
@@ -742,13 +781,13 @@ mod tests {
     fn sm3_by_form_hashes_and_verifies() {
         let stored =
             encode_password_for_plugin("tidb_sm3_password", &PluginCredential::By("pw")).unwrap();
-        assert!(tidb_parser::auth::check_hashing_password_bytes(
+        assert!(tidb_parser::auth::check_hashing_password(
             stored.as_bytes(),
             b"pw",
             AuthTiDBSM3Password,
         )
         .unwrap());
-        assert!(!tidb_parser::auth::check_hashing_password_bytes(
+        assert!(!tidb_parser::auth::check_hashing_password(
             stored.as_bytes(),
             b"not-pw",
             AuthTiDBSM3Password,
@@ -777,7 +816,7 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
             .collect();
-        assert!(tidb_parser::auth::check_hashing_password_bytes(
+        assert!(tidb_parser::auth::check_hashing_password(
             &stored,
             b"foobar",
             AuthTiDBSM3Password
@@ -795,11 +834,7 @@ mod tests {
         // BY` calls never store the same bytes twice.
         assert_ne!(hash, hash_caching_sha2("hunter2"));
 
-        assert!(check_hashing_password(
-            &hash,
-            b"hunter2",
-            AuthCachingSha2Password,
-        ));
+        assert!(tidb_parser::auth::check_hashing_password(hash.as_bytes(), b"hunter2", AuthCachingSha2Password).unwrap());
     }
 
     #[test]
@@ -811,16 +846,8 @@ mod tests {
             AuthCachingSha2Password,
         );
         let stored = String::from_utf8(stored).unwrap();
-        assert!(check_hashing_password(
-            &stored,
-            password,
-            AuthCachingSha2Password,
-        ));
-        assert!(!check_hashing_password(
-            &stored,
-            b"not-utf8-\xfe",
-            AuthCachingSha2Password,
-        ));
+        assert!(tidb_parser::auth::check_hashing_password(stored.as_bytes(), password, AuthCachingSha2Password).unwrap());
+        assert!(!tidb_parser::auth::check_hashing_password(stored.as_bytes(), b"not-utf8-\xfe", AuthCachingSha2Password).unwrap());
     }
 
     #[test]

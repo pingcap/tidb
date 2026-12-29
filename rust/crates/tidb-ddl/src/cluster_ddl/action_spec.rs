@@ -12,11 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `ddl/action_spec.go`: what runs and what cancels a job of each action.
-//! Its third column, `needGC`, is [`crate::ddl_delete_range::job_need_gc`].
+//! Go `ddl/action_spec.go`: what runs and what cancels a job of each action,
+//! and what the keys it leaves behind are.
 
 use super::job_worker::JobContext;
 use super::*;
+use crate::ddl_delete_range::*;
+use crate::sanity_check::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
 
 /// The `runStep` column of Go `buildActionSpecs`' table, for the job's action.
@@ -58,6 +60,8 @@ pub(super) fn run_step(
         ActionType::ACTION_CREATE_RESOURCE_GROUP => resource_group::on_create_resource_group(txn, active),
         ActionType::ACTION_ALTER_RESOURCE_GROUP => resource_group::on_alter_resource_group(txn, catalog, active),
         ActionType::ACTION_DROP_RESOURCE_GROUP => resource_group::on_drop_resource_group(txn, catalog, active),
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP => affinity_table_group::on_create_affinity_table_group(txn, active),
+        ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP => affinity_table_group::on_drop_affinity_table_group(txn, active),
         ActionType::ACTION_CREATE_MASKING_POLICY => masking_policy::on_create_masking_policy(txn, catalog, active),
         ActionType::ACTION_ALTER_MASKING_POLICY => masking_policy::on_alter_masking_policy(txn, catalog, active),
         ActionType::ACTION_DROP_MASKING_POLICY => masking_policy::on_drop_masking_policy(txn, active),
@@ -88,7 +92,7 @@ pub(super) fn run_step(
         ActionType::ACTION_TRUNCATE_TABLE => truncate::on_truncate_table(txn, catalog, active),
         ActionType::ACTION_ADD_COLUMN => add_column::on_add_column(txn, catalog, active, sessions),
         ActionType::ACTION_DROP_COLUMN => drop_column::on_drop_column(txn, catalog, active),
-        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema::on_multi_schema_change(txn, active, ctx),
+        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema_change::on_multi_schema_change(txn, active, ctx),
         ActionType::ACTION_ADD_FOREIGN_KEY => foreign_key::on_create_foreign_key(txn, catalog, active, reorg_outcome),
         ActionType::ACTION_MODIFY_COLUMN => modify_column::on_modify_column(txn, catalog, active, reorg_outcome),
         ActionType::ACTION_REBASE_AUTO_ID => table::on_rebase_auto_increment_id_type(txn, active),
@@ -132,8 +136,8 @@ pub(super) fn run_cancel_step(
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let JobContext { catalog, start_ts, .. } = *ctx;
     match active.job.type_ {
-        ActionType::ACTION_ADD_FOREIGN_KEY
-        | ActionType::ACTION_REBASE_AUTO_ID
+        ActionType::ACTION_ADD_FOREIGN_KEY => foreign_key::cancel_add_foreign_key(active),
+        ActionType::ACTION_REBASE_AUTO_ID
         | ActionType::ACTION_RENAME_TABLE
         | ActionType::ACTION_SHARD_ROW_ID
         | ActionType::ACTION_MODIFY_TABLE_CHARSET_AND_COLLATE
@@ -148,7 +152,12 @@ pub(super) fn run_cancel_step(
         | ActionType::ACTION_CREATE_MATERIALIZED_VIEW_SHADOW => {
             rollingback::cancel_only_not_handled_job(active, SchemaState::NONE)
         }
-        ActionType::ACTION_DROP_FOREIGN_KEY => rollingback::cancel_only_not_handled_job(active, SchemaState::PUBLIC),
+        ActionType::ACTION_DROP_FOREIGN_KEY | ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP => {
+            rollingback::cancel_only_not_handled_job(active, SchemaState::PUBLIC)
+        }
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP => {
+            affinity_table_group::rollingback_create_affinity_table_group(active)
+        }
         ActionType::ACTION_DROP_SCHEMA => rollingback::rollingback_drop_schema(txn, active),
         ActionType::ACTION_DROP_TABLE
         | ActionType::ACTION_DROP_VIEW
@@ -174,7 +183,7 @@ pub(super) fn run_cancel_step(
         ActionType::ACTION_ADD_COLUMN => add_column::rollingback_add_column(txn, active),
         ActionType::ACTION_DROP_COLUMN => drop_column::rollingback_drop_column(catalog, txn, active),
         ActionType::ACTION_MODIFY_COLUMN => modify_column::rollingback_modify_column(txn, active),
-        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema::rolling_back_multi_schema_change(active),
+        ActionType::ACTION_MULTI_SCHEMA_CHANGE => multi_schema_change::rolling_back_multi_schema_change(active),
         ActionType::ACTION_ADD_TABLE_PARTITION => partition::rollingback_add_table_partition(txn, active),
         ActionType::ACTION_DROP_TABLE_PARTITION => partition::rollingback_drop_table_partition(txn, active),
         ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
@@ -192,5 +201,231 @@ pub(super) fn run_cancel_step(
         ActionType::ACTION_MODIFY_SCHEMA_READ_ONLY => schema::rollback_modify_schema_read_only(txn, active),
         // Go `cancelDirectly`.
         _ => Err(cancelled_ddl_job(active)),
+    }
+}
+
+/// Go `actionGC`: delete-range eligibility, range generation and the test
+/// sanity check's counting of an action, together so that an action cannot
+/// opt into GC without implementing cleanup.
+pub(crate) struct ActionGC {
+    /// Go `needGC`. As in Go, the arguments it reads stay decoded in the job.
+    pub(crate) need_gc: fn(&mut Job) -> bool,
+    /// Go `insertDelRange`.
+    pub(crate) insert_del_range: fn(&mut dyn DelRangeExecWrapper, &mut Job, &mut ElementIdAlloc) -> Result<(), DdlPlanError>,
+    /// Go `expectedDelRangeCnt`.
+    pub(crate) expected_del_range_cnt: fn(&mut DelRangeCntCtx, &mut Job) -> Result<usize, DdlPlanError>,
+}
+
+/// The `gc` column of Go `buildActionSpecs`' table: `None` is Go's
+/// `noActionGC`, and an action that is not active.
+pub(crate) fn action_gc(action: ActionType) -> Option<ActionGC> {
+    let gc = |insert_del_range, expected_del_range_cnt| {
+        Some(ActionGC { need_gc: gc_unless_cancelled, insert_del_range, expected_del_range_cnt })
+    };
+    match action {
+        ActionType::ACTION_DROP_SCHEMA => gc(insert_drop_schema_del_range, expected_drop_schema_del_range_cnt),
+        ActionType::ACTION_DROP_TABLE
+        | ActionType::ACTION_DROP_MATERIALIZED_VIEW
+        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG
+        | ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW => {
+            gc(insert_drop_table_del_range, expected_drop_table_del_range_cnt)
+        }
+        ActionType::ACTION_DROP_COLUMN => gc(insert_drop_column_del_range, expected_drop_column_del_range_cnt),
+        ActionType::ACTION_ADD_INDEX | ActionType::ACTION_ADD_PRIMARY_KEY => {
+            gc(insert_add_index_del_range, expected_add_index_del_range_cnt)
+        }
+        ActionType::ACTION_DROP_INDEX => Some(ActionGC {
+            need_gc: drop_index_need_gc,
+            insert_del_range: insert_drop_index_del_range,
+            expected_del_range_cnt: expected_drop_index_del_range_cnt,
+        }),
+        ActionType::ACTION_DROP_PRIMARY_KEY => gc(insert_drop_index_del_range, expected_drop_index_del_range_cnt),
+        ActionType::ACTION_TRUNCATE_TABLE => gc(insert_truncate_table_del_range, expected_truncate_table_del_range_cnt),
+        ActionType::ACTION_MODIFY_COLUMN => gc(insert_modify_column_del_range, expected_modify_column_del_range_cnt),
+        ActionType::ACTION_DROP_TABLE_PARTITION => {
+            gc(insert_drop_table_partition_del_range, expected_table_partition_del_range_cnt)
+        }
+        ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
+            gc(insert_truncate_table_partition_del_range, expected_truncate_table_partition_del_range_cnt)
+        }
+        ActionType::ACTION_REORGANIZE_PARTITION
+        | ActionType::ACTION_ALTER_TABLE_PARTITIONING
+        | ActionType::ACTION_REMOVE_PARTITIONING => {
+            gc(insert_reorganize_partition_del_range, expected_table_partition_del_range_cnt)
+        }
+        ActionType::ACTION_MULTI_SCHEMA_CHANGE => Some(ActionGC {
+            need_gc: gc_sub_jobs,
+            insert_del_range: insert_job_into_delete_range_table_multi_schema,
+            expected_del_range_cnt: expected_multi_schema_del_range_cnt,
+        }),
+        ActionType::ACTION_CREATE_MATERIALIZED_VIEW => Some(ActionGC {
+            need_gc: create_materialized_view_need_gc,
+            insert_del_range: insert_create_materialized_view_del_range,
+            expected_del_range_cnt: expected_create_materialized_view_del_range_cnt,
+        }),
+        ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER => Some(ActionGC {
+            need_gc: mview_cutover_need_gc,
+            insert_del_range: insert_mview_cutover_del_range,
+            expected_del_range_cnt: expected_mview_cutover_del_range_cnt,
+        }),
+        _ => None,
+    }
+}
+
+/// Go `gcUnlessCancelled`.
+fn gc_unless_cancelled(job: &mut Job) -> bool {
+    !job.is_cancelled()
+}
+
+/// Go `dropIndexNeedGC`: a columnar index keeps no key range. None is dropped
+/// in a multi-schema change, so checking the first entry suffices.
+fn drop_index_need_gc(job: &mut Job) -> bool {
+    !job.is_cancelled() && finished_drop_index_args(job).is_ok_and(|(_, index_arg)| !index_arg.read().is_columnar)
+}
+
+/// Go `gcSubJobs`.
+fn gc_sub_jobs(job: &mut Job) -> bool {
+    !job.is_cancelled()
+        && for_each_sub_job(job, |mut proxy_job| if job_need_gc(&mut proxy_job) { Err(()) } else { Ok(()) }).is_err()
+}
+
+/// Go `createMaterializedViewNeedGC`: CREATE MATERIALIZED VIEW may create a
+/// physical table before the initial build fails; only rollback cleanup needs
+/// delete-range GC.
+fn create_materialized_view_need_gc(job: &mut Job) -> bool {
+    !job.is_cancelled() && job.is_rollback_done() && job.table_id != 0
+}
+
+/// Go `mviewCutoverNeedGC`. Placement and TiFlash PD rules can survive
+/// rollback of the replacement log's metadata: processing a delete-range
+/// record of the new log also removes those rules, even if the log contains
+/// no data.
+fn mview_cutover_need_gc(job: &mut Job) -> bool {
+    !job.is_cancelled()
+        || tidb_model::get_refresh_materialized_view_complete_out_of_place_cutover_args(job)
+            .ok()
+            .flatten()
+            .is_some_and(|args| args.read().new_mlog_id != 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tidb_model::{GoShared, IndexArg, JobVersion, ModifyIndexArgs, MultiSchemaInfo, SubJob};
+
+    fn job(tp: ActionType, state: JobState) -> Job {
+        let mut job = Job::default();
+        job.type_ = tp;
+        job.state = state;
+        job
+    }
+
+    fn cant_drop() -> Option<GoShared<tidb_terror::TerrorError>> {
+        Some(GoShared::new(tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.gen_with_stack("mock")))
+    }
+
+    fn expected_cnt(job: &mut Job) -> usize {
+        expected_delete_range_cnt(&mut DelRangeCntCtx::default(), job).unwrap()
+    }
+
+    /// Go `TestActionSpecsComplete`'s GC column, and
+    /// `TestActionSpecsDispatchAndEdgeCases` from `JobNeedGC` on.
+    #[test]
+    fn test_action_specs_dispatch_and_edge_cases() {
+        // Unknown, deprecated and reserved action types leave nothing.
+        for tp in (0..=u8::MAX).map(ActionType).filter(|tp| !tp.is_active()) {
+            assert!(action_gc(tp).is_none(), "{tp}");
+            assert!(!job_need_gc(&mut job(tp, JobState::DONE)), "{tp}");
+            assert_eq!(expected_cnt(&mut job(tp, JobState::DONE)), 0, "{tp}");
+        }
+
+        // The warning's suppression, the columnar index's exclusion, and the
+        // V1 and V2 wire formats.
+        let mut warned = job(ActionType::ACTION_DROP_COLUMN, JobState::DONE);
+        warned.warning = cant_drop();
+        assert!(!job_need_gc(&mut warned));
+
+        for version in [JobVersion::V1, JobVersion::V2] {
+            for (is_columnar, state, need_gc) in
+                [(true, JobState::DONE, false), (false, JobState::DONE, true), (false, JobState::CANCELLED, false)]
+            {
+                let mut drop_index = job(ActionType::ACTION_DROP_INDEX, state);
+                drop_index.version = version;
+                drop_index.fill_finished_args(Some(GoShared::new(ModifyIndexArgs {
+                    op_type: tidb_model::IndexOp::DROP_INDEX,
+                    index_args: vec![IndexArg { index_id: 7, is_columnar, ..Default::default() }].into(),
+                    ..Default::default()
+                })));
+                let mut decoded = Job::default();
+                decoded.decode(&drop_index.encode(true).unwrap()).unwrap();
+                assert_eq!(job_need_gc(&mut decoded), need_gc, "{version:?} {is_columnar} {state}");
+                assert_eq!(expected_cnt(&mut decoded), usize::from(need_gc), "{version:?} {is_columnar} {state}");
+            }
+        }
+
+        // Malformed finished arguments must not panic.
+        for raw in ["null", r#"{"index_args":[]}"#, r#"{"index_args":[null]}"#] {
+            let mut malformed = job(ActionType::ACTION_DROP_INDEX, JobState::DONE);
+            malformed.version = JobVersion::V2;
+            malformed.raw_args = Some(serde_json::from_str(raw).unwrap());
+            assert!(!job_need_gc(&mut malformed), "{raw}");
+        }
+        let mut cutover = job(ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER, JobState::CANCELLED);
+        cutover.version = JobVersion::V2;
+        cutover.raw_args = Some(serde_json::from_str("null").unwrap());
+        assert!(!job_need_gc(&mut cutover));
+
+        // A multi-schema change: no info, a cancelled parent, a missing
+        // sub-job.
+        let multi = |state| {
+            let mut sub_job = SubJob::default();
+            sub_job.type_ = ActionType::ACTION_DROP_COLUMN;
+            sub_job.state = JobState::DONE;
+            let mut multi = job(ActionType::ACTION_MULTI_SCHEMA_CHANGE, state);
+            multi.multi_schema_info = Some(GoShared::new(MultiSchemaInfo {
+                sub_jobs: tidb_model::GoSharedPointerSlice::from_nullable(vec![None, Some(sub_job)]),
+                ..Default::default()
+            }));
+            multi
+        };
+        assert!(!job_need_gc(&mut job(ActionType::ACTION_MULTI_SCHEMA_CHANGE, JobState::DONE)));
+        assert!(!job_need_gc(&mut multi(JobState::CANCELLED)));
+        assert!(job_need_gc(&mut multi(JobState::DONE)));
+
+        let expected_non_cancelled_gc = [
+            ActionType::ACTION_DROP_SCHEMA,
+            ActionType::ACTION_DROP_TABLE,
+            ActionType::ACTION_DROP_MATERIALIZED_VIEW,
+            ActionType::ACTION_DROP_MATERIALIZED_VIEW_LOG,
+            ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW,
+            ActionType::ACTION_TRUNCATE_TABLE,
+            ActionType::ACTION_DROP_PRIMARY_KEY,
+            ActionType::ACTION_DROP_TABLE_PARTITION,
+            ActionType::ACTION_TRUNCATE_TABLE_PARTITION,
+            ActionType::ACTION_DROP_COLUMN,
+            ActionType::ACTION_MODIFY_COLUMN,
+            ActionType::ACTION_ADD_INDEX,
+            ActionType::ACTION_ADD_PRIMARY_KEY,
+            ActionType::ACTION_REORGANIZE_PARTITION,
+            ActionType::ACTION_REMOVE_PARTITIONING,
+            ActionType::ACTION_ALTER_TABLE_PARTITIONING,
+            ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER,
+        ];
+        for tp in (0..=ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL.0).map(ActionType) {
+            if !tp.is_active()
+                || tp == ActionType::ACTION_CREATE_MATERIALIZED_VIEW
+                || tp == ActionType::ACTION_DROP_INDEX
+                || tp == ActionType::ACTION_MULTI_SCHEMA_CHANGE
+            {
+                continue;
+            }
+            assert_eq!(job_need_gc(&mut job(tp, JobState::DONE)), expected_non_cancelled_gc.contains(&tp), "{tp}");
+            let mut warned = job(tp, JobState::DONE);
+            warned.warning = cant_drop();
+            assert!(!job_need_gc(&mut warned), "{tp}");
+            if tp != ActionType::ACTION_MVIEW_REFRESH_OUT_OF_PLACE_CUTOVER {
+                assert!(!job_need_gc(&mut job(tp, JobState::CANCELLED)), "{tp}");
+            }
+        }
     }
 }

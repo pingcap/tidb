@@ -146,9 +146,19 @@ pub fn scale_ndv(
     selected_rows: f64,
     skew_ratio: f64,
 ) -> f64 {
+    // The two estimates differ whenever the row count changes, in either
+    // direction: MV index scans scale it up.
+    if selected_rows != original_rows {
+        record_scale_ndv_skew_ratio();
+    }
     let uniform_ndv = estimate_uniform_ndv(original_ndv, original_rows, selected_rows);
     let skewed_ndv = estimate_skewed_ndv(original_ndv, original_rows, selected_rows);
     skewed_ndv * skew_ratio + uniform_ndv * (1.0 - skew_ratio)
+}
+
+/// What Go `ScaleNDV` records when the row count changes.
+pub(crate) fn record_scale_ndv_skew_ratio() {
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RISK_SCALE_NDV_SKEW_RATIO);
 }
 
 /// Uniformly scales NDV, preserving Go's lower/upper result clamps.

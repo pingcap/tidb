@@ -71,11 +71,7 @@ pkg/ddl	partition.go	Warn	reorg partition job failed, RemoveDDLReorgHandle faile
 pkg/ddl	reorg.go	Warn	owner ts mismatch, return timeout error and retry
 pkg/ddl	reorg_util.go	Warn	store does not implement helper.Storage interface
 pkg/ddl	rollingback.go	Info	run the cancelling DDL job
-pkg/ddl	sanity_check.go	Error	decode job's delete range count failed
-pkg/ddl	sanity_check.go	Error	query delete range count failed
 pkg/ddl	schema.go	Warn	drop schema TTL external workload compensation failed
-pkg/ddl	schema_version.go	Warn	get current version failed
-pkg/ddl	schema_version.go	Warn	get global version failed
 pkg/ddl	storage_class_interval_recalc.go	Warn	storage class interval recalculation skipped, information schema is unavailable
 pkg/ddl	storage_class_transition.go	Warn	complete storage class transition failed
 pkg/ddl	storage_class_transition.go	Warn	get session for storage class transition poll failed
@@ -141,8 +137,6 @@ pkg/domain/crossks	cross_ks.go	Info	create cross keyspace session manager
 pkg/domain/crossks	cross_ks.go	Warn	failed to close etcd client
 pkg/domain/crossks	cross_ks.go	Warn	failed to close store
 pkg/domain/crossks	ddl_submit.go	Warn	get target DDL history failed, retrying
-pkg/domain/crossks	global_vars.go	Warn	global variable cache watch channel closed
-pkg/domain/crossks	global_vars.go	Warn	reload global variable cache failed
 pkg/domain/infosync	info.go	Debug	CalculateColumnarIndexProgress
 pkg/domain/infosync	info.go	Debug	ReportMinStartTS
 pkg/domain/infosync	info.go	Debug	updateTiFlashStores finished
@@ -199,12 +193,9 @@ pkg/executor	index_merge_reader.go	Debug	worker finish without panic
 pkg/executor	infoschema_reader.go	Warn	marshal decoded key info to JSON failed
 pkg/executor	insert_common.go	Debug	time truncated error
 pkg/executor	insert_common.go	Debug	truncated/wrong value error
-pkg/executor	load_data.go	Error	LOAD DATA get charset failed
 pkg/executor	load_data.go	Error	close local reader failed
 pkg/executor	load_data.go	Error	commitWork panicked
-pkg/executor	load_data.go	Error	failed to get row
 pkg/executor	load_data.go	Error	process routine panicked
-pkg/executor	load_data.go	Info	load data query interrupted quit data processing
 pkg/executor	mv_refresh_observability.go	Warn	dry run refresh materialized view: failed to restore materialized view enablement
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_isolation_read_engines to tidb_isolation_read_engines, fallback to current session value
 pkg/executor	mview_refresh.go	Warn	mv maintenance: failed to apply tidb_mv_maintain_mem_quota to tidb_mem_quota_query, fallback to current session value
@@ -314,7 +305,6 @@ pkg/infoschema/issyncer	syncer.go	Info	reload the schema failed
 pkg/infoschema/issyncer	syncer.go	Info	session manager is nil
 pkg/infoschema/issyncer	syncer.go	Info	use this schema and update ts
 pkg/infoschema/issyncer	syncer.go	Warn	loading schema takes a long time
-pkg/infoschema/issyncer	syncer.go	Warn	reload schema in loop, schema syncer need rewatch
 pkg/ingestor/globalsort	merge_v2.go	Info	sort one group in MergeOverlappingFiles
 pkg/ingestor/globalsort	merge_v2.go	Warn	read all data failed
 pkg/ingestor/globalsort	merge_v2.go	Warn	split one ranges group failed
@@ -334,12 +324,8 @@ pkg/ingestor/ingestctrl	engine.go	Debug	closing local engine
 pkg/ingestor/ingestctrl	engine.go	Debug	load engine meta
 pkg/ingestor/ingestctrl	engine.go	Debug	local db missing engine meta
 pkg/ingestor/ingestctrl	engine.go	Debug	save engine meta
-pkg/ingestor/ingestctrl	engine.go	Info	compact sst
 pkg/ingestor/ingestctrl	engine.go	Info	write data to local DB
 pkg/ingestor/ingestctrl	engine.go	Panic	fail to create iterator
-pkg/ingestor/ingestctrl	engine.go	Warn	async cleanup sst file failed
-pkg/ingestor/ingestctrl	engine.go	Warn	duplicated key found, skip write
-pkg/ingestor/ingestctrl	engine.go	Warn	duplicated key found, skipped
 pkg/ingestor/ingestctrl	engine.go	Warn	local db failed to deserialize meta
 pkg/ingestor/ingestctrl	engine_mgr.go	Info	no one removes folder
 pkg/ingestor/ingestctrl	engine_mgr.go	Panic	fail to create iterator
@@ -349,6 +335,11 @@ pkg/ingestor/ingestctrl	engine_mgr.go	Warn	iterate duplicate db failed
 pkg/ingestor/ingestctrl	engine_mgr.go	Warn	remove duplicate db file failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	decodeRangeProperties failed
 pkg/ingestor/ingestctrl	engine_properties.go	Warn	get sst table properties failed
+pkg/ingestor/ingestctrl	engine_sst.go	Info	compact sst
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	async cleanup sst file failed
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	duplicated key found, skip write
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	duplicated key found, skipped
+pkg/ingestor/ingestctrl	engine_sst.go	Warn	ingest SSTs without merging because disk headroom could not be reserved
 pkg/ingestor/ingestctrl	local.go	Debug	import write
 pkg/ingestor/ingestctrl	local.go	Warn	create import client failed
 pkg/ingestor/ingestctrl	local.go	Warn	get import client failed
@@ -454,7 +445,6 @@ pkg/planner/core	plan_cache_utils.go	Error	table not found in info schema
 pkg/planner/core	plan_cacheable_checker.go	Warn	find table failed
 pkg/planner/core	planbuilder.go	Error	getting must-analyzed columns failed
 pkg/planner/core	planbuilder.go	Warn	Column not found in table while getting predicate columns
-pkg/planner/core	planbuilder.go	Warn	Unknown default column choice, analyze all columns
 pkg/planner/core	point_get_plan.go	Warn	get information schema failed
 pkg/planner/core	preprocess.go	Error	InfoSchema is not SessionExtendedInfoSchema
 pkg/planner/core	rule_correlate.go	Warn	CorrelateSolver panic
@@ -473,7 +463,6 @@ pkg/planner/core/joinorder	join_order.go	Debug	greedy join reorder picked multi-
 pkg/planner/core/joinorder	join_order.go	Warn	join reorder skipped because not all edges are used
 pkg/planner/core/operator/logicalop	logical_datasource.go	Error	cluster table has no metadata columns
 pkg/planner/core/operator/physicalop	physical_index_join.go	Warn	fail to NewFunctionBase
-pkg/planner/core/operator/physicalop	physical_indexlookup_reader.go	Warn	try to push down index lookup failed
 pkg/planner/core/operator/physicalop	physical_plan_misc.go	Debug	Assign RF to target node
 pkg/planner/core/operator/physicalop	physical_table_scan.go	Debug	calculate selectivity failed, use selection factor
 pkg/planner/core/operator/physicalop	task.go	Debug	calculate selectivity failed, use selection factor
@@ -523,18 +512,6 @@ pkg/plugin	plugin.go	Warn	duplicate load %s and ignored
 pkg/plugin	plugin.go	Warn	load plugin failure and ignored
 pkg/plugin	plugin.go	Warn	validate plugin fail and disable plugin
 pkg/privilege/privileges	cache.go	Error	one user global priv data is broken, forbidden login until data be fixed
-pkg/privilege/privileges	cache.go	Warn	load all called and user list is long, suggest enabling @@global.tidb_accelerate_user_creation_update
-pkg/privilege/privileges	cache.go	Warn	load mysql.columns_priv
-pkg/privilege/privileges	cache.go	Warn	load mysql.db fail
-pkg/privilege/privileges	cache.go	Warn	load mysql.role_edges
-pkg/privilege/privileges	cache.go	Warn	load mysql.roles
-pkg/privilege/privileges	cache.go	Warn	load mysql.tables_priv fail
-pkg/privilege/privileges	cache.go	Warn	load mysql.user fail
-pkg/privilege/privileges	cache.go	Warn	mysql.columns_priv missing
-pkg/privilege/privileges	cache.go	Warn	mysql.db maybe missing
-pkg/privilege/privileges	cache.go	Warn	mysql.default_roles missing
-pkg/privilege/privileges	cache.go	Warn	mysql.role_edges missing
-pkg/privilege/privileges	cache.go	Warn	mysql.tables_priv missing
 pkg/privilege/privileges	cache.go	Warn	unsupported privilege
 pkg/privilege/privileges	cache.go	Warn	update user list is long
 pkg/privilege/privileges	privileges.go	Error	ensure user data fail
@@ -553,8 +530,6 @@ pkg/privilege/privileges	privileges.go	Warn	global priv check ssl fail
 pkg/privilege/privileges	privileges.go	Warn	skip unsupported SAN type
 pkg/privilege/privileges	privileges.go	Warn	verify through extension auth plugin failed
 pkg/resourcegroup/runaway	checker.go	Debug	invalid switch resource group
-pkg/server	conn.go	Debug	close new context failed
-pkg/server	conn.go	Debug	close old context failed
 pkg/server	conn.go	Debug	could not close connection
 pkg/server	conn.go	Debug	flush response to client failed
 pkg/server	conn.go	Debug	unexpected compression algorithm value
@@ -579,7 +554,6 @@ pkg/server	conn_stmt.go	Warn	fail to reset statement in EXECUTE command
 pkg/server	http_status.go	Error	encode json failed
 pkg/server	http_status.go	Error	generate root failed
 pkg/server	http_status.go	Error	get HTTP router path failed
-pkg/server	http_status.go	Error	invalid TLS config
 pkg/server	http_status.go	Error	new failed
 pkg/server	http_status.go	Error	tikv store not etcd background
 pkg/server	http_status.go	Error	write HTTP index page failed
@@ -597,7 +571,6 @@ pkg/server	rpc_server.go	Error	panic when RPC server handing batch commands
 pkg/server	rpc_server.go	Error	panic when RPC server handing coprocessor stream, send response to stream error
 pkg/server	rpc_server.go	Info	RPC server batch commands receive unknown request
 pkg/server	rpc_server.go	Warn	panic when RPC server handing coprocessor stream
-pkg/server	server.go	Error	Error getting SystemTZ, use default value instead
 pkg/server	server.go	Error	Failed to get UNIX socket peer credentials
 pkg/server	server.go	Error	PROXY protocol failed
 pkg/server	server.go	Error	accept failed
@@ -609,18 +582,6 @@ pkg/server	stat.go	Error	Failed to get ServerInfo for uptime status
 pkg/server	stat.go	Error	Failed to parse TLS certficates to get server status
 pkg/server	stat.go	Warn	Failed to get TLS certificates while acquiring server status
 pkg/server/handler/extractorhandler	extractor.go	Error	extract handler failed
-pkg/server/handler/tikvhandler	dxf.go	Info	DXF schedule flag
-pkg/server/handler/tikvhandler	dxf.go	Info	current DXF schedule status
-pkg/server/handler/tikvhandler	dxf.go	Info	set DXF schedule tune factors
-pkg/server/handler/tikvhandler	dxf.go	Info	set DXF task max runtime slots
-pkg/server/handler/tikvhandler	dxf.go	Info	set in-memory DXF max concurrent task
-pkg/server/handler/tikvhandler	dxf.go	Info	set in-memory DXF task cleanup batch size
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to get DXF active task summary
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to get DXF schedule status
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to get DXF schedule tune factors
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to list DXF history tasks
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to load keyspace from PD
-pkg/server/handler/tikvhandler	dxf.go	Warn	failed to set DXF schedule tune factors
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	can not find the database of the table
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to close response body
 pkg/server/handler/tikvhandler	tikv_handler.go	Error	failed to get owner id
@@ -696,28 +657,8 @@ pkg/statistics/handle/autoanalyze/priorityqueue	job.go	Warn	Fail to get average 
 pkg/statistics/handle/autoanalyze/priorityqueue	job.go	Warn	Fail to get last failed analysis duration
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to add job to priority queue
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to delete job from priority queue
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to initialize priority queue
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to process DML changes
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to process table stats
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to recreate and push job for table
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to refresh last analysis duration
 pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Error	Failed to requeue must retry jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	DML changes processed
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Fetched all tables
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Last analysis duration refreshed
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Must retry jobs requeued
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Priority queue initialized
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Priority queue stopped
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Start to fetch DML changes of tables
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Start to refresh last analysis durations of jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Start to requeue must retry jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Info	Updating last fetch timestamp
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Priority queue already initialized
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table gets a negative weight
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table info not found during requeueing must retry jobs
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table info not found during updating job
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table info not found for table id
-pkg/statistics/handle/autoanalyze/priorityqueue	queue.go	Warn	Table stats not found during refreshing last analysis duration
 pkg/statistics/handle/autoanalyze/priorityqueue	queue_ddl_handler.go	Error	Failed to delete table from priority queue
 pkg/statistics/handle/autoanalyze/priorityqueue	queue_ddl_handler.go	Error	Failed to get the job from priority queue
 pkg/statistics/handle/autoanalyze/refresher	refresher.go	Debug	Auto analyze jobs submitted successfully

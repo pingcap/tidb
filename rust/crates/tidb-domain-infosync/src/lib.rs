@@ -34,3 +34,26 @@ mod affinity_keyspace;
 pub mod tiflash_manager;
 pub mod tiflash_keyspace;
 
+/// Go `CheckAffinityTableGroupSupported`: `ErrAffinityTableGroupUnavailable`
+/// unless every TiDB node advertises support for affinity table groups.
+///
+/// # Errors
+///
+/// That error; errors of reading the server info are returned as they are, so
+/// that callers can retry them.
+pub fn check_affinity_table_group_supported() -> Result<(), tidb_terror::MysqlError> {
+    let unavailable = |reason: &str| {
+        tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_AFFINITY_TABLE_GROUP_UNAVAILABLE.gen_with_stack_by_args(&[reason.into()]),
+        )
+    };
+    let servers = tidb_domain_serverinfo::serverinfo_syncer::get_all_server_info_global()
+        .map_err(tidb_terror::MysqlError::unknown)?;
+    if servers.is_empty() {
+        return Err(unavailable("cannot determine whether all TiDB nodes support them"));
+    }
+    if servers.values().any(|server| !server.static_info.affinity_table_group) {
+        return Err(unavailable("some TiDB nodes do not support them"));
+    }
+    Ok(())
+}

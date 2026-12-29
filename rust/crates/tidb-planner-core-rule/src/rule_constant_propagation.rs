@@ -27,8 +27,11 @@ enum Task {
 }
 
 fn candidate_predicates(plan: &LogicalPlan) -> Vec<Expression> {
-    let LogicalPlan::Join(join) = plan else {
-        return Vec::new();
+    // Go `LogicalApply` embeds `LogicalJoin` and its `ConstantPropagation`.
+    let join = match plan {
+        LogicalPlan::Join(join) => &**join,
+        LogicalPlan::Apply(apply) => &apply.join,
+        _ => return Vec::new(),
     };
     let children = join.base.children();
     match join.join_type {

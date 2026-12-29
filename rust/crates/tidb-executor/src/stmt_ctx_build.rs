@@ -447,6 +447,23 @@ pub fn syntax_error(error: tidb_parser::ParseError, sql: &str) -> DriverError {
     }
 }
 
+/// Whether `stmt` takes the `ShowStmt` or the `default` arm of Go
+/// `ResetContextOfStmt`, whose type flags are `WithIgnoreTruncateErr(true)`.
+/// An EXPLAIN takes the arm of the statement it explains.
+fn ignores_truncation(stmt: &tidb_ast::Stmt) -> bool {
+    match stmt {
+        tidb_ast::Stmt::Query(_) | tidb_ast::Stmt::Dml(_) => false,
+        tidb_ast::Stmt::Ddl(ddl) => {
+            !matches!(**ddl, tidb_ast::DdlStmt::CreateTable(_) | tidb_ast::DdlStmt::AlterTable(_))
+        }
+        // SPLIT TABLE has an arm of its own.
+        tidb_ast::Stmt::Admin(admin) => {
+            !matches!(**admin, tidb_ast::AdminStmt::Explain(_) | tidb_ast::AdminStmt::SplitRegion(_))
+        }
+        tidb_ast::Stmt::Session(_) => true,
+    }
+}
+
 /// Go `ResetContextOfStmt` (`executor/select.go`) and the statement-context builders over the session.
 pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
     /// Installs the transaction owner's selected-row collector while it runs
@@ -942,9 +959,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // Go `ResetContextOfStmt` for CREATE TABLE and ALTER TABLE: a value
         // that does not fit fails the statement under a strict SQL mode.
         let truncate = if self.session_vars().sql_mode().has_strict_mode() {
-            tidb_exprctx::ErrorLevel::Error
+            tidb_exprctx::Level::Error
         } else {
-            tidb_exprctx::ErrorLevel::Warn
+            tidb_exprctx::Level::Warn
         };
         let context = self
             .statement_context(false)
@@ -1169,10 +1186,15 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // statement's runtime stats, so it does not reuse their collection.
         let reuse_runtime_stats =
             !matches!(stmt, tidb_ast::Stmt::Admin(admin) if matches!(**admin, tidb_ast::AdminStmt::ExplainFor(_)));
-        self.statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
+        let context = self
+            .statement_context_of(is_dml, false, stmt.is_read_only(true), reuse_runtime_stats)
             .with_statement_priority(statement_priority(stmt))
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
-            .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count())
+            .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
+        if ignores_truncation(stmt) {
+            return context.with_truncate_level(tidb_exprctx::Level::Ignore);
+        }
+        context
     }
 
     /// Lends [`Self::latest_index_schema_snapshot`]: the node's one image is
@@ -1439,10 +1461,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         let batch_dml = vars.vardef().enable_batch_dml().load(std::sync::atomic::Ordering::Relaxed)
             && dml_batch_size > 0
             && !self.in_transaction();
+        let autocommit = self.is_autocommit() && !self.in_transaction();
         tidb_sessionctx::DmlTimeoutExempt {
             all: vars.in_non_transactional_dml || batch_commit,
             batch_insert: batch_dml && vars.batch_insert(),
             batch_delete: batch_dml && batch_delete,
+            autocommit: autocommit && !vars.restricted_sql && !vars.in_non_transactional_dml,
         }
     }
 
@@ -1749,7 +1773,10 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                     .with_no_index_merge_hint(self.stmt_hints_ref().no_index_merge_hint)
                     .with_straight_join_order(self.stmt_hints_ref().straight_join_order)
                     .with_index_lookup_push_down_session(index_lookup_push_down_session)
-                    .with_allow_in_subq_to_join_and_agg(allow_in_subq_to_join_and_agg)
+                    .with_allow_in_subq_to_join_and_agg(
+                        allow_in_subq_to_join_and_agg,
+                        self.stmt_hints_ref().has_allow_in_subq_to_join_and_agg_hint,
+                    )
                     .with_tiflash_cluster_info(self.tiflash_cluster_info())
                     .with_max_execution_time_ms(max_execution_time_ms)
                     // The statement's reads.
@@ -1795,7 +1822,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // `WithIgnoreTruncateErr(true)`, so a truncation in its
         // expressions neither errors nor warns.
         if !is_dml && vars.stmt_type_is_do {
-            return context.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            return context.with_truncate_level(tidb_exprctx::Level::Ignore);
         }
         context
     }

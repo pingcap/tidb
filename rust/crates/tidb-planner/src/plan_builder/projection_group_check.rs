@@ -37,7 +37,6 @@ pub(super) fn check(
     column_ids: &tidb_planner_core_base::ColumnIdAllocator,
     projection: &mut LogicalProjection,
     fields: &[ProjectionField],
-    order_by_range: Option<(usize, usize)>,
 ) -> Result<(), PlanError> {
     let plan = LogicalPlan::Projection(Box::new(projection.clone()));
     let fds = plan.extract_fd(ctx, column_ids);
@@ -47,8 +46,7 @@ pub(super) fn check(
     let ungrouped = fds.group_by_cols.equals(&FastIntSet::new([0]));
     let closure = fds.closure_of_strict(&fds.group_by_cols);
     for (offset, expr) in projection.exprs.iter().take(fields.len()).enumerate() {
-        let in_order_by = order_by_range.is_some_and(|(from, to)| (from..to).contains(&offset));
-        if fields[offset].auxiliary_col_in_agg || (ungrouped && in_order_by) {
+        if fields[offset].auxiliary_col_in_agg || (ungrouped && fields[offset].auxiliary_col_in_order_by) {
             continue;
         }
         let item = match expr {

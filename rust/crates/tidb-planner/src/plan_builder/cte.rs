@@ -354,14 +354,6 @@ fn err_invalid_requires_single_reference(name: &str) -> PlanError {
     )
 }
 
-/// Go `plannererrors.ErrNotSupportedYet` (MySQL 1235).
-fn err_not_supported_yet(what: &str) -> PlanError {
-    PlanError::from(
-        tidb_plannererrors::ERR_NOT_SUPPORTED_YET
-            .gen_with_stack_by_args(&[what.into()]),
-    )
-}
-
 /// Go `plannererrors.ErrNonUniqTable` (MySQL 1066).
 fn err_non_uniq_table() -> PlanError {
     // Go returns the class error itself, its format unfilled.
@@ -464,6 +456,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for (consumer_count, cte) in consumer_counts.iter().copied().zip(&with.ctes) {
             let consumer_count = if in_view_body { 0 } else { consumer_count };
             let index = self.outer_ctes.len();
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_FORCE_INLINE_CTE);
             self.outer_ctes.push(super::OuterCte {
                 name: go_to_lower(&cte.name),
                 name_original: cte.name.clone(),
@@ -647,7 +640,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         return Err(err_recursive_requires_non_recursive_first(&name));
                     }
                     if !stmt.order_by.is_empty() {
-                        return Err(err_not_supported_yet(
+                        return Err(crate::calc_found_rows::not_supported_yet(
                             "ORDER BY over UNION in recursive Common Table Expression",
                         ));
                     }
@@ -658,7 +651,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     // "Check union type."
                     if let Some(op) = after_opr {
                         if !is_union_operator(op) {
-                            return Err(err_not_supported_yet(&format!(
+                            return Err(crate::calc_found_rows::not_supported_yet(&format!(
                                 "{} between seed part and recursive part, hint: The operator between seed part and recursive part must bu UNION[DISTINCT] or UNION ALL",
                                 op.string()
                             )));
@@ -707,7 +700,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 if let Some(op) = after_opr {
                     if !is_union_operator(op) {
-                        return Err(err_not_supported_yet(&format!(
+                        return Err(crate::calc_found_rows::not_supported_yet(&format!(
                             "{} between recursive part's selects, hint: The operator between recursive part's selects must bu UNION[DISTINCT] or UNION ALL",
                             op.string()
                         )));
@@ -1247,6 +1240,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// looking at the rest.
     #[must_use]
     pub fn try_to_build_sequence(&mut self, ctes: &[usize], plan: LogicalPlan) -> LogicalPlan {
+        if !ctes.is_empty() {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_MPP_SHARED_CTE_EXECUTION);
+        }
         if !self.ctx.enable_mpp_shared_cte_execution() {
             return plan;
         }

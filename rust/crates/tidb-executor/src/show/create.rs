@@ -241,6 +241,12 @@ pub fn construct_result_of_show_create_table(
         if auto_increment {
             clause.push_str(" AUTO_INCREMENT");
         }
+        // MySQL prints SRID here, after NOT NULL and before DEFAULT, as
+        // /*!80003 SRID n */. TiDB leaves out the version comment, which only
+        // hides SRID from MySQL before 8.0.3.
+        if !auto_increment && column.read().has_srid {
+            clause.push_str(&format!(" SRID {}", column.read().srid));
+        }
         // Go prints nothing for a column carrying NoDefaultValueFlag; absent
         // that flag, a nullable column with no stored default reports NULL. A
         // generated column's value has one source, its expression.

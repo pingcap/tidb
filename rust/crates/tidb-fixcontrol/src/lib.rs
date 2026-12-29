@@ -79,6 +79,11 @@ impl OptimizerFixControl {
         Ok((Self { values }, warnings))
     }
 
+    /// Assigns `value` to `key`, as Go does on the session's map.
+    pub fn set(&mut self, key: u64, value: &str) {
+        self.values.insert(key, value.to_owned());
+    }
+
     /// The raw source-shaped map, in numeric-key order.
     pub fn as_map(&self) -> &BTreeMap<u64, String> {
         &self.values

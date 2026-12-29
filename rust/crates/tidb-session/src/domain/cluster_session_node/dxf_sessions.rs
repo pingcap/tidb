@@ -19,7 +19,7 @@ use tidb_dxf_storage::{Result, StorageError};
 use tidb_vardef::tidb_vars::{TIDB_MEM_QUOTA_QUERY, TIDB_TXN_ENTRY_SIZE_LIMIT};
 
 use super::sessions::ClusterStatsSessionContext;
-use super::ttl_sessions::{read_global, read_system};
+use super::ttl_sessions::{read_global, read_number};
 
 impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     fn commit_txn(&self, _context: &dyn tidb_sqlexec::ExecutionContext) -> Result<()> {
@@ -27,7 +27,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     }
 
     fn txn_entry_size_limit(&self) -> u64 {
-        read_system(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT).ok().and_then(|value| value.parse().ok()).unwrap_or(0)
+        read_number(&self.state, TIDB_TXN_ENTRY_SIZE_LIMIT, 0)
     }
 
     fn set_txn_entry_size_limit(&self, limit: u64) {
@@ -45,10 +45,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     }
 
     fn mem_quota_query(&self) -> i64 {
-        read_system(&self.state, TIDB_MEM_QUOTA_QUERY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY)
+        read_number(&self.state, TIDB_MEM_QUOTA_QUERY, tidb_vardef::defaults::DEF_TIDB_MEM_QUOTA_QUERY)
     }
 
     fn sql_killer(&self) -> std::sync::Arc<tidb_sqlkiller::SqlKiller> {
@@ -84,13 +81,7 @@ impl tidb_dxf_storage::SessionContext for ClusterStatsSessionContext {
     }
 
     fn set_system_var(&self, name: &str, value: &str) -> Result<()> {
-        self.with_session(|session| {
-            session
-                .session
-                .set_internal_system_var(name, value.to_owned())
-                .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
-        })
-        .map_err(|error| StorageError::Other(error.to_string()))
+        super::ttl_sessions::write_system(&self.state, name, value).map_err(|error| StorageError::Other(error.to_string()))
     }
 }
 

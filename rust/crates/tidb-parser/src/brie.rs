@@ -21,7 +21,7 @@ use tidb_lexer::TokenKind;
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_brie(&mut self) -> PResult<BrieStmt> {
+    pub(crate) fn parse_brie_stmt(&mut self) -> PResult<BrieStmt> {
         let kind = if self.is_kw(kw::BACKUP) {
             self.advance();
             BrieKind::Backup
@@ -123,7 +123,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_purge_backup_logs(&mut self) -> PResult<BrieStmt> {
+    pub(crate) fn parse_purge_backup_logs_stmt(&mut self) -> PResult<BrieStmt> {
         self.expect_kw(kw::PURGE)?;
         self.expect_kw(kw::BACKUP)?;
         self.expect_kw(kw::LOGS)?;

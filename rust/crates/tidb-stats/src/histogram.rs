@@ -48,7 +48,7 @@ use crate::{
     },
     row_estimate::{default_row_est, RowEstimate},
     scalar_geometry::{
-        bytes_to_scalar, common_prefix_length as common_prefix_length_all, datum_common_prefix_length,
+        bytes_to_scalar, datum_common_prefix_length,
     },
 };
 
@@ -316,12 +316,6 @@ impl From<DatumValueError> for HistogramMergeError {
     fn from(error: DatumValueError) -> Self {
         Self::Datum(error)
     }
-}
-
-/// Two-bound compatibility view of `pkg/statistics/scalar.go`'s variadic
-/// `commonPrefixLength` helper.
-pub fn common_prefix_length(a: &[u8], b: &[u8]) -> usize {
-    common_prefix_length_all(&[a, b])
 }
 
 /// Go `ValueToString`: a possible encoded index value as Go's diagnostic
@@ -1505,13 +1499,6 @@ mod tests {
             assert_eq!(tracked, recomputed);
             assert_eq!(tracked.memory_usage(), recomputed.memory_usage());
         }
-    }
-
-    #[test]
-    fn common_prefix_length_matches_go() {
-        assert_eq!(common_prefix_length(b"apple", b"apply"), 4);
-        assert_eq!(common_prefix_length(b"abc", b"xyz"), 0);
-        assert_eq!(common_prefix_length(b"abc", b"abc"), 3);
     }
 
     #[test]

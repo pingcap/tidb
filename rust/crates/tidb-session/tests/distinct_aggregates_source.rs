@@ -23,11 +23,11 @@ fn distinct_aggregate_forms() {
         "3|2"
     );
 
-    // SUM vs SUM(DISTINCT): 4 total but 3 distinct. SUM folds to a DECIMAL,
-    // so assert the digit bytes ('4' = 52, '3' = 51).
-    let sums = rows(&mut session, "select sum(a), sum(distinct a) from t where g = 1");
-    assert!(sums.contains("52"), "{sums}");
-    assert!(sums.contains("51"), "{sums}");
+    // SUM vs SUM(DISTINCT): 4 total but 3 distinct.
+    assert_eq!(
+        rows(&mut session, "select sum(a), sum(distinct a) from t where g = 1"),
+        "Decimal(4)|Decimal(3)"
+    );
 
     // Multi-column DISTINCT counts distinct TUPLES: (1,10)x2 + (2,20) -> 2.
     assert_eq!(rows(&mut session, "select count(distinct a, b) from t where g = 1"), "2");

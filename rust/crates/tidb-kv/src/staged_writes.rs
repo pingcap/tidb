@@ -59,6 +59,13 @@ impl StagedWrites {
         self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Empties the log for the session's next transaction.
+    pub fn clear(&mut self) {
+        let staged = self.0.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+        staged.tables.clear();
+        staged.keys.clear();
+    }
+
     /// Records that the transaction wrote a row of `table_id`.
     pub fn note_table(&self, table_id: i64) {
         let mut staged = self.staged();

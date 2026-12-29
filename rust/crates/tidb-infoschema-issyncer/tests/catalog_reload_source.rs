@@ -1490,6 +1490,76 @@ fn resource_group_diffs_follow_the_stored_group() {
     assert_eq!(dropped.resource_groups().count(), 1);
 }
 
+/// Go `TestAffinityTableGroupLoading`: a full load and the diffs of the two
+/// actions read the stored groups, and published schemas never change.
+#[test]
+fn test_affinity_table_group_loading() {
+    use tidb_model::{AffinityTableGroupInfo, SchemaState};
+    let group = |id: i64, name: &str, state| AffinityTableGroupInfo {
+        id,
+        name: tidb_ast::CiString::new(name),
+        partitions: 2,
+        member_slots: 4,
+        start_id: id + 1,
+        state,
+    };
+    let kv_key = key::affinity_table_group_kv_key;
+    let stored = |group: &AffinityTableGroupInfo| {
+        let AffinityTableGroupInfo { id, name, partitions, member_slots, start_id, state } = group;
+        tidb_meta::value::attach_magic_byte(
+            format!(
+                r#"{{"id":{id},"name":{{"O":"{}","L":"{}"}},"partitions":{partitions},"member_slots":{member_slots},"start_id":{start_id},"state":{}}}"#,
+                name.original(),
+                name.lowercase(),
+                state.0
+            )
+            .as_bytes(),
+        )
+    };
+    let g1 = group(10, "G1", SchemaState::PUBLIC);
+    let g2 = group(20, "g2", SchemaState::PUBLIC);
+    let count = |catalog: &SessionExtendedInfoSchema| catalog.all_affinity_table_groups().count();
+    let state = |catalog: &SessionExtendedInfoSchema, name: &str| {
+        catalog
+            .affinity_table_group_by_name(&tidb_ast::CiString::new(name))
+            .map(|group| group.state)
+    };
+
+    let (mut snapshot, _) = started_cluster();
+    snapshot.put(kv_key(g1.id), stored(&g1));
+    let full = load_info_schema(&mut snapshot).expect("full load");
+    assert_eq!(count(&full), 1);
+    let mut version = 100;
+    let mut apply_diff = |snapshot: &mut RecordedSnapshot, prev: &SessionExtendedInfoSchema, action: ActionType, id: i64| {
+        version += 1;
+        snapshot.commit_diff(version, &diff_json(version, action, id, 0));
+        diffs_reload(reload_cluster_catalog(snapshot, prev, None).expect("reload runs"), &action.to_string())
+    };
+
+    snapshot.put(kv_key(g2.id), stored(&g2));
+    let created = apply_diff(&mut snapshot, &full, ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP, g2.id);
+    assert_eq!(count(&created), 2);
+    assert_eq!(created.affinity_table_group_by_name(&tidb_ast::CiString::new("G2")), Some(&g2));
+
+    // A delete-only group stays visible with its state.
+    snapshot.put(kv_key(g1.id), stored(&group(10, "G1", SchemaState::DELETE_ONLY)));
+    let dropping = apply_diff(&mut snapshot, &created, ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP, g1.id);
+    assert_eq!(state(&dropping, "g1"), Some(SchemaState::DELETE_ONLY));
+
+    snapshot.remove(&kv_key(g1.id));
+    let dropped = apply_diff(&mut snapshot, &dropping, ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP, g1.id);
+    assert_eq!(state(&dropped, "g1"), None);
+    assert_eq!(count(&dropped), 1);
+
+    // Unrelated diffs keep the groups, and published schemas never change.
+    put_policy(&mut snapshot, 40, "p40");
+    let unrelated = apply_diff(&mut snapshot, &dropped, ActionType::ACTION_CREATE_PLACEMENT_POLICY, 40);
+    assert_eq!(count(&unrelated), 1);
+    assert_eq!(count(&full), 1);
+    assert_eq!(count(&created), 2);
+    assert_eq!(state(&full, "g1"), Some(SchemaState::PUBLIC));
+}
+
 /// Go `fetchSchemasWithTables` under REPAIR MODE: a table on the repair list
 /// is handed to `RepairInfo` (`CheckAndFetchRepairedTable`) and kept out of
 /// the loaded schema while it is not public (its repair is not done); a

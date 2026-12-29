@@ -237,17 +237,17 @@ pub(super) fn pushed_down_selection_conditions(
         ts,
         table_stats.and_then(StatsInfo::hist_coll).map_or(0, |hist_coll| hist_coll.realtime_count),
         &ds.ast_index_hints,
-        ctx.enable_late_materialization,
+        ctx.session.enable_late_materialization,
         &ds.tiflash_lm_filter_column_ids,
         &|conditions| {
             crate::stats::analyzed_filter_selectivity_with_evaluator(
                 table_stats?,
                 conditions,
-                &ctx.estimator_options,
+                &ctx.session.estimator_options,
                 ctx.expression_evaluator,
             )
         },
-        ctx.skew_ratio,
+        ctx.session.scale_ndv_skew_ratio,
     );
     tiflash_predicate_push_down::conditions_after_late_materialization(ts).into()
 }
@@ -266,8 +266,8 @@ pub(super) fn add_pushed_down_selection_4_physical_table_scan(
     let (pushed, root_task_conds) = split_scan_filters(
         std::mem::take(&mut ts.filter_condition),
         ts.store_type,
-        &ctx.expr_pushdown_blacklist,
-        &push_down_reporter(ctx.mpp_warning_sink),
+        ctx.sctx.expr_pushdown_blacklist(),
+        &push_down_reporter(Some(ctx.sctx)),
     );
     // Large IN lists an index join's probe side keeps were collected before.
     cop.root_task_conds.extend(root_task_conds);
@@ -311,13 +311,13 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
     let (table_conds, root_task_conds) = split_virtual_column_filters(filters.table_filters);
     cop.root_task_conds.extend(root_task_conds);
     // One `util.GetPushDownCtx` reports both splits' refusals.
-    let report = push_down_reporter(ctx.mpp_warning_sink);
+    let report = push_down_reporter(Some(ctx.sctx));
     let (index_conds, root_task_conds) =
-        split_pushable_filters(filters.index_filters, StoreType::TiKv, &ctx.expr_pushdown_blacklist, &report);
+        split_pushable_filters(filters.index_filters, StoreType::TiKv, ctx.sctx.expr_pushdown_blacklist(), &report);
     cop.root_task_conds.extend(root_task_conds);
     let table_conds = if cop.table_plan.is_some() {
         let (table_conds, root_task_conds) =
-            split_pushable_filters(table_conds, StoreType::TiKv, &ctx.expr_pushdown_blacklist, &report);
+            split_pushable_filters(table_conds, StoreType::TiKv, ctx.sctx.expr_pushdown_blacklist(), &report);
         cop.root_task_conds.extend(root_task_conds);
         table_conds
     } else {
@@ -345,7 +345,7 @@ pub(super) fn add_pushed_down_selection_4_physical_index_scan(
             0.0
         };
         let count = scan.stats_info().map_or(0.0, StatsInfo::row_count) * selectivity;
-        let stats = ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.skew_ratio));
+        let stats = ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.session.scale_ndv_skew_ratio));
         new_selection(ds, ctx, index_conds, stats, scan)
     };
     cop.index_plan = Some(index_plan);

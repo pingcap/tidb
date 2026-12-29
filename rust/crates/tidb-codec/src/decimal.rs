@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use crate::CodecError;
-use tidb_datatype::{decimal_bin_size, Decimal, DecimalCodecWarning, MyDecimal};
+use tidb_datatype::{decimal_bin_size, Decimal, DecimalError, MyDecimal};
 use tidb_mysql::consts::MaxDecimalScale;
 
 
@@ -74,8 +74,9 @@ pub fn encode_decimal_fixed(
         .map_err(|_| CodecError::DecimalOutOfRange)?;
     match warning {
         None => Ok(()),
-        Some(DecimalCodecWarning::Truncated) => Err(CodecError::DecimalTruncated),
-        Some(DecimalCodecWarning::Overflow) => Err(CodecError::DecimalOverflow),
+        Some(DecimalError::Truncated) => Err(CodecError::DecimalTruncated),
+        Some(DecimalError::Overflow) => Err(CodecError::DecimalOverflow),
+        Some(_) => Err(CodecError::InvalidEncoding("invalid decimal payload")),
     }
 }
 
@@ -104,23 +105,25 @@ pub(crate) fn decimal_encoded_len(
 #[inline]
 pub fn decode_decimal(input: &[u8]) -> Result<(&[u8], Decimal, u8, u8), CodecError> {
     let (payload, precision, scale) = decimal_header(input)?;
+    let (value, consumed, error) = MyDecimal::from_bin(payload, i32::from(precision), i32::from(scale));
     // The datum API keeps the value when the decoder reports a soft warning.
-    let (value, consumed, _) = Decimal::from_bin(payload, i32::from(precision), i32::from(scale))
-        .map_err(|_| CodecError::InvalidEncoding("invalid decimal payload"))?;
-    Ok((&payload[consumed..], value, precision, scale))
+    if error == Some(DecimalError::BadNumber) {
+        return Err(CodecError::InvalidEncoding("invalid decimal payload"));
+    }
+    Ok((&payload[consumed..], value.into(), precision, scale))
 }
 
 /// Decodes a framed decimal in the same representation Go appends to chunks.
 pub(crate) fn decode_packed_decimal(input: &[u8]) -> Result<(&[u8], MyDecimal, u8), CodecError> {
     let (payload, precision, scale) = decimal_header(input)?;
     let (value, consumed, warning) =
-        MyDecimal::from_bin(payload, i32::from(precision), i32::from(scale))
-            .map_err(|_| CodecError::InvalidEncoding("invalid decimal payload"))?;
+        MyDecimal::from_bin(payload, i32::from(precision), i32::from(scale));
     let remain = payload.get(consumed..).ok_or(CodecError::InsufficientBytes)?;
     match warning {
         None => Ok((remain, value, scale)),
-        Some(DecimalCodecWarning::Truncated) => Err(CodecError::DecimalTruncated),
-        Some(DecimalCodecWarning::Overflow) => Err(CodecError::DecimalOverflow),
+        Some(DecimalError::Truncated) => Err(CodecError::DecimalTruncated),
+        Some(DecimalError::Overflow) => Err(CodecError::DecimalOverflow),
+        Some(_) => Err(CodecError::InvalidEncoding("invalid decimal payload")),
     }
 }
 

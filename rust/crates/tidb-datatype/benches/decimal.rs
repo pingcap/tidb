@@ -34,7 +34,7 @@ fn measure(name: &str, mut operation: impl FnMut()) {
 
 fn decimal(input: &str) -> Decimal {
     let expanded = tidb_datatype::convert_scientific_notation(input).unwrap();
-    Decimal::from_signed_literal(&expanded)
+    Decimal::from_literal(&expanded)
 }
 
 fn main() {
@@ -63,8 +63,8 @@ fn main() {
     measure("BenchmarkRound", || {
         for (value, scale) in &rounding {
             black_box(value.round_to_scale(*scale));
-            black_box(value.truncate_to_scale(*scale));
-            black_box(value.round_ceiling_to_scale(*scale));
+            black_box(value.round(*scale, tidb_datatype::RoundMode::Truncate));
+            black_box(value.round(*scale, tidb_datatype::RoundMode::Ceiling));
         }
     });
 

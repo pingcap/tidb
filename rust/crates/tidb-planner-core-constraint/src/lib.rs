@@ -162,12 +162,12 @@ mod tests {
     }
 
     struct WarningContext {
-        level: tidb_exprctx::ErrorLevel,
+        level: tidb_exprctx::Level,
         warnings: std::cell::RefCell<Vec<(u16, String)>>,
     }
 
     impl WarningContext {
-        fn new(level: tidb_exprctx::ErrorLevel) -> Self {
+        fn new(level: tidb_exprctx::Level) -> Self {
             Self {
                 level,
                 warnings: Default::default(),
@@ -179,7 +179,7 @@ mod tests {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
+        fn truncate_level(&self) -> tidb_exprctx::Level {
             self.level
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -190,9 +190,9 @@ mod tests {
     #[test]
     fn conversion_uses_statement_warning_and_ignore_policy() {
         for level in [
-            tidb_exprctx::ErrorLevel::Error,
-            tidb_exprctx::ErrorLevel::Warn,
-            tidb_exprctx::ErrorLevel::Ignore,
+            tidb_exprctx::Level::Error,
+            tidb_exprctx::Level::Warn,
+            tidb_exprctx::Level::Ignore,
         ] {
             let context = WarningContext::new(level);
             let input = [
@@ -211,14 +211,14 @@ mod tests {
             let result = delete_true_exprs(false, &context, input);
             assert_eq!(
                 result.len(),
-                if level == tidb_exprctx::ErrorLevel::Error {
+                if level == tidb_exprctx::Level::Error {
                     2
                 } else {
                     1
                 }
             );
             let warnings = context.warnings.borrow();
-            if level == tidb_exprctx::ErrorLevel::Warn {
+            if level == tidb_exprctx::Level::Warn {
                 assert_eq!(
                     *warnings,
                     vec![
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn binary_truncation_and_plan_cache_guard_use_the_same_context() {
-        let context = WarningContext::new(tidb_exprctx::ErrorLevel::Warn);
+        let context = WarningContext::new(tidb_exprctx::Level::Warn);
         let literal = tidb_datatype::BinaryLiteral::from(vec![1; 9]);
         let expected = format!("Truncated incorrect BINARY value: '{literal}'");
         let constant = Constant::new(Datum::BinaryLiteral(literal), integer_type(false));
@@ -267,7 +267,7 @@ mod tests {
             Datum::new_string_datum("1garbage"),
             FieldType::new(FieldTypeCode::VarString),
         ));
-        let context = WarningContext::new(tidb_exprctx::ErrorLevel::Error);
+        let context = WarningContext::new(tidb_exprctx::Level::Error);
         assert_eq!(delete_true_exprs(false, &context, vec![condition]).len(), 1);
         assert!(context.warnings.borrow().is_empty());
     }

@@ -193,6 +193,8 @@ pub enum AdminStmt {
     AdminCheck(Box<AdminCheckStmt>),
     /// `ADMIN CHECKSUM TABLE table [, table ...]`.
     AdminChecksum(Box<AdminChecksumStmt>),
+    /// `ADMIN REPAIR AFFINITY TABLE GROUP group [FORCE]`.
+    RepairAffinityTableGroup(Box<crate::RepairAffinityTableGroupStmt>),
     /// `ADMIN RECOVER INDEX table index`.
     AdminRecoverIndex(Box<AdminRecoverIndexStmt>),
     /// `ADMIN CLEANUP INDEX table index`.
@@ -372,6 +374,7 @@ impl AdminStmt {
             Self::CompareMaterializedView(statement) => statement.restore_into(out, context),
             Self::AdminCheck(check) => check.restore_into(out, context),
             Self::AdminChecksum(checksum) => checksum.restore_into(out, context),
+            Self::RepairAffinityTableGroup(statement) => statement.restore_into(out),
             Self::AdminRecoverIndex(recover) => recover.restore_into("RECOVER", out, context),
             Self::AdminCleanupIndex(cleanup) => cleanup.restore_into("CLEANUP", out, context),
             Self::Plugins { enable, plugins } => {
@@ -785,6 +788,12 @@ impl crate::Visitable for AdminStmt {
                 let _ = field_0;
             }
             Self::AdminChecksum(field_0) => {
+                if !crate::Visitable::accept(field_0.as_mut(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::RepairAffinityTableGroup(field_0) => {
                 if !crate::Visitable::accept(field_0.as_mut(), visitor) {
                     return false;
                 }
@@ -1237,6 +1246,12 @@ impl crate::Visitable for AdminStmt {
                 let _ = field_0;
             }
             Self::AdminChecksum(field_0) => {
+                if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
+                    return false;
+                }
+                let _ = field_0;
+            }
+            Self::RepairAffinityTableGroup(field_0) => {
                 if !crate::Visitable::accept_ref(field_0.as_ref(), visitor) {
                     return false;
                 }

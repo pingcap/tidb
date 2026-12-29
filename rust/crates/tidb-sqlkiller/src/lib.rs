@@ -495,7 +495,25 @@ struct Command {
     dispatch_cancelled: bool,
 }
 
+impl QueryCancellationState {
+    /// Forgets the kill of the running command, which can be killed again.
+    fn reset(&self, command: &mut Command, killer: &SqlKiller, renew_dispatch: impl FnOnce()) {
+        self.requested.store(false, SeqCst);
+        if std::mem::take(&mut command.dispatch_cancelled) {
+            renew_dispatch();
+        }
+        killer.reset();
+    }
+}
+
 impl QueryCancellation {
+    /// Go `ResetContextOfStmt`'s `SQLKiller.Reset()`: a statement that does
+    /// not start a command of its own forgets the kill that ended the
+    /// statement before it. The command's handle can still kill it.
+    pub fn reset(&self, killer: &SqlKiller, renew_dispatch: impl FnOnce()) {
+        self.0.reset(&mut lock_unpoison(&self.0.command), killer, renew_dispatch);
+    }
+
     /// Starts the cancellation lifetime of one wire command over the
     /// session's `killer`. `renew_dispatch` runs when a kill cancelled the
     /// connection's dispatch scope: Go's `dispatch` makes one per command,
@@ -549,11 +567,7 @@ impl StatementCancellation {
     pub fn reset_command(&self, renew_dispatch: impl FnOnce()) {
         let mut command = lock_unpoison(&self.state.command);
         if command.generation == self.generation {
-            self.state.requested.store(false, SeqCst);
-            if std::mem::take(&mut command.dispatch_cancelled) {
-                renew_dispatch();
-            }
-            self.killer.reset();
+            self.state.reset(&mut command, &self.killer, renew_dispatch);
         }
     }
 

@@ -26,32 +26,6 @@ use tidb_datatype::{FieldType, FieldTypeCode as C, FieldTypeFlags};
 
 use crate::expression::Expression;
 
-/// Go `datumsToConstants` (`evaluator_test.go:79`) over `kindToFieldType`
-/// (`:33`): one constant per datum, typed by its kind.
-fn datums_to_constants(datums: &[Datum]) -> Vec<Expression> {
-    datums
-        .iter()
-        .map(|d| {
-            let ft = match d {
-                Datum::Null => FieldType::new(C::Null),
-                Datum::Int(_) => FieldType::new(C::LongLong),
-                Datum::UInt(_) => {
-                    FieldType::new(C::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED)
-                }
-                Datum::Float32(_) | Datum::Real(_) => FieldType::new(C::Double),
-                Datum::String(_) | Datum::Bytes(_) => FieldType::new(C::VarString),
-                // Go's table continues past what the signed-numeric tables
-                // needed: DECIMAL, DURATION and SET map their own types.
-                Datum::Decimal(_) => FieldType::new(C::NewDecimal),
-                Datum::Duration(_) => FieldType::new(C::Duration),
-                Datum::Set(_, _) => FieldType::new(C::Set),
-                other => panic!("kindToFieldType has no test mapping for {other:?}"),
-            };
-            Expression::Constant(crate::constant::Constant::new(d.clone(), ft))
-        })
-        .collect()
-}
-
 /// One evaluation of `name(args)` over an empty row, Go's
 /// `getFunction` + `evalBuiltinFunc(sig, ctx, chunk.Row{})`. The return type
 /// comes from the crate's own arithmetic inference -- Go's `getFunction`
@@ -350,7 +324,7 @@ fn go_test_arithmetic_mod_hybrid_operand_kinds() {
 /// Captured from the pinned Go arithmetic builder and both typed evaluators.
 #[test]
 fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     use tidb_charset::Collation;
     use tidb_datatype::{BinaryLiteral, MysqlEnum, MysqlSet};
     struct Strict;
@@ -358,8 +332,8 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
-            crate::ErrorLevel::Error
+        fn truncate_level(&self) -> crate::Level {
+            crate::Level::Error
         }
     }
     let cases = [
@@ -599,11 +573,7 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
                 input.append_datum(0, &value);
                 input.append_datum(1, &right_value);
                 let result = if vectorized {
-                    try_eval_numeric_batch(&expr, &Strict, &input).and_then(|batch| {
-                        Ok(batch
-                            .expect("hybrid numeric batch must be supported")
-                            .remove(0))
-                    })
+                    vec_eval_rows(&expr, &Strict, &input).map(|mut batch| batch.remove(0))
                 } else {
                     expr.eval(&Strict, input.get_row(0))
                 };
@@ -646,7 +616,7 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
 
 #[test]
 fn hybrid_arithmetic_preserves_null_and_selection_order() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     let field = FieldType::new(C::Set);
     let column = |index| {
         let mut column = crate::column::Column::new(index + 1, field.clone());
@@ -689,8 +659,8 @@ fn hybrid_arithmetic_preserves_null_and_selection_order() {
                     input.set_sel(Some(vec![1]));
                 }
                 let result = if vectorized {
-                    try_eval_numeric_batch(&expression, &crate::NoColumns, &input)
-                        .map(|batch| batch.unwrap().remove(0))
+                    vec_eval_rows(&expression, &crate::NoColumns, &input)
+                        .map(|mut batch| batch.remove(0))
                 } else {
                     expression.eval(&crate::NoColumns, input.get_row(0))
                 };
@@ -722,18 +692,18 @@ fn hybrid_arithmetic_preserves_null_and_selection_order() {
 /// Pinned Go arithmetic values and conversion warnings for typed temporal/JSON columns.
 #[test]
 fn temporal_json_arithmetic_uses_go_numeric_casts() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>, bool);
     impl crate::Columns for Context {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
+        fn truncate_level(&self) -> crate::Level {
             if self.1 {
-                crate::ErrorLevel::Error
+                crate::Level::Error
             } else {
-                crate::ErrorLevel::Warn
+                crate::Level::Warn
             }
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -773,11 +743,7 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
                     input.append_datum(0, &value);
                     input.append_int64(1, if name == "json_int" { 1 } else { 2 });
                     let result = if vectorized {
-                        try_eval_numeric_batch(&expr, &context, &input).and_then(|batch| {
-                            Ok(batch
-                                .expect("typed numeric batch must be supported")
-                                .remove(0))
-                        })
+                        vec_eval_rows(&expr, &context, &input).map(|mut batch| batch.remove(0))
                     } else {
                         expr.eval(&context, input.get_row(0))
                     };
@@ -967,15 +933,15 @@ fn temporal_json_arithmetic_fixture(name: &str) -> (FieldType, Datum) {
 
 #[test]
 fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Context {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
-            crate::ErrorLevel::Warn
+        fn truncate_level(&self) -> crate::Level {
+            crate::Level::Warn
         }
         fn append_warning(&self, code: u16, message: &str) {
             self.0.borrow_mut().push((code, message.to_owned()));
@@ -1190,9 +1156,7 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
                     input.append_int64(0, if name == "json_int" { 1 } else { 2 });
                 }
                 let results = if vectorized {
-                    try_eval_numeric_batch(&expr, &context, &input)
-                        .unwrap()
-                        .unwrap()
+                    vec_eval_rows(&expr, &context, &input).unwrap()
                 } else {
                     (0..2)
                         .map(|i| expr.eval(&context, input.get_row(i)).unwrap())
@@ -1222,11 +1186,11 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
+        fn truncate_level(&self) -> crate::Level {
             if self.1 {
-                crate::ErrorLevel::Error
+                crate::Level::Error
             } else {
-                crate::ErrorLevel::Warn
+                crate::Level::Warn
             }
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -1393,15 +1357,15 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
 
 #[test]
 fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     #[derive(Default)]
     struct Context(std::cell::RefCell<Vec<(u16, String)>>);
     impl crate::Columns for Context {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
-            crate::ErrorLevel::Warn
+        fn truncate_level(&self) -> crate::Level {
+            crate::Level::Warn
         }
         fn append_warning(&self, code: u16, message: &str) {
             self.0.borrow_mut().push((code, message.to_owned()));
@@ -1457,9 +1421,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                         input.set_sel(Some(vec![0]));
                     }
                     let result = if vectorized {
-                        try_eval_numeric_batch(&expression, &context, &input).map(|values| {
-                            values.expect("JSON cast arithmetic must use ordered batches")
-                        })
+                        vec_eval_rows(&expression, &context, &input)
                     } else {
                         (0..input.num_rows())
                             .map(|index| expression.eval(&context, input.get_row(index)))
@@ -1561,9 +1523,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
                     input.append_datum(0, &Datum::new_string_datum("2"));
                     input.append_null(0);
                     let values = if vectorized {
-                        try_eval_numeric_batch(&expression, &context, &input)
-                            .unwrap()
-                            .unwrap()
+                        vec_eval_rows(&expression, &context, &input).unwrap()
                     } else {
                         (0..2)
                             .map(|index| expression.eval(&context, input.get_row(index)).unwrap())
@@ -1601,7 +1561,7 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
 
 #[test]
 fn json_cast_source_signatures_preserve_binary_types_in_both_modes() {
-    use crate::scalar_function::try_eval_numeric_batch;
+    use crate::expression::vec_eval_rows;
     use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, MysqlEnum, MysqlSet};
 use tidb_charset::Collation;
     let cases = [
@@ -1730,11 +1690,7 @@ use tidb_charset::Collation;
                         input.set_sel(Some(vec![1, 0]));
                     }
                     let result = if vectorized {
-                        try_eval_numeric_batch(&expression, &crate::NoColumns, &input).and_then(
-                            |values| {
-                                values.ok_or(crate::EvalError::Unsupported("JSON batch declined"))
-                            },
-                        )
+                        vec_eval_rows(&expression, &crate::NoColumns, &input)
                     } else {
                         (0..2)
                             .map(|index| expression.eval(&crate::NoColumns, input.get_row(index)))

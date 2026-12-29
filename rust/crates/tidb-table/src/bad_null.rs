@@ -19,7 +19,7 @@
 //! `GetZeroValue`. The LEVEL those run at is the caller's: the executor
 //! derives it per statement kind, as `pkg/executor/select.go` does
 //! (`ResetContextOfStmt`'s `ast.InsertStmt` arm, `ResetUpdateStmtCtx`,
-//! `ResetDeleteStmtCtx`), and hands it in as a [`NullLevel`].
+//! `ResetDeleteStmtCtx`), and hands it in as a [`Level`].
 //!
 //! # The level is not "strict mode", and that is the whole subtlety
 //!
@@ -63,34 +63,13 @@ use tidb_charset::Charset;
 use tidb_datatype::FieldTypeFlags;
 
 use crate::column::ColumnError;
+use tidb_errctx::Level;
 
 
 /// Go `CheckNotNull`'s `HasNotNullFlag || HasPreventNullInsertFlag`: a column
 /// a DDL is turning NOT NULL already refuses a NULL.
 pub fn refuses_null(field_type: &FieldType) -> bool {
     field_type.flags() & (FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::PREVENT_NULL_INSERT) != 0
-}
-
-/// Whether a NOT NULL violation fails the statement or is downgraded to a
-/// warning plus the type's zero value -- Go's `errctx.Level` for
-/// `ErrGroupBadNull` / `ErrGroupNoDefault`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NullLevel {
-    /// Go `errctx.LevelError`.
-    Error,
-    /// Go `errctx.LevelWarn`.
-    Warn,
-}
-
-impl NullLevel {
-    /// Go `errctx.ResolveErrLevel(false, warn)`.
-    pub fn from_is_error(is_error: bool) -> Self {
-        if is_error {
-            Self::Error
-        } else {
-            Self::Warn
-        }
-    }
 }
 
 /// Go `CheckNotNull`'s answer for a VECTOR column, which has no zero value to
@@ -105,7 +84,7 @@ fn check_vector_not_null(field_type: &FieldType, column: &str) -> Result<(), Col
 }
 
 /// Go `Column.HandleBadNull`: a NULL in a NOT NULL column either fails the
-/// statement or becomes that column's zero value plus a warning.
+/// statement or becomes that column's zero value, with a warning at `Warn`.
 ///
 /// Returns whether the value was replaced, so a caller that tracks "did this
 /// row change" sees the substitution.
@@ -113,21 +92,23 @@ pub fn handle_bad_null(
     value: &mut Datum,
     field_type: &FieldType,
     column: &str,
-    level: NullLevel,
+    level: Level,
     ctx: &dyn tidb_tblctx::MutateContext,
 ) -> Result<bool, ColumnError> {
     if !value.is_null() || !refuses_null(field_type) {
         return Ok(false);
     }
     check_vector_not_null(field_type, column)?;
-    if level == NullLevel::Error {
+    if level == Level::Error {
         return Err(ColumnError::ColumnCannotBeNull(column.to_owned()));
     }
-    ctx.append_sql_warn(tidb_context::SqlWarn::raised(
-        tidb_context::WarningLevel::Warning,
-        crate::table_errors::ERR_COLUMN_CANT_NULL
-            .gen_with_stack_by_args(&[column.into()]),
-    ));
+    if level == Level::Warn {
+        ctx.append_sql_warn(tidb_context::SqlWarn::raised(
+            tidb_context::WarningLevel::Warning,
+            crate::table_errors::ERR_COLUMN_CANT_NULL
+                .gen_with_stack_by_args(&[column.into()]),
+        ));
+    }
     *value = get_zero_value(field_type);
     Ok(true)
 }
@@ -139,7 +120,7 @@ pub fn handle_bad_null_in_load_data(
     value: &mut Datum,
     field_type: &FieldType,
     column: &str,
-    level: NullLevel,
+    level: Level,
     row: usize,
     ctx: &dyn tidb_tblctx::MutateContext,
 ) -> Result<bool, ColumnError> {
@@ -150,18 +131,20 @@ pub fn handle_bad_null_in_load_data(
     let message = format!(
         "Column set to default value; NULL supplied to NOT NULL column '{column}' at row {row}"
     );
-    if level == NullLevel::Error {
+    if level == Level::Error {
         return Err(ColumnError::Mysql(
             tidb_terror::MysqlError::from_terror(
                 &crate::table_errors::ERR_WARN_NULL_TO_NOTNULL.gen_with_stack(message),
             ),
         ));
     }
-    ctx.append_sql_warn(tidb_context::SqlWarn::of(
-        tidb_context::WarningLevel::Warning,
-        &crate::table_errors::ERR_WARN_NULL_TO_NOTNULL,
-        message,
-    ));
+    if level == Level::Warn {
+        ctx.append_sql_warn(tidb_context::SqlWarn::of(
+            tidb_context::WarningLevel::Warning,
+            &crate::table_errors::ERR_WARN_NULL_TO_NOTNULL,
+            message,
+        ));
+    }
     *value = get_zero_value(field_type);
     Ok(true)
 }
@@ -262,7 +245,7 @@ mod tests {
             };
             assert_eq!((error.code, error.message.as_str()), (1105, "VECTOR column 'v' cannot be null"));
         };
-        for level in [NullLevel::Error, NullLevel::Warn] {
+        for level in [Level::Error, Level::Warn] {
             refused(handle_bad_null(&mut Datum::Null, &field_type, "v", level, &ctx));
             refused(handle_bad_null_in_load_data(&mut Datum::Null, &field_type, "v", level, 1, &ctx));
         }

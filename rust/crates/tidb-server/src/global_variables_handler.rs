@@ -20,27 +20,10 @@ use std::collections::BTreeMap;
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use tidb_domain_core::domain::Domain;
 use tidb_session::domain::cluster_session_node::DomainSessions;
 
-const ROUTE: &str = "/variables/global";
-
-/// Go `Server.startHTTPServer`'s NextGen `router.Handle("/variables/global",
-/// ...).Methods(http.MethodGet)` over `GlobalVariablesHandler.ServeHTTP`.
-pub(crate) fn serve(
-    path: &str,
-    request: &str,
-    domain: Option<&std::sync::Arc<Domain>>,
-) -> Option<axum::response::Response> {
-    if !tidb_config_kerneltype::is_next_gen() || crate::http_status::url_path(path) != ROUTE {
-        return None;
-    }
-    // Gorilla's route matches the path but not another method: 405 with no
-    // body.
-    if request.split_whitespace().next() != Some("GET") {
-        return Some(StatusCode::METHOD_NOT_ALLOWED.into_response());
-    }
-    let domain = domain?;
+/// Go `GlobalVariablesHandler.ServeHTTP`.
+pub(crate) fn global_variables_response(r: &crate::http_status::Request<'_>) -> axum::response::Response {
     let failed = || {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -49,14 +32,16 @@ pub(crate) fn serve(
         )
             .into_response()
     };
-    let session = match domain.open_system_session() {
+    let opened = crate::http_status::served(&r.server.keyspace_domain)
+        .and_then(|domain| domain.open_system_session().map_err(|error| error.to_string()));
+    let session = match opened {
         Ok(session) => session,
         Err(error) => {
             tidb_logutil::bg_logger().error(
                 "unable to create session for global variables",
-                &[tidb_log::Field::new("error", tidb_log::Value::Str(error.to_string()))],
+                &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
             );
-            return Some(failed());
+            return failed();
         }
     };
     let globals = session.vars().global_sysvars();
@@ -76,7 +61,7 @@ pub(crate) fn serve(
                         tidb_log::Field::new("error", tidb_log::Value::Str(format!("{error:?}"))),
                     ],
                 );
-                return Some(failed());
+                return failed();
             }
         };
         // Getters do not uniformly hide secrets: fully mask a non-empty
@@ -89,15 +74,13 @@ pub(crate) fn serve(
         values.insert(sys_var.name, value);
     }
     let body = crate::http_status::write_data(&serde_json::to_string(&values).unwrap_or_default());
-    Some(
-        (
-            StatusCode::OK,
-            [
-                (axum::http::header::CACHE_CONTROL, "no-store"),
-                (axum::http::header::CONTENT_TYPE, "application/json"),
-            ],
-            body,
-        )
-            .into_response(),
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::CONTENT_TYPE, "application/json"),
+        ],
+        body,
     )
+        .into_response()
 }

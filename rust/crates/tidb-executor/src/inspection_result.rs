@@ -89,7 +89,7 @@ fn get_float64(row: &[Datum], index: usize) -> f64 {
     match row.get(index) {
         Some(Datum::Real(value)) => *value,
         Some(Datum::Decimal(value)) => {
-            let bytes = value.to_chunk_my_decimal_lossy().to_raw_bytes();
+            let bytes = value.to_my_decimal().to_raw_bytes();
             f64::from_le_bytes([
                 bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
             ])
@@ -109,13 +109,6 @@ fn get_time(row: &[Datum], index: usize) -> String {
 /// Go `fmt`'s `%v` of a float64.
 fn float_v(value: f64) -> String {
     tidb_go_strconv::format_float(value, b'g', -1, 64)
-}
-
-/// Go `cmp.Compare` of two float64s: a NaN is less than any non-NaN and
-/// equal to a NaN.
-fn compare_float64(left: f64, right: f64) -> std::cmp::Ordering {
-    left.partial_cmp(&right)
-        .unwrap_or_else(|| right.is_nan().cmp(&left.is_nan()))
 }
 
 type Rows = Vec<Vec<Datum>>;
@@ -222,7 +215,7 @@ pub fn inspection_result_rows(
         let mut results = inspect(&mut inspection, &items);
         // make result stable
         results.sort_by(|i, j| {
-            compare_float64(i.degree, j.degree)
+            tidb_goruntime::go_cmp::compare_float64(i.degree, j.degree)
                 .reverse()
                 .then_with(|| i.item.cmp(&j.item))
                 .then_with(|| i.actual.cmp(&j.actual))
@@ -1190,14 +1183,5 @@ mod tests {
             convert_readable_size_to_byte_size("1.5GiB"),
             Err("strconv.Atoi: parsing \"1.5\": invalid syntax".to_owned())
         );
-    }
-
-    #[test]
-    fn a_nan_degree_sorts_as_gos_cmp_compare() {
-        use std::cmp::Ordering;
-        assert_eq!(compare_float64(f64::NAN, 1.0), Ordering::Less);
-        assert_eq!(compare_float64(1.0, f64::NAN), Ordering::Greater);
-        assert_eq!(compare_float64(f64::NAN, f64::NAN), Ordering::Equal);
-        assert_eq!(compare_float64(2.0, 1.0), Ordering::Greater);
     }
 }

@@ -26,6 +26,9 @@ use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{columns_of, extract_cor_columns};
 
+use tidb_funcdep::FdSet;
+use crate::functional_dependencies::{add_condition_facts, schema_columns, FdExtractionContext};
+use crate::LogicalPlan;
 use crate::BaseLogicalPlan;
 use tidb_planner_property::stats_info::StatsInfo;
 
@@ -265,6 +268,20 @@ pub fn is_valid_compare_constant_predicate(candidate: &Expression) -> bool {
 }
 
 impl LogicalSelection {
+    /// Go `LogicalSelection.ExtractFD` (`logical_selection.go`).
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let mut fds = self.base.extract_fd(ctx);
+        // "join's schema will miss t2.a while join.full schema has": Go
+        // indexes `p.Children()[0]` before it asserts the join.
+        let output = match &self.base.children()[0] {
+            LogicalPlan::Join(join) if join.full_schema.is_some() => schema_columns(join.full_schema.as_ref()),
+            _ => schema_columns(self.base.schema_or_child_schema().map(|schema| &**schema)),
+        };
+        add_condition_facts(ctx, &mut fds, &self.conditions);
+        fds.project_cols(&output);
+        fds
+    }
+
     /// This operator's own fields with NO children; see
     /// [`crate::LogicalPlan::clone_shallow`].
     #[must_use]

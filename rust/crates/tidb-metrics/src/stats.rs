@@ -18,18 +18,7 @@ use std::sync::LazyLock;
 
 use prometheus::{CounterVec, Opts};
 
-/// Registers one collector with the process default registry, once: Go's
-/// `pkg/metrics.RegisterMetrics` makes every family visible to `/metrics`.
-fn register_once<C>(collector: prometheus::Result<C>, what: &'static str) -> C
-where
-    C: prometheus::core::Collector + Clone + 'static,
-{
-    let metric = collector.unwrap_or_else(|error| panic!("{what} is constructible: {error}"));
-    prometheus::default_registry()
-        .register(Box::new(metric.clone()))
-        .unwrap_or_else(|error| panic!("{what} is registered once: {error}"));
-    metric
-}
+use crate::server::register_once;
 
 /// Go `metrics.PseudoEstimation` (the statistics family this package binds
 /// its two pseudo-estimation children from).

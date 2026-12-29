@@ -982,7 +982,6 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> Plan
             ("Affinity_region_count", LongLong),
             ("Balance_policy", Varchar),
         ]),
-        // Go's switch has no case for these; its `names` stay empty.
         T::MaskingPolicies => untyped(&[
             "Policy_name",
             "Column_name",
@@ -991,12 +990,16 @@ pub fn build_show_schema(s: &ShowStmt, is_view: bool, is_sequence: bool) -> Plan
             "Function_type",
             "Restrict_on",
         ]),
+        // Go's switch has no case for these; its `names` stay empty.
         T::None
         | T::CreateImport
         | T::CreateProcedure
         | T::Profile
         | T::TableNextRowId
         | T::ReplicaStatus
+        | T::AffinityTableGroups
+        | T::AffinityTableGroupStatus
+        | T::CreateAffinityTableGroup
         | T::Imports => untyped(&[]),
     }
 }

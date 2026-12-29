@@ -152,23 +152,6 @@ impl Chunk {
         }
     }
 
-    /// Builds a stable metadata snapshot whose columns retain the same owners.
-    ///
-    /// Row-container reads use this to release the container lock before
-    /// returning. A later spill may drop the list's chunk, while this snapshot
-    /// keeps the exact column data alive without copying it.
-    pub(crate) fn alias_snapshot(&mut self) -> Self {
-        Chunk {
-            sel: self.sel.clone(),
-            columns: self.columns.iter_mut().map(ColumnSlot::alias).collect(),
-            columns_initialized: self.columns_initialized,
-            num_virtual_rows: self.num_virtual_rows,
-            capacity: self.capacity,
-            required_rows: self.required_rows,
-            in_complete_chunk: self.in_complete_chunk,
-        }
-    }
-
     /// Go `NumCols`.
     pub fn num_cols(&self) -> usize {
         self.columns.len()
@@ -887,7 +870,7 @@ impl Chunk {
             Datum::Time(t) => self.append_time(col_idx, *t),
             Datum::Duration(d) => self.append_duration(col_idx, *d),
             Datum::Decimal(dec) => {
-                let value = dec.to_chunk_my_decimal_lossy();
+                let value = dec.to_my_decimal();
                 self.append_my_decimal(col_idx, &value);
             }
             Datum::MinNotNull | Datum::MaxValue => {}
@@ -1133,6 +1116,10 @@ impl Chunk {
     /// A chunk sharing this chunk's columns: Go handing one `*Chunk` to two
     /// holders (a CTE producer adds the same chunk to its result and
     /// iteration tables). Each sees the same data and charges its capacity.
+    ///
+    /// Row-container reads use this to release the container lock before
+    /// returning: a later spill may drop the list's chunk, while the alias
+    /// keeps the column data alive without copying it.
     pub fn alias(&mut self) -> Chunk {
         Chunk {
             sel: self.sel.clone(),
@@ -1644,8 +1631,9 @@ mod tests {
         use tidb_datatype::{Decimal, FieldTypeCode};
         let ft = FieldType::new(FieldTypeCode::NewDecimal);
         let decimal = Decimal::from_literal("8")
-            .true_div(&Decimal::from_literal("7"), 7)
-            .unwrap();
+            .decimal_div(&Decimal::from_literal("7"), 7)
+            .unwrap()
+            .0;
         let mut chunk = Chunk::new(std::slice::from_ref(&ft), 1, 1);
         chunk.append_datum(0, &Datum::Decimal(decimal));
 
@@ -2381,9 +2369,8 @@ fn go_test_append_row() {
         let s = format!("{i}.12345");
         chk.append_string(2, s.as_str());
         chk.append_bytes(3, s.as_bytes());
-        let dec = tidb_datatype::Decimal::from_signed_literal(&s)
-            .to_my_decimal()
-            .expect("valid decimal");
+        let dec = tidb_datatype::Decimal::from_literal(&s)
+            .to_my_decimal();
         chk.append_my_decimal(4, &dec);
         chk.append_json(
             5,
@@ -2404,9 +2391,8 @@ fn go_test_append_row() {
         assert!(!row.is_null(3));
         assert_eq!(row.get_bytes(3), s.as_bytes());
         assert!(!row.is_null(4));
-        let expected_dec = tidb_datatype::Decimal::from_signed_literal(&s)
-            .to_my_decimal()
-            .expect("valid decimal");
+        let expected_dec = tidb_datatype::Decimal::from_literal(&s)
+            .to_my_decimal();
         assert_eq!(row.get_my_decimal(4), expected_dec);
         assert!(!row.is_null(5));
         assert_eq!(row.get_json(5).to_string(), format!("\"{s}\""));
@@ -2747,7 +2733,7 @@ fn go_test_get_decimal_datum() {
     let mut chk = Chunk::new_chunk_with_capacity(&fields, 32);
     chk.append_my_decimal(
         0,
-        &dec_datum.to_my_decimal().expect("round-trips to MyDecimal"),
+        &dec_datum.to_my_decimal(),
     );
     let dec_from_chk = chk.get_row(0).get_datum(0, &dec_type);
     let from_chk = match &dec_from_chk {
@@ -3182,9 +3168,8 @@ fn append_format_row(chk: &mut Chunk, i: usize, _tag: &str) {
     let s = format!("{i}.12345");
     chk.append_string(2, s.as_str());
     chk.append_bytes(3, s.as_bytes());
-    let dec = tidb_datatype::Decimal::from_signed_literal(&s)
-        .to_my_decimal()
-        .expect("valid decimal");
+    let dec = tidb_datatype::Decimal::from_literal(&s)
+        .to_my_decimal();
     chk.append_my_decimal(4, &dec);
     chk.append_json(
         5,
@@ -3203,9 +3188,8 @@ fn assert_format_row(row: &crate::row::Row<'_>, i: usize) {
     assert!(!row.is_null(3));
     assert_eq!(row.get_bytes(3), s.as_bytes());
     assert!(!row.is_null(4));
-    let expected = tidb_datatype::Decimal::from_signed_literal(&s)
-        .to_my_decimal()
-        .expect("valid decimal");
+    let expected = tidb_datatype::Decimal::from_literal(&s)
+        .to_my_decimal();
     assert_eq!(row.get_my_decimal(4), expected);
     assert!(!row.is_null(5));
     assert_eq!(row.get_json(5).to_string(), format!("\"{s}\""));
@@ -3238,9 +3222,8 @@ fn go_test_append_rows_by_col_idxs() {
         assert!(!row.is_null(1));
         assert_eq!(row.get_bytes(1), s.as_bytes());
         assert!(!row.is_null(2));
-        let expected = tidb_datatype::Decimal::from_signed_literal(&s)
-            .to_my_decimal()
-            .expect("valid decimal");
+        let expected = tidb_datatype::Decimal::from_literal(&s)
+            .to_my_decimal();
         assert_eq!(row.get_my_decimal(2), expected);
     }
 }

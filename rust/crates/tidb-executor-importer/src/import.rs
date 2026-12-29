@@ -3,7 +3,11 @@
 use crate::{import_into_options, DriverError};
 use std::collections::BTreeSet;
 use tidb_ast::{ImportIntoStmt, ImportSource};
+use tidb_hack::raw_bytes::str_to_bytes;
 use tidb_lightning_mydump::CsvConfig;
+
+/// Go `DataFormatDelimitedData`: delimited data, the format of LOAD DATA.
+pub const DATA_FORMAT_DELIMITED_DATA: &str = "delimited data";
 
 /// Go `config.PostOpLevel`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,35 +157,6 @@ impl Plan {
         self.charset = Some("utf8mb4".to_owned());
     }
 
-    /// Go `newDefaultLineFieldsInfo` and `NewImportPlan`'s interpretation defaults.
-    pub fn new_import_plan(
-        stmt: &ImportIntoStmt,
-        target_node_cpu_cnt: usize,
-        cloud_storage_uri: &str,
-    ) -> Result<Self, DriverError> {
-        let (path, format, data_source_type) = match &stmt.source {
-            ImportSource::File { path, format } => (
-                path.clone(),
-                format.as_deref().unwrap_or("auto").to_ascii_lowercase(),
-                "file",
-            ),
-            ImportSource::Select(_) => (String::new(), "auto".to_owned(), "query"),
-        };
-        let mut plan = Self {
-            path,
-            format,
-            data_source_type: data_source_type.to_owned(),
-            in_import_into: true,
-            fields_terminated_by: ",".to_owned(),
-            fields_enclosed_by: "\"".to_owned(),
-            fields_escaped_by: "\\".to_owned(),
-            field_null_def: vec!["\\N".to_owned()],
-            ..Self::default()
-        };
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, "")?;
-        Ok(plan)
-    }
-
     /// Go `LoadDataController.checkFieldParams`, which reads the plan only.
     pub fn check_field_params(&self) -> Result<(), DriverError> {
         let p = self;
@@ -208,74 +183,12 @@ impl Plan {
                 return Err(wrong_format("load data with empty field terminator"));
             }
         }
-        if !p.fields_enclosed_by.is_empty()
-            && (p.fields_enclosed_by.starts_with(&p.fields_terminated_by)
-                || p.fields_terminated_by.starts_with(&p.fields_enclosed_by))
-        {
+        let (enclosed, terminated) = (str_to_bytes(&p.fields_enclosed_by), str_to_bytes(&p.fields_terminated_by));
+        if !enclosed.is_empty() && (enclosed.starts_with(&terminated) || terminated.starts_with(&enclosed)) {
             return Err(wrong_format(
                 "FIELDS ENCLOSED BY and TERMINATED BY must not be prefix of each other",
             ));
         }
-        Ok(())
-    }
-
-    /// Go `Plan.initOptions`: retain each validated value for the controller.
-    pub fn init_options(
-        &mut self,
-        stmt: &ImportIntoStmt,
-        target_node_cpu_cnt: usize,
-        cloud_storage_uri: &str,
-        allowed_endpoints: &str,
-    ) -> Result<(), DriverError> {
-        self.init_default_options(target_node_cpu_cnt, cloud_storage_uri);
-        import_into_options::validate_import_into_options_with_cloud_storage(
-            stmt,
-            cloud_storage_uri,
-            allowed_endpoints,
-        )?;
-        self.specified_option_names.clear();
-        for opt in &stmt.options {
-            self.specified_option_names.insert(opt.name.clone());
-            let text = || import_into_options::as_string(opt);
-            let integer = || import_into_options::as_int(opt);
-            let bytes = || {
-                text().map(|text| {
-                    import_into_options::ram_in_bytes(&text).expect("validated byte size")
-                })
-            };
-            match opt.name.as_str() {
-                "character_set" => self.charset = Some(text()?),
-                "fields_terminated_by" => self.fields_terminated_by = text()?,
-                "fields_enclosed_by" => self.fields_enclosed_by = text()?,
-                "fields_escaped_by" => self.fields_escaped_by = text()?,
-                "fields_defined_null_by" => self.field_null_def = vec![text()?],
-                "lines_terminated_by" => self.lines_terminated_by = text()?,
-                "skip_rows" => self.ignore_lines = integer()? as u64,
-                "split_file" => self.split_file = true,
-                "disk_quota" => self.disk_quota = bytes()?,
-                "thread" => self.thread_cnt = integer()? as usize,
-                "max_write_speed" => self.max_write_speed = bytes()?,
-                "checksum_table" => {
-                    self.checksum = match text()?.to_ascii_lowercase().as_str() {
-                        "off" | "false" => PostOpLevel::Off,
-                        "optional" => PostOpLevel::Optional,
-                        _ => PostOpLevel::Required,
-                    }
-                }
-                "on_duplicate_key" => self.on_dup_key = text()?.to_ascii_lowercase(),
-                "group_key" => self.group_key = text()?,
-                "record_errors" => self.max_recorded_errors = integer()?,
-                "detached" => self.detached = true,
-                "disable_tikv_import_mode" => self.disable_tikv_import_mode = true,
-                "cloud_storage_uri" => self.cloud_storage_uri = text()?,
-                "__max_engine_size" => self.max_engine_size = bytes()?,
-                "disable_precheck" => self.disable_precheck = true,
-                "__force_merge_step" => self.force_merge_step = true,
-                "__manual_recovery" => self.manual_recovery = true,
-                _ => unreachable!("validated option"),
-            }
-        }
-        self.adjust_options(target_node_cpu_cnt);
         Ok(())
     }
 
@@ -328,17 +241,15 @@ impl Plan {
 
     /// Go `generateCSVConfig`.
     pub fn generate_csv_config(&self) -> CsvConfig {
+        // The bytes the client wrote, which the plan keeps as SQL text.
+        let bytes = |text: &String| str_to_bytes(text).into_owned();
         CsvConfig {
-            fields_terminated_by: self.fields_terminated_by.as_bytes().to_vec(),
-            fields_enclosed_by: self.fields_enclosed_by.as_bytes().to_vec(),
-            fields_escaped_by: self.fields_escaped_by.as_bytes().to_vec(),
-            lines_terminated_by: self.lines_terminated_by.as_bytes().to_vec(),
-            lines_starting_by: self.lines_starting_by.as_bytes().to_vec(),
-            field_null_defined_by: self
-                .field_null_def
-                .iter()
-                .map(|v| v.as_bytes().to_vec())
-                .collect(),
+            fields_terminated_by: bytes(&self.fields_terminated_by),
+            fields_enclosed_by: bytes(&self.fields_enclosed_by),
+            fields_escaped_by: bytes(&self.fields_escaped_by),
+            lines_terminated_by: bytes(&self.lines_terminated_by),
+            lines_starting_by: bytes(&self.lines_starting_by),
+            field_null_defined_by: self.field_null_def.iter().map(bytes).collect(),
             allow_empty_line: !self.in_import_into,
             quoted_null_is_text: !self.in_import_into && !self.null_value_opt_enclosed,
             unescaped_quote: !self.in_import_into,
@@ -372,7 +283,7 @@ pub fn parse_file_type(path: &str) -> &'static str {
 
 #[cfg(test)]
 #[path = "tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Go `ASTArgs`: the column mapping syntax retained for the import workers.
 #[derive(Clone, Debug, Default)]
@@ -495,48 +406,36 @@ impl LoadDataController {
 
     /// Go `LoadDataController.initFieldMappings` / `buildFieldMappings`.
     fn init_field_mappings(&mut self) -> Result<Vec<String>, DriverError> {
+        if self.ast_args.columns_and_user_vars.is_empty() {
+            let (mappings, names) = table_vis_cols_2_field_mappings(&self.table);
+            self.field_mappings = mappings;
+            return Ok(names);
+        }
         let visible = self.table.visible_columns();
         let mut names = Vec::new();
-        if self.ast_args.columns_and_user_vars.is_empty() {
-            for (_, column) in visible {
-                names.push(column.read().name.original().to_owned());
-                self.field_mappings.push(FieldMapping {
-                    column: Some(column.info.clone()),
-                    user_var: None,
-                });
-            }
-        } else {
-            for field in &mut self.ast_args.columns_and_user_vars {
-                let mapping = match field {
-                    tidb_ast::ColumnOrUserVar::Column(path) => {
-                        let name = path.last().expect("a column name has a part").as_str();
-                        let column = visible
-                            .iter()
-                            .find(|(_, col)| {
-                                tidb_mysql::equal_fold(col.read().name.original(), name)
-                            })
-                            .map(|(_, col)| col.info.clone());
-                        // FindCols repeats this same lookup. Only an absent
-                        // virtual row ID can still resolve in that later pass.
-                        if column.is_none()
-                            && (name != tidb_model::column::EXTRA_HANDLE_NAME
-                                || self.table.read_meta().pk_is_handle)
-                        {
-                            return Err(missing_column_error(name.to_owned()));
-                        }
-                        names.push(name.to_owned());
-                        FieldMapping {
-                            column,
-                            user_var: None,
-                        }
+        for field in &self.ast_args.columns_and_user_vars {
+            let mapping = match field {
+                tidb_ast::ColumnOrUserVar::Column(path) => {
+                    let name = path.last().expect("a column name has a part").as_str();
+                    let column = visible
+                        .iter()
+                        .find(|(_, col)| tidb_mysql::equal_fold(col.read().name.original(), name))
+                        .map(|(_, col)| col.info.clone());
+                    // FindCols repeats this same lookup. Only an absent
+                    // virtual row ID can still resolve in that later pass.
+                    if column.is_none()
+                        && (name != tidb_model::column::EXTRA_HANDLE_NAME || self.table.read_meta().pk_is_handle)
+                    {
+                        return Err(missing_column_error(name.to_owned()));
                     }
-                    tidb_ast::ColumnOrUserVar::UserVar(name) => FieldMapping {
-                        column: None,
-                        user_var: Some(name.clone()),
-                    },
-                };
-                self.field_mappings.push(mapping);
-            }
+                    names.push(name.to_owned());
+                    FieldMapping { column, user_var: None }
+                }
+                tidb_ast::ColumnOrUserVar::UserVar(name) => {
+                    FieldMapping { column: None, user_var: Some(name.clone()) }
+                }
+            };
+            self.field_mappings.push(mapping);
         }
         Ok(names)
     }
@@ -639,25 +538,63 @@ fn plan_location(plan: &Plan) -> Result<tidb_datatype::SessionTimeZone, String> 
         .map_err(|error| format!("invalid location {}: {error}", plan.location_id))
 }
 
-/// Go `newLoadDataParser`: the format's parser over the chunk's file.
+/// Go `LoadDataReaderInfo.Opener`.
+pub type LoadDataReaderOpener<'a> =
+    Box<dyn FnOnce(&tidb_gocontext::Context) -> Result<Box<dyn tidb_objstore::objectio::Reader>, DriverError> + 'a>;
+
+/// Go `LoadDataReaderInfo`: a data file a parser reads.
+pub struct LoadDataReaderInfo<'a> {
+    /// Go `Opener`.
+    pub opener: LoadDataReaderOpener<'a>,
+    /// Go `Remote`: the file in the data store; `None` for the client's.
+    pub remote: Option<&'a tidb_lightning_mydump::SourceFileMeta>,
+}
+
+impl LoadDataController {
+    /// Go `GetLoadDataReaderInfos`: one for each data file.
+    pub fn get_load_data_reader_infos(&self) -> Vec<LoadDataReaderInfo<'_>> {
+        let Some(store) = &self.data_store else { return Vec::new() };
+        self.data_files
+            .iter()
+            .map(|file| LoadDataReaderInfo {
+                opener: Box::new(move |ctx| {
+                    let cfg = tidb_objstore::compressedio::DecompressConfig::default();
+                    tidb_lightning_mydump::open_reader(ctx, file, store, cfg).map_err(|error| {
+                        DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_CANT_READ.gen_with_stack_by_args(&[
+                            error.into(),
+                            "Please check the INFILE path is correct".into(),
+                        ]))
+                    })
+                }),
+                remote: Some(file),
+            })
+            .collect()
+    }
+}
+
+/// A Go error of no class.
+pub(crate) fn plain_error(message: String) -> DriverError {
+    DriverError::Mysql(tidb_terror::MysqlError::unknown(message))
+}
+
+/// Go `newLoadDataParser`: the format's parser over a data file.
 pub fn new_load_data_parser(
     ctx: &tidb_gocontext::Context,
     plan: &Plan,
     csv_config: &CsvConfig,
-    data_store: &std::sync::Arc<dyn tidb_objstore::storeapi::Storage>,
-    file_meta: &tidb_lightning_mydump::SourceFileMeta,
-) -> Result<Box<dyn tidb_lightning_mydump::Parser + Send>, String> {
-    let wrong_format = |e: String| {
-        tidb_terror::MysqlError::from_terror(&tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG.gen_with_stack(e))
-            .error_string()
-    };
-    let decompress = tidb_objstore::compressedio::DecompressConfig { zstd_decode_concurrency: 1 };
-    let open = || tidb_lightning_mydump::open_reader(ctx, file_meta, data_store, decompress);
+    data_store: Option<&std::sync::Arc<dyn tidb_objstore::storeapi::Storage>>,
+    data_file_info: LoadDataReaderInfo<'_>,
+) -> Result<Box<dyn tidb_lightning_mydump::Parser + Send>, DriverError> {
+    let wrong_format =
+        |e: String| DriverError::from(tidb_exeerrors::ERR_LOAD_DATA_WRONG_FORMAT_CONFIG.gen_with_stack(e));
+    let LoadDataReaderInfo { opener, remote } = data_file_info;
     match plan.format.as_str() {
-        "delimited data" | "csv" => {
-            let reader = open()?;
+        DATA_FORMAT_DELIMITED_DATA | "csv" => {
+            let reader = opener(ctx)?;
             let convertor = match &plan.charset {
-                Some(charset) => Some(tidb_lightning_mydump::CharsetConvertor::new(charset, "\u{FFFD}")?),
+                Some(charset) => Some(
+                    tidb_lightning_mydump::CharsetConvertor::new(charset, "\u{FFFD}").map_err(plain_error)?,
+                ),
                 None => None,
             };
             tidb_lightning_mydump::CsvParser::new(
@@ -671,7 +608,7 @@ pub fn new_load_data_parser(
             .map_err(|e| wrong_format(e.to_string()))
         }
         "sql" => {
-            let reader = open()?;
+            let reader = opener(ctx)?;
             let no_backslash = tidb_mysql::SqlMode(plan.sql_mode).has_no_backslash_escapes_mode();
             Ok(Box::new(tidb_lightning_mydump::ChunkParser::from_reader(
                 Box::new(tidb_lightning_mydump::ParserReader(reader)),
@@ -679,19 +616,24 @@ pub fn new_load_data_parser(
                 tidb_lightning_mydump::READ_BLOCK_SIZE,
             )))
         }
-        "parquet" => tidb_lightning_mydump::ParquetParser::new(
-            ctx,
-            data_store.clone(),
-            &file_meta.path,
-            file_meta.file_size,
-            tidb_dumpformat_parquetfile::FileMeta { loc: Some(plan_location(plan)?), ..Default::default() },
-        )
-        .map(|p| Box::new(p) as Box<dyn tidb_lightning_mydump::Parser + Send>)
-        .map_err(wrong_format),
-        other => Err(tidb_terror::MysqlError::from_terror(
-            &tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT.gen_with_stack_by_args(&[other.into()]),
-        )
-        .error_string()),
+        "parquet" => {
+            let (Some(store), Some(remote)) = (data_store, remote) else {
+                return Err(plain_error("the import has no data store".to_owned()));
+            };
+            let loc = Some(plan_location(plan).map_err(plain_error)?);
+            tidb_lightning_mydump::ParquetParser::new(
+                ctx,
+                store.clone(),
+                &remote.path,
+                remote.file_size,
+                tidb_dumpformat_parquetfile::FileMeta { loc, ..Default::default() },
+            )
+            .map(|p| Box::new(p) as Box<dyn tidb_lightning_mydump::Parser + Send>)
+            .map_err(wrong_format)
+        }
+        other => Err(DriverError::from(
+            tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_FORMAT.gen_with_stack_by_args(&[other.into()]),
+        )),
     }
 }
 
@@ -732,11 +674,6 @@ pub struct ImportSessionInfo {
     pub max_node_count_by_stores: usize,
 }
 
-/// Go `variable.TidbOptInt`.
-fn tidb_opt_int(value: &str, default: i64) -> i64 {
-    value.parse().unwrap_or(default)
-}
-
 /// The value text Go's `initParameters` keeps: `fmt.Sprintf("%v", value)`.
 fn option_value_text(option: &tidb_ast::LoadDataOption) -> Option<String> {
     option.value.as_ref()?;
@@ -775,6 +712,7 @@ impl Plan {
             format,
             restrictive: tidb_mysql::SqlMode(session.sql_mode).has_strict_mode(),
             field_null_def: vec!["\\N".to_owned()],
+            // Go `newDefaultLineFieldsInfo`.
             fields_terminated_by: ",".to_owned(),
             fields_enclosed_by: "\"".to_owned(),
             fields_escaped_by: "\\".to_owned(),
@@ -789,17 +727,7 @@ impl Plan {
             ..Self::default()
         };
         plan.set_use_new_collate(session.new_collation);
-        plan.init_options(stmt, target_node_cpu_cnt, cloud_storage_uri, &session.cloud_storage_allowed_endpoints)?;
-        if !tidb_config_kerneltype::is_next_gen() {
-            if let Some(value) = &session.max_dist_task_nodes {
-                let n = tidb_opt_int(value, 0);
-                plan.max_node_cnt = if n == -1 {
-                    session.max_node_count_by_stores
-                } else {
-                    usize::try_from(n).unwrap_or(0)
-                };
-            }
-        }
+        plan.init_options(&stmt.options, target_node_cpu_cnt, cloud_storage_uri, session)?;
         plan.init_parameters(stmt);
         Ok(plan)
     }
@@ -988,7 +916,7 @@ impl Plan {
 
     /// Go `Plan.CheckNonCSVFormatOptions`.
     pub fn check_non_csv_format_options(&self) -> Result<(), DriverError> {
-        for name in CSV_ONLY_OPTIONS {
+        for name in import_into_options::CSV_ONLY_OPTIONS {
             if self.specified_option_names.contains(*name) {
                 return Err(DriverError::from(
                     tidb_exeerrors::ERR_LOAD_DATA_UNSUPPORTED_OPTION
@@ -999,18 +927,6 @@ impl Plan {
         Ok(())
     }
 }
-
-/// Go `csvOnlyOptions`.
-const CSV_ONLY_OPTIONS: &[&str] = &[
-    "character_set",
-    "fields_terminated_by",
-    "fields_enclosed_by",
-    "fields_escaped_by",
-    "fields_defined_null_by",
-    "lines_terminated_by",
-    "skip_rows",
-    "split_file",
-];
 
 impl PostOpLevel {
     /// Go `PostOpLevel.String`.

@@ -15,7 +15,7 @@ fn numeric(value: i64, field: &FieldType) -> Datum {
         EvalType::Int if field.is_unsigned() => Datum::UInt(value.unsigned_abs()),
         EvalType::Int => Datum::Int(value),
         EvalType::Real => Datum::Real(value as f64 / 10.0),
-        EvalType::Decimal => Datum::Decimal(Decimal::parse_mysql(&format!("{}.25", value)).0),
+        EvalType::Decimal => Datum::Decimal(Decimal::from_string(&format!("{}.25", value)).0),
         _ => unreachable!(),
     }
 }
@@ -295,8 +295,8 @@ fn test_vectorized_decimal_err_overflow() {
         )
         .unwrap();
         let mut input = Chunk::new_chunk_with_capacity(&[field.clone(), field.clone()], 1);
-        input.append_datum(0, &Datum::Decimal(Decimal::parse_mysql("81e79").0));
-        input.append_datum(1, &Datum::Decimal(Decimal::parse_mysql(right).0));
+        input.append_datum(0, &Datum::Decimal(Decimal::from_string("81e79").0));
+        input.append_datum(1, &Datum::Decimal(Decimal::from_string(right).0));
         let error = eval_into(
             &expression,
             EvalType::Decimal,
@@ -722,11 +722,11 @@ fn test_vectorized_builtin_op_func() {
 
 #[test]
 fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
-    use crate::{ErrorLevel, EvalErrorSql, builtin::ColumnsBuildContext};
+    use crate::{Level, EvalErrorSql, builtin::ColumnsBuildContext};
     use std::cell::RefCell;
 
     struct CastContext {
-        level: ErrorLevel,
+        level: Level,
         warnings: RefCell<Vec<(u16, String)>>,
     }
     impl Columns for CastContext {
@@ -734,7 +734,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
             None
         }
 
-        fn truncate_level(&self) -> ErrorLevel {
+        fn truncate_level(&self) -> Level {
             self.level
         }
 
@@ -768,7 +768,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
         } else {
             "constant +Inf overflows bigint"
         };
-        for level in [ErrorLevel::Error, ErrorLevel::Warn] {
+        for level in [Level::Error, Level::Warn] {
             let ctx = CastContext {
                 level,
                 warnings: RefCell::default(),
@@ -781,7 +781,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
             .unwrap();
             let mut result = Column::default();
             let status = eval_into(&expression, EvalType::Int, &ctx, &input, &mut result);
-            let last = if level == ErrorLevel::Error {
+            let last = if level == Level::Error {
                 let error = status.unwrap_err().to_sql_error();
                 assert_eq!(error.code, 1690);
                 assert_eq!(error.message, error_message);
@@ -901,7 +901,7 @@ fn vectorized_math_overflow_leaves_go_partial_results() {
     decimal.set_decimal(3);
     let mut input = Chunk::new_chunk_with_capacity(&[decimal.clone()], 4);
     for literal in ["-1.200", "9223372036854775808.200", "9.200"] {
-        input.append_my_decimal(0, &Decimal::from_literal(literal).to_chunk_my_decimal_lossy());
+        input.append_my_decimal(0, &Decimal::from_literal(literal).to_my_decimal());
     }
     input.append_null(0);
     for (name, first) in [("ceil", -1), ("floor", -2)] {
@@ -1673,7 +1673,7 @@ fn test_vectorized_builtin_encryption_func() {
 
 #[test]
 fn vectorized_calendar_parts_match_go_zero_date_rules() {
-    use crate::{ErrorLevel, EvalErrorSql};
+    use crate::{Level, EvalErrorSql};
     use std::cell::RefCell;
     use tidb_datatype::{CoreTime, DateModes, Time, TimeType};
 
@@ -1694,11 +1694,11 @@ fn vectorized_calendar_parts_match_go_zero_date_rules() {
                 ..DateModes::default()
             }
         }
-        fn truncate_level(&self) -> ErrorLevel {
+        fn truncate_level(&self) -> Level {
             if self.strict {
-                ErrorLevel::Error
+                Level::Error
             } else {
-                ErrorLevel::Warn
+                Level::Warn
             }
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -3046,10 +3046,10 @@ fn test_in_decimal() {
     let mut input = Chunk::new_chunk_with_capacity(&[decimal.clone(), decimal], 1024);
     for i in 0..1024 {
         let text = format!("{}.{}", i % 1000, i * 1973 + 1);
-        input.append_datum(0, &Datum::Decimal(Decimal::parse_mysql(&text).0));
+        input.append_datum(0, &Datum::Decimal(Decimal::from_string(&text).0));
         input.append_datum(
             1,
-            &Datum::Decimal(Decimal::parse_mysql(&format!("{text}00")).0),
+            &Datum::Decimal(Decimal::from_string(&format!("{text}00")).0),
         );
     }
     let mut result = Column::default();

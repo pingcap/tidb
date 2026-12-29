@@ -23,7 +23,7 @@
 use tidb_planner_core_operator_physicalop::{ExchangeType, PhysicalHashJoin, PhysicalPlan};
 use tidb_sessionctx::{TiFlashClusterInfo, TiFlashFineGrainedShuffleSession};
 
-use crate::optimizer::OptimizeContext;
+use tidb_sessionctx::StmtContext;
 
 /// The step into a `PhysicalTableReader`'s `TablePlan`, beside child indexes.
 const TABLE_PLAN: usize = usize::MAX;
@@ -91,7 +91,7 @@ struct Walk<'a> {
 }
 
 /// Go `handleFineGrainedShuffle`.
-pub(crate) fn handle_fine_grained_shuffle<C: OptimizeContext>(ctx: &C, plan: &mut PhysicalPlan) {
+pub(crate) fn handle_fine_grained_shuffle(ctx: &StmtContext, plan: &mut PhysicalPlan) {
     let TiFlashFineGrainedShuffleSession {
         stream_count,
         max_threads,
@@ -485,13 +485,11 @@ mod tests {
     }
 
     fn run(stream_count: i64, max_threads: i64, partial_sort: bool) -> Vec<(String, u64)> {
-        let ctx = tidb_sessionctx::StmtContext::default().with_tiflash_fine_grained_shuffle(
-            TiFlashFineGrainedShuffleSession {
+        let ctx = tidb_sessionctx::StmtContext::default().with_vars(|vars| vars.tiflash_fine_grained_shuffle = TiFlashFineGrainedShuffleSession {
                 stream_count,
                 max_threads,
                 hash_join_v2: false,
-            },
-        );
+            });
         let mut plan = mpp_window_plan(partial_sort);
         handle_fine_grained_shuffle(&ctx, &mut plan);
         stream_counts(&plan)

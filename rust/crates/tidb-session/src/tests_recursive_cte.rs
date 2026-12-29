@@ -29,6 +29,10 @@ fn wire_error(session: &mut Session, sql: &str) -> (u16, String) {
 /// statement resources before the next command.
 #[test]
 fn cte_storage_obeys_the_session_spill_policy_and_quota() {
+    // The CTE waits for the spills it starts, which may otherwise come after
+    // its end.
+    let _spill =
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/testCTEStorageSpill", "return(true)");
     let path =
         std::env::temp_dir().join(format!("tidb-session-cte-storage-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);

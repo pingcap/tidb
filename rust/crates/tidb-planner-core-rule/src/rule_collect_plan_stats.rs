@@ -409,12 +409,21 @@ impl InterestingColumnPruner<'_> {
     }
 
     fn prune_source(&mut self, source: &mut DataSource, down: &InterestingColumnsDown) {
-        source.interesting_columns = Self::collect_for_source(source, down);
+        if self.threshold >= 0 {
+            source.interesting_columns = Self::collect_for_source(source, down);
+        }
         self.prune_source_indexes(source);
     }
 
     /// Go `pruneIndexesForDataSource`.
     fn prune_source_indexes(&mut self, source: &mut DataSource) {
+        if source.all_possible_access_paths.len() > 1 {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_PRUNE_THRESHOLD);
+        }
+        // A negative threshold turns the pruning off.
+        if self.threshold < 0 {
+            return;
+        }
         let hinted_index = source
             .all_possible_access_paths
             .iter()
@@ -459,9 +468,7 @@ impl OwnedRewrite for InterestingColumnPruner<'_> {
         match node {
             LogicalPlan::DataSource(source) => {
                 Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
-                if self.threshold >= 0 {
-                    self.prune_source(source, &down);
-                }
+                self.prune_source(source, &down);
                 Descend::Stop(())
             }
             LogicalPlan::IndexScan(scan) => {
@@ -469,9 +476,7 @@ impl OwnedRewrite for InterestingColumnPruner<'_> {
                     Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
                     // Go does not populate InterestingColumns for scan-source
                     // wrappers in `CollectColumnStatsUsage`.
-                    if self.threshold >= 0 {
-                        self.prune_source_indexes(source);
-                    }
+                    self.prune_source_indexes(source);
                 }
                 down.asked_col_groups = child_groups;
                 Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))
@@ -479,9 +484,7 @@ impl OwnedRewrite for InterestingColumnPruner<'_> {
             LogicalPlan::TableScan(scan) => {
                 if let Some(source) = scan.source.as_deref_mut() {
                     Self::record_asked_groups(source, &down.asked_col_groups, self.scale_ndv_skew_ratio);
-                    if self.threshold >= 0 {
-                        self.prune_source_indexes(source);
-                    }
+                    self.prune_source_indexes(source);
                 }
                 down.asked_col_groups = child_groups;
                 Descend::Children(tidb_planner_core_operator_logicalop::fold::Downs::from_elem(down, node.children().len()))

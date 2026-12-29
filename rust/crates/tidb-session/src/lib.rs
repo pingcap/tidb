@@ -519,10 +519,9 @@ pub struct Session {
     /// The system session an account statement's executor runs its
     /// `mysql.*` SQL on while the statement runs (Go `GetSysSession`).
     account_sql: Option<crate::user_table::AccountSql>,
-    /// The statement its node compiled ahead of the executor that runs it
-    /// ([`Session::compile_statement`]), which that executor's own compile
-    /// takes instead of building and checking the plan again.
-    precompiled: Option<crate::identity::PrecompiledStatement>,
+    /// The privilege requests the statement's `Compile` checked
+    /// ([`Session::compile_statement`]), until its observation begins.
+    compiled_privilege_requests: Vec<tidb_executor::table_privilege::TablePrivilegeRequest>,
     /// Go `preprocessor.inPrepare`: prepared DDL retains its prepared resolve context.
     in_prepare: bool,
     /// Go `Simple.IsFromRemote` / `SQLBindPlan.IsFromRemote`: the statement
@@ -532,6 +531,8 @@ pub struct Session {
     /// What the session's executors reach through Go's `Domain`; `None` for
     /// an in-process session.
     domain_services: Option<crate::domain_services::DomainServices>,
+    /// Go's `analyzeStatsHandleKey` value.
+    bound_analyze_stats_handle: Option<domain_services::AnalyzeStatsHandle>,
     /// Go `Domain.NotifyUpdateAllUsersPrivilege`: the domain's reload of
     /// every user and its announcement to every node of the cluster after
     /// FLUSH PRIVILEGES. `None` for a session with no domain, which reloads
@@ -697,10 +698,6 @@ pub struct Session {
     warnings: Vec<SqlWarn>,
     /// Go `handleQuery`'s `parserWarns` of the running multi-statement text.
     multi_statements: warnings::MultiStatements,
-    /// Why Go's prepared plan cache refused the running EXECUTE (`hint_only`
-    /// without `use_plan_cache()`, or an `ignore_plan_cache()` hint),
-    /// reported after the uncached statement's boundary.
-    pending_plan_cache_refusal: Option<&'static str>,
     /// The statement's plan is a cached one, whose hints were parsed when it
     /// was built (Go `PlanCacheValue.StmtHints`).
     hints_from_cached_plan: bool,
@@ -1174,15 +1171,18 @@ struct SessionCommitWaitState {
 }
 
 impl Session {
-    /// Builds the Go `createSessionWithOpt` state over an already selected
-    /// infoschema. Cluster bootstrap is owned by the store/domain, not by each
-    /// session opened on it.
-    fn unbootstrapped(
+    /// Go `createSessionWithOpt`, over an already selected infoschema.
+    /// Cluster bootstrap is owned by the store/domain, not by each session
+    /// opened on it.
+    fn create_session_with_opt(
         catalog: SharedCatalog,
         node: Box<crate::domain::cluster_session_node::NodeConn>,
     ) -> Self {
         // Go's package `init`s have run before any session exists.
         tidb_planner::init();
+        tidb_ddl::cluster_ddl::materialized_view::set_infer_materialized_view_schema(
+            tidb_executor::driver::infer_materialized_view_schema,
+        );
         let plan_cache_invalidation = catalog.plan_cache_invalidation();
         let stats_handle = catalog.stats_handle();
         let mut vars = SessionVars::new();
@@ -1220,10 +1220,11 @@ impl Session {
             mem_db_footprint: Arc::default(),
             catalog,
             account_sql: None,
-            precompiled: None,
+            compiled_privilege_requests: Vec::new(),
             in_prepare: false,
             from_remote: false,
             domain_services: None,
+            bound_analyze_stats_handle: None,
             privilege_change_notifier: None,
             pending_privilege_users: None,
             context_values: HashMap::new(),
@@ -1281,7 +1282,6 @@ impl Session {
             statement_retargets_txn_resource_group: false,
             warnings: Vec::new(),
             multi_statements: warnings::MultiStatements::default(),
-            pending_plan_cache_refusal: None,
             hints_from_cached_plan: false,
             in_show_warning: false,
             advisory_locks: tidb_sessionctx::advisory_lock_state::AdvisoryLockSession::default(),
@@ -2326,12 +2326,15 @@ impl Session {
     #[cfg(test)]
     pub(crate) fn on_accounts(accounts: &tidb_privilege::PrivilegeRegistry) -> Self {
         let domain = match crate::domain::mock_store::domain_of_accounts(accounts) {
-            Some(domain) => domain,
-            None => crate::domain::mock_store::MockStoreDomain::create_with_accounts(Some(
-                accounts.clone(),
-            ))
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}")),
+            Some(domain) => Ok(domain),
+            None => crate::domain::mock_store::MockStoreDomain::create_with_accounts(Some(accounts.clone())),
         };
+        Self::on_mock_store(domain)
+    }
+
+    /// A session on the booted mock store `domain`, in the `test` database.
+    fn on_mock_store(domain: Result<std::sync::Arc<crate::domain::mock_store::MockStoreDomain>, String>) -> Self {
+        let domain = domain.unwrap_or_else(|error| panic!("boot the mock store: {error}"));
         let mut session = domain
             .new_session()
             .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
@@ -2349,25 +2352,13 @@ impl Session {
     /// When the embedded store cannot boot, as Go's testkit fails the test.
     #[must_use]
     pub fn new_on_mock_store() -> Self {
-        let domain = crate::domain::mock_store::MockStoreDomain::create()
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
-        let mut session = domain
-            .new_session()
-            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
-        session.use_test_database();
-        session
+        Self::on_mock_store(crate::domain::mock_store::MockStoreDomain::create())
     }
 
     /// [`Self::new_on_mock_store`] over a store booted with `lease` as its
     /// schema lease (Go `testkit.CreateMockStoreAndDomainWithSchemaLease`).
     pub fn new_on_mock_store_with_schema_lease(lease: std::time::Duration) -> Self {
-        let domain = crate::domain::mock_store::MockStoreDomain::create_with_schema_lease(lease)
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
-        let mut session = domain
-            .new_session()
-            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
-        session.use_test_database();
-        session
+        Self::on_mock_store(crate::domain::mock_store::MockStoreDomain::create_with_schema_lease(lease))
     }
 
     /// [`Self::new_on_mock_store`] over a store with `nodes` TiFlash stores
@@ -2378,13 +2369,7 @@ impl Session {
     /// When the embedded store cannot boot.
     #[must_use]
     pub fn new_with_mock_tiflash(nodes: usize) -> Self {
-        let domain = crate::domain::mock_store::MockStoreDomain::create_with_mock_tiflash(nodes)
-            .unwrap_or_else(|error| panic!("boot the mock store: {error}"));
-        let mut session = domain
-            .new_session()
-            .unwrap_or_else(|error| panic!("open a mock store session: {error}"));
-        session.use_test_database();
-        session
+        Self::on_mock_store(crate::domain::mock_store::MockStoreDomain::create_with_mock_tiflash(nodes))
     }
 
     /// The `use test` the ported Go tests begin with (Go's `CurrentDB` starts
@@ -2691,7 +2676,7 @@ impl Session {
         catalog: SharedCatalog,
         node: Box<crate::domain::cluster_session_node::NodeConn>,
     ) -> Self {
-        Session::unbootstrapped(catalog, node)
+        Session::create_session_with_opt(catalog, node)
     }
 
     /// Another connection to the store whose session `catalog` came from, as
@@ -2751,40 +2736,11 @@ impl Session {
         &mut self,
         stmt: Stmt,
         sql: &str,
+        compiled: Option<&mut crate::identity::CompiledStmt>,
     ) -> Result<StmtOutput, DriverError> {
         self.run_with_columns_using(sql, false, move |session| {
-            session.execute_statement_owned(stmt, sql)
-        })
-        .map(|(output, _)| output)
-    }
-
-    /// Runs an owned bound statement while reusing the prepared SQL text.
-    /// Binary-protocol callers already have both values, so restoring the AST
-    /// merely to obtain text would add work to every execute.
-    pub fn run_parsed_bound_owned_for(
-        &mut self,
-        bound: tidb_ast::Stmt,
-        prepared: &PreparedAst,
-    ) -> Result<StmtOutput, DriverError> {
-        self.run_parsed_bound_owned_with_requests(
-            bound,
-            prepared.sql(),
-            prepared.privilege_requests(),
-            prepared.uncacheable_reason(),
-        )
-    }
-
-    /// [`Self::run_parsed_bound_owned_for`] with the retained definition's
-    /// pieces already in hand (the text `EXECUTE` path keeps its own).
-    pub(crate) fn run_parsed_bound_owned_with_requests(
-        &mut self,
-        bound: tidb_ast::Stmt,
-        sql: &str,
-        privilege_requests: &[tidb_executor::table_privilege::TablePrivilegeRequest],
-        uncacheable_reason: Option<&str>,
-    ) -> Result<StmtOutput, DriverError> {
-        self.run_with_columns_using(sql, false, move |session| {
-            session.execute_statement_parsed(bound, sql, privilege_requests, uncacheable_reason)
+            session.begin_text_statement_boundary(&stmt);
+            session.execute_parsed_statement(sql, stmt, None, compiled.into())
         })
         .map(|(output, _)| output)
     }
@@ -3524,10 +3480,21 @@ impl Session {
         }))
     }
 
+    /// Go `ExecuteStmt`: the error of a statement that failed to compile
+    /// ("Compiling evaluates the subqueries and constants of the statement")
+    /// or to run is `StmtCtx.RedactExecError(err)`.
+    pub(crate) fn redact_exec_error(&self, error: DriverError) -> DriverError {
+        if !self.stmt_ctx_shared.redact_diagnostics() {
+            return error;
+        }
+        tidb_executor::adapter::redact_mysql_error(error.clone().to_mysql_error()).map_or(error, DriverError::Mysql)
+    }
+
     fn finish_statement_execution(
         &mut self,
         result: Result<StmtOutput, DriverError>,
     ) -> Result<StmtOutput, DriverError> {
+        let result = result.map_err(|error| self.redact_exec_error(error));
         let completion = result
             .as_ref()
             .map(StatementCompletion::from)
@@ -3964,6 +3931,10 @@ impl tidb_executor::sessionctx::SessionContext for Session {
 }
 
 impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
+    fn has_local_temporary_table(&self, database: &str, table: &str) -> bool {
+        self.is_local_temporary_table(database, table)
+    }
+
     fn snapshot_ts(&self) -> u64 { self.vars.snapshot_ts() }
 
     fn keyspace_name(&self) -> String { self.keyspace_context().name().to_owned() }
@@ -4026,6 +3997,10 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
         Some((row.user, host))
     }
 
+    fn global_vars_accessor(&self) -> Option<std::sync::Arc<dyn tidb_variable::GlobalVarAccessor>> {
+        Some(self.vars.global_sysvars())
+    }
+
     fn analyze_plan_vars(&self) -> tidb_planner::plan_builder::analyze::AnalyzePlanVars {
         use tidb_vardef::tidb_vars;
         let vars = &self.vars;
@@ -4039,75 +4014,53 @@ impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
             analyze_skip_column_types: system(tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES)
                 .map(|value| tidb_variable::varsutil::parse_analyze_skip_column_types(&value))
                 .unwrap_or_default(),
-            // Go `vardef.PersistAnalyzeOptions` / `vardef.AnalyzeColumnOptions`:
-            // the session's keyspace's, set by the global variables' hooks.
-            persist_analyze_options: vars.vardef().persist_analyze_options().load(std::sync::atomic::Ordering::SeqCst),
-            default_num_buckets: vars.vardef().analyze_default_num_buckets().load(std::sync::atomic::Ordering::SeqCst),
-            default_num_topn: vars.vardef().analyze_default_num_top_n().load(std::sync::atomic::Ordering::SeqCst),
-            analyze_sampled_ndv_threshold: vars
-                .vardef()
-                .analyze_sampled_ndv_threshold()
-                .load(std::sync::atomic::Ordering::SeqCst),
-            analyze_column_options: {
-                let value = vars
-                    .vardef()
-                    .analyze_column_options()
-                    .read()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone();
-                if value.is_empty() {
-                    tidb_vardef::defaults::DEF_TIDB_ANALYZE_COLUMN_OPTIONS.to_owned()
-                } else {
-                    value
-                }
-            },
         }
     }
 
-    fn exec_restricted_sql(
+    fn exec_rows_in_stats_pool(
         &self,
         sql: &str,
         args: &[tidb_sqlescape::SqlArg],
     ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_planner_core_base::PlanError> {
-        // Go `kv.InternalTxnStatsForegroundPriority`.
-        tidb_executor::memtable_reader::exec_restricted_sql_over(
+        let Some(handle) = self.analyze_stats_handle() else {
+            return Ok(Vec::new());
+        };
+        // Deliberately not the analyze source: reading saved options is
+        // lightweight metadata work, not the heavy scan that background
+        // throttling targets.
+        let ctx = tidb_kv::with_internal_source_type(
             &tidb_gocontext::Context::background(),
-            self.restricted_sql_executor().as_deref(),
-            "StatsForegroundPriority",
-            sql,
-            args,
-        )
-        .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
+            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+        );
+        handle
+            .plan
+            .exec_rows(&ctx, sql, args)
+            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
     fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_planner_core_base::PlanError> {
-        let Some(services) = self.domain_services() else {
+        let Some(handle) = self.analyze_stats_handle() else {
             return Ok(Vec::new());
         };
-        services
-            .analyze_plan
+        handle
+            .plan
             .get_predicate_columns(table)
             .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool {
-        self.domain_services()
-            .is_none_or(|services| services.analyze_plan.analyze_version_matches(physical_id, table, version))
-    }
-
-    fn analyze_version_matches_for_table(&self, table: &tidb_model::TableInfo, version: i64) -> bool {
-        // Go `statsAnalyze.AnalyzeVersionMatchesForTable`: the global stats,
-        // then each partition's.
-        if !self.analyze_version_matches(table.id, table, version) {
-            return false;
-        }
-        let Some(pi) = table.get_partition_info() else {
-            return true;
+    fn analyze_version_matches(
+        &self,
+        physical_ids: &[i64],
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> Result<bool, tidb_planner_core_base::PlanError> {
+        let Some(handle) = self.analyze_stats_handle() else {
+            return Ok(true);
         };
-        let definitions = pi.read().definitions.snapshot();
-        definitions
-            .iter()
-            .all(|def| self.analyze_version_matches(def.id, table, version))
+        handle
+            .plan
+            .analyze_version_matches(physical_ids, table, version)
+            .map_err(|error| tidb_planner_core_base::PlanError::from(error.to_mysql_error()))
     }
 
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool {
@@ -4212,13 +4165,18 @@ impl tidb_sessionctx::SessionTxnFuture for PipelinedDmlDecision {
         self.bulk_dml_enabled
     }
 
-    /// Go `usePipelinedDmlOrWarn`.
-    fn use_pipelined_dml_or_warn(
+    /// Go `usePipelinedDML`.
+    fn use_pipelined_dml(
         &self,
         ctx: &tidb_sessionctx::StmtContext,
         is: &dyn std::any::Any,
+        warn: bool,
     ) -> Option<tikv_client::PipelinedTxnOptions> {
-        let warn = |message: &str| ctx.append_warning_parts(tidb_errno::errcode::ErrUnknown, message);
+        let warn = |message: &str| {
+            if warn {
+                ctx.append_warning_parts(tidb_errno::errcode::ErrUnknown, message);
+            }
+        };
         if !self.bulk_dml_enabled || self.read_only {
             return None;
         }
@@ -4536,9 +4494,9 @@ pub(crate) struct StatementHandles {
     /// issuer last copied ([`Session::restricted_sql_issuer`]).
     pub(crate) restricted_sql_issuer_refreshed: std::cell::Cell<Option<(u64, usize)>>,
     /// A cached DML plan's preprocessing, staged for the execution about to
-    /// enter the compile funnel ([`Session::stage_cached_dml_preprocess`]);
+    /// enter the compile funnel ([`Session::cached_dml_preprocess`]);
     /// taken there or cleared.
-    pub(crate) staged_preprocess: Option<StagedPreprocess>,
+    pub(crate) staged_preprocess: Option<tidb_planner::preprocess::PreprocessorReturn>,
     /// The binding whose hints the EXECUTE about to enter the compile funnel
     /// carries, and the statement with its own
     /// ([`Session::hand_over_prepared_binding`]); taken there.
@@ -4786,14 +4744,7 @@ impl StatementHandles {
 pub(crate) struct SpentObservation {
     pub(crate) phases: std::sync::Arc<tidb_goruntime::sync::Mutex<tidb_executor::exec_stmt_observation::StatementPhases>>,
     pub(crate) cop_stats: std::sync::Arc<tidb_execdetails::exec_details::SyncExecDetails>,
+    /// The details of its ctx, which the server's retry of it reads.
+    pub(crate) ctx: crate::user_table::StatementCtxDetails,
 }
 
-/// A statement's preprocessing done before the compile funnel, which takes
-/// it instead of walking the statement.
-pub(crate) enum StagedPreprocess {
-    /// The funnel replaces the statement it is handed with this walked one.
-    Replace(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn),
-    /// The funnel is handed the walked statement itself: only the walk's
-    /// results.
-    Walked(tidb_planner::preprocess::PreprocessorReturn),
-}

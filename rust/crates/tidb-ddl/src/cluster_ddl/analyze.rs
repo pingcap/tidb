@@ -72,7 +72,7 @@ pub(crate) fn check_need_analyze(job: &Job, tbl_info: &TableInfo) -> bool {
         .any(|idx| idx.read().state == SchemaState::WRITE_REORGANIZATION)
 }
 
-fn set_analyze_state(job: &Job, state: i8) {
+pub(super) fn set_analyze_state(job: &Job, state: i8) {
     if let Some(meta) = &job.reorg_meta {
         meta.write().analyze_state = state;
     }

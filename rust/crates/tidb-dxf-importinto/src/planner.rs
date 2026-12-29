@@ -194,32 +194,14 @@ pub(crate) fn sort_store(ctx: &tidb_gocontext::Context, plan: &Plan) -> Result<s
     tidb_executor_importer::get_sort_store(ctx, &plan.cloud_storage_uri).map_err(crate::driver)
 }
 
-/// Go `handle.NewObjStoreWithRecording` with a step's deferred merge: the
-/// plan's global-sort storage, whose requests go into the subtask summary
-/// and whose access goes to the meter recorder when it is dropped.
-pub(crate) struct RecordedObjStore {
-    pub(crate) store: std::sync::Arc<dyn tidb_objstore::storeapi::Storage>,
-    pub(crate) rec: std::sync::Arc<tidb_objstore_recording::AccessStats>,
-    summary: std::sync::Arc<tidb_dxf_execute::SubtaskSummary>,
-    meter_rec: std::sync::Arc<tidb_dxf_metering::Recorder>,
-}
-
-impl Drop for RecordedObjStore {
-    fn drop(&mut self) {
-        self.summary.merge_obj_store_requests(&self.rec.requests);
-        self.meter_rec.merge_obj_store_access(&self.rec);
-    }
-}
-
 /// Go `handle.NewObjStoreWithRecording(ctx, plan.CloudStorageURI)`.
 pub(crate) fn new_obj_store_with_recording(
     ctx: &tidb_gocontext::Context,
     plan: &Plan,
     summary: &std::sync::Arc<tidb_dxf_execute::SubtaskSummary>,
     meter_rec: std::sync::Arc<tidb_dxf_metering::Recorder>,
-) -> Result<RecordedObjStore, Error> {
-    let (rec, store) = tidb_dxf_handle::new_obj_store_with_recording(ctx, &plan.cloud_storage_uri).map_err(plain)?;
-    Ok(RecordedObjStore { store, rec, summary: std::sync::Arc::clone(summary), meter_rec })
+) -> Result<tidb_dxf_handle::RecordedObjStore, Error> {
+    tidb_dxf_handle::RecordedObjStore::new(ctx, &plan.cloud_storage_uri, summary, meter_rec).map_err(plain)
 }
 
 /// Go `ImportSpec`, `MergeSortSpec`, `WriteIngestSpec`,

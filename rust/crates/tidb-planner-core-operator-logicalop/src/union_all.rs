@@ -37,9 +37,6 @@
 //!   the enum-level driver, which owns the children. The LOCAL contract —
 //!   every predicate is offered to EVERY child and NOTHING survives to the
 //!   parent — is [`LogicalUnionAll::predicate_push_down_local`].
-//! * `ExtractFD` needs `pkg/planner/funcdep` (`fd.FindCommonEquivClasses`,
-//!   `FDSet.MakeNotNull`), which is not transcreated; see the
-//!   [`crate::BaseLogicalPlan`] header.
 //! * `PruneColumns`' repair step — inserting a `LogicalProjection` over a child
 //!   whose schema grew wider than the union's — needs the child plans, so its
 //!   TEST lands here as [`LogicalUnionAll::child_needs_pruning_projection`] and
@@ -48,6 +45,8 @@
 use tidb_expr::column::Column;
 use tidb_expr::schema::Schema;
 
+use tidb_funcdep::FdSet;
+use crate::functional_dependencies::{schema_columns, FdExtractionContext};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::PossiblePropertiesInfo;
@@ -209,6 +208,23 @@ impl LogicalUnionAll {
             orders: Vec::new(),
             has_tiflash,
         }
+    }
+
+    /// Go `LogicalUnionAll.ExtractFD` (`logical_union_all.go`): what holds in
+    /// every child.
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let child_fds =
+            self.base.children().iter().map(|child| child.extract_fd_with_context(ctx)).collect::<Vec<_>>();
+        let mut fds = FdSet::new();
+        let mut not_null = schema_columns(self.base.base.schema());
+        for child in &child_fds {
+            not_null.intersection_with(&child.not_null_cols);
+        }
+        fds.make_not_null(not_null);
+        for class in tidb_funcdep::find_common_equiv_classes(&child_fds.iter().collect::<Vec<_>>()) {
+            fds.add_equivalence_union(class);
+        }
+        fds
     }
 
     /// This operator's own fields with NO children; see

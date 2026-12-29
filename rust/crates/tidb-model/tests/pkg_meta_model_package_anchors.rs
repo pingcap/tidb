@@ -358,10 +358,8 @@ fn pkg_meta_model_schema_diff_affected_options_boundary() {
 #[test]
 fn pkg_meta_model_job_runtime_representation() {
     let multi = MultiSchemaInfo::default();
-    assert!(!multi.add_columns.is_allocated());
-    assert!(!multi.add_indexes.is_allocated());
-    assert!(multi.add_columns.is_empty());
-    assert!(multi.add_indexes.is_empty());
+    assert!(!multi.sub_jobs.is_allocated());
+    assert!(multi.sub_jobs.is_empty());
     assert!(GoAny::nil().is_nil());
     let job = GoShared::new(Job::default());
     let wrapper = tidb_model::JobW::new(Some(job.clone()), GoSharedSlice::from_vec(Vec::new()));

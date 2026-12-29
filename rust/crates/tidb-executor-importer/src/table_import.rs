@@ -2,7 +2,6 @@
 //! engines, encoders and parsers one import of one table runs on, over the
 //! local backend.
 
-use std::os::unix::fs::DirBuilderExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +16,7 @@ use tidb_ingestor_ingestctrl::local::{Backend, Ingestor};
 use tidb_lightning_backend::{ClosedEngine, EngineConfig, EngineManager, OpenedEngine, TableInfo};
 use tidb_lightning_backend_encode::{EncodingConfig, SessionOptions};
 use tidb_lightning_backend_kv::PanickingAllocators;
-use tidb_lightning_mydump::{Compression, Parser, SourceFileMeta, SourceType};
+use tidb_lightning_mydump::{Parser, SourceFileMeta};
 
 use tidb_lightning_verification::KvGroupChecksum;
 use tidb_log::{Field, Logger, Value};
@@ -155,7 +154,7 @@ pub fn prepare_sort_dir(
             std::fs::remove_file(&import_dir).map_err(|err| err.to_string())?;
         }
         e.logger.info("import dir not exists, create it", &[import_dir_field.clone()]);
-        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&import_dir).map_err(|err| {
+        tidb_goruntime::go_os::mkdir_all(&import_dir, 0o700).map_err(|err| {
             e.logger.error("failed to make dir", &[import_dir_field, tidb_logutil::zap_error(&err)]);
             err.to_string()
         })?;
@@ -744,35 +743,14 @@ pub fn post_process(
     result
 }
 
-fn source_type_of(t: i32) -> SourceType {
-    match t {
-        x if x == SourceType::SQL as i32 => SourceType::SQL,
-        x if x == SourceType::CSV as i32 => SourceType::CSV,
-        x if x == SourceType::Parquet as i32 => SourceType::Parquet,
-        _ => SourceType::Ignore,
-    }
-}
-
-fn compression_of(c: i32) -> Compression {
-    match c {
-        1 => Compression::GZ,
-        2 => Compression::LZ4,
-        3 => Compression::ZStd,
-        4 => Compression::XZ,
-        5 => Compression::LZO,
-        6 => Compression::Snappy,
-        _ => Compression::None,
-    }
-}
-
 impl Chunk {
     /// Go `toSourceFileMeta`.
     #[must_use]
     pub fn to_source_file_meta(&self) -> SourceFileMeta {
         SourceFileMeta {
             path: self.path.clone(),
-            r#type: source_type_of(self.r#type),
-            compression: compression_of(self.compression),
+            r#type: self.r#type,
+            compression: self.compression,
             file_size: self.file_size,
             parquet_meta: self.parquet_meta.clone(),
             ..SourceFileMeta::default()
@@ -890,8 +868,8 @@ impl LoadDataController {
                 end_offset: region.chunk.end_offset,
                 prev_row_id_max: region.chunk.prev_row_id_max,
                 row_id_max: region.chunk.row_id_max,
-                r#type: region.file_meta.r#type as i32,
-                compression: region.file_meta.compression as i32,
+                r#type: region.file_meta.r#type,
+                compression: region.file_meta.compression,
                 timestamp,
                 parquet_meta: region.file_meta.parquet_meta.clone(),
             });
@@ -913,7 +891,16 @@ impl LoadDataController {
     pub fn get_parser(&self, ctx: &Context, chunk: &Chunk) -> Result<Box<dyn Parser + Send>, String> {
         let store = self.data_store.clone().ok_or_else(|| "the import has no data store".to_owned())?;
         let file_meta = chunk.to_source_file_meta();
-        let mut parser = super::new_load_data_parser(ctx, &self.plan, &self.generate_csv_config(), &store, &file_meta)?;
+        let info = super::LoadDataReaderInfo {
+            opener: Box::new(|ctx| {
+                let cfg = tidb_objstore::compressedio::DecompressConfig { zstd_decode_concurrency: 1 };
+                tidb_lightning_mydump::open_reader(ctx, &file_meta, &store, cfg).map_err(super::plain_error)
+            }),
+            remote: Some(&file_meta),
+        };
+        let mut parser =
+            super::new_load_data_parser(ctx, &self.plan, &self.generate_csv_config(), Some(&store), info)
+                .map_err(|e| e.error_string())?;
         if chunk.offset == 0 {
             super::handle_skip_n_rows(parser.as_mut(), self.plan.ignore_lines).map_err(|e| e.to_string())?;
             parser.set_row_id(chunk.prev_row_id_max);

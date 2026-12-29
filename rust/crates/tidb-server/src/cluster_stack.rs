@@ -351,6 +351,8 @@ fn bootstrap_session(process: &NodeProcess<'_>) -> Result<(), RunConfiguredNodeE
     let splits = tidb_session::bootstrap_publish::init_system_tables(&opener, COPROCESSOR_QUERY_TIMEOUT)
         .map_err(engine_error)?;
     split_bootstrap_tables(process, &splits);
+    tidb_session::mysql_bootstrap::init_tidb_schema_cache_size(&opener, CONTROL_PLANE_TIMEOUT)
+        .map_err(engine_error)?;
     // Go `getStoreBootstrapVersionWithCache`.
     let upgrade_store =
         tidb_session::bootstrap::TxnUpgradeStore::new(&opener, COPROCESSOR_QUERY_TIMEOUT);
@@ -641,18 +643,7 @@ fn bootstrap(
                     &[tidb_log::Field::new("error", tidb_log::Value::Str(error))],
                 );
             }
-            let published = tidb_session::bootstrap_publish::publish_bootstrap_on(
-                &domain.factory,
-                &opener,
-                COPROCESSOR_QUERY_TIMEOUT,
-            )
-            .map_err(engine_error)?;
-            tidb_session::bootstrap_publish::notify_committed_bootstrap(
-                published.schema_version,
-                None,
-            )
-            .map_err(engine_error)?;
-            // Go `bootstrap(s)`: `doDMLWorks(s)` after `doDDLWorks(s)`.
+            tidb_session::bootstrap_publish::do_ddl_works(&domain.factory).map_err(engine_error)?;
             let state_syncer = domain
                 .factory
                 .ddl
@@ -664,7 +655,6 @@ fn bootstrap(
                 state_syncer.as_ref(),
             )
             .map_err(engine_error)?;
-            split_bootstrap_tables(process, &published.splits);
             tidb_session::bootstrap_publish::log_bootstrap_successful(start_time);
             return Ok(());
         }

@@ -146,6 +146,16 @@ impl PartialEq for TableRef {
     }
 }
 
+/// The names of a statement's `Tables`, one after the other.
+pub(crate) fn restore_table_names(names: &[crate::NamePath], out: &mut String, context: &RestoreContext) {
+    for (index, name) in names.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        restore_table_name(name, out, context);
+    }
+}
+
 /// Go `TableName.restoreName`: the name with its database, the context's
 /// default one when none is written.
 pub(crate) fn restore_table_name(name: &[crate::Name], out: &mut String, context: &RestoreContext) {

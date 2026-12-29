@@ -17,7 +17,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::task::TaskType;
-use crate::task_type::{BACKFILL, IMPORT_INTO, TASK_TYPE_EXAMPLE};
+use crate::task_type::{AUTO_ANALYZE, BACKFILL, IMPORT_INTO, TASK_TYPE_EXAMPLE};
 
 /// Go `Step`: the step of a task.
 ///
@@ -62,6 +62,8 @@ pub fn step_2_str(t: &TaskType, s: Step) -> String {
         import_into_step2str(s)
     } else if *t == TASK_TYPE_EXAMPLE {
         example_step2str(s)
+    } else if *t == AUTO_ANALYZE {
+        auto_analyze_step2str(s)
     } else {
         format!("unknown type {t}")
     }
@@ -95,6 +97,17 @@ fn example_step2str(s: Step) -> String {
         STEP_THREE => "three".to_owned(),
         _ => unknown_step_str(s),
     }
+}
+
+/// Go `AutoAnalyzeStepRun`: runs the analyze statement in a single subtask.
+/// The steps of the task type: StepInit -> AutoAnalyzeStepRun -> StepDone.
+pub const AUTO_ANALYZE_STEP_RUN: Step = Step(1);
+
+fn auto_analyze_step2str(s: Step) -> String {
+    if s == AUTO_ANALYZE_STEP_RUN {
+        return "run".to_owned();
+    }
+    unknown_step_str(s)
 }
 
 // Steps of IMPORT INTO, each step is represented by one or multiple subtasks.
@@ -241,6 +254,12 @@ mod tests {
         assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, STEP_PREPARED), "prepared");
         assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, STEP_DONE), "done");
         assert_eq!(step_2_str(&TASK_TYPE_EXAMPLE, Step(333)), "unknown step 333");
+
+        // auto analyze
+        assert_eq!(step_2_str(&AUTO_ANALYZE, STEP_INIT), "init");
+        assert_eq!(step_2_str(&AUTO_ANALYZE, AUTO_ANALYZE_STEP_RUN), "run");
+        assert_eq!(step_2_str(&AUTO_ANALYZE, STEP_DONE), "done");
+        assert_eq!(step_2_str(&AUTO_ANALYZE, Step(2)), "unknown step 2");
 
         // unknown type
         assert_eq!(

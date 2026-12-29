@@ -18,13 +18,14 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
+use tidb_goruntime::chan::{bounded, never};
 use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use crate::mdl_enabled;
 
 use crate::{
-    AllServerInfo, Context, DoneCh, GlobalVerRx, SharedRecv, SyncSummary, Syncer, WatchEvent,
+    AllServerInfo, Context, DoneCh, SyncSummary, Syncer, WatchChan, WatchResponse,
 };
 
 /// Go `checkVersionsInterval`.
@@ -34,7 +35,7 @@ const CHECK_VERSIONS_INTERVAL: Duration = Duration::from_millis(2);
 pub struct MemSyncer {
     self_schema_version: AtomicI64,
     mdl_schema_versions: Mutex<HashMap<i64, i64>>,
-    global_ver: Mutex<Option<(tidb_goruntime::chan::Sender<WatchEvent>, GlobalVerRx)>>,
+    global_ver: Mutex<Option<(tidb_goruntime::chan::Sender<WatchResponse>, WatchChan)>>,
     mock_session: Mutex<Option<(tidb_goruntime::chan::Sender<()>, DoneCh)>>,
 }
 
@@ -67,24 +68,6 @@ impl MemSyncer {
     }
 }
 
-fn fresh_channel<T>() -> (tidb_goruntime::chan::Sender<T>, SharedRecv<T>) {
-    let (sender, receiver) = tidb_goruntime::chan::bounded::<T>(1);
-    (sender, SharedRecv::new(receiver))
-}
-
-fn fresh_global_channel() -> (tidb_goruntime::chan::Sender<WatchEvent>, GlobalVerRx) {
-    let (sender, receiver) = tidb_goruntime::chan::bounded::<WatchEvent>(1);
-    (sender, SharedRecv::new(receiver))
-}
-
-fn never_channel<T>() -> SharedRecv<T> {
-    let (sender, receiver) = tidb_goruntime::chan::unbounded::<T>();
-    // Go's nil receive channel blocks forever. Keeping this sender alive for
-    // the process lifetime is the native equivalent.
-    std::mem::forget(sender);
-    SharedRecv::new(receiver)
-}
-
 impl Syncer for MemSyncer {
     /// Go `Init`.
     fn init(&self, _ctx: &Context) -> Result<(), String> {
@@ -92,14 +75,15 @@ impl Syncer for MemSyncer {
             .mdl_schema_versions
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = HashMap::new();
+        let (sender, receiver) = bounded(1);
         *self
             .global_ver
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh_global_channel());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((sender, receiver.into()));
         *self
             .mock_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh_channel::<()>());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bounded(1));
         Ok(())
     }
 
@@ -129,21 +113,18 @@ impl Syncer for MemSyncer {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some((sender, _)) = slot.as_ref() {
-            let _ = sender.try_send(WatchEvent::default());
+            let _ = sender.try_send(WatchResponse::default());
         }
         Ok(())
     }
 
     /// Go `GlobalVersionCh`.
-    fn global_version_ch(&self) -> GlobalVerRx {
+    fn global_version_ch(&self) -> Option<WatchChan> {
         let slot = self
             .global_ver
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match slot.as_ref() {
-            Some((_, receiver)) => receiver.clone(),
-            None => never_channel(),
-        }
+        slot.as_ref().map(|(_, receiver)| receiver.clone())
     }
 
     /// Go `WatchGlobalSchemaVer`.
@@ -156,7 +137,7 @@ impl Syncer for MemSyncer {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .as_ref()
             .map(|(_, receiver)| receiver.clone())
-            .unwrap_or_else(never_channel)
+            .unwrap_or_else(never)
     }
 
     /// Go `Restart`.
@@ -164,7 +145,7 @@ impl Syncer for MemSyncer {
         *self
             .mock_session
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(fresh_channel::<()>());
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(bounded(1));
         Ok(())
     }
 

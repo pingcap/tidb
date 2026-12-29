@@ -117,7 +117,7 @@ fn main() {
         benchmark_encode_int_with_out_size,
     );
 
-    let decimal = Decimal::from_signed_literal("1211.1211113");
+    let decimal = Decimal::from_literal("1211.1211113");
     let mut decimal_bytes = Vec::new();
     encode_decimal_fixed(&mut decimal_bytes, &decimal, 0, 0).unwrap();
     measure("BenchmarkDecodeDecimal", || {
@@ -133,7 +133,7 @@ fn main() {
 
     let row_values = vec![
         Datum::Int(1),
-        Datum::new_collation_string(b"abc", Collation::DEFAULT),
+        Datum::new_collation_string_datum(b"abc", Collation::DEFAULT),
         Datum::Real(1.1),
     ];
     let mut checksum_row = RowData {

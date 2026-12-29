@@ -308,7 +308,7 @@ pub fn cluster_image_from_registry(registry: &PrivilegeRegistry) -> ClusterPrivi
                     password_reuse_history: record.password_reuse_history,
                     password_reuse_time: record.password_reuse_time,
                     token_issuer: record.auth_token_issuer.clone(),
-                    password_locking: crate::account_policy::PasswordLocking::from_attributes(
+                    password_locking: crate::account_policy::PasswordLocking::parse_json(
                         user_attributes.as_deref(),
                     )
                     .expect("registry produces valid policy"),

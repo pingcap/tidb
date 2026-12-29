@@ -36,11 +36,6 @@ mod merge_tests;
 
 pub use crate::backfilling::ReorgBatch;
 
-/// Go `kv.Key.Next`.
-fn key_next(key: &[u8]) -> Vec<u8> {
-    Key::from(key).next().into_bytes()
-}
-
 /// Go `GetRangeEndKey`: the key past the last record in `[start, end)` at
 /// this storage's snapshot, `start.Next()` when there is none, so a backfill
 /// task does not chase rows written after it was cut.
@@ -52,7 +47,7 @@ pub fn get_range_end_key(
     let mut iter = store.iter_reverse(Some(&Key::from_bytes(end.to_vec())), Some(&Key::from_bytes(start.to_vec())))?;
     let last = iter.valid().then(|| iter.key().as_bytes().to_vec());
     iter.close();
-    Ok(key_next(last.as_deref().unwrap_or(start)))
+    Ok(Key::from(last.as_deref().unwrap_or(start)).next().into_bytes())
 }
 
 /// Go's DDL backfill (`addIndexTxnWorker.BackfillData`, the column and temp-index workers) over a [`TableCommon`].
@@ -240,7 +235,7 @@ fn fetch_rows(
     batch_cnt: usize,
     decode_context: &RowDecodeContext,
 ) -> Result<(Rows, ReorgBatch), KvTableError> {
-    let decoder = table.row_decoder(None, decode_context)?;
+    let decoder = table.row_decoder_writable(decode_context)?;
     crate::backfilling::iterate_snapshot_keys(
         store,
         start,
@@ -533,7 +528,7 @@ impl KvTableBackfill for TableCommon {
             iter.close();
             last
         };
-        let end = last.map_or_else(|| key_next(&start), |last| key_next(&last));
+        let end = Key::from(last.as_ref().unwrap_or(&start).as_slice()).next().into_bytes();
         Ok(Some((start, end)))
     }
 
@@ -693,7 +688,7 @@ impl KvTableBackfill for TableCommon {
             .original()
             .to_owned();
         let zone = decode_context.zone().clone();
-        let decoder = self.row_decoder(None, decode_context)?;
+        let decoder = self.row_decoder_writable(decode_context)?;
         let types: std::collections::BTreeMap<i64, tidb_datatype::FieldType> = self
             .deletable_columns()
             .iter()

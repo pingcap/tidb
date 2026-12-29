@@ -44,6 +44,7 @@
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]
 use tidb_jemalloc as _;
+mod clone_shallow;
 #[cfg(test)]
 mod physical_sort_tests;
 
@@ -59,6 +60,8 @@ pub mod physical_calc_found_rows;
 pub mod physical_common_plans;
 pub mod physical_hash_agg;
 pub mod physical_hash_join;
+pub mod physical_indexlookup;
+pub mod physical_indexlookup_reader;
 pub mod physical_merge_join;
 pub mod physical_stream_agg;
 pub mod physical_topn;
@@ -76,6 +79,8 @@ pub use exhaust_context::ExhaustContext;
 pub use part_info::PhysPlanPartInfo;
 pub use physical_hash_agg::PhysicalHashAgg;
 pub use physical_hash_join::{can_use_hash_join_v2, new_physical_hash_join, PhysicalHashJoin};
+pub use physical_indexlookup::PhysicalLocalIndexLookUp;
+pub use physical_indexlookup_reader::PhysicalIndexLookUpReader;
 pub use physical_merge_join::{calc_child_expected_cnt, get_merge_join, should_skip_hash_join, PhysicalMergeJoin};
 pub use physical_stream_agg::PhysicalStreamAgg;
 pub use physical_topn::{exhaust_physical_plans_4_logical_top_n, PhysicalTopN};
@@ -95,7 +100,7 @@ use tidb_expr::schema::Schema;
 use tidb_planner_costusage::CostVer2;
 use tidb_planner_core_base::LogicalJoinType;
 use tidb_planner_property::{
-    ColumnSortItem, MppPartitionType, PhysicalProperty, TaskType,
+    SortItem, MppPartitionType, PhysicalProperty, TaskType,
 };
 use crate::physical_table_reader::{
     ReadReqType, TableScanCountError,
@@ -387,8 +392,8 @@ pub fn exhaust_physical_plans_4_logical_selection(
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.conditions,
             tidb_kv::store_type::StoreType::TiFlash,
-            ctx.blacklist,
-            &enforce::push_down_reporter(ctx.session),
+            ctx.sctx.expr_pushdown_blacklist(),
+            &enforce::push_down_reporter(Some(ctx.sctx)),
         );
     if prop.task_tp != TaskType::Mpp && ctx.mpp_allowed && can_push_down_to_tiflash {
         child_props.push(PhysicalProperty { task_tp: TaskType::Mpp, ..prop.clone_essential_fields() });
@@ -507,7 +512,7 @@ pub fn exhaust_physical_plans_4_logical_projection(
         return Vec::new();
     };
     let stats = ctx.scale_by_expect_cnt(&p.base, prop);
-    let report = enforce::push_down_reporter(ctx.session);
+    let report = enforce::push_down_reporter(Some(ctx.sctx));
     let mut child_props = vec![child_prop.clone()];
     // lift the recursive check of canPushToCop(tiFlash)
     if child_prop.skip_scan_info.is_none()
@@ -517,7 +522,7 @@ pub fn exhaust_physical_plans_4_logical_projection(
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.exprs,
             tidb_kv::store_type::StoreType::TiFlash,
-            ctx.blacklist,
+            ctx.sctx.expr_pushdown_blacklist(),
             &report,
         )
     {
@@ -532,13 +537,16 @@ pub fn exhaust_physical_plans_4_logical_projection(
         .and_then(tidb_planner_core_operator_logicalop::LogicalPlan::schema)
         .map_or(0, Schema::len);
     let contains_virtual_column = tidb_expr::expr_util::contain_virtual_column(&p.exprs);
+    if child_prop.task_tp != TaskType::CopSingleRead {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PROJECTION_PUSH_DOWN);
+    }
     // lift the recursive check of canPushToCop(tikv)
     if child_prop.task_tp != TaskType::CopSingleRead
-        && ctx.allow_projection_push_down
+        && ctx.sctx.allow_projection_push_down()
         && tidb_expr::infer_pushdown::can_exprs_push_down_reporting(
             &p.exprs,
             tidb_kv::store_type::StoreType::TiKv,
-            ctx.blacklist,
+            ctx.sctx.expr_pushdown_blacklist(),
             &report,
         )
         && !contains_virtual_column
@@ -920,7 +928,7 @@ impl PhysicalSort {
     /// items and the partial-sort flag.
     #[must_use]
     pub fn memory_usage(&self) -> i64 {
-        memory::sort_memory_usage(self)
+        memory::sort_memory_usage(&self.base, &self.by_items)
     }
 }
 
@@ -2562,8 +2570,8 @@ pub struct PhysicalTableReader {
     /// Go `TableScanAndPartitionInfos`: an MPP reader's table scans with
     /// their partition pruning metadata (`collectPartitionInfosFromMPPPlan`).
     pub table_scan_and_partition_infos: Vec<TableScanAndPartitionInfo>,
-    /// What the executor derives from this plan alone, shared by every
-    /// copy of it (a cached plan's executions compute it once).
+    /// What the executor derives from this plan alone. A copy a rebuild may
+    /// change (`clone_shallow`) starts without it.
     pub exec_memo: SharedExecMemo,
 }
 
@@ -2576,7 +2584,115 @@ pub struct TableScanAndPartitionInfo {
     pub phys_plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
 }
 
+impl BasePhysicalPlan {
+    /// An exchange's base over `child`: its block, statistics and schema.
+    fn exchange(allocator: &PlanIdAllocator, tp: &'static str, child: PhysicalPlan) -> Self {
+        let mut base = Self::new(allocator, tp, child.query_block_offset());
+        base.base.set_stats_shared(child.stats_shared().cloned());
+        base.base.set_schema_shared(child.schema_shared().cloned());
+        base.set_children(vec![child]);
+        base
+    }
+}
+
+impl PhysicalExchangeSender {
+    /// Go `PhysicalExchangeSender.Init`, over its child.
+    #[must_use]
+    pub fn init(allocator: &PlanIdAllocator, child: PhysicalPlan, exchange_type: ExchangeType) -> Self {
+        Self {
+            base: BasePhysicalPlan::exchange(allocator, "ExchangeSender", child),
+            exchange_type,
+            hash_cols: Vec::new(),
+            compression_mode: Default::default(),
+            target_tasks: Vec::new(),
+            tasks: Vec::new(),
+        }
+    }
+}
+
+impl PhysicalExchangeReceiver {
+    /// Go `PhysicalExchangeReceiver.Init`, over its sender.
+    #[must_use]
+    pub fn init(allocator: &PlanIdAllocator, sender: PhysicalPlan) -> Self {
+        Self {
+            base: BasePhysicalPlan::exchange(allocator, "ExchangeReceiver", sender),
+            tasks: Vec::new(),
+        }
+    }
+}
+
 impl PhysicalTableReader {
+    /// Go `PhysicalTableReader.Init`, with the statistics its callers give it.
+    #[must_use]
+    pub fn init(
+        allocator: &tidb_planner_core_base::PlanIdAllocator,
+        table_plan: PhysicalPlan,
+        store_type: tidb_kv::store_type::StoreType,
+        allow_batch_cop: i64,
+    ) -> Self {
+        let mut base = BasePhysicalPlan::init(
+            allocator,
+            "TableReader",
+            table_plan.query_block_offset(),
+            table_plan.stats_shared().cloned(),
+            Vec::new(),
+        );
+        base.base.set_schema_shared(table_plan.schema_shared().cloned());
+        let mut reader = Self {
+            base,
+            table_plan: Some(table_plan),
+            store_type,
+            is_common_handle: false,
+            read_req_type: ReadReqType::Cop,
+            plan_part_info: None,
+            table_scan_and_partition_infos: Vec::new(),
+            exec_memo: SharedExecMemo::default(),
+        };
+        reader.read_req_type = reader.adjust_read_req_type(allow_batch_cop);
+        if let (ReadReqType::BatchCop | ReadReqType::Mpp, Some(table_plan)) =
+            (reader.read_req_type, &mut reader.table_plan)
+        {
+            set_mpp_or_batch_cop_for_table_scan(table_plan);
+        }
+        reader
+    }
+
+    /// Go `PhysicalTableReader.adjustReadReqType`: a TiFlash reader over an
+    /// `ExchangeSender` reads through MPP; one whose table scans keep no order
+    /// reads through a batch request when `tidb_allow_batch_cop` asks for it
+    /// (1: only for a pushed aggregation or TopN, 2: always).
+    fn adjust_read_req_type(&self, allow_batch_cop: i64) -> ReadReqType {
+        if self.store_type != tidb_kv::store_type::StoreType::TiFlash {
+            return ReadReqType::Cop;
+        }
+        if matches!(self.table_plan, Some(PhysicalPlan::ExchangeSender(_))) {
+            return ReadReqType::Mpp;
+        }
+        let plans = self.table_plans();
+        let mut scans = plans.iter().filter_map(|plan| match plan {
+            PhysicalPlan::TableScan(scan) => Some(scan),
+            _ => None,
+        });
+        if scans.any(|scan| scan.keep_order) {
+            return ReadReqType::Cop;
+        }
+        let batches = match allow_batch_cop {
+            1 => plans.iter().any(|plan| {
+                matches!(
+                    plan,
+                    PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::TopN(_)
+                )
+            }),
+            2 => true,
+            _ => false,
+        };
+        if batches {
+            ReadReqType::BatchCop
+        } else {
+            ReadReqType::Cop
+        }
+    }
+
     /// Go `TablePlans` (`FlattenListPushDownPlan(p.TablePlan)` in `Init`): the
     /// pushed operators, leaf first -- Go's list holds the tree's own
     /// operators, as this view does.
@@ -2930,6 +3046,54 @@ pub struct PhysicalIndexReader {
 }
 
 impl PhysicalIndexReader {
+    /// Go `PhysicalIndexReader.Init` and `SetSchema`, with the statistics its
+    /// callers give it: an aggregation's or a projection's own columns, else
+    /// the scan's `DataSourceSchema`.
+    ///
+    /// # Errors
+    ///
+    /// An index scan without its data source's schema.
+    pub fn init(
+        allocator: &tidb_planner_core_base::PlanIdAllocator,
+        index_plan: PhysicalPlan,
+    ) -> Result<Self, PlanError> {
+        let mut leaf = &index_plan;
+        while let [child] = leaf.children() {
+            leaf = child;
+        }
+        let schema = match (&index_plan, leaf) {
+            (
+                PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::Projection(_),
+                _,
+            ) => index_plan.schema(),
+            (_, PhysicalPlan::IndexScan(scan)) => {
+                Some(scan.data_source_schema.as_deref().ok_or_else(|| {
+                    PlanError::internal("IndexReader requires the index scan's DataSourceSchema")
+                })?)
+            }
+            _ => index_plan.schema(),
+        }
+        .cloned();
+        let mut base = BasePhysicalPlan::init(
+            allocator,
+            "IndexReader",
+            index_plan.query_block_offset(),
+            index_plan.stats_shared().cloned(),
+            Vec::new(),
+        );
+        let output_columns = schema
+            .as_ref()
+            .map(|schema| schema.columns.clone())
+            .unwrap_or_default();
+        base.base.set_schema(schema);
+        Ok(Self {
+            base,
+            index_plan: Some(index_plan),
+            output_columns,
+            plan_part_info: None,
+        })
+    }
+
     /// Go `IndexPlans` (`FlattenListPushDownPlan(p.indexPlan)` in
     /// `SetChildren`): the pushed operators, leaf first -- Go's list holds
     /// the tree's own operators, as this view does.
@@ -2940,76 +3104,6 @@ impl PhysicalIndexReader {
             .map(flatten_list_push_down_plan)
             .unwrap_or_default()
     }
-}
-
-/// Go `physicalop.PhysicalIndexLookUpReader`
-/// (`physical_indexlookup_reader.go:33`): the double read — the index side
-/// finds row ids, the table side reads the rows back — born by
-/// `BuildIndexLookUpTask` (`:284`).
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalIndexLookUpReader {
-    /// The shared physical base.
-    pub base: BasePhysicalPlan,
-    /// Go `IndexPlan`.
-    pub index_plan: Option<PhysicalPlan>,
-    /// Go `TablePlan`.
-    pub table_plan: Option<PhysicalPlan>,
-    /// Go `ExtraHandleCol`: the table side's int handle a keep-order read
-    /// sorts its rows back into index order by.
-    pub extra_handle_col: Option<Column>,
-    /// Go `CommonHandleCols`.
-    pub common_handle_cols: Vec<Column>,
-    /// Go `IndexLookUpPushDown`, true after `tryPushDownLookUp` succeeds.
-    pub index_look_up_push_down: bool,
-    /// Go `KeepOrder`.
-    pub keep_order: bool,
-    /// Go `ExpectedCnt`, from the cop task's `ExpectCnt` — the paging
-    /// decision in the ver2 cost reads it.
-    pub expected_cnt: u64,
-    /// Go `Paging`, selected by the reader cost path when paging is enabled
-    /// and `ExpectedCnt` is at most `paging.Threshold`.
-    pub paging: bool,
-    /// Go `PushedLimit` (`physicalop.PushedDownLimit`), sunk by
-    /// `sinkIntoIndexLookUp` after conversion.
-    pub pushed_limit: Option<PushedDownLimit>,
-    /// Go `PlanPartInfo`.
-    pub plan_part_info: Option<std::sync::Arc<PhysPlanPartInfo>>,
-}
-
-impl PhysicalIndexLookUpReader {
-    /// Go `IndexPlans` and `IndexPlansUnNatureOrders`
-    /// (`FlattenTreePushDownPlan(p.IndexPlan)` in `Init`): the index side's
-    /// operators in post order -- Go's list holds the tree's own operators,
-    /// as this view does -- and the parent of each child whose parent is
-    /// not the next entry.
-    #[must_use]
-    pub fn index_plans(&self) -> (Vec<&PhysicalPlan>, std::collections::BTreeMap<usize, usize>) {
-        self.index_plan
-            .as_ref()
-            .map(flatten_tree_push_down_plan)
-            .unwrap_or_default()
-    }
-
-    /// Go `TablePlans` (`FlattenListPushDownPlan(p.TablePlan)` in `Init`):
-    /// the table side's operators, leaf first.
-    #[must_use]
-    pub fn table_plans(&self) -> Vec<&PhysicalPlan> {
-        self.table_plan
-            .as_ref()
-            .map(flatten_list_push_down_plan)
-            .unwrap_or_default()
-    }
-}
-
-/// Go `physicalop.PhysicalLocalIndexLookUp`: the TiKV-side junction between
-/// an index subtree and the cloned table scan used for the local lookup.
-#[derive(Clone, Debug, Default)]
-pub struct PhysicalLocalIndexLookUp {
-    /// The shared physical base. Its two children are the index subtree and
-    /// the cloned table scan, in that order.
-    pub base: BasePhysicalPlan,
-    /// Go `IndexHandleOffsets`, positions in the index subtree output schema.
-    pub index_handle_offsets: Vec<u32>,
 }
 
 /// Go `setMppOrBatchCopForTableScan`: every table scan below `cur_plan`
@@ -3360,6 +3454,64 @@ impl PhysicalIndexScan {
 }
 
 impl PhysicalIndexMergeReader {
+    /// Go `PhysicalIndexMergeReader.Init`: with a table plan, its statistics
+    /// and schema; without one (an index-only merge, Go 44174cf4745), the first
+    /// partial's statistics scaled to the partials' total row count, and the
+    /// schema of its leaf scan -- an index scan's `DataSourceSchema`, a table
+    /// scan's own.
+    ///
+    /// # Errors
+    ///
+    /// A partial plan that starts with neither scan.
+    pub fn init(
+        allocator: &tidb_planner_core_base::PlanIdAllocator,
+        partial_plans_raw: Vec<PhysicalPlan>,
+        table_plan: Option<PhysicalPlan>,
+        scale_ndv_skew_ratio: f64,
+    ) -> Result<Self, PlanError> {
+        let first = partial_plans_raw
+            .first()
+            .ok_or_else(|| PlanError::internal("an index merge without partial plans"))?;
+        let mut base = BasePhysicalPlan::new(allocator, "IndexMerge", first.query_block_offset());
+        if let Some(table_plan) = &table_plan {
+            base.base.set_stats_shared(table_plan.stats_shared().cloned());
+            base.base.set_schema_shared(table_plan.schema_shared().cloned());
+        } else {
+            let total_row_count: f64 = partial_plans_raw
+                .iter()
+                .map(|plan| plan.stats_count().unwrap_or_default())
+                .sum();
+            base.base.set_stats_shared(
+                first
+                    .stats_shared()
+                    .map(|stats| stats.scale_by_expect_cnt(total_row_count, scale_ndv_skew_ratio)),
+            );
+            let leaf = flatten_list_push_down_plan(first)[0];
+            base.base.set_schema(match leaf {
+                PhysicalPlan::TableScan(_) => leaf.schema().cloned(),
+                PhysicalPlan::IndexScan(scan) => scan.data_source_schema.as_deref().cloned(),
+                _ => {
+                    return Err(PlanError::internal(
+                        "an index-merge partial plan must start with a table or index scan",
+                    ))
+                }
+            });
+        }
+        let handle_cols = Self::table_plan_handle_cols(table_plan.as_ref());
+        Ok(Self {
+            base,
+            partial_plans_raw,
+            table_plan,
+            is_intersection_type: false,
+            access_mv_index: false,
+            pushed_limit: None,
+            by_items: Vec::new(),
+            keep_order: false,
+            plan_part_info: None,
+            handle_cols,
+        })
+    }
+
     /// Go `PartialPlans` (`FlattenListPushDownPlan` of each
     /// `PartialPlansRaw` in `Init`): each partial side's operators, leaf
     /// first -- Go's lists hold the trees' own operators, as these views do.
@@ -3466,6 +3618,8 @@ pub struct PhysicalDmlRoot {
     pub fast_update_list: bool,
     /// Go `Update.OrderedList`.
     pub update_assigns: Vec<UpdateAssign>,
+    /// Go `Delete.IsMultiTable`.
+    pub is_multi_table: bool,
     /// What the planner decided about an `INSERT ... SELECT`'s source: the
     /// names of its outputs and how many of them fill the insert.
     pub insert_select: Option<InsertSelectOutput>,
@@ -4423,7 +4577,7 @@ impl PhysicalPlan {
         let mut total = 0;
         let mut stack = vec![self];
         while let Some(node) = stack.pop() {
-            total += memory::go_node_memory_usage(node);
+            total += memory::node_memory_usage(node);
             for child in node.children() {
                 stack.push(child);
             }
@@ -4518,451 +4672,52 @@ impl PhysicalPlan {
         fn own<T>(copy: impl FnOnce() -> T) -> crate::PlanBox<T> {
             crate::PlanBox::new(copy())
         }
-        fn index_join_of(op: &PhysicalIndexJoin) -> PhysicalIndexJoin {
-            PhysicalIndexJoin {
-                base: base_of(&op.base),
-                join_type: op.join_type,
-                inner_child_idx: op.inner_child_idx,
-                inner_access_table_id: op.inner_access_table_id,
-                from_decorrelated_apply: op.from_decorrelated_apply,
-                inner_access_index_id: op.inner_access_index_id,
-                left_join_keys: op.left_join_keys.clone(),
-                right_join_keys: op.right_join_keys.clone(),
-                outer_join_keys: op.outer_join_keys.clone(),
-                inner_join_keys: op.inner_join_keys.clone(),
-                is_null_eq: op.is_null_eq.clone(),
-                left_conditions: op.left_conditions.clone(),
-                right_conditions: op.right_conditions.clone(),
-                other_conditions: op.other_conditions.clone(),
-                default_values: op.default_values.clone(),
-                outer_hash_keys: op.outer_hash_keys.clone(),
-                inner_hash_keys: op.inner_hash_keys.clone(),
-                equal_conditions: op.equal_conditions.clone(),
-                ranges: op.ranges.clone(),
-                key_off2_idx_off: op.key_off2_idx_off.clone(),
-                idx_col_lens: op.idx_col_lens.clone(),
-                compare_filters: op.compare_filters.clone(),
-                range_rebuild: op.range_rebuild.clone(),
-                        }
-        }
-        fn base_of(base: &BasePhysicalPlan) -> BasePhysicalPlan {
-            BasePhysicalPlan {
-                base: base.base.clone(),
-                children: Vec::new(),
-                children_req_props: base.children_req_props.clone(),
-                plan_cost_ver2: base.plan_cost_ver2.clone(),
-                probe_parents: base.probe_parents.clone(),
-                tiflash_fine_grained_shuffle_stream_count: base
-                    .tiflash_fine_grained_shuffle_stream_count,
-            }
-        }
         match self {
-            Self::Selection(op) => Self::Selection(own(|| PhysicalSelection {
-                base: base_of(&op.base),
-                conditions: op.conditions.clone(),
-                from_data_source: op.from_data_source,
-            })),
-            Self::Projection(op) => Self::Projection(own(|| PhysicalProjection {
-                base: base_of(&op.base),
-                exprs: op.exprs.clone(),
-                calculate_no_delay: op.calculate_no_delay,
-                avoid_column_evaluator: op.avoid_column_evaluator,
-            })),
-            Self::HashJoin(op) => Self::HashJoin(own(|| PhysicalHashJoin {
-                base: base_of(&op.base),
-                concurrency: op.concurrency,
-                join_type: op.join_type,
-                inner_child_idx: op.inner_child_idx,
-                use_outer_to_build: op.use_outer_to_build,
-                left_join_keys: op.left_join_keys.clone(),
-                right_join_keys: op.right_join_keys.clone(),
-                is_null_eq: op.is_null_eq.clone(),
-                equal_conditions: op.equal_conditions.clone(),
-                na_equal_conditions: op.na_equal_conditions.clone(),
-                left_conditions: op.left_conditions.clone(),
-                right_conditions: op.right_conditions.clone(),
-                other_conditions: op.other_conditions.clone(),
-                default_values: op.default_values.clone(),
-                store_tp: op.store_tp,
-                mpp_shuffle_join: op.mpp_shuffle_join,
-                runtime_filter_list: op.runtime_filter_list.clone(),
-            })),
-            Self::MergeJoin(op) => Self::MergeJoin(own(|| PhysicalMergeJoin {
-                base: base_of(&op.base),
-                join_type: op.join_type,
-                left_join_keys: op.left_join_keys.clone(),
-                right_join_keys: op.right_join_keys.clone(),
-                is_null_eq: op.is_null_eq.clone(),
-                left_conditions: op.left_conditions.clone(),
-                right_conditions: op.right_conditions.clone(),
-                other_conditions: op.other_conditions.clone(),
-                default_values: op.default_values.clone(),
-                desc: op.desc,
-                compare_funcs: op.compare_funcs.clone(),
-            })),
-            Self::IndexJoin(op) => Self::IndexJoin(own(|| index_join_of(op))),
-            Self::IndexHashJoin(op) => Self::IndexHashJoin(own(|| PhysicalIndexHashJoin {
-                physical_index_join: index_join_of(&op.physical_index_join),
-                keep_outer_order: op.keep_outer_order,
-            })),
-            Self::Sort(op) => Self::Sort(own(|| PhysicalSort {
-                base: base_of(&op.base),
-                by_items: op.by_items.clone(),
-                is_partial_sort: op.is_partial_sort,
-            })),
-            Self::Limit(op) => Self::Limit(own(|| PhysicalLimit {
-                base: base_of(&op.base),
-                partition_by: op.partition_by.clone(),
-                offset: op.offset,
-                count: op.count,
-                prefix_col: op.prefix_col,
-                prefix_len: op.prefix_len,
-            })),
-            Self::TableScan(op) => Self::TableScan(own(|| PhysicalTableScan {
-                table: op.table.clone(),
-                columns: op.columns.clone(),
-                handle_idx: op.handle_idx.clone(),
-                is_mpp_or_batch_cop: op.is_mpp_or_batch_cop,
-                group_by_col_idxs: op.group_by_col_idxs.clone(),
-                grouped_ranges: op.grouped_ranges.clone(),
-                by_items: op.by_items.clone(),
-                base: base_of(&op.base),
-                keep_order: op.keep_order,
-                desc: op.desc,
-                skip_scan: op.skip_scan,
-                skip_scan_prefix_column_count: op.skip_scan_prefix_column_count,
-                skip_scan_hinted: op.skip_scan_hinted,
-                physical_table_id: op.physical_table_id,
-                is_partition: op.is_partition,
-                tbl_col_hists: op.tbl_col_hists.clone(),
-                table_as_name: op.table_as_name.clone(),
-                dynamic_partition_access: op.dynamic_partition_access.clone(),
-                tbl_cols: op.tbl_cols.clone(),
-                store_type: op.store_type,
-                ranges: op.ranges.clone(),
-                access_condition: op.access_condition.clone(),
-                range_info: op.range_info.clone(),
-                plan_part_info: op.plan_part_info.clone(),
-                filter_condition: op.filter_condition.clone(),
-                late_materialization_filter_condition: op.late_materialization_filter_condition.clone(),
-                late_materialization_selectivity: op.late_materialization_selectivity,
-                used_columnar_indexes: op.used_columnar_indexes.clone(),
-                runtime_filter_list: op.runtime_filter_list.clone(),
-                // Go `plan-cache-clone:"shallow"`.
-                used_stats_info: op.used_stats_info.clone(),
-                db_name: op.db_name.clone(),
-                table_name: op.table_name.clone(),
-                handle_cols: op.handle_cols.clone(),
-                prop: op.prop.clone(),
-                is_temporary: op.is_temporary,
-            })),
-            Self::TableSample(op) => Self::TableSample(own(|| PhysicalTableSample {
-                base: base_of(&op.base),
-                table_sample_info: op.table_sample_info.clone(),
-                table_info: op.table_info.clone(),
-                physical_table_id: op.physical_table_id,
-                desc: op.desc,
-            })),
-            Self::MemTable(op) => Self::MemTable(own(|| PhysicalMemTable {
-                base: base_of(&op.base),
-                db_name: op.db_name.clone(),
-                table: op.table.clone(),
-                columns: op.columns.clone(),
-                query_time_range: op.query_time_range.clone(),
-                extractor: op.extractor.clone(),
-            })),
-            Self::TableDual(op) => Self::TableDual(own(|| PhysicalTableDual {
-                base: base_of(&op.base),
-                row_count: op.row_count,
-            })),
-            Self::MaxOneRow(op) => Self::MaxOneRow(own(|| PhysicalMaxOneRow {
-                base: base_of(&op.base),
-            })),
-            Self::NominalSort(op) => Self::NominalSort(own(|| NominalSort {
-                base: base_of(&op.base),
-                by_items: op.by_items.clone(),
-                only_column: op.only_column,
-            })),
-            Self::CTE(op) => Self::CTE(own(|| PhysicalCTE {
-                base: base_of(&op.base),
-                seed_plan: op.seed_plan.deep_clone(),
-                recur_plan: op
-                    .recur_plan
-                    .as_ref()
-                    .map(PhysicalPlan::deep_clone),
-                cte: op.cte.clone(),
-                cte_as_name: op.cte_as_name.clone(),
-                cte_name: op.cte_name.clone(),
-            })),
-            Self::CTEStorage(op) => Self::CTEStorage(own(|| PhysicalCTEStorage {
-                base: base_of(&op.base),
-                cte: op.cte.clone(),
-                cte_as_name: op.cte_as_name.clone(),
-                cte_name: op.cte_name.clone(),
-            })),
-            Self::CTESink(op) => Self::CTESink(own(|| PhysicalCTESink {
-                base: base_of(&op.base),
-                id_for_storage: op.id_for_storage,
-                // Go's `Clone` leaves the tasks to fragment generation.
-                target_tasks: Vec::new(),
-                tasks: Vec::new(),
-                compression_mode: op.compression_mode,
-            })),
-            Self::CTESource(op) => Self::CTESource(own(|| PhysicalCTESource {
-                base: base_of(&op.base),
-                id_for_storage: op.id_for_storage,
-            })),
-            Self::CTETable(op) => Self::CTETable(own(|| PhysicalCTETable {
-                base: base_of(&op.base),
-                id_for_storage: op.id_for_storage,
-            })),
-            Self::Show(op) => Self::Show(own(|| PhysicalShow {
-                base: base_of(&op.base),
-                contents: op.contents.clone(),
-                extractor: op.extractor.clone(),
-            })),
-            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(own(|| PhysicalShowDDLJobs {
-                base: base_of(&op.base),
-                job_number: op.job_number,
-            })),
-            Self::Lock(op) => Self::Lock(own(|| PhysicalLock {
-                base: base_of(&op.base),
-                lock: op.lock.clone(),
-                tbl_id2_handle: op.tbl_id2_handle.clone(),
-                tbl_id2_phys_tbl_id_col: op.tbl_id2_phys_tbl_id_col.clone(),
-            })),
-            Self::UnionAll(op) => Self::UnionAll(own(|| PhysicalUnionAll {
-                base: base_of(&op.base),
-                mpp: op.mpp,
-            })),
-            Self::Sequence(op) => Self::Sequence(own(|| PhysicalSequence {
-                base: base_of(&op.base),
-            })),
-            Self::CalcFoundRows(op) => Self::CalcFoundRows(own(|| physical_calc_found_rows::PhysicalCalcFoundRows {
-                base: base_of(&op.base),
-            })),
-            Self::Apply(op) => Self::Apply(own(|| PhysicalApply {
-                hash_join: PhysicalHashJoin {
-                    base: base_of(&op.hash_join.base),
-                    concurrency: op.hash_join.concurrency,
-                    join_type: op.hash_join.join_type,
-                    inner_child_idx: op.hash_join.inner_child_idx,
-                    use_outer_to_build: op.hash_join.use_outer_to_build,
-                    left_join_keys: op.hash_join.left_join_keys.clone(),
-                    right_join_keys: op.hash_join.right_join_keys.clone(),
-                    is_null_eq: op.hash_join.is_null_eq.clone(),
-                    equal_conditions: op.hash_join.equal_conditions.clone(),
-                    na_equal_conditions: op.hash_join.na_equal_conditions.clone(),
-                    left_conditions: op.hash_join.left_conditions.clone(),
-                    right_conditions: op.hash_join.right_conditions.clone(),
-                    other_conditions: op.hash_join.other_conditions.clone(),
-                    default_values: op.hash_join.default_values.clone(),
-                    store_tp: Default::default(),
-                    mpp_shuffle_join: false,
-                    runtime_filter_list: Vec::new(),
-                },
-                can_use_cache: op.can_use_cache,
-                concurrency: op.concurrency,
-                keep_order: op.keep_order,
-                outer_schema: op.outer_schema.clone(),
-                no_decorrelate: op.no_decorrelate,
-            })),
-            Self::TableReader(op) => Self::TableReader(own(|| PhysicalTableReader {
-                base: base_of(&op.base),
-                table_plan: op.table_plan.clone(),
-                store_type: op.store_type,
-                is_common_handle: op.is_common_handle,
-                read_req_type: op.read_req_type,
-                plan_part_info: op.plan_part_info.clone(),
-                table_scan_and_partition_infos: op.table_scan_and_partition_infos.clone(),
-                exec_memo: Default::default(),
-            })),
-            Self::ExchangeSender(op) => Self::ExchangeSender(own(|| PhysicalExchangeSender {
-                base: base_of(&op.base),
-                exchange_type: op.exchange_type,
-                hash_cols: op.hash_cols.clone(),
-                compression_mode: op.compression_mode,
-                // Go's `Clone` leaves `TargetTasks` (and the receiver's
-                // `Tasks`) to fragment generation.
-                target_tasks: Vec::new(),
-                tasks: Vec::new(),
-            })),
-            Self::ExchangeReceiver(op) => Self::ExchangeReceiver(own(|| PhysicalExchangeReceiver {
-                base: base_of(&op.base),
-                tasks: Vec::new(),
-            })),
-            Self::IndexScan(op) => Self::IndexScan(own(|| PhysicalIndexScan {
-                // Go `plan-cache-clone:"shallow"`.
-                used_stats_info: op.used_stats_info.clone(),
-                columns: op.columns.clone(),
-                need_common_handle: op.need_common_handle,
-                table: op.table.clone(),
-                index: op.index.clone(),
-                group_by_col_idxs: op.group_by_col_idxs.clone(),
-                nulls_high_col_idxs: op.nulls_high_col_idxs.clone(),
-                grouped_ranges: op.grouped_ranges.clone(),
-                by_items: op.by_items.clone(),
-                data_source_schema: op.data_source_schema.clone(),
-                base: base_of(&op.base),
-                physical_table_id: op.physical_table_id,
-                is_partition: op.is_partition,
-                tbl_col_hists: op.tbl_col_hists.clone(),
-                table_as_name: op.table_as_name.clone(),
-                dynamic_partition_access: op.dynamic_partition_access.clone(),
-                index_id: op.index_id,
-                index_name: op.index_name.clone(),
-                keep_order: op.keep_order,
-                desc: op.desc,
-                skip_scan: op.skip_scan,
-                skip_scan_prefix_column_count: op.skip_scan_prefix_column_count,
-                skip_scan_hinted: op.skip_scan_hinted,
-                ranges: op.ranges.clone(),
-                access_condition: op.access_condition.clone(),
-                range_info: op.range_info.clone(),
-                idx_cols: op.idx_cols.clone(),
-                idx_col_lens: op.idx_col_lens.clone(),
-                db_name: op.db_name.clone(),
-                prop: op.prop.clone(),
-                pk_is_handle_col: op.pk_is_handle_col.clone(),
-                is_temporary: op.is_temporary,
-            })),
-            Self::IndexReader(op) => Self::IndexReader(own(|| PhysicalIndexReader {
-                output_columns: op.output_columns.clone(),
-                base: base_of(&op.base),
-                index_plan: op.index_plan.clone(),
-                plan_part_info: op.plan_part_info.clone(),
-            })),
-            Self::IndexLookUpReader(op) => Self::IndexLookUpReader(own(|| PhysicalIndexLookUpReader {
-                base: base_of(&op.base),
-                index_plan: op.index_plan.clone(),
-                table_plan: op.table_plan.clone(),
-                extra_handle_col: op.extra_handle_col.clone(),
-                common_handle_cols: op.common_handle_cols.clone(),
-                index_look_up_push_down: op.index_look_up_push_down,
-                keep_order: op.keep_order,
-                expected_cnt: op.expected_cnt,
-                paging: op.paging,
-                pushed_limit: op.pushed_limit,
-                plan_part_info: op.plan_part_info.clone(),
-            })),
-            Self::LocalIndexLookUp(op) => Self::LocalIndexLookUp(own(|| PhysicalLocalIndexLookUp {
-                base: base_of(&op.base),
-                index_handle_offsets: op.index_handle_offsets.clone(),
-            })),
-            Self::PointGet(op) => Self::PointGet(own(|| PointGetPlan {
-                base: base_of(&op.base),
-                table_id: op.table_id,
-                tbl_info: op.tbl_info.clone(),
-                partition: op.partition.clone(),
-                index_id: op.index_id,
-                access_cols: op.access_cols.clone(),
-                ranges: op.ranges.clone(),
-                range_rebuild: op.range_rebuild.clone(),
-                lock: op.lock,
-                select_lock: op.select_lock,
-                masking_exprs: op.masking_exprs.clone(),
-                exec_memo: op.exec_memo.clone(),
-            })),
-            Self::BatchPointGet(op) => Self::BatchPointGet(own(|| BatchPointGetPlan {
-                base: base_of(&op.base),
-                table_id: op.table_id,
-                index_id: op.index_id,
-                access_cols: op.access_cols.clone(),
-                ranges: op.ranges.clone(),
-                partition_ids: op.partition_ids.clone(),
-                partition_names: op.partition_names.clone(),
-                unsigned_handle: op.unsigned_handle,
-                range_rebuild: op.range_rebuild.clone(),
-                keep_order: op.keep_order,
-                desc: op.desc,
-                lock: op.lock,
-                select_lock: op.select_lock,
-                masking_exprs: op.masking_exprs.clone(),
-                exec_memo: op.exec_memo.clone(),
-            })),
-            Self::IndexMergeReader(op) => Self::IndexMergeReader(own(|| PhysicalIndexMergeReader {
-                base: base_of(&op.base),
-                partial_plans_raw: op.partial_plans_raw.clone(),
-                table_plan: op.table_plan.clone(),
-                is_intersection_type: op.is_intersection_type,
-                access_mv_index: op.access_mv_index,
-                pushed_limit: op.pushed_limit,
-                by_items: op.by_items.clone(),
-                keep_order: op.keep_order,
-                plan_part_info: op.plan_part_info.clone(),
-                handle_cols: op.handle_cols.clone(),
-            })),
-            Self::Dml(op) => Self::Dml(own(|| PhysicalDmlRoot {
-                base: base_of(&op.base),
-                go_operator: op.go_operator.clone(),
-                explain_info: op.explain_info.clone(),
-                select_plan: op.select_plan.clone(),
-                full_update_inner: op.full_update_inner.clone(),
-                update_expressions: op.update_expressions.clone(),
-                fk_triggers: op.fk_triggers.clone(),
-                tbl_col_pos_infos: op.tbl_col_pos_infos.clone(),
-                fast_update_list: op.fast_update_list,
-                update_assigns: op.update_assigns.clone(),
-                insert_select: op.insert_select.clone(),
-                insert_expressions: op.insert_expressions.clone(),
-                plan_id: op.plan_id,
-                exec_memo: ExecMemo::default(),
-            })),
-            Self::TopN(op) => Self::TopN(own(|| PhysicalTopN {
-                base: base_of(&op.base),
-                by_items: op.by_items.clone(),
-                partition_by: op.partition_by.clone(),
-                offset: op.offset,
-                count: op.count,
-                prefix_col: op.prefix_col,
-                prefix_len: op.prefix_len,
-            })),
-            Self::HashAgg(op) => Self::HashAgg(own(|| PhysicalHashAgg {
-                base: base_of(&op.base),
-                agg_funcs: op.agg_funcs.clone(),
-                group_by_items: op.group_by_items.clone(),
-                mpp_run_mode: op.mpp_run_mode,
-                mpp_partition_cols: op.mpp_partition_cols.clone(),
-                tiflash_pre_agg_mode: op.tiflash_pre_agg_mode.clone(),
-            })),
-            Self::StreamAgg(op) => Self::StreamAgg(own(|| PhysicalStreamAgg {
-                base: base_of(&op.base),
-                agg_funcs: op.agg_funcs.clone(),
-                group_by_items: op.group_by_items.clone(),
-            })),
-            Self::ShuffleReceiver(op) => Self::ShuffleReceiver(own(|| PhysicalShuffleReceiverStub {
-                base: base_of(&op.base),
-                data_source: op.data_source.clone(),
-                receiver: tidb_goruntime::sync::Mutex::new(op.receiver.lock().unwrap().clone()),
-            })),
-            Self::Shuffle(op) => Self::Shuffle(own(|| PhysicalShuffle {
-                base: base_of(&op.base),
-                concurrency: op.concurrency,
-                tails: op.tails.clone(),
-                data_sources: op.data_sources.clone(),
-                splitter_type: op.splitter_type,
-                by_item_arrays: op.by_item_arrays.clone(),
-            })),
-            Self::UnionScan(op) => Self::UnionScan(own(|| PhysicalUnionScan {
-                base: base_of(&op.base),
-                conditions: op.conditions.clone(),
-                handle_cols: op.handle_cols.clone(),
-            })),
-            Self::Window(op) => Self::Window(own(|| PhysicalWindow {
-                base: base_of(&op.base),
-                window_func_descs: op.window_func_descs.clone(),
-                partition_by: op.partition_by.clone(),
-                order_by: op.order_by.clone(),
-                frame: op.frame.clone(),
-                store_tp: op.store_tp,
-            })),
-            Self::Expand(op) => Self::Expand(own(|| expand::PhysicalExpand {
-                base: base_of(&op.base),
-                grouping_id_col: op.grouping_id_col.clone(),
-                grouping_sets: op.grouping_sets.clone(),
-                level_exprs: op.level_exprs.clone(),
-                extra_grouping_col_names: op.extra_grouping_col_names.clone(),
-            })),
+            Self::Selection(op) => Self::Selection(own(|| op.clone_shallow())),
+            Self::Projection(op) => Self::Projection(own(|| op.clone_shallow())),
+            Self::HashJoin(op) => Self::HashJoin(own(|| op.clone_shallow())),
+            Self::MergeJoin(op) => Self::MergeJoin(own(|| op.clone_shallow())),
+            Self::IndexJoin(op) => Self::IndexJoin(own(|| op.clone_shallow())),
+            Self::IndexHashJoin(op) => Self::IndexHashJoin(own(|| op.clone_shallow())),
+            Self::Sort(op) => Self::Sort(own(|| op.clone_shallow())),
+            Self::Limit(op) => Self::Limit(own(|| op.clone_shallow())),
+            Self::TableScan(op) => Self::TableScan(own(|| op.clone_shallow())),
+            Self::TableSample(op) => Self::TableSample(own(|| op.clone_shallow())),
+            Self::MemTable(op) => Self::MemTable(own(|| op.clone_shallow())),
+            Self::TableDual(op) => Self::TableDual(own(|| op.clone_shallow())),
+            Self::MaxOneRow(op) => Self::MaxOneRow(own(|| op.clone_shallow())),
+            Self::NominalSort(op) => Self::NominalSort(own(|| op.clone_shallow())),
+            Self::CTE(op) => Self::CTE(own(|| op.clone_shallow())),
+            Self::CTEStorage(op) => Self::CTEStorage(own(|| op.clone_shallow())),
+            Self::CTESink(op) => Self::CTESink(own(|| op.clone_shallow())),
+            Self::CTESource(op) => Self::CTESource(own(|| op.clone_shallow())),
+            Self::CTETable(op) => Self::CTETable(own(|| op.clone_shallow())),
+            Self::Show(op) => Self::Show(own(|| op.clone_shallow())),
+            Self::ShowDDLJobs(op) => Self::ShowDDLJobs(own(|| op.clone_shallow())),
+            Self::Lock(op) => Self::Lock(own(|| op.clone_shallow())),
+            Self::UnionAll(op) => Self::UnionAll(own(|| op.clone_shallow())),
+            Self::Sequence(op) => Self::Sequence(own(|| op.clone_shallow())),
+            Self::CalcFoundRows(op) => Self::CalcFoundRows(own(|| op.clone_shallow())),
+            Self::Apply(op) => Self::Apply(own(|| op.clone_shallow())),
+            Self::TableReader(op) => Self::TableReader(own(|| op.clone_shallow())),
+            Self::ExchangeSender(op) => Self::ExchangeSender(own(|| op.clone_shallow())),
+            Self::ExchangeReceiver(op) => Self::ExchangeReceiver(own(|| op.clone_shallow())),
+            Self::IndexScan(op) => Self::IndexScan(own(|| op.clone_shallow())),
+            Self::IndexReader(op) => Self::IndexReader(own(|| op.clone_shallow())),
+            Self::IndexLookUpReader(op) => Self::IndexLookUpReader(own(|| op.clone_shallow())),
+            Self::LocalIndexLookUp(op) => Self::LocalIndexLookUp(own(|| op.clone_shallow())),
+            Self::PointGet(op) => Self::PointGet(own(|| op.clone_shallow())),
+            Self::BatchPointGet(op) => Self::BatchPointGet(own(|| op.clone_shallow())),
+            Self::IndexMergeReader(op) => Self::IndexMergeReader(own(|| op.clone_shallow())),
+            Self::Dml(op) => Self::Dml(own(|| op.clone_shallow())),
+            Self::TopN(op) => Self::TopN(own(|| op.clone_shallow())),
+            Self::HashAgg(op) => Self::HashAgg(own(|| op.clone_shallow())),
+            Self::StreamAgg(op) => Self::StreamAgg(own(|| op.clone_shallow())),
+            Self::ShuffleReceiver(op) => Self::ShuffleReceiver(own(|| op.clone_shallow())),
+            Self::Shuffle(op) => Self::Shuffle(own(|| op.clone_shallow())),
+            Self::UnionScan(op) => Self::UnionScan(own(|| op.clone_shallow())),
+            Self::Window(op) => Self::Window(own(|| op.clone_shallow())),
+            Self::Expand(op) => Self::Expand(own(|| op.clone_shallow())),
         }
     }
 
@@ -5085,26 +4840,6 @@ fn extract_outer_apply_correlated_cols_helper(
     (result, all_outer_schemas)
 }
 
-fn visit_expression_correlated_columns_mut(
-    expression: &mut tidb_expr::expression::Expression,
-    visitor: &mut impl FnMut(&mut CorrelatedColumn),
-) {
-    match expression {
-        tidb_expr::expression::Expression::CorrelatedColumn(column) => visitor(column),
-        tidb_expr::expression::Expression::ScalarFunction(function) => {
-            for argument in &mut function.args {
-                visit_expression_correlated_columns_mut(argument, visitor);
-            }
-        }
-        tidb_expr::expression::Expression::Constant(constant) => {
-            if let Some(expression) = constant.deferred_expr.as_deref_mut() {
-                visit_expression_correlated_columns_mut(expression, visitor);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn visit_physical_correlated_columns_mut(
     plan: &mut PhysicalPlan,
     visitor: &mut impl FnMut(&mut CorrelatedColumn),
@@ -5114,7 +4849,7 @@ fn visit_physical_correlated_columns_mut(
         visitor: &mut impl FnMut(&mut CorrelatedColumn),
     ) {
         for expression in values {
-            visit_expression_correlated_columns_mut(expression, visitor);
+            tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(expression, visitor);
         }
     }
 
@@ -5124,7 +4859,7 @@ fn visit_physical_correlated_columns_mut(
     ) {
         for function in values {
             for argument in &mut function.args {
-                visit_expression_correlated_columns_mut(argument, visitor);
+                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(argument, visitor);
             }
         }
     }
@@ -5181,7 +4916,7 @@ fn visit_physical_correlated_columns_mut(
         }
         PhysicalPlan::Sort(op) => {
             for item in &mut op.by_items {
-                visit_expression_correlated_columns_mut(&mut item.expr, visitor);
+                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(&mut item.expr, visitor);
             }
         }
         PhysicalPlan::Apply(op) => {
@@ -5223,7 +4958,7 @@ fn visit_physical_correlated_columns_mut(
         }
         PhysicalPlan::TopN(op) => {
             for item in &mut op.by_items {
-                visit_expression_correlated_columns_mut(&mut item.expr, visitor);
+                tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(&mut item.expr, visitor);
             }
         }
         PhysicalPlan::HashAgg(op) => {
@@ -5347,7 +5082,7 @@ pub fn rebind_apply_worker_expressions(
     columns: &[CorrelatedColumn],
 ) {
     for expression in expressions {
-        visit_expression_correlated_columns_mut(expression, &mut |correlation| {
+        tidb_planner_core_operator_logicalop::correlated_misc::visit_expression_correlated_columns_mut(expression, &mut |correlation| {
             if let Some(column) = columns
                 .iter()
                 .find(|column| column.column.unique_id == correlation.column.unique_id)

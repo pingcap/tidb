@@ -31,7 +31,8 @@ use tidb_planner_core_operator_physicalop::PhysicalPlan;
 
 use tidb_planner::find_best_task::coster::Ver2Coster;
 
-use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical_and_visits, run_update_stmt_with_physical, DriverError};
+use tidb_planner::dml_optimize::DmlWrite;
+use crate::driver::{run_delete_stmt_with_physical, run_insert_stmt_with_physical, run_update_stmt_with_physical, DriverError};
 use tidb_infoschema::SessionExtendedInfoSchema;
 use tidb_sessionctx::explain_format::ExplainFormat;
 #[allow(unused_imports)]
@@ -193,7 +194,7 @@ pub fn publish_physical_process_info(
     physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    publish_process_info_over(ctx, || std::sync::Arc::new(physical.deep_clone()), catalog)
+    publish_process_info_over(ctx, physical, || std::sync::Arc::new(physical.deep_clone()), catalog)
 }
 
 /// [`publish_physical_process_info`] for a plan the caller shares: the
@@ -206,11 +207,12 @@ pub fn publish_shared_physical_process_info(
     physical: &std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
-    publish_process_info_over(ctx, || std::sync::Arc::clone(physical), catalog)
+    publish_process_info_over(ctx, physical, || std::sync::Arc::clone(physical), catalog)
 }
 
 fn publish_process_info_over(
     ctx: &crate::StmtContext,
+    physical: &PhysicalPlan,
     stored: impl FnOnce() -> std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
 ) -> Result<(), tidb_driver_error::DriverError> {
@@ -223,7 +225,9 @@ fn publish_process_info_over(
         catalog,
         ctx.publishes_brief_binary_plan(),
     );
-    ctx.check_runaway_before_executor(&plan.facts().plan_digest)?;
+    ctx.prepare_runaway(&plan.facts().plan_digest, || {
+        crate::adapter::supports_write_runaway(ctx, physical, catalog)
+    })?;
     ctx.finish_physical_process_info(plan, Some(execution_started));
     Ok(())
 }
@@ -805,7 +809,7 @@ pub(crate) fn publish_analyze_process_info(
     catalog: &SessionExtendedInfoSchema,
 ) -> Result<(), DriverError> {
     let base = tidb_planner_core_operator_physicalop::BasePhysicalPlan::with_id(plan.id, "Analyze", 0);
-    publish_process_info_over(ctx, || std::sync::Arc::new(plan_of_operator("Analyze", base, None)), catalog)
+    publish_shared_physical_process_info(ctx, &std::sync::Arc::new(plan_of_operator("Analyze", base, None)), catalog)
 }
 
 /// Go `Explain.RenderResult` over `ImportInto`: the operator over its
@@ -1068,10 +1072,7 @@ pub fn explain_insert_stmt(
     // Go `buildInsert` resolves the target columns and checks a VALUES list's
     // width before it builds an INSERT ... SELECT's source.
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, None)?;
-    let (physical, planned) =
-        crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
-    crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
-    tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
+    let (physical, scalar_subqueries) = crate::driver::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
     // The source's own width: Go appends ON DUPLICATE fields past it.
     let select_width = match &physical {
         PhysicalPlan::Dml(root) => root.select_plan.as_ref().and_then(|select| {
@@ -1083,7 +1084,7 @@ pub fn explain_insert_stmt(
         _ => None,
     };
     crate::driver::validate_insert_for_explain(insert, catalog, current_db, ctx, select_width)?;
-    render_built_plan(ctx, &physical, catalog, format, &planned.scalar_subqueries)
+    render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
 }
 
 /// An `EXPLAIN ANALYZE` write whose analyze child ran (Go `handleNoDelay`
@@ -1174,27 +1175,16 @@ pub fn explain_analyze_insert_stmt(
 ) -> Result<AnalyzedWrite, DriverError> {
     let analyzed = explain_analyze_context(ctx);
     let ctx = &analyzed;
-    let (mut physical, planned) = match planned {
+    let (mut physical, scalar_subqueries) = match planned {
         // A plan the plan cache has: its expressions are the statement's.
-        Some(physical) => (physical, None),
+        Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, planned) =
-                crate::driver::build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
-            (std::sync::Arc::new(physical), Some(planned))
+            let (physical, scalar_subqueries) =
+                crate::driver::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
+            (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
-    let scalar_subqueries =
-        planned.as_ref().map(|planned| planned.scalar_subqueries.clone()).unwrap_or_default();
-    // The executor consumes the expressions this builder already planned.
-    run_insert_stmt_with_physical_and_visits(
-        insert,
-        catalog,
-        current_db,
-        ctx,
-        Some(&mut physical),
-        planned,
-        batch,
-    )?;
+    run_insert_stmt_with_physical(insert, catalog, current_db, ctx, Some(&mut physical), batch)?;
     // The write ran and closed (Go `handleNoDelayExecutor`).
     Ok(AnalyzedWrite {
         ctx: analyzed.clone(),
@@ -1205,36 +1195,20 @@ pub fn explain_analyze_insert_stmt(
     })
 }
 
-/// Plans an `UPDATE` and reports the plan as EXPLAIN rows, executing nothing.
-/// `Update_N`'s one child is the read the driver performs to find the rows to
-/// update, with a `Selection` above it for the rest of the `WHERE`.
-pub fn explain_update_stmt(
-    update: &tidb_ast::UpdateStmt,
+/// Plans an UPDATE or DELETE and reports the plan as EXPLAIN rows, executing
+/// nothing: the root's one child is the read that finds the rows to write.
+pub fn explain_dml_stmt(
+    write: DmlWrite<'_>,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
     format: ExplainFormat,
 ) -> Result<ExplainRows, DriverError> {
-    let (physical, scalar_subqueries) =
-        crate::driver::optimize_dml_stmt(crate::driver::MultiDmlRef::Update(update), catalog, current_db, ctx)?;
+    let (physical, scalar_subqueries) = crate::driver::optimize_dml_stmt(write, catalog, current_db, ctx)?;
     render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
 }
 
-/// Plans a `DELETE` and reports the plan as EXPLAIN rows, executing nothing.
-/// See [`explain_update_stmt`]: `Delete_N`'s child is the same read plan.
-pub fn explain_delete_stmt(
-    delete: &tidb_ast::DeleteStmt,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    format: ExplainFormat,
-) -> Result<ExplainRows, DriverError> {
-    let (physical, scalar_subqueries) =
-        crate::driver::optimize_dml_stmt(crate::driver::MultiDmlRef::Delete(delete), catalog, current_db, ctx)?;
-    render_built_plan(ctx, &physical, catalog, format, &scalar_subqueries)
-}
-
-/// `EXPLAIN ANALYZE <update>`: unlike [`explain_update_stmt`], this really
+/// `EXPLAIN ANALYZE <update>`: unlike [`explain_dml_stmt`], this really
 /// runs the `UPDATE` (captured: the table's rows change afterward, both for a
 /// primary-key `WHERE` and an ordinary-column one). The read child's
 /// `actRows` come off that same run: the read node's is the number of records
@@ -1256,8 +1230,7 @@ pub fn explain_analyze_update_stmt(
         // A plan the plan cache has: its expressions are the statement's.
         Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, scalar_subqueries) =
-                crate::driver::optimize_dml_stmt(crate::driver::MultiDmlRef::Update(update), catalog, current_db, ctx)?;
+            let (physical, scalar_subqueries) = crate::driver::optimize_dml_stmt(DmlWrite::Update(update), catalog, current_db, ctx)?;
             (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
@@ -1296,8 +1269,7 @@ pub fn explain_analyze_delete_stmt(
         // A plan the plan cache has: its expressions are the statement's.
         Some(physical) => (physical, Vec::new()),
         None => {
-            let (physical, scalar_subqueries) =
-                crate::driver::optimize_dml_stmt(crate::driver::MultiDmlRef::Delete(delete), catalog, current_db, ctx)?;
+            let (physical, scalar_subqueries) = crate::driver::optimize_dml_stmt(DmlWrite::Delete(delete), catalog, current_db, ctx)?;
             (std::sync::Arc::new(physical), scalar_subqueries)
         }
     };
@@ -1375,24 +1347,21 @@ pub(crate) fn prepare_plan_for_explain(
 
 /// Go `buildExplain`'s `b.build(v.TargetPlan)` for a plain EXPLAIN: the
 /// executor tree is built (its checks and side effects happen) and dropped
-/// unopened. A DML root's own executor is the write the session drives; its
-/// source plan is what is built here.
+/// unopened. A DML root's own executor is the write the session drives: its
+/// source plan is built here, and an UPDATE's assignments are checked.
 pub(crate) fn build_for_explain(
     plan: &PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(), DriverError> {
-    let target = match plan {
-        PhysicalPlan::Dml(root) => {
-            crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
-            match root.select_plan.as_ref() {
-                Some(select) => select,
-                None => return Ok(()),
-            }
-        }
-        _ => plan,
+    let PhysicalPlan::Dml(root) = plan else {
+        return ExecutorBuilder::new(catalog, ctx).build(plan).map(drop);
     };
-    ExecutorBuilder::new(catalog, ctx).build(target).map(drop)
+    crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
+    if let Some(select) = &root.select_plan {
+        ExecutorBuilder::new(catalog, ctx).build(select).map(drop)?;
+    }
+    crate::update::check_for_explain(root, catalog)
 }
 
 /// Builds and drains the target of `EXPLAIN ANALYZE` through the same

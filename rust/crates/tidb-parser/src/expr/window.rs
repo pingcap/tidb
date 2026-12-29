@@ -97,7 +97,7 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::ALL) {
             self.advance();
         }
-        self.parse_expr(prec::NONE)
+        self.parse_expression(prec::NONE)
     }
 
     /// Go `WindowFuncCall`: the functions that are nothing but window
@@ -107,21 +107,21 @@ impl<'sql> Parser<'sql> {
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
         let args = match keyword {
-            kw::NTILE => vec![self.parse_expr(prec::UNARY)?],
-            kw::FIRST_VALUE | kw::LAST_VALUE => vec![self.parse_expr(prec::NONE)?],
+            kw::NTILE => vec![self.parse_expression(prec::UNARY)?],
+            kw::FIRST_VALUE | kw::LAST_VALUE => vec![self.parse_expression(prec::NONE)?],
             kw::NTH_VALUE => {
-                let value = self.parse_expr(prec::NONE)?;
+                let value = self.parse_expression(prec::NONE)?;
                 self.expect_op(",")?;
-                vec![value, self.parse_expr(prec::UNARY)?]
+                vec![value, self.parse_expression(prec::UNARY)?]
             }
             kw::LEAD | kw::LAG => {
-                let mut args = vec![self.parse_expr(prec::NONE)?];
+                let mut args = vec![self.parse_expression(prec::NONE)?];
                 if self.is_op(",") {
                     self.advance();
                     args.push(self.parse_num_literal_or_marker()?);
                     if self.is_op(",") {
                         self.advance();
-                        args.push(self.parse_expr(prec::NONE)?);
+                        args.push(self.parse_expression(prec::NONE)?);
                     }
                 }
                 args
@@ -159,13 +159,10 @@ impl<'sql> Parser<'sql> {
 
     /// `NumLiteral` or `paramMarker`.
     fn parse_num_literal_or_marker(&mut self) -> PResult<Expr> {
-        let token = self.peek();
-        if matches!(token.kind, TokenKind::IntLit | TokenKind::FloatLit | TokenKind::DecLit)
-            || (token.kind == TokenKind::Op && token.text == "?")
-        {
-            return self.parse_prefix(prec::UNARY);
+        if self.is_op("?") {
+            return self.parse_prefix_expr(prec::UNARY);
         }
-        Err(self.err_here("expected a number"))
+        self.parse_num_literal()
     }
 
     /// `WindowingClause`: `"OVER" WindowNameOrSpec`. The two forms restore

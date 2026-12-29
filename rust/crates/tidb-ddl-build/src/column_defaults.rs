@@ -69,6 +69,12 @@ pub fn check_column_default_value(
             "VECTOR column '{column}' can't have a literal default. Use expression default instead: ((VEC_FROM_TEXT('...')))"
         )));
     }
+    if !value.is_null() && field_type.code() == FieldTypeCode::Geometry {
+        // Refused in any SQL mode, as in MySQL: '' is not a valid geometry.
+        return Err(tidb_terror::MysqlError::from_terror(
+            &tidb_dbterror::ERR_BLOB_CANT_HAVE_DEFAULT.gen_with_stack_by_args(&[column.into()]),
+        ));
+    }
     if !value.is_null()
         && ctx.get_sql_mode().has_strict_mode()
         && ctx.get_sql_mode().has_no_zero_date_mode()
@@ -77,11 +83,7 @@ pub fn check_column_default_value(
         let converted = value
             .convert_to_in_context(
                 field_type,
-                &tidb_datatype::ConversionContext::new(
-                    ctx.get_expr_ctx().get_eval_ctx().type_ctx_flags(),
-                    tidb_datatype::ConversionLocation::from_time_zone(zone),
-                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                ),
+                &tidb_datatype::ConversionContext::without_warnings(ctx.get_expr_ctx().get_eval_ctx().type_ctx_flags(), zone),
                 zone,
             )
             .map_err(|_| {
@@ -268,6 +270,7 @@ pub fn get_default_value(
                 | tidb_datatype::FieldTypeCode::LongBlob
                 | tidb_datatype::FieldTypeCode::Json
                 | tidb_datatype::FieldTypeCode::VectorFloat32
+                | tidb_datatype::FieldTypeCode::Geometry
         ) {
             literal.as_bytes().to_vec()
         } else if matches!(
@@ -307,11 +310,7 @@ pub fn get_default_value(
             // Go adopts the converted value only when the conversion itself
             // succeeded (`if temp, err := v.ConvertTo(...); err == nil`), and
             // otherwise keeps the original for the check below to report.
-            match value.convert_to_in_context(field_type, &tidb_datatype::ConversionContext::new(
-                flags,
-                tidb_datatype::ConversionLocation::from_time_zone(zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ), zone) {
+            match value.convert_to_in_context(field_type, &tidb_datatype::ConversionContext::without_warnings(flags, zone), zone) {
                 Ok(converted) if converted.error.is_none() => converted.value,
                 _ => value.clone(),
             }
@@ -382,11 +381,7 @@ pub fn convert_timestamp_default_val_to_utc(
         )
     };
     let converted = stored
-        .convert_to_in_context(field_type, &tidb_datatype::ConversionContext::new(
-                flags,
-                tidb_datatype::ConversionLocation::from_time_zone(zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ), zone)
+        .convert_to_in_context(field_type, &tidb_datatype::ConversionContext::without_warnings(flags, zone), zone)
         .map_err(|_| invalid())?;
     if let Some(error) = converted.error {
         return Err(MysqlError::from_terror(&error));

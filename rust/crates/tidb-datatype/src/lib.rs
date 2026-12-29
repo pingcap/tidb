@@ -52,6 +52,8 @@ mod explain_format;
 mod field_name;
 mod field_type;
 mod fsp;
+mod geometry;
+pub use geometry::{geometry_enabled, set_geometry_enabled, type_to_str_with_subtype};
 mod json_path;
 mod mydecimal;
 mod mysql_time;
@@ -153,10 +155,7 @@ pub use datum_convert::{
     produce_str_with_specified_tp, DatumConversion, RoundingType,
 };
 pub use datum_eval::{compute_plus, DatumArithmeticError};
-pub use decimal::{
-    decimal_bin_size, Decimal, DecimalCodecError, DecimalCodecFailure, DecimalCodecWarning,
-    DecimalIntegerWarning, DecimalParseError,
-};
+pub use decimal::Decimal;
 pub use duration::{
     can_fallback_to_datetime, can_fallback_to_date_time, parse_duration,
     parse_mysql_duration, round_duration_fsp, truncate_overflow_mysql_time,
@@ -201,6 +200,7 @@ pub use json_path::{
     parse_json_path_expr, JSONPathArraySelection, JSONPathError, JSONPathExpression, JSONPathLeg,
 };
 pub use mydecimal::{
+    decimal_add, decimal_bin_size, decimal_div, decimal_mod, decimal_mul, decimal_neg, decimal_sub,
     format_float_g_shortest, DecimalError, MyDecimal, RoundMode, MYDECIMAL_STRUCT_SIZE,
 };
 pub use mysql_time::{

@@ -20,12 +20,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tidb_gocontext::{CancelFunc, Context as GoContext};
-use tidb_goruntime::chan::{after, bounded, never, unbounded, Receiver, Sender};
+use tidb_goruntime::chan::{after, bounded, never, Receiver, Sender};
 use tidb_goruntime::proc::JoinHandle;
 use tidb_goruntime::sync::Mutex;
 use tidb_log::{Field, Logger, Value};
 use tidb_logutil::{bg_logger, zap_error};
-use tidb_pd_client::{EtcdClient, WatchResponse};
+use tidb_pd_client::{EtcdClient, WatchOptions};
 use tidb_timer::store::{
     Context, TimerWatchEventNotifier, WatchTimerChan, WatchTimerEvent, WatchTimerEventType, WatchTimerResponse,
 };
@@ -150,16 +150,8 @@ fn watch_events(
     ch: &Sender<WatchTimerResponse>,
     logger: &Logger,
 ) {
-    let (etcd_sender, etcd_ch) = unbounded::<WatchResponse>();
-    let watcher = etcd.watch_prefix_responses(
-        key_prefix.as_bytes().to_vec(),
-        0,
-        || false,
-        move |response| drop(etcd_sender.send(response.clone())),
-    );
-    let Ok(_watcher) = watcher else {
-        return;
-    };
+    let options = WatchOptions { with_prefix: true, ..WatchOptions::default() };
+    let etcd_ch = etcd.watch(notifier_ctx, key_prefix, options);
     let (ctx_done, notifier_done) = (ctx.done(), notifier_ctx.done());
     loop {
         let etcd_resp = tidb_goruntime::select! {

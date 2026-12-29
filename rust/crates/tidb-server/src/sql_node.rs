@@ -711,8 +711,8 @@ pub struct ConcurrentSqlNode<F: QuerySessionFactory> {
     auto_id: Option<Arc<tidb_autoid_service::Service>>,
     /// Go `Server` as a session manager, for the standby controller.
     session_manager: Option<Arc<dyn tidb_sessmgr::processinfo::SessionManager>>,
-    _server_memory_limit: Option<ServerMemoryLimitRunner>,
-    _memory_usage_alarm: Option<MemoryUsageAlarmRunner>,
+    _server_memory_limit: Option<HandleRunner>,
+    _memory_usage_alarm: Option<HandleRunner>,
 }
 
 /// Go `go dom.ExpensiveQueryHandle().SetSessionManager(svr).Run()`: the
@@ -725,13 +725,16 @@ pub(crate) fn run_expensive_query_handle(
     tidb_goruntime::go::spawn(move || handle.run());
 }
 
-struct ServerMemoryLimitRunner {
+/// One of the server's background handles: told to exit and joined when
+/// dropped.
+struct HandleRunner {
     exit: mpsc::Sender<()>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-impl ServerMemoryLimitRunner {
-    fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
+impl HandleRunner {
+    /// Go `servermemorylimit.Handle`'s.
+    fn start_server_memory_limit(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
         let (exit, receiver) = mpsc::unbounded();
         let mut handle = tidb_servermemorylimit::new_server_memory_limit_handle(receiver);
         handle.set_session_manager(manager);
@@ -743,7 +746,7 @@ impl ServerMemoryLimitRunner {
     }
 }
 
-impl Drop for ServerMemoryLimitRunner {
+impl Drop for HandleRunner {
     fn drop(&mut self) {
         let _ = self.exit.send(());
         if let Some(thread) = self.thread.take() {
@@ -752,13 +755,9 @@ impl Drop for ServerMemoryLimitRunner {
     }
 }
 
-struct MemoryUsageAlarmRunner {
-    exit: tidb_goruntime::chan::Sender<()>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
-}
-
-impl MemoryUsageAlarmRunner {
-    fn start(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
+impl HandleRunner {
+    /// Go `memoryusagealarm.Handle`'s.
+    fn start_memory_usage_alarm(manager: Arc<dyn tidb_sessmgr::processinfo::SessionManager>) -> Self {
         let (exit, receiver) = tidb_goruntime::chan::unbounded();
         let handle = tidb_memoryusagealarm::Handle::new(
             receiver,
@@ -773,13 +772,25 @@ impl MemoryUsageAlarmRunner {
     }
 }
 
-impl Drop for MemoryUsageAlarmRunner {
-    fn drop(&mut self) {
-        let _ = self.exit.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
+/// Go `setSystemTimeZoneVariable`: `@@system_time_zone` is the zone the
+/// cluster was bootstrapped in, which `mysql.tidb` holds, not this host's.
+/// `setSysTimeZoneOnce` keeps servers of one process from racing on it.
+pub(crate) fn set_system_time_zone_variable() {
+    static SET_SYS_TIME_ZONE_ONCE: std::sync::Once = std::sync::Once::new();
+    SET_SYS_TIME_ZONE_ONCE.call_once(|| match tidb_timeutil::get_system_tz() {
+        Ok(tz) => tidb_variable::sysvar::set_sys_var(tidb_vardef::sysvar::SYSTEM_TIME_ZONE, &tz),
+        Err(error) => tidb_logutil::bg_logger().error(
+            "Error getting SystemTZ, use default value instead",
+            &[
+                crate::zap_error(error.to_string()),
+                tidb_log::Field::string(
+                    "default system_time_zone",
+                    tidb_variable::sysvar::get_sys_var(tidb_vardef::sysvar::SYSTEM_TIME_ZONE)
+                        .map_or("", |definition| definition.value),
+                ),
+            ],
+        ),
+    });
 }
 
 impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
@@ -802,6 +813,7 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         factory: Arc<F>,
         users: Arc<ConfiguredUserStore>,
     ) -> Result<Self, SqlNodeError> {
+        set_system_time_zone_variable();
         let tls =
             MysqlTlsManager::new(config).map_err(|error| SqlNodeError::Tls(error.to_string()))?;
         let tls_variables = tls.variables();
@@ -830,12 +842,12 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         let session_manager = factory.session_manager();
         let server_memory_limit = session_manager
             .as_ref()
-            .map(|manager| ServerMemoryLimitRunner::start(Arc::clone(manager)));
+            .map(|manager| HandleRunner::start_server_memory_limit(Arc::clone(manager)));
         if let (Some(handle), Some(manager)) = (factory.expensive_query_handle(), &session_manager) {
             run_expensive_query_handle(handle, Arc::clone(manager));
         }
         let standby_session_manager = session_manager.clone();
-        let memory_usage_alarm = session_manager.map(MemoryUsageAlarmRunner::start);
+        let memory_usage_alarm = session_manager.map(HandleRunner::start_memory_usage_alarm);
         let shutdown = ShutdownHandle::default();
         let tracker = Arc::new(ConnectionTracker::with_config(
             &config.global_config,
@@ -1189,6 +1201,8 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
         }));
         drop(terminal_sender);
         let workers = dedicated_workers;
+        // Go `cleanup`.
+        self.factory.stop_auto_analyze();
         // Go `cleanup`: a forced starter shutdown waits for no client.
         let drain_client_wait = if tidb_config_deploymode::is_starter()
             && crate::standby_node::get_force_shutdown()
@@ -1205,7 +1219,11 @@ impl<F: QuerySessionFactory> ConcurrentSqlNode<F> {
             self.shutdown.enter_shutdown_mode();
             DrainClients::Busy
         };
-        let drain_result = drain_workers(workers, &active_sockets, clients, drain_client_wait);
+        let kill_sys_processes = || self.factory.kill_sys_processes();
+        let drain_result = drain_workers(workers, &active_sockets, clients, drain_client_wait, &kill_sys_processes);
+        // Kill sys processes such as auto analyze. Otherwise, the server cannot exit until auto analyze is
+        // finished (Go issue 40038).
+        kill_sys_processes();
         combine_node_results(accept_result, drain_result)
     }
 }
@@ -1487,6 +1505,7 @@ fn drain_workers(
     active_sockets: &ActiveSockets,
     clients: DrainClients,
     grace: Duration,
+    kill_sys_processes: &dyn Fn(),
 ) -> Result<(), SqlNodeError> {
     let logger = tidb_logutil::bg_logger();
     logger.info("start drain clients", &[]);
@@ -1521,6 +1540,7 @@ fn drain_workers(
     if active_sockets.len() != 0 {
         active_sockets.shutdown_all();
     }
+    kill_sys_processes();
     let deadline = Instant::now() + CANCEL_CLIENT_WAIT;
     while (workers.iter().any(|worker| !worker.join.is_finished()) || !committed()) && Instant::now() < deadline {
         tidb_goruntime::proc::sleep(ACCEPT_POLL_INTERVAL);
@@ -2074,7 +2094,7 @@ mod tests {
         let (drained, drains) = mpsc::unbounded();
         let draining = Arc::clone(&sockets);
         let drain = std::thread::spawn(move || {
-            drain_workers(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60)).unwrap();
+            drain_workers(Vec::new(), &draining, DrainClients::Busy, Duration::from_secs(60), &|| {}).unwrap();
             drained.send(()).unwrap();
         });
         assert!(drains.recv_timeout(Duration::from_millis(100)).is_err(), "a commit still runs");

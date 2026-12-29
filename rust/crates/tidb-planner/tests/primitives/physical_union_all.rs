@@ -43,7 +43,7 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
         ..PhysicalProperty::default()
     };
     for (mpp_allowed, child_task_tp) in [(true, TaskType::Mpp), (false, TaskType::Root)] {
-        let plans = exhaust_physical_plans_4_logical_union_all(&union, &mpp, &ExhaustContext { mpp_allowed, ..ExhaustContext::new(&allocator) });
+        let plans = exhaust_physical_plans_4_logical_union_all(&union, &mpp, &ExhaustContext { mpp_allowed, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) });
         assert_eq!(plans.len(), 1);
         let PhysicalPlan::UnionAll(plan) = &plans[0] else {
             panic!("a wired PhysicalUnionAll, got {:?}", plans[0]);
@@ -58,7 +58,7 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
     ] {
         let partitioned = PhysicalProperty { mpp_partition_tp, ..mpp.clone() };
         assert!(
-            exhaust_physical_plans_4_logical_union_all(&union, &partitioned, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&allocator) }).is_empty()
+            exhaust_physical_plans_4_logical_union_all(&union, &partitioned, &ExhaustContext { mpp_allowed: true, ..ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator) }).is_empty()
         );
     }
 }
@@ -67,7 +67,7 @@ fn mpp_requirement_is_the_mpp_union_over_mpp_children() {
 fn root_union_all_emits_source_candidate_order() {
     let allocator = PlanIdAllocator::new();
     let union = LogicalUnionAll::new(BaseLogicalPlan::new(&allocator, LogicalUnionAll::TYPE, 7));
-    let plans = exhaust_physical_plans_4_logical_union_all(&union, &PhysicalProperty::default(), &ExhaustContext::new(&allocator));
+    let plans = exhaust_physical_plans_4_logical_union_all(&union, &PhysicalProperty::default(), &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator));
     assert_eq!(plans.len(), 1, "MPP disabled yields one root candidate");
     let PhysicalPlan::UnionAll(plan) = &plans[0] else {
         panic!("a wired PhysicalUnionAll, got {:?}", plans[0]);
@@ -86,7 +86,7 @@ fn sort_requests_are_rejected() {
         ..PhysicalProperty::default()
     };
     assert!(
-        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &ExhaustContext::new(&allocator))
+        exhaust_physical_plans_4_logical_union_all(&union, &sorted, &ExhaustContext::new(&tidb_sessionctx::StmtContext::for_query(), &allocator))
             .is_empty()
     );
 }

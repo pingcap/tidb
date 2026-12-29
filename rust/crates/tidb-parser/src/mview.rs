@@ -29,22 +29,6 @@ use tidb_lexer::kw;
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    /// `<verb> MATERIALIZED VIEW` at the current token.
-    fn is_materialized_view_after(&self, verb: &str) -> bool {
-        self.is_kw(verb) && self.is_kw_at(1, kw::MATERIALIZED) && self.is_kw_at(2, kw::VIEW)
-    }
-
-    /// The statements of this file that are Go DDL nodes.
-    pub(crate) fn is_materialized_view_ddl_statement(&self) -> bool {
-        ["CREATE", "ALTER", "DROP"].iter().any(|verb| self.is_materialized_view_after(verb))
-    }
-
-    /// The statements of this file that are Go `stmtNode`s.
-    pub(crate) fn is_materialized_view_misc_statement(&self) -> bool {
-        ["PURGE", "CANCEL", "REFRESH"].iter().any(|verb| self.is_materialized_view_after(verb))
-            || (self.is_kw(kw::COMPARE) && self.is_kw_at(1, kw::MATERIALIZED) && self.is_kw_at(2, kw::VIEW))
-    }
-
     /// Go `CreateMaterializedViewStmt`, `CreateMaterializedViewLogStmt`,
     /// `AlterMaterializedView[Log]Stmt` and `DropMaterializedView[Log]Stmt`.
     pub(crate) fn parse_materialized_view_ddl_statement(&mut self) -> PResult<DdlStmt> {
@@ -136,7 +120,7 @@ impl<'sql> Parser<'sql> {
     }
 
     /// `item [, item ...]`.
-    fn parse_comma_list<T>(&mut self, item: fn(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
+    pub(crate) fn parse_comma_list<T>(&mut self, item: fn(&mut Self) -> PResult<T>) -> PResult<Vec<T>> {
         let mut items = vec![item(self)?];
         while self.is_op(",") {
             self.advance();
@@ -157,7 +141,7 @@ impl<'sql> Parser<'sql> {
     fn parse_mview_as_of_clause(&mut self) -> PResult<Expr> {
         self.expect_kw(kw::AS_OF)?;
         self.expect_kw(kw::TIMESTAMP)?;
-        self.parse_expr(prec::NONE)
+        self.parse_expression(prec::NONE)
     }
 
     /// Go `EqOpt stringLit`.
@@ -172,13 +156,13 @@ impl<'sql> Parser<'sql> {
         if self.is_kw(kw::START) {
             self.advance();
             self.expect_kw(kw::WITH)?;
-            let start_with = self.parse_expr(prec::NONE)?;
+            let start_with = self.parse_expression(prec::NONE)?;
             self.expect_kw(kw::NEXT)?;
-            let next = self.parse_expr(prec::NONE)?;
+            let next = self.parse_expression(prec::NONE)?;
             Ok((Some(start_with), Some(next)))
         } else if self.is_kw(kw::NEXT) {
             self.advance();
-            Ok((None, Some(self.parse_expr(prec::NONE)?)))
+            Ok((None, Some(self.parse_expression(prec::NONE)?)))
         } else {
             Ok((None, None))
         }
@@ -283,12 +267,12 @@ impl<'sql> Parser<'sql> {
         let start_with = if self.is_kw(kw::START) {
             self.advance();
             self.expect_kw(kw::WITH)?;
-            Some(self.parse_expr(prec::NONE)?)
+            Some(self.parse_expression(prec::NONE)?)
         } else {
             None
         };
         self.expect_kw(kw::NEXT)?;
-        let next = Some(self.parse_expr(prec::NONE)?);
+        let next = Some(self.parse_expression(prec::NONE)?);
         Ok(MLogPurgeClause { immediate: false, start_with, next })
     }
 

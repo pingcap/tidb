@@ -226,45 +226,32 @@ fn to_json(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
 
-/// Go `RegionHandler.ServeHTTP` and `TableHandler.ServeHTTP`'s `regions`,
-/// `ranges` and `disk-usage` operations: the JSON `WriteData` writes, or the
-/// error `WriteError` writes.
-pub fn region_response(
-    path: &str,
-    store: &dyn RegionStore,
-    schema: &Schema,
-    security: &tidb_pd_client::ClusterSecurity,
-) -> Option<Result<String, String>> {
-    let route = &*crate::http_status::url_path(path);
-    if let Some(rest) = route.strip_prefix("/regions/") {
-        if rest.contains('/') {
-            return None;
-        }
-        return match rest {
-            "meta" => Some(regions_meta(store)),
-            "hot" => Some(regions_hot(store, schema)),
-            region_id => Some(region_detail(store, schema, region_id)),
-        };
+/// The region store and the schema a TiKV node answers from.
+fn region_sources<'a>(r: &'a crate::http_status::Request<'_>) -> Result<(&'a dyn RegionStore, &'a Schema), String> {
+    use crate::http_status::served;
+    Ok((served(&r.server.regions)?.as_ref(), served(&r.server.schema)?.as_ref()))
+}
+
+/// Go `RegionHandler.ServeHTTP`: `/regions/meta`, `/regions/hot` and
+/// `/regions/{regionID}`.
+pub(crate) fn region_response(r: &crate::http_status::Request<'_>) -> Result<String, String> {
+    let (store, schema) = region_sources(r)?;
+    match r.vars.first() {
+        Some(region_id) => region_detail(store, schema, region_id),
+        None if r.path == "/regions/meta" => regions_meta(store),
+        None => regions_hot(store, schema),
     }
-    let rest = route.strip_prefix("/tables/")?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    let [db_name, table_name, op] = parts.as_slice() else {
-        return None;
-    };
-    match *op {
-        "regions" | "ranges" | "disk-usage" => Some(table_response(store, schema, db_name, table_name, op)),
-        // supports partition table, only get one physical table, prevent too many scatter schedulers.
-        "scatter" | "stop-scatter" => Some((|| {
-            let (table, physical_id) = crate::mvcc_routes::get_table(schema, db_name, table_name)?;
-            let tbl = table.read();
-            if *op == "scatter" {
-                handle_scatter_table_request(store, security, &tbl, physical_id)
-            } else {
-                handle_stop_scatter_table_request(store, security, &tbl, physical_id)
-            }
-        })()),
-        _ => None,
-    }
+}
+
+/// Go `opTableRegions`, `opTableRanges`, `opTableDiskUsage`, `opTableScatter`
+/// and `opStopTableScatter`.
+#[derive(Clone, Copy)]
+pub(crate) enum TableOp {
+    Regions,
+    Ranges,
+    DiskUsage,
+    Scatter,
+    StopScatter,
 }
 
 /// Go `RegionHandler` for `RegionsMeta`: the meta regions (`[m, n)`).
@@ -369,14 +356,21 @@ fn create_table_ranges(tbl_id: i64, tbl_name: &str, table: &tidb_model::TableInf
     ranges
 }
 
-/// Go `TableHandler.ServeHTTP` for one table operation.
-fn table_response(
-    store: &dyn RegionStore,
-    schema: &Schema,
-    db_name: &str,
-    table_name: &str,
-    op: &str,
-) -> Result<String, String> {
+/// Go `TableHandler.ServeHTTP`.
+pub(crate) fn table_response(r: &crate::http_status::Request<'_>, op: TableOp) -> Result<String, String> {
+    let (store, schema) = region_sources(r)?;
+    let (db_name, table_name) = (r.vars[0], r.vars[1]);
+    if matches!(op, TableOp::Scatter | TableOp::StopScatter) {
+        // supports partition table, only get one physical table, prevent too many scatter schedulers.
+        let (table, physical_id) = crate::mvcc_routes::get_table(schema, db_name, table_name)?;
+        let handle = if matches!(op, TableOp::Scatter) {
+            handle_scatter_table_request
+        } else {
+            handle_stop_scatter_table_request
+        };
+        let tbl = table.read();
+        return handle(store, &r.server.security, &tbl, physical_id);
+    }
     let (table_name, _) = crate::mvcc_routes::extract_table_and_partition_name(table_name);
     let catalog = schema();
     let Some((_, table)) = catalog.table_info_by_name(db_name, table_name) else {
@@ -385,7 +379,7 @@ fn table_response(
     let meta = table.read();
     let partitions = meta.get_partition_info().map(|pi| pi.read().definitions.snapshot());
     match op {
-        "regions" => match partitions {
+        TableOp::Regions => match partitions {
             // Partitioned table.
             Some(definitions) => {
                 let data = definitions
@@ -396,7 +390,7 @@ fn table_response(
             }
             None => to_json(&get_regions_by_id(store, &meta, meta.id, meta.name.original())?),
         },
-        "ranges" => match partitions {
+        TableOp::Ranges => match partitions {
             // Partitioned table.
             Some(definitions) => {
                 let data: Vec<_> = definitions
@@ -427,57 +421,9 @@ fn table_response(
 fn regions_hot(store: &dyn RegionStore, schema: &Schema) -> Result<String, String> {
     let catalog = schema();
     let schemas = tidb_executor::memtable_retrievers::all_schemas(&catalog);
-    let scrape_hot_info = |hot_type| -> Result<Vec<HotTableIndex>, String> {
-        let client = tidb_store_helper::try_get_pdhttp_client(store)
-            .ok_or_else(|| tidb_store_helper::PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
-        let region_metrics = tidb_store_helper::fetch_hot_region(&client, hot_type)?;
-        Ok(tidb_store_helper::fetch_region_table_index(store, &region_metrics, &schemas)?
-            .iter()
-            .map(HotTableIndex::from)
-            .collect())
-    };
-    let hot_read = scrape_hot_info(tidb_store_helper::HotType::Read)?;
-    let hot_write = scrape_hot_info(tidb_store_helper::HotType::Write)?;
+    let hot_read = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Read, &schemas)?;
+    let hot_write = tidb_store_helper::scrape_hot_info(store, tidb_store_helper::HotType::Write, &schemas)?;
     to_json(&std::collections::BTreeMap::from([("read", hot_read), ("write", hot_write)]))
-}
-
-/// Go `helper.RegionMetric` as `WriteData` marshals it.
-#[derive(Serialize)]
-struct RegionMetric {
-    flow_bytes: u64,
-    max_hot_degree: i64,
-    #[serde(rename = "region_count")]
-    count: i64,
-}
-
-/// Go `helper.HotTableIndex` as `WriteData` marshals it.
-#[derive(Serialize)]
-struct HotTableIndex {
-    region_id: u64,
-    region_metric: RegionMetric,
-    db_name: String,
-    table_name: String,
-    table_id: i64,
-    index_name: String,
-    index_id: i64,
-}
-
-impl From<&tidb_store_helper::HotTableIndex> for HotTableIndex {
-    fn from(index: &tidb_store_helper::HotTableIndex) -> Self {
-        Self {
-            region_id: index.region_id,
-            region_metric: RegionMetric {
-                flow_bytes: index.region_metric.flow_bytes,
-                max_hot_degree: index.region_metric.max_hot_degree,
-                count: index.region_metric.count,
-            },
-            db_name: index.db_name.clone(),
-            table_name: index.table_name.clone(),
-            table_id: index.table_id,
-            index_name: index.index_name.clone(),
-            index_id: index.index_id,
-        }
-    }
 }
 
 use tidb_go_url::query_escape_string as query_escape;
@@ -603,6 +549,7 @@ fn encode_bytes(key: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 pub(crate) mod hot_scatter_tests {
     use super::*;
+    use crate::http_status::{route_answer, StatusRoutes};
     use std::io::{BufRead, Read, Write};
     use std::sync::Arc;
     use tidb_goruntime::sync::Mutex;
@@ -736,14 +683,18 @@ pub(crate) mod hot_scatter_tests {
         }
     }
 
+    fn routes(store: Store, schema: impl Fn() -> tidb_infoschema::SessionExtendedInfoSchema + Send + Sync + 'static) -> StatusRoutes {
+        StatusRoutes { regions: Some(Arc::new(store)), schema: Some(Arc::new(schema)), ..StatusRoutes::default() }
+    }
+
     /// Go `TableHandler.ServeHTTP` drops the partition of `table(partition)`
     /// before it looks the table up.
     #[test]
     fn a_table_route_takes_a_partition_name() {
         let store = Store { pd_http: None, pd_addrs: Vec::new(), regions: Vec::new() };
         let schema = schema_with(table(41, "t", &[(1, "idx")]));
-        let security = tidb_pd_client::ClusterSecurity::plaintext();
-        let ranges = |path: &str| region_response(path, &store, &schema, &security).unwrap();
+        let routes = routes(store, schema);
+        let ranges = |path: &str| route_answer("GET", path, "", &routes).unwrap();
         let whole = ranges("/tables/test/t/ranges");
         assert!(whole.is_ok(), "{whole:?}");
         assert_eq!(ranges("/tables/test/t(p0)/ranges"), whole);
@@ -758,13 +709,13 @@ pub(crate) mod hot_scatter_tests {
         let (address, requests) = pd_fixture(|_, _| "\"ok\"".to_owned());
         let store = Store { pd_http: None, pd_addrs: vec![address], regions: Vec::new() };
         let schema = schema_with(table(41, "t", &[(1, "idx")]));
-        let security = tidb_pd_client::ClusterSecurity::plaintext();
+        let routes = routes(store, schema);
         assert_eq!(
-            region_response("/tables/test/t/scatter", &store, &schema, &security).unwrap().unwrap(),
+            route_answer("GET", "/tables/test/t/scatter", "", &routes).unwrap().unwrap(),
             "\"success!\""
         );
         assert_eq!(
-            region_response("/tables/test/t/stop-scatter", &store, &schema, &security).unwrap().unwrap(),
+            route_answer("GET", "/tables/test/t/stop-scatter", "", &routes).unwrap().unwrap(),
             "\"success!\""
         );
         let requests = requests.lock().unwrap().clone();

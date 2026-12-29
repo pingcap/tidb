@@ -168,6 +168,19 @@ pub fn stored_table_info_json(info: &TableInfo) -> Result<Vec<u8>, String> {
     tidb_meta::value::serialize_table_info(info).map_err(|error| error.to_string())
 }
 
+/// Keeps the first storage error of a meta transaction in `failed`, for its
+/// owner to return as it is; the meta reader sees its text.
+pub fn keep_storage_error<R>(
+    failed: &mut Option<ClusterCatalogError>,
+    result: Result<R, ClusterCatalogError>,
+) -> tidb_meta::Result<R> {
+    result.map_err(|error| {
+        let message = error.to_string();
+        failed.get_or_insert(error);
+        tidb_meta::MetaError::Storage(message)
+    })
+}
+
 /// Go `meta.NewReader(snapshot)`'s transaction: the snapshot as the raw
 /// transaction `meta.Mutator` decodes through, read-only. A snapshot read
 /// that fails keeps its own error (`failed`), so a storage error with a SQL
@@ -180,11 +193,7 @@ pub struct MetaReadView<'a, S: ?Sized> {
 
 impl<S: MetaSnapshot + ?Sized> MetaReadView<'_, S> {
     fn read<R>(&mut self, result: Result<R, ClusterCatalogError>) -> tidb_meta::Result<R> {
-        result.map_err(|error| {
-            let message = error.to_string();
-            self.failed.get_or_insert(error);
-            tidb_meta::MetaError::Storage(message)
-        })
+        keep_storage_error(&mut self.failed, result)
     }
 }
 
@@ -342,13 +351,15 @@ pub fn load_info_schema_for_mode<S: MetaSnapshot + ?Sized>(
         .iter()
         .map(|group| (**group).clone())
         .collect();
+    let affinity_table_groups = reader.affinity_table_groups().map_err(read)?;
     let databases = fetch_all_schemas_with_tables(&reader, skip_load_schema, keep, use_v2).map_err(read)?;
     let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos(
         databases,
         policies,
         resource_groups,
         schema_version,
-    );
+    )
+    .with_affinity_table_groups(affinity_table_groups);
     schema.set_schema_ts(ts);
     schema.set_uses_infoschema_v2(use_v2);
     Ok(schema)
@@ -429,7 +440,7 @@ pub fn list_tables_v2<S: MetaSnapshot + ?Sized>(snapshot: &mut S, db_id: i64) ->
 /// Go `ConvertCharsetCollateToLowerCaseIfNeed` (`builder.go:936-946`): a
 /// `TableInfo` older than version 3 gets its own and every column's charset
 /// and collation lower-cased.
-fn lower_case_charsets(table: &mut TableInfo) {
+fn convert_charset_collate_to_lower_case_if_need(table: &mut TableInfo) {
     if table.version >= TABLE_INFO_VERSION3 {
         return;
     }
@@ -451,7 +462,7 @@ fn lower_case_charsets(table: &mut TableInfo) {
 /// `utf8mb4`/`utf8mb4_bin` when `treat-old-version-utf8-as-utf8mb4` is on
 /// (Go's default), read from the global config as Go reads
 /// `config.GetGlobalConfig()`. The comparison is Go's, case-sensitive.
-fn old_utf8_to_utf8mb4(table: &mut TableInfo) {
+fn convert_old_version_utf8_to_utf8mb4_if_need(table: &mut TableInfo) {
     if table.version >= TABLE_INFO_VERSION2
         || !tidb_config::config_tree::config::get_global_config().treat_old_version_utf8_as_utf8mb4
     {
@@ -479,16 +490,59 @@ fn old_utf8_to_utf8mb4(table: &mut TableInfo) {
 /// case-sensitive comparison misses it), where the diff path below makes it
 /// `utf8mb4`.
 pub fn normalize_full_loaded_table_info(table: &mut TableInfo) {
-    old_utf8_to_utf8mb4(table);
-    lower_case_charsets(table);
+    convert_old_version_utf8_to_utf8mb4_if_need(table);
+    convert_charset_collate_to_lower_case_if_need(table);
 }
 
 /// What Go's `applyCreateTable` does to the `TableInfo` a diff reads
 /// (`builder.go:868-869`): the lower-casing first, then the `utf8`
 /// conversion.
 pub fn normalize_diff_loaded_table_info(table: &mut TableInfo) {
-    lower_case_charsets(table);
-    old_utf8_to_utf8mb4(table);
+    convert_charset_collate_to_lower_case_if_need(table);
+    convert_old_version_utf8_to_utf8mb4_if_need(table);
+}
+
+/// Go `TableWithDB`: a table and its database, as the meta stores them.
+pub struct TableWithDB {
+    /// The database.
+    pub db: DBInfo,
+    /// The table.
+    pub table: TableInfo,
+}
+
+/// Go `BuildForTables`: a schema of only the given tables, read from the meta
+/// at `schema_version` and `ts`. It has no virtual tables, because a session
+/// of another keyspace cannot read them. A cached table becomes a normal
+/// table, because the builder has no session factory to load the cache.
+///
+/// The answer holds the metadata; the keyspace's schema builder makes its
+/// tables.
+#[must_use]
+pub fn build_for_tables(
+    parent: &crate::SessionExtendedInfoSchema,
+    schema_version: i64,
+    ts: u64,
+    tables: Vec<TableWithDB>,
+) -> crate::SessionExtendedInfoSchema {
+    let mut dbs: Vec<DBInfo> = Vec::new();
+    for TableWithDB { db, mut table } in tables {
+        normalize_full_loaded_table_info(&mut table);
+        table.db_id = db.id;
+        table.table_cache_status_type = tidb_model::TableCacheStatusType::DISABLE;
+        let at = dbs.iter().position(|known| known.id == db.id).unwrap_or_else(|| {
+            dbs.push(db);
+            dbs.len() - 1
+        });
+        dbs[at].deprecated_tables.push_go(table);
+    }
+    let mut schema = crate::SessionExtendedInfoSchema::init_with_db_infos_for_cross_ks(
+        dbs.into_iter().map(tidb_model::GoShared::new).collect(),
+        parent.policies().cloned().collect(),
+        Vec::new(),
+        schema_version,
+    );
+    schema.set_schema_ts(ts);
+    schema
 }
 
 /// Why one loaded table is not part of the built schema this tier serves.

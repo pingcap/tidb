@@ -432,6 +432,7 @@ pub fn check_table_info_valid_extra(
     for column in &columns {
         let column = column.read();
         check_column_attributes(column.name.original(), &column.field_type)?;
+        check_geometry_column(&column)?;
     }
     check_global_indexes(append_warning, tb_info)?;
     check_columnar_index_if_need_tiflash_replica(tiflash_stores, db_name, tb_info)?;
@@ -440,6 +441,39 @@ pub fn check_table_info_valid_extra(
     let checked = check_table_info_valid(tb_info);
     tb_info.state = old_state;
     checked
+}
+
+/// The SRID option of a column of type `code`; the last one wins, as in MySQL.
+fn set_column_srid(info: &mut ColumnInfo, code: FieldTypeCode, srid: u32) -> Refusal<()> {
+    if code != FieldTypeCode::Geometry {
+        return Err(DdlAdmissionError::from_terror(
+            &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&["SRID".into(), "non-geometry column".into()]),
+        ));
+    }
+    info.has_srid = true;
+    info.srid = srid;
+    Ok(())
+}
+
+/// Go `checkGeometryColumn`: the SRID attribute of a geometry column is one of
+/// the spatial reference systems TiDB supports. Generated geometry columns are
+/// not supported yet.
+///
+/// # Errors
+///
+/// 3548 for the SRID, 3106 for a generated column.
+pub fn check_geometry_column(col: &ColumnInfo) -> Refusal<()> {
+    if col.has_srid && !tidb_geosrs::supported(col.srid) {
+        return Err(DdlAdmissionError::from_terror(
+            &tidb_datatype::types_errors::ERR_SRS_NOT_FOUND.gen_with_stack_by_args(&[col.srid.into()]),
+        ));
+    }
+    if col.field_type.code() == FieldTypeCode::Geometry && col.is_generated() {
+        return Err(DdlAdmissionError::from_terror(
+            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN.gen_with_stack_by_args(&["Geometry type".into()]),
+        ));
+    }
+    Ok(())
 }
 
 /// Go `checkDuplicateColumn`: `ErrColumnExists` (1060) naming the second
@@ -717,6 +751,8 @@ fn check_generated_columns(
             match option {
                 ColumnOption::Generated { expression, .. } => {
                     crate::expression_index::check_illegal_fn_4_generated(
+                        context,
+                        tb_info,
                         name.as_ref(),
                         crate::expression_index::GenType::Column,
                         expression,
@@ -1419,6 +1455,8 @@ pub fn new_modified_column(
         hidden: false,
         change_state_info: None,
         version: CURR_LATEST_COLUMN_INFO_VERSION,
+        has_srid: false,
+        srid: 0,
     })
 }
 
@@ -1528,17 +1566,7 @@ pub fn process_modify_column_options(
             ColumnOption::Collate(collate) => field_type.set_collation_name(collate.clone()),
             ColumnOption::Reference(_) => return Err(unsupported("can't modify with references")),
             ColumnOption::Check(_) => return Err(unsupported("can't modify with check")),
-            ColumnOption::Srid(_) => {
-                // A geometry column was refused with its attributes.
-                if field_type.code() != FieldTypeCode::Geometry {
-                    return Err(DdlAdmissionError::from_terror(
-                        &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
-                            "SRID".into(),
-                            "non-geometry column".into(),
-                        ]),
-                    ));
-                }
-            }
+            ColumnOption::Srid(srid) => set_column_srid(info, field_type.code(), *srid)?,
             // Handled by `checkAutoRandom` later.
             ColumnOption::AutoRandom(_) => {}
             // Go's default arm names the `ast.ColumnOptionType` number.
@@ -1960,7 +1988,7 @@ fn check_column_attributes(name: &str, field_type: &FieldType) -> Refusal<()> {
 /// Go `buildColumnAndConstraint`: the column, and the constraints its options
 /// stand for.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn build_column_and_constraint<'a>(
+pub fn build_column_and_constraint<'a>(
     context: &tidb_metabuild::Context,
     offset: usize,
     column: &'a ColumnDef,
@@ -2007,6 +2035,8 @@ fn column_def_to_col<'a>(
     enable_check_constraint: bool,
 ) -> Refusal<(ColumnInfo, Vec<Constraint<'a>>)> {
     let name = &column.name;
+    // Without the gate, refuse geometry columns before their options, so that
+    // every option, a default value included, gets the same error.
     if field_type.code() == FieldTypeCode::Geometry {
         check_column_attributes(name, &field_type)?;
     }
@@ -2122,17 +2152,7 @@ fn column_def_to_col<'a>(
                 }
                 field_type.add_flags(FieldTypeFlags::AUTO_INCREMENT | FieldTypeFlags::NOT_NULL);
             }
-            ColumnOption::Srid(_) => {
-                // A geometry column was refused with its attributes.
-                if field_type.code() != FieldTypeCode::Geometry {
-                    return Err(DdlAdmissionError::from_terror(
-                        &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&[
-                            "SRID".into(),
-                            "non-geometry column".into(),
-                        ]),
-                    ));
-                }
-            }
+            ColumnOption::Srid(srid) => set_column_srid(&mut info, field_type.code(), *srid)?,
             // The persisted bit layout is validated and installed after the
             // clustered handle has been selected, because that decision is
             // part of the AUTO_RANDOM contract.
@@ -2582,8 +2602,23 @@ fn stage_column_default(
                     _ => MysqlError::unknown("a DEFAULT this node cannot evaluate"),
                 },
             )?;
-            tidb_expr::eval_expression_once(&rewritten, context.get_expr_ctx().get_eval_ctx())
-                .map_err(|_| MysqlError::unknown("a DEFAULT this node cannot evaluate"))
+            let eval_ctx = context.get_expr_ctx().get_eval_ctx();
+            let value = tidb_expr::eval_expression_once(&rewritten, eval_ctx)
+                .map_err(|_| MysqlError::unknown("a DEFAULT this node cannot evaluate"))?;
+            // Go `GetTimeValue` reads a signed literal as an integer first:
+            // `-0.4` is 0, the zero date.
+            if !(field_type.code().is_type_time() && matches!(expr, Expr::Unary(..))) {
+                return Ok(value);
+            }
+            let zone = eval_ctx.time_zone();
+            let conversion =
+                tidb_datatype::ConversionContext::without_warnings(eval_ctx.type_ctx_flags(), &zone);
+            match value.convert_to_in_context(&FieldType::new(FieldTypeCode::LongLong), &conversion, &zone) {
+                Ok(converted) if converted.error.is_none() => Ok(converted.value),
+                _ => Err(MysqlError::from_terror(
+                    &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[name.into()]),
+                )),
+            }
         },
     )
     .map_err(default_admission_error)?;

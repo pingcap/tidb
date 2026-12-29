@@ -188,20 +188,14 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         writer.execute(operation)
     }
 
-    fn validate_binding_statement(&mut self, hinted: &tidb_ast::Stmt) -> Result<(), DriverError> {
-        Session::validate_binding_statement(self, hinted)
+    fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
+        Session::check_binding_validation(self, bind_sql)
     }
 
     /// Go stores `types.NewTime(FromGoTime(now.In(tz)), TypeTimestamp, 3)`,
     /// which prints with three fractional digits.
     fn binding_timestamp(&self) -> String {
-        let zone = self.session_time_zone();
-        let (seconds, nanos, offset) = self.statement_clock(&zone);
-        let at = chrono::DateTime::from_timestamp(seconds, nanos)
-            .unwrap_or_else(chrono::Utc::now)
-            .naive_utc()
-            + chrono::Duration::seconds(i64::from(offset));
-        at.format("%Y-%m-%d %H:%M:%S%.3f").to_string()
+        self.binding_clock(0).format("%Y-%m-%d %H:%M:%S%.3f").to_string()
     }
 
     fn set_value_rows(
@@ -210,39 +204,6 @@ impl tidb_executor::bind_exec::SqlBindExec for Session {
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<Vec<Datum>>, DriverError> {
         Session::set_value_rows(self, sql, ctx)
-    }
-
-    /// Go `checkHintedSQL` and the same check in `prepareHints`: a text whose
-    /// hints all vanish while the hint parser warned fails with that warning
-    /// (`hintsStr == "" && len(warns) > 0`). `WRITE_SLOW_LOG(@`q` )`, which a
-    /// stored hint restores as, is one: it parses as no hint.
-    fn check_hinted_sql(&self, bind_sql: &str) -> Result<(), DriverError> {
-        let reparsed = tidb_parser::parse_with_connection_and_warnings(
-            bind_sql,
-            &self.binding_charset(),
-            &self.binding_collation(),
-        )
-        .map_err(|error| {
-            DriverError::from(tidb_util::misc::syntax_error(
-                error.compatibility_message(bind_sql),
-            ))
-        })?;
-        let Some(warning) = reparsed.warnings.into_iter().next() else {
-            return Ok(());
-        };
-        if !binding::collect_hints(&reparsed.statement)
-            .restore()
-            .is_empty()
-        {
-            return Ok(());
-        }
-        let message = warning.body().to_owned();
-        Err(DriverError::from(
-            (warning
-                .terror
-                .unwrap_or(&tidb_parser::parser_errors::ERR_WARN_OPTIMIZER_HINT_UNSUPPORTED_HINT))
-            .gen_with_stack(message),
-        ))
     }
 
     fn binding_charset(&self) -> String {
@@ -349,18 +310,16 @@ impl tidb_executor::admin::AdminExec for Session {
 
     /// Go `BaseExecutor.GetSysSession` for `ADMIN CHECK`'s
     /// `FastCheckTableExec`, whose SQL runs under `kv.InternalTxnAdmin`.
-    fn get_sys_session(
-        &self,
-    ) -> Result<Box<dyn tidb_executor::fast_check_table::SysSession>, DriverError> {
+    fn get_sys_session(&self) -> Result<tidb_executor::fast_check_table::GetSysSession, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
         let domain = self
             .domain_services()
             .and_then(|services| services.domain.upgrade())
             .ok_or_else(|| DriverError::unsupported("the session has no domain to take a system session from"))?;
-        let session = domain
-            .open_system_session()
-            .map_err(tidb_driver_error::DriverError::from)?;
-        Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)))
+        Ok(std::sync::Arc::new(move || {
+            let session = domain.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
+            Ok(Box::new(crate::domain::cluster_session_node::SystemSqlExecutor::new(session)) as _)
+        }))
     }
 
     fn txn(&mut self) -> Result<std::sync::Arc<dyn tidb_kv::storage::TableStorage>, DriverError> {
@@ -431,7 +390,8 @@ impl tidb_executor::admin::AdminExec for Session {
                 .map_err(tidb_executor::driver::planner_error_to_driver)
                 .inspect_err(|_| self.set_compile_failed())?;
         }
-        let ctx = self.statement_context(false);
+        // Go `ResetContextOfStmt`'s `ShowStmt` arm.
+        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::Level::Ignore);
         let output = self.run_show_plan(show, &ctx);
         // The warnings of folding and evaluating its LIKE / WHERE.
         self.drain_eval_warnings(&ctx);
@@ -510,8 +470,8 @@ impl tidb_executor::admin::AdminExec for Session {
 }
 
 impl tidb_executor::simple::exec::SimpleExec for Session {
-    fn decode_session_states(&mut self, text: &str) -> Result<(), DriverError> {
-        Session::decode_session_states(self, text)
+    fn execute_set_session_states(&mut self, text: &str) -> Result<(), DriverError> {
+        Session::execute_set_session_states(self, text)
     }
 
     fn reload_tls(&mut self, no_rollback_on_error: bool) -> Result<(), DriverError> {

@@ -12,35 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! What TYPE a rewritten expression reports, split out of `rewriter.rs`.
-//!
-//! The rewriter has two jobs: build the expression tree, and stamp each node
-//! with the field type Go's `getFunction` would have given it. This module is
-//! the second job -- the per-builtin result-type table
-//! ([`builtin_return_type`]), the literal type rules Go's
-//! `types.DefaultTypeForValue` applies, and the flen/decimal arithmetic those
-//! two share (`concat_flen`, `string_cast_flen`
-//! and friends).
-//!
-//! It is kept apart from the tree building because a wrong type here is a
-//! chunk-cell panic rather than a wrong answer, so the rules deserve to be
-//! read as one table instead of scattered through the rewrite arms.
+//! The types of a cast's target and of a literal: Go's
+//! `types.DefaultTypeForValue` and `adjustRetFtForCastString`.
 
-use crate::expression::Expression;
+use crate::wrap_cast::set_bin_chs_cln_flag;
 use tidb_datatype::{FieldType, FieldTypeCode};
-use tidb_mysql::consts::MaxLongBlobWidth;
-
-use crate::builtin_ext::{GlCmpStringMode, GlSignature};
-
-/// Go `types.SetBinChsClnFlag`: stamp binary charset, collation and flag.
-pub fn set_binary_charset(ft: &mut FieldType) {
-    ft.set_charset_name("binary");
-    // `set_collation_name` resolves the cached `Collation` enum that
-    // `is_binary_string` reads, so naming the collation once is enough; there
-    // is no second call here to keep in sync.
-    ft.set_collation_name("binary");
-    ft.add_flags(tidb_datatype::FieldTypeFlags::BINARY);
-}
 
 /// The result type `CAST(expr AS cast_type)` builds, with its character set
 /// not yet settled (Go `ast.FuncCastExpr.Tp` as the parser leaves it).
@@ -57,7 +33,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             if matches!(cast_type, CastType::Unsigned) {
                 ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
             }
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Char { len, charset } => {
@@ -71,7 +47,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             // `charset.GetDefaultCollation` (parser.y:9971). The no-clause
             // shape takes the session charset — the recorded boundary here.
             match charset.as_deref() {
-                Some("BINARY") => set_binary_charset(&mut ft),
+                Some("BINARY") => set_bin_chs_cln_flag(&mut ft),
                 Some(name) => {
                     let collation = tidb_charset::get_default_collation(name).ok()?;
                     ft.set_charset_name(name.to_owned());
@@ -91,7 +67,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
                 Some(_) => FieldTypeCode::String,
                 None => FieldTypeCode::VarString,
             });
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             if let Some(len) = len {
                 ft.set_flen(*len);
             }
@@ -103,14 +79,14 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::NewDecimal);
             ft.set_flen(*flen);
             ft.set_decimal(*scale);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Date => {
             let mut ft = FieldType::new(FieldTypeCode::Date);
             ft.set_flen(10);
             ft.set_decimal(0);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::DateTime { fsp } => {
@@ -118,7 +94,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Datetime);
             ft.set_flen(if decimal > 0 { 20 + decimal } else { 19 });
             ft.set_decimal(decimal);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Time { fsp } => {
@@ -126,7 +102,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Duration);
             ft.set_flen(if decimal > 0 { 11 + decimal } else { 10 });
             ft.set_decimal(decimal);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"YEAR"`: TypeYear + the binary charset — the eval type
@@ -138,7 +114,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let (flen, decimal) = ft.code().get_default_field_length_and_decimal_for_cast();
             ft.set_flen(flen);
             ft.set_decimal(decimal);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"DOUBLE"`: TypeDouble + the
@@ -147,7 +123,7 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Double);
             ft.set_flen(22);
             ft.set_decimal(tidb_datatype::UNSPECIFIED_LENGTH);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"FLOAT" FloatOpt`: TypeFloat (p <= 24; p >= 25 folds to
@@ -156,13 +132,13 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
             let mut ft = FieldType::new(FieldTypeCode::Float);
             ft.set_flen(12);
             ft.set_decimal(tidb_datatype::UNSPECIFIED_LENGTH);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         CastType::Geometry(name) => {
             let mut ft = FieldType::new(FieldTypeCode::Geometry);
             ft.set_geometry_type(tidb_parser_types::GeometryType::from_name(name)?);
-            set_binary_charset(&mut ft);
+            set_bin_chs_cln_flag(&mut ft);
             ft
         }
         // parser.y `"JSON"`: TypeJSON + BinaryFlag|ParseToJSONFlag + the
@@ -193,6 +169,24 @@ pub fn cast_target(cast_type: &tidb_ast::CastType) -> Option<FieldType> {
         }
     };
     Some(ft)
+}
+
+/// Go `decimalPrecisionToLength`: the characters a DECIMAL of this precision
+/// and scale prints.
+fn decimal_precision_to_length(ft: &FieldType) -> i64 {
+    let precision = ft.flen();
+    let scale = ft.decimal();
+    if precision == tidb_datatype::UNSPECIFIED_LENGTH || scale == tidb_datatype::UNSPECIFIED_LENGTH {
+        return tidb_datatype::UNSPECIFIED_LENGTH;
+    }
+    let mut ret = precision;
+    if scale > 0 {
+        ret += 1;
+    }
+    if !ft.has_flag(tidb_datatype::FieldTypeFlags::UNSIGNED) && precision > 0 {
+        ret += 1; // for negative sign
+    }
+    ret.max(1)
 }
 
 /// Go `adjustRetFtForCastString` (`builtin_cast.go`): a `CAST(... AS CHAR)`
@@ -273,22 +267,7 @@ pub fn adjust_ret_ft_for_cast_string(ret_ft: &mut FieldType, arg_ft: &FieldType)
             ret_ft.set_flen(flen);
         }
         tidb_datatype::EvalType::Decimal => {
-            let precision = arg_ft.flen();
-            let scale = arg_ft.decimal();
-            if precision == UNSPECIFIED || scale == UNSPECIFIED {
-                return;
-            }
-            let mut ret = precision;
-            if scale > 0 {
-                ret += 1;
-            }
-            if !arg_ft.has_flag(FieldTypeFlags::UNSIGNED) && precision > 0 {
-                ret += 1; // for negative sign
-            }
-            if ret == 0 {
-                ret = 1;
-            }
-            ret_ft.set_flen(ret);
+            ret_ft.set_flen(decimal_precision_to_length(arg_ft));
         }
         tidb_datatype::EvalType::Datetime | tidb_datatype::EvalType::Timestamp => {
             let mut flen = if arg_ft.code() == FieldTypeCode::Date {
@@ -340,7 +319,7 @@ pub fn decimal_literal_type(value: &tidb_datatype::Decimal) -> FieldType {
     ft.set_flen_under_limit(value.to_string().chars().count() as i64);
     ft.set_decimal_under_limit(i64::from(value.scale()));
     ft.set_flen_under_limit(ft.flen() + 1);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     ft
 }
@@ -355,7 +334,7 @@ pub fn int_literal_type(printed_len: usize, unsigned: bool) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::LongLong);
     ft.set_flen(printed_len as i64);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     if unsigned {
         ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
@@ -369,7 +348,7 @@ pub fn float_literal_type(value: f64) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::Double);
     ft.set_flen(tidb_go_strconv::format_float(value, b'f', -1, 64).len() as i64);
     ft.set_decimal(-1);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     ft
 }
@@ -380,7 +359,7 @@ pub fn null_literal_type() -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::Null);
     ft.set_flen(0);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft
 }
 
@@ -390,7 +369,7 @@ pub fn bool_literal_type() -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::LongLong);
     ft.set_flen(1);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(
         tidb_datatype::FieldTypeFlags::NOT_NULL | tidb_datatype::FieldTypeFlags::IS_BOOLEAN,
     );
@@ -404,7 +383,7 @@ pub fn binary_literal_type(byte_len: usize, unsigned: bool) -> FieldType {
     let mut ft = FieldType::new(FieldTypeCode::VarString);
     ft.set_flen(byte_len as i64 * 3);
     ft.set_decimal(0);
-    set_binary_charset(&mut ft);
+    set_bin_chs_cln_flag(&mut ft);
     ft.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     if unsigned {
         ft.add_flags(tidb_datatype::FieldTypeFlags::UNSIGNED);
@@ -415,206 +394,12 @@ pub fn binary_literal_type(byte_len: usize, unsigned: bool) -> FieldType {
 /// The return type Go's function class gives `name` over `args`, `None` when
 /// the count or the class refuses them.
 #[cfg(test)]
-pub(crate) fn builtin_return_type(name: &str, args: &[Expression]) -> Option<FieldType> {
+pub(crate) fn builtin_return_type(name: &str, args: &[crate::expression::Expression]) -> Option<FieldType> {
     crate::builtin_registry::verify_args_wrapper(name, args.len()).ok()?;
     let f = crate::builtin::funcs(name)?
         .get_function(&crate::builtin::ColumnsBuildContext(&tidb_exprctx::NoColumns), args.to_vec())
         .ok()?;
     Some(f.get_ret_tp())
-}
-
-pub(crate) fn date_arithmetic_return_type(unit: &str, args: &[Expression]) -> Option<FieldType> {
-    use tidb_datatype::EvalType;
-    let [date, amount] = args else {
-        return None;
-    };
-    let date_type = date.static_type()?;
-    let clock_unit = matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "MICROSECOND"
-            | "SECOND"
-            | "MINUTE"
-            | "HOUR"
-            | "SECOND_MICROSECOND"
-            | "MINUTE_MICROSECOND"
-            | "HOUR_MICROSECOND"
-            | "DAY_MICROSECOND"
-            | "MINUTE_SECOND"
-            | "HOUR_SECOND"
-            | "DAY_SECOND"
-            | "HOUR_MINUTE"
-            | "DAY_MINUTE"
-            | "DAY_HOUR"
-    );
-    let date_unit = matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "DAY"
-            | "WEEK"
-            | "MONTH"
-            | "QUARTER"
-            | "YEAR"
-            | "DAY_MICROSECOND"
-            | "DAY_SECOND"
-            | "DAY_MINUTE"
-            | "DAY_HOUR"
-            | "YEAR_MONTH"
-    );
-    let code = if date_type.code() == FieldTypeCode::Date {
-        if clock_unit {
-            FieldTypeCode::Datetime
-        } else {
-            FieldTypeCode::Date
-        }
-    } else {
-        match date_type.eval_type() {
-            EvalType::Duration if date_unit && !unit.eq_ignore_ascii_case("DAY_MICROSECOND") => {
-                FieldTypeCode::Datetime
-            }
-            EvalType::Duration => FieldTypeCode::Duration,
-            EvalType::Datetime | EvalType::Timestamp => FieldTypeCode::Datetime,
-            _ => FieldTypeCode::VarString,
-        }
-    };
-    let mut result = FieldType::new(code);
-    match code {
-        FieldTypeCode::Date => {
-            result.set_flen(10);
-            result.set_decimal(0);
-        }
-        FieldTypeCode::Datetime | FieldTypeCode::Duration => {
-            let fsp = i64::from(crate::time_fn::calendar::date_add_result_fsp(
-                unit,
-                Some(date_type),
-                amount.static_type(),
-            )?);
-            result.set_decimal(fsp);
-            result.set_flen(
-                if code == FieldTypeCode::Datetime {
-                    19
-                } else {
-                    10
-                } + if fsp == 0 { 0 } else { fsp + 1 },
-            );
-            set_binary_charset(&mut result);
-        }
-        FieldTypeCode::VarString => {
-            result.set_flen(29);
-            result.set_decimal(0);
-        }
-        _ => unreachable!("DATE_ADD result type is closed"),
-    }
-    Some(result)
-}
-
-
-/// The flen an argument carries once `WrapWithCastAsString` has wrapped it,
-/// which is the width `CONCAT` actually sums.
-///
-/// Two Go functions decide it in sequence (`pkg/expression/builtin_cast.go`).
-/// `WrapWithCastAsString` asks for a width: a string argument is not wrapped
-/// at all and keeps its own flen, an integer widens to `MaxIntWidth` whatever
-/// its declared display width (a `BIT(n)` instead asks for its byte count),
-/// a decimal gains three for the sign, the point and a leading zero, and a
-/// float or double asks for nothing because `CAST(f AS CHAR)`'s printed width
-/// is not predictable. `setCastFlen`-style sizing on the cast's own return
-/// type then fills in every width still unasked-for, which is where the
-/// remaining types get theirs.
-///
-/// Captured from Go, one `CONCAT` argument each: `DOUBLE` 370, `FLOAT` 87,
-/// `DATE` 10, `DATETIME` 19, `DATETIME(3)` 23, `TIME(2)` 13, `TINYINT(4)` 20,
-/// `BIT(8)` 1, `DECIMAL(10,2)` 13, `VARCHAR(16)` 16.
-///
-/// Not modeled: a DECIMAL whose own flen is unspecified, where Go computes
-/// `decimalPrecisionToLength`. That leaves the unspecified path below, which
-/// is Go's answer for an argument of genuinely unknown width.
-pub(crate) fn string_cast_flen(ft: &FieldType) -> i64 {
-    use tidb_datatype::EvalType;
-    const UNSPECIFIED: i64 = tidb_datatype::UNSPECIFIED_LENGTH;
-
-    let eval_type = ft.eval_type();
-    let requested = match eval_type {
-        // Already a string: no cast is inserted at all.
-        EvalType::String => return ft.flen(),
-        EvalType::Int if ft.code() == FieldTypeCode::Bit => (ft.flen() + 7) / 8,
-        EvalType::Int => 20,
-        EvalType::Decimal if ft.flen() != UNSPECIFIED => ft.flen() + 3,
-        EvalType::Real => UNSPECIFIED,
-        _ => ft.flen(),
-    };
-    if requested != UNSPECIFIED {
-        return requested;
-    }
-
-    // The cast's return-type sizing, reached only for a width nobody asked for.
-    let with_fraction = |base: i64| {
-        if ft.decimal() > 0 {
-            base + 1 + ft.decimal()
-        } else {
-            base
-        }
-    };
-    match eval_type {
-        // 87 and 370 are Go's own worst-case widths for `%f`-formatted
-        // f32/f64, not MySQL's 12/22 -- TiDB never uses scientific notation.
-        EvalType::Real if ft.code() == FieldTypeCode::Float => 87,
-        EvalType::Real => 370,
-        EvalType::Datetime | EvalType::Timestamp if ft.code() == FieldTypeCode::Date => 10,
-        EvalType::Datetime | EvalType::Timestamp => with_fraction(19),
-        EvalType::Duration => with_fraction(10),
-        EvalType::Json => MaxLongBlobWidth,
-        _ => UNSPECIFIED,
-    }
-}
-
-/// Go `resolveType4Extremum` (`pkg/expression/builtin_compare.go:451`)
-/// followed by the `argTp` overrides both `greatestFunctionClass.getFunction`
-/// and `leastFunctionClass.getFunction` open with -- together, the whole of
-/// how those two pick ONE of their eight signatures:
-///
-/// ```go
-/// resFieldType, fieldTimeType, cmpStringMode := resolveType4Extremum(ctx.GetEvalCtx(), args)
-/// resTp := resFieldType.EvalType()
-/// argTp := resTp
-/// if cmpStringMode != GLCmpStringDirectly {
-///     argTp = types.ETString
-/// } else if resTp == types.ETJson {
-///     unsupportedJSONComparison(ctx, args); argTp = types.ETString; resTp = types.ETString
-/// }
-/// ```
-///
-/// The decisive line is `argTp := resTp`: the comparison domain is the
-/// AGGREGATE of the argument FieldTypes, never the runtime value that happens
-/// to arrive. That is the whole difference between `greatest(e, 2)` over an
-/// `enum('{}','[1]','x')` answering `{}` (an ETString signature, the integer
-/// stringified) and answering `2` (an integer comparison against the enum's
-/// ordinal). Go's own arms then collapse onto three implementations: ETString
-/// has the three [`GlCmpStringMode`] variants, ETDatetime/ETTimestamp is
-/// `builtinGreatestTimeSig` keyed on [`GlSignature::ret_date`], and every
-/// other arm -- ETInt, ETReal, ETDecimal, ETDuration, ETVectorFloat32 --
-/// compares the already-cast arguments and returns the winner unchanged.
-///
-/// `None` means an argument carries no static type here, which is this tier's
-/// "I cannot name Go's signature", never a claim that Go would refuse the
-/// call.
-pub fn gl_signature(args: &[Expression]) -> Option<GlSignature> {
-    if args.is_empty() || args.iter().any(|arg| arg.static_type().is_none()) {
-        return None;
-    }
-    let (aggregated, ret_date, cmp_string_mode) = crate::builtin_compare::resolve_type_4_extremum(args);
-    let arg_type = if cmp_string_mode == GlCmpStringMode::Directly {
-        match aggregated.eval_type() {
-            // `unsupportedJSONComparison` warns and then compares as text.
-            tidb_datatype::EvalType::Json => tidb_datatype::EvalType::String,
-            other => other,
-        }
-    } else {
-        tidb_datatype::EvalType::String
-    };
-    Some(GlSignature {
-        arg_type,
-        cmp_string_mode,
-        ret_date,
-    })
 }
 
 #[cfg(test)]

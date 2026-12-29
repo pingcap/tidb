@@ -163,6 +163,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
                 &cols,
                 &lengths,
                 0,
+                None,
                 &evaluate,
                 Default::default(),
             )
@@ -226,6 +227,7 @@ fn retained_conditions_rebuild_current_ranges_without_rewriting() {
             &cols,
             &lengths,
             0,
+            None,
             &evaluate,
             Default::default(),
         )
@@ -240,9 +242,8 @@ fn ranges_to_go_string(ranges: &[Range]) -> String {
     tidb_goruntime::sprint_slice(ranges.iter().map(Range::to_display_string))
 }
 
-/// The Go harness's pipeline over one WHERE text.
-fn build_ranges_for(expr_text: &str) -> Result<String, String> {
-    let table = TestTable::new();
+/// The condition of `select * from t where {expr_text}` over `table`'s columns.
+fn where_condition(expr_text: &str, table: &impl ColumnResolver) -> Result<Expression, String> {
     let sql = format!("select * from t where {expr_text}");
     let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
     let tidb_ast::Stmt::Query(query) = stmt else {
@@ -252,8 +253,13 @@ fn build_ranges_for(expr_text: &str) -> Result<String, String> {
         return Err("not a select".to_owned());
     };
     let where_clause = select.where_clause.ok_or("no where")?;
-    let rewritten = rewrite_expr_resolved(&where_clause, &table)
-        .map_err(|error| format!("rewrite: {error:?}"))?;
+    rewrite_expr_resolved(&where_clause, table).map_err(|error| format!("rewrite: {error:?}"))
+}
+
+/// The Go harness's pipeline over one WHERE text.
+fn build_ranges_for(expr_text: &str) -> Result<String, String> {
+    let table = TestTable::new();
+    let rewritten = where_condition(expr_text, &table)?;
     // Go: selection.Conditions are the CNF items; each runs PushDownNot.
     let ctx = tidb_exprctx::NoColumns;
     let builder = RealFunctionBuilder::new(&ctx);
@@ -404,17 +410,7 @@ impl ColumnResolver for ColumnRangeTable {
 /// `BuildColumnRange` with the case's prefix length.
 fn build_column_ranges_for(expr_text: &str, col_pos: usize, length: i64) -> Result<String, String> {
     let table = ColumnRangeTable::new();
-    let sql = format!("select * from t where {expr_text}");
-    let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-    let tidb_ast::Stmt::Query(query) = stmt else {
-        return Err("not a query".to_owned());
-    };
-    let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-        return Err("not a select".to_owned());
-    };
-    let where_clause = select.where_clause.ok_or("no where")?;
-    let rewritten = rewrite_expr_resolved(&where_clause, &table)
-        .map_err(|error| format!("rewrite: {error:?}"))?;
+    let rewritten = where_condition(expr_text, &table)?;
     let ctx = tidb_exprctx::NoColumns;
     let builder = RealFunctionBuilder::new(&ctx);
     let conds: Vec<Expression> = split_cnf_items(&rewritten)
@@ -794,17 +790,7 @@ fn convert_in_member(value: &Datum, eval_type: Option<tidb_datatype::EvalType>) 
 /// chosen index's columns.
 fn build_index_ranges_for(expr_text: &str, index_pos: usize) -> Result<String, String> {
     let table = UnsignedTable::new();
-    let sql = format!("select * from t where {expr_text}");
-    let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-    let tidb_ast::Stmt::Query(query) = stmt else {
-        return Err("not a query".to_owned());
-    };
-    let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-        return Err("not a select".to_owned());
-    };
-    let where_clause = select.where_clause.ok_or("no where")?;
-    let rewritten = rewrite_expr_resolved(&where_clause, &table)
-        .map_err(|error| format!("rewrite: {error:?}"))?;
+    let rewritten = where_condition(expr_text, &table)?;
     let ctx = tidb_exprctx::NoColumns;
     let builder = RealFunctionBuilder::new(&ctx);
     let conds: Vec<Expression> = split_cnf_items(&rewritten)
@@ -933,17 +919,7 @@ fn year_index_ranges_match_go() {
     let mut failures = Vec::new();
     for (expr, expected) in cases {
         let got = (|| -> Result<String, String> {
-            let sql = format!("select * from t where {expr}");
-            let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-            let tidb_ast::Stmt::Query(query) = stmt else {
-                return Err("not a query".to_owned());
-            };
-            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-                return Err("not a select".to_owned());
-            };
-            let where_clause = select.where_clause.ok_or("no where")?;
-            let rewritten = rewrite_expr_resolved(&where_clause, &table)
-                .map_err(|error| format!("rewrite: {error:?}"))?;
+            let rewritten = where_condition(expr, &table)?;
             let ctx = tidb_exprctx::NoColumns;
             let builder = RealFunctionBuilder::new(&ctx);
             let conds: Vec<Expression> = split_cnf_items(&rewritten)
@@ -1096,17 +1072,7 @@ fn prefix_index_range_scan_matches_go() {
     let mut failures = Vec::new();
     for (index_pos, expr, want_access, want_filter, want_ranges) in cases {
         let got = (|| -> Result<(String, String, String), String> {
-            let sql = format!("select * from t where {expr}");
-            let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-            let tidb_ast::Stmt::Query(query) = stmt else {
-                return Err("not a query".to_owned());
-            };
-            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-                return Err("not a select".to_owned());
-            };
-            let where_clause = select.where_clause.ok_or("no where")?;
-            let rewritten = rewrite_expr_resolved(&where_clause, &table)
-                .map_err(|error| format!("rewrite: {error:?}"))?;
+            let rewritten = where_condition(expr, &table)?;
             let ctx = tidb_exprctx::NoColumns;
             let builder = RealFunctionBuilder::new(&ctx);
             let conds: Vec<Expression> = split_cnf_items(&rewritten)
@@ -1554,17 +1520,7 @@ fn index_ranges_match_go() {
     let mut failures = Vec::new();
     for (index_pos, expr, want_access, want_filter, want_ranges) in cases {
         let got = (|| -> Result<(String, String, String), String> {
-            let sql = format!("select * from t where {expr}");
-            let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-            let tidb_ast::Stmt::Query(query) = stmt else {
-                return Err("not a query".to_owned());
-            };
-            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-                return Err("not a select".to_owned());
-            };
-            let where_clause = select.where_clause.ok_or("no where")?;
-            let rewritten = rewrite_expr_resolved(&where_clause, &table)
-                .map_err(|error| format!("rewrite: {error:?}"))?;
+            let rewritten = where_condition(expr, &table)?;
             let ctx = tidb_exprctx::NoColumns;
             let builder = RealFunctionBuilder::new(&ctx);
             let conds: Vec<Expression> = split_cnf_items(&rewritten)
@@ -1881,17 +1837,7 @@ fn min_access_conds_for_dnf_match_go() {
     let mut failures = Vec::new();
     for (index_pos, expr, want_access, want_min) in cases {
         let got = (|| -> Result<(String, i64), String> {
-            let sql = format!("select * from t where {expr}");
-            let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-            let tidb_ast::Stmt::Query(query) = stmt else {
-                return Err("not a query".to_owned());
-            };
-            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-                return Err("not a select".to_owned());
-            };
-            let where_clause = select.where_clause.ok_or("no where")?;
-            let rewritten = rewrite_expr_resolved(&where_clause, &table)
-                .map_err(|error| format!("rewrite: {error:?}"))?;
+            let rewritten = where_condition(expr, &table)?;
             let conds = split_cnf_items(&rewritten);
             let cols = table.index(*index_pos);
             let lengths = vec![tidb_datatype::UNSPECIFIED_LENGTH; cols.len()];
@@ -2188,12 +2134,14 @@ fn range_quota_events_reach_shared_handler() {
     tracker.set_cache_type(PlanCacheType::SessionPrepared);
     tracker.enable_plan_cache();
     let handler = RangeFallbackHandler::new(tracker.clone(), warnings.clone());
-    let result = super::detacher::detach_index_range_with_fallback_handler(
+    let result = super::detacher::detach_cond_and_build_range_for_index_in(
         &conds,
         &cols,
         &[-1],
         1,
-        &handler,
+        Some(&handler),
+&super::points::evaluate_static,
+Default::default(),
     )
     .unwrap();
     assert!(result.access_conds.is_empty());
@@ -2221,12 +2169,14 @@ fn range_quota_events_reach_shared_handler() {
     tracker.set_force_plan_cache(true);
     let handler = RangeFallbackHandler::new(tracker.clone(), warnings.clone());
     for _ in 0..2 {
-        super::detacher::detach_index_range_with_fallback_handler(
+        super::detacher::detach_cond_and_build_range_for_index_in(
             &conds,
             &cols,
             &[-1],
             1,
-            &handler,
+            Some(&handler),
+&super::points::evaluate_static,
+Default::default(),
         )
         .unwrap();
     }
@@ -2287,20 +2237,24 @@ fn range_quota_events_cover_recursive_and_dnf_builds() {
         tracker.enable_plan_cache();
         let handler = RangeFallbackHandler::new(tracker.clone(), warnings.clone());
         // Unlimited builds must never report quota fallback, including residual DNF.
-        super::detacher::detach_index_range_with_fallback_handler(
-            &conds, &cols, &lengths, 0, &handler,
+        super::detacher::detach_cond_and_build_range_for_index_in(
+            &conds, &cols, &lengths, 0, Some(&handler),
+&super::points::evaluate_static,
+Default::default(),
         )
         .unwrap();
         assert!(tracker.use_cache(), "{predicate}");
         assert_eq!(warnings.warning_count(), 0, "{predicate}");
         if expect_fallback {
             // Go falls back only above the budget, not at equality.
-            let exact = super::detacher::detach_index_range_with_fallback_handler(
+            let exact = super::detacher::detach_cond_and_build_range_for_index_in(
                 &conds,
                 &cols,
                 &lengths,
                 quota + 1,
-                &handler,
+                Some(&handler),
+&super::points::evaluate_static,
+Default::default(),
             )
             .unwrap();
             assert!(exact.remained_conds.is_empty(), "{predicate}");
@@ -2308,8 +2262,10 @@ fn range_quota_events_cover_recursive_and_dnf_builds() {
             assert_eq!(warnings.warning_count(), 0, "{predicate}");
         }
         for _ in 0..2 {
-            let result = super::detacher::detach_index_range_with_fallback_handler(
-                &conds, &cols, &lengths, quota, &handler,
+            let result = super::detacher::detach_cond_and_build_range_for_index_in(
+                &conds, &cols, &lengths, quota, Some(&handler),
+&super::points::evaluate_static,
+Default::default(),
             )
             .unwrap();
             assert!(!result.remained_conds.is_empty(), "{predicate}");
@@ -2632,17 +2588,7 @@ fn prefix_index_null_ranges_match_go() {
     let mut failures = Vec::new();
     for (index_pos, expr, want_access, want_filter, want_ranges) in cases {
         let got = (|| -> Result<(String, Vec<Expression>, String), String> {
-            let sql = format!("select * from t where {expr}");
-            let stmt = tidb_parser::parse(&sql).map_err(|error| format!("parse: {error:?}"))?;
-            let tidb_ast::Stmt::Query(query) = stmt else {
-                return Err("not a query".to_owned());
-            };
-            let tidb_ast::QueryStmt::Select(select) = query.into_inner() else {
-                return Err("not a select".to_owned());
-            };
-            let where_clause = select.where_clause.ok_or("no where")?;
-            let rewritten = rewrite_expr_resolved(&where_clause, &table)
-                .map_err(|error| format!("rewrite: {error:?}"))?;
+            let rewritten = where_condition(expr, &table)?;
             let ctx = tidb_exprctx::NoColumns;
             let builder = RealFunctionBuilder::new(&ctx);
             let conds: Vec<Expression> = split_cnf_items(&rewritten)

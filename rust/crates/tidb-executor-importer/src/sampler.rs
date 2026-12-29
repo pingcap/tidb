@@ -141,8 +141,8 @@ impl LoadDataController {
             path: file.path.clone(),
             file_size: file.file_size,
             end_offset: MAX_SAMPLE_FILE_SIZE.load(Ordering::Relaxed),
-            r#type: file.r#type as i32,
-            compression: file.compression as i32,
+            r#type: file.r#type,
+            compression: file.compression,
             timestamp: tidb_goruntime::time::unix_now(),
             parquet_meta: file.parquet_meta.clone(),
             ..Chunk::default()

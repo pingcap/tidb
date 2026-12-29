@@ -14,14 +14,15 @@
 
 //! The PD HTTP calls behind [`tidb_domain_affinity::PdAffinityClient`]:
 //! `CreateAffinityGroups`, `GetAffinityGroups`, `GetAffinityGroupsByPrefix`,
-//! `UpdateAffinityGroupPolicies` and `BatchDeleteAffinityGroups` on the info syncer's derivation of the store's
+//! `UpdateAffinityGroupPolicies`, `BatchDeleteAffinityGroups` and
+//! `GetRegionLabelRulesByIDs` on the info syncer's derivation of the store's
 //! PD HTTP client, which Go hands to `affinity.InitManager(is.pdHTTPCli)`.
 
 use std::collections::HashMap;
 
 use tidb_domain_affinity::{
     AffinityGroup, AffinityGroupState, AffinityGroupStates, AffinityGroups, PdAffinityClient,
-    PdHttpError,
+    PdHttpError, RegionLabelRule,
 };
 use tikv_client::pd_http;
 
@@ -128,6 +129,14 @@ impl PdAffinityClient for PdHttpAffinityClient {
                 .create_affinity_groups(&affinity_groups, &opts),
         )
         .map(affinity_group_states)
+    }
+
+    fn get_region_label_rules_by_ids(&self, rule_ids: &[String]) -> Result<Vec<RegionLabelRule>, PdHttpError> {
+        let rules = Self::request(self.pd_http_client.get_region_label_rules_by_ids(rule_ids))?;
+        Ok(rules
+            .into_iter()
+            .map(|rule| RegionLabelRule { id: rule.id, data: rule.data })
+            .collect())
     }
 
     /// pd: with no ids this is `GetAllAffinityGroups`.

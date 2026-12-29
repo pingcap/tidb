@@ -24,7 +24,7 @@ pub struct QuerySource {
     #[serde(rename = "EncodeTimestamp", default)]
     pub encode_timestamp: i64,
     /// Go `Tables`: the included source tables.
-    #[serde(rename = "Tables", default, deserialize_with = "tidb_goruntime::go_json::null_as_default", serialize_with = "nil_when_empty")]
+    #[serde(rename = "Tables", default, deserialize_with = "tidb_goruntime::go_json::null_as_default", serialize_with = "tidb_goruntime::go_json::nil_if_empty")]
     pub tables: Vec<SourceTable>,
     /// Go `SessionStates`: the states of the submitting session.
     #[serde(rename = "SessionStates", default)]
@@ -47,15 +47,6 @@ pub struct SourceTable {
     /// Go `Revision`.
     #[serde(rename = "Revision", default)]
     pub revision: u64,
-}
-
-/// Go marshals a nil slice as `null`.
-fn nil_when_empty<S: serde::Serializer>(tables: &[SourceTable], s: S) -> Result<S::Ok, S::Error> {
-    if tables.is_empty() {
-        s.serialize_none()
-    } else {
-        s.collect_seq(tables)
-    }
 }
 
 /// Go `importQueryWorkerVars`: decided by the worker instead of the

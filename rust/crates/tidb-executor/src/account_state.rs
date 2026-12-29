@@ -55,6 +55,7 @@ impl AccountState {
         self.active_roles.as_slice()
     }
 
+    /// Go `setDataFromUserPrivileges`:
     /// `SELECT * FROM information_schema.USER_PRIVILEGES` rows, in Go's
     /// `MySQLPrivilege.UserPrivilegesTable` order: EVERY account's static
     /// privileges first (one row per privilege, in `mysql.AllGlobalPrivs`
@@ -69,54 +70,26 @@ impl AccountState {
     /// Visibility (Go: "Seeing all users requires SELECT ON * FROM mysql.*.
     /// The SUPER privilege (or any other dynamic privilege) doesn't help
     /// here. This is verified against MySQL."): without global or `mysql.*`
-    /// `SELECT`, a session sees every one of its own host-pattern rows.
+    /// `SELECT`, a session sees the rows of its own account.
     pub fn user_privileges_rows(&self) -> Vec<Vec<Datum>> {
         let Some(registry) = &self.privileges else {
             return Vec::new();
         };
-        let identity = self
-            .user
-            .as_deref()
-            .map(|user| (user.username.clone(), user.hostname.clone()));
+        let (user, host) = self.current_identity().unwrap_or_default();
         // Go's `UserPrivilegesTable` deliberately calls the raw privilege
         // cache rather than the SkipWithGrant-aware manager wrapper. A
         // bypassed no-row identity therefore sees no account rows here; it
         // does not gain an information-schema account inventory.
-        let show_all = identity.as_ref().is_none_or(|(user, host)| {
-            let own_raw_cache = registry.has_matching_global_or_schema_priv(
-                user,
-                host,
-                tidb_mysql::consts::SystemDB,
-                tidb_mysql::SelectPriv.bit(),
-            );
-            if self.privilege_bypassed {
-                return own_raw_cache;
-            }
-            let roles = self
-                .current_identity()
-                .is_some_and(|(current_user, current_host)| {
-                    registry
-                        .find_all_user_effective_roles(
-                            &(current_user.to_owned(), current_host.to_owned()),
-                            self.active_roles(),
-                        )
-                        .into_iter()
-                        .any(|(role_user, role_host)| {
-                            registry.has_matching_global_or_schema_priv(
-                                &role_user,
-                                &role_host,
-                                tidb_mysql::consts::SystemDB,
-                                tidb_mysql::SelectPriv.bit(),
-                            )
-                        })
-                });
-            own_raw_cache || roles
-        });
+        let show_other_users = registry.has_priv_mask_with_roles(
+            user,
+            host,
+            self.active_roles(),
+            tidb_mysql::consts::SystemDB,
+            "",
+            tidb_mysql::SelectPriv.bit(),
+        );
         let visible = |account: &(String, String)| {
-            show_all
-                || identity
-                    .as_ref()
-                    .is_some_and(|(user, host)| registry.account_matches(account, user, host))
+            show_other_users || tidb_privilege::exact_match(&account.0, &account.1, user, host)
         };
 
         let grantee = |(user, host): &(String, String)| format!("'{user}'@'{host}'");
@@ -180,7 +153,8 @@ impl AccountState {
 
     /// Go `memtableRetriever.setDataForUserAttributes`: read the metadata
     /// object from the real `mysql.user` table, then apply MySQL 8.0.22's
-    /// account-visibility rules before exposing the virtual rows. The query
+    /// account-visibility rules (`NewUserAttrFilter`), which ask the grants
+    /// alone, before exposing the virtual rows. The query
     /// runs as Go's restricted SQL on an internal session, reading committed
     /// rows; its error is the table's error (`infoschema_reader.go:382`).
     pub fn set_data_for_user_attributes(
@@ -241,14 +215,11 @@ impl AccountState {
                 let Some(host) = tidb_datatype::datum_text::sysvar_datum_text(&row[1]) else {
                     return false;
                 };
-                // `record.match(viewer)` in Go selects a stored account row
-                // whose host pattern matches the viewer. The registry's
-                // account matcher is the same host-pattern implementation.
-                let is_self = registry.account_matches(
-                    &(user.clone(), host.clone()),
-                    viewer_user,
-                    viewer_host,
-                );
+                let is_self = registry
+                    .match_exact_user(&user, &host)
+                    .is_some_and(|account| {
+                        tidb_privilege::exact_match(&account.0, &account.1, viewer_user, viewer_host)
+                    });
                 if is_self {
                     return true;
                 }

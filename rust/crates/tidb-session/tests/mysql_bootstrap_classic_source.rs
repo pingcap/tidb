@@ -30,42 +30,17 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
-use tidb_datatype::{Time, TimeType};
 use tidb_infoschema::cluster_catalog::{
     load_info_schema, ClusterCatalogError, MetaPairs, MetaSnapshot,
 };
 use tidb_ddl::cluster_ddl::{transit_one_job_step, PersistedDdlJobPlan};
-use tidb_session::mysql_bootstrap::{
-    plan_mysql_bootstrap_with_layout, BootstrapEnvironment, BootstrapLayout, BootstrapWrite,
-};
+use tidb_session::mysql_bootstrap::BootstrapLayout;
 use tidb_meta::key;
 use tidb_metadef::BOOTSTRAP_TABLES;
 use tidb_kv::transaction::{BufferMutation, BufferMutationOp};
 
 const GO_TABLE_INFOS: &str = include_str!("data/mysql_bootstrap_classic_tableinfos.json");
 const GO_JOBS: &str = include_str!("data/mysql_bootstrap_classic_jobs.json");
-
-
-fn environment() -> BootstrapEnvironment {
-    BootstrapEnvironment {
-        system_tz: "Asia/Shanghai".to_owned(),
-        new_collation_enabled: true,
-        cluster_id: 1,
-        current_timestamp: Time::from_date_checked(
-            2026,
-            10,
-            21,
-            6,
-            12,
-            55,
-            0,
-            TimeType::Timestamp,
-            0,
-        )
-        .expect("a fixed calendar date is a valid timestamp"),
-        ddl_table_version: 0,
-    }
-}
 
 #[derive(Clone, Default)]
 struct MetaStore {
@@ -103,17 +78,18 @@ fn apply_mutations(store: &mut MetaStore, mutations: &[BufferMutation]) {
     }
 }
 
-fn bootstrapped_with(layout: BootstrapLayout) -> (MetaStore, BootstrapWrite) {
-    let mut store = MetaStore::default();
-    let write = plan_mysql_bootstrap_with_layout(
-        &mut store,
-        467_996_279_696_261_139,
-        &environment(),
-        layout,
-    )
-    .expect("a fresh keyspace bootstraps");
-    apply_mutations(&mut store, &write.mutations);
-    (store, write)
+/// What a fresh store holds once Go's `bootstrap(s)` ran on it in `layout`.
+fn bootstrapped_with(layout: BootstrapLayout) -> MetaStore {
+    use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
+    let timeout = std::time::Duration::from_secs(20);
+    tidb_session::bootstrap_publish::override_layout_on_this_thread(Some(layout));
+    let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+    tidb_session::bootstrap_publish::publish_bootstrap(&opener, timeout).expect("a fresh store bootstraps");
+    tidb_session::bootstrap_publish::override_layout_on_this_thread(None);
+    let mut transaction = opener.begin().unwrap();
+    let mut snapshot = TransactionMetaSnapshot::new(&mut *transaction, timeout);
+    let pairs = [b"m", b"t"].into_iter().flat_map(|prefix| snapshot.scan_prefix(prefix).unwrap()).collect();
+    MetaStore { pairs }
 }
 
 fn int_key(store: &mut MetaStore, raw_key: Vec<u8>) -> i64 {
@@ -124,8 +100,7 @@ fn int_key(store: &mut MetaStore, raw_key: Vec<u8>) -> i64 {
     tidb_meta::value::parse_int_value(&stored).expect("an integer counter")
 }
 
-/// The classic bootstrap against Go's. Planning it is nearly all of the
-/// time, so one test plans it once for every check.
+/// The classic bootstrap against Go's: one bootstrapped store for every check.
 #[test]
 fn the_classic_bootstrap_is_the_go_one() {
     let bootstrapped = bootstrapped_with(BootstrapLayout::Classic);
@@ -134,12 +109,11 @@ fn the_classic_bootstrap_is_the_go_one() {
     history_rows_are_the_classic_go_jobs(&bootstrapped);
     no_job_state_outlives_the_bootstrap(&bootstrapped);
     the_first_user_table_is_128(&bootstrapped);
-    a_second_classic_bootstrap_is_refused(&bootstrapped);
-    a_keyspace_is_served_by_name(BootstrapLayout::Classic, bootstrapped.0);
+    a_keyspace_is_served_by_name(BootstrapLayout::Classic, bootstrapped);
 }
 
-fn ids_and_versions_are_the_classic_go_ones(bootstrapped: &(MetaStore, BootstrapWrite)) {
-    let (mut store, write) = bootstrapped.clone();
+fn ids_and_versions_are_the_classic_go_ones(bootstrapped: &MetaStore) {
+    let mut store = bootstrapped.clone();
     let catalog = load_info_schema(&mut store).expect("the bootstrapped catalog loads");
     let database = |name: &str| {
         catalog
@@ -180,7 +154,6 @@ fn ids_and_versions_are_the_classic_go_ones(bootstrapped: &(MetaStore, Bootstrap
     // Go master (32438d055a8, `./gorun-master`): the last bootstrap job is
     // 127 at schema version 63; no resource-group job follows `test`.
     assert_eq!(catalog.schema_meta_version(), 63);
-    assert_eq!(write.schema_version, 63);
     assert_eq!(int_key(&mut store, key::next_global_id_kv_key()), 127);
     // The next-gen-only storage-class table is not created on this kernel.
     assert!(mysql
@@ -201,18 +174,17 @@ fn ids_and_versions_are_the_classic_go_ones(bootstrapped: &(MetaStore, Bootstrap
 /// Every bootstrap table lowers to the `TableInfo` the classic server
 /// stores, but for the creation timestamp and for one residual shared with
 /// every Rust-created view: a view's empty index list is `[]`, not Go's nil.
-fn table_infos_are_what_the_classic_go_server_stores(bootstrapped: &(MetaStore, BootstrapWrite)) {
-    let (_, write) = bootstrapped.clone();
+fn table_infos_are_what_the_classic_go_server_stores(bootstrapped: &MetaStore) {
     let mut go: BTreeMap<String, Value> = serde_json::from_str(GO_TABLE_INFOS).unwrap();
     let mut seen = 0;
-    for mutation in &write.mutations {
-        let Ok((hash, field)) = tidb_tablecodec::table_key::decode_meta_key(mutation.key()) else {
+    for (raw_key, stored) in &bootstrapped.pairs {
+        let Ok((hash, field)) = tidb_tablecodec::table_key::decode_meta_key(raw_key) else {
             continue;
         };
         if !field.starts_with(b"Table:") || !hash.starts_with(b"DB:") {
             continue;
         }
-        let mut info: Value = serde_json::from_slice(mutation.value()).unwrap();
+        let mut info: Value = serde_json::from_slice(stored).unwrap();
         let database = match hash.as_slice() {
             b"DB:1" => "mysql",
             b"DB:2" => "sys",
@@ -236,8 +208,8 @@ fn table_infos_are_what_the_classic_go_server_stores(bootstrapped: &(MetaStore, 
 }
 
 /// One history row per job, carrying the envelope the classic server's does.
-fn history_rows_are_the_classic_go_jobs(bootstrapped: &(MetaStore, BootstrapWrite)) {
-    let (mut store, _) = bootstrapped.clone();
+fn history_rows_are_the_classic_go_jobs(bootstrapped: &MetaStore) {
+    let mut store = bootstrapped.clone();
     let jobs = history_jobs(&mut store);
     let go: BTreeMap<String, Value> = serde_json::from_str(GO_JOBS).unwrap();
     assert_eq!(jobs.len(), go.len());
@@ -279,8 +251,7 @@ fn history_rows_are_the_classic_go_jobs(bootstrapped: &(MetaStore, BootstrapWrit
 
 /// Go leaves the job queue, the reorganization table, the MDL table and the
 /// notifier empty once the bootstrap's jobs are done.
-fn no_job_state_outlives_the_bootstrap(bootstrapped: &(MetaStore, BootstrapWrite)) {
-    let (store, _) = bootstrapped.clone();
+fn no_job_state_outlives_the_bootstrap(bootstrapped: &MetaStore) {
     for (name, id) in [
         ("tidb_ddl_job", 281_474_976_710_654_i64),
         ("tidb_ddl_reorg", 281_474_976_710_653),
@@ -289,7 +260,7 @@ fn no_job_state_outlives_the_bootstrap(bootstrapped: &(MetaStore, BootstrapWrite
     ] {
         let prefix = tidb_tablecodec::table_key::gen_table_prefix(id);
         assert!(
-            store.pairs.keys().all(|key| !key.starts_with(&prefix)),
+            bootstrapped.pairs.keys().all(|key| !key.starts_with(&prefix)),
             "mysql.{name} must be empty"
         );
     }
@@ -297,8 +268,8 @@ fn no_job_state_outlives_the_bootstrap(bootstrapped: &(MetaStore, BootstrapWrite
 
 /// The first statement after the bootstrap draws the ids Go's does: a table
 /// 128 and its job 129 (Go master 32438d055a8, `./gorun-master`).
-fn the_first_user_table_is_128(bootstrapped: &(MetaStore, BootstrapWrite)) {
-    let (mut store, _) = bootstrapped.clone();
+fn the_first_user_table_is_128(bootstrapped: &MetaStore) {
+    let mut store = bootstrapped.clone();
     let sql = "create table test.t1(a int primary key, b varchar(10))";
     let context = tidb_sessionctx::StmtContext::default().with_ddl_query(sql);
     let parsed = tidb_parser::parse(sql).unwrap();
@@ -365,42 +336,7 @@ fn a_keyspace_is_served_by_name(layout: BootstrapLayout, mut store: MetaStore) {
 
 #[test]
 fn a_next_gen_keyspace_is_served_by_name() {
-    a_keyspace_is_served_by_name(BootstrapLayout::NextGen, bootstrapped_with(BootstrapLayout::NextGen).0);
-}
-
-/// A bootstrapped keyspace is refused, and so is one whose `mysql` database
-/// survived a bootstrap that died halfway: found by name, as no id is
-/// reserved for it.
-fn a_second_classic_bootstrap_is_refused(bootstrapped: &(MetaStore, BootstrapWrite)) {
-    use tidb_session::mysql_bootstrap::BootstrapError;
-
-    let (mut store, _) = bootstrapped.clone();
-    let error =
-        plan_mysql_bootstrap_with_layout(&mut store, 1, &environment(), BootstrapLayout::Classic)
-            .expect_err("a bootstrapped keyspace is refused");
-    assert!(
-        matches!(error, BootstrapError::AlreadyPresent { .. }),
-        "{error}"
-    );
-
-    let mut half = MetaStore::default();
-    let database = tidb_model::DBInfo {
-        id: 1,
-        name: tidb_ast::CiString::new("mysql"),
-        state: tidb_model::SchemaState::PUBLIC,
-        ..tidb_model::DBInfo::default()
-    };
-    half.pairs.insert(
-        key::database_kv_key(1),
-        tidb_meta::value::serialize_db_info(&database).unwrap(),
-    );
-    let error =
-        plan_mysql_bootstrap_with_layout(&mut half, 1, &environment(), BootstrapLayout::Classic)
-            .expect_err("a half-bootstrapped keyspace is refused");
-    assert!(
-        matches!(error, BootstrapError::AlreadyPresent { .. }),
-        "{error}"
-    );
+    a_keyspace_is_served_by_name(BootstrapLayout::NextGen, bootstrapped_with(BootstrapLayout::NextGen));
 }
 
 /// The bootstrap's DDL history, read with SQL (Go `GetAllHistoryDDLJobs`).

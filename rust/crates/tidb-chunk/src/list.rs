@@ -253,7 +253,7 @@ impl List {
 
     /// Retains the chunk owners needed by `ptr` without retaining a list lock.
     pub(crate) fn alias_row_owner(&mut self, ptr: RowPtr) -> (Chunk, usize) {
-        let chunk = self.chunks[ptr.chk_idx as usize].alias_snapshot();
+        let chunk = self.chunks[ptr.chk_idx as usize].alias();
         (chunk, ptr.row_idx as usize)
     }
 

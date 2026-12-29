@@ -138,23 +138,6 @@ pub enum CteProducerStatus {
     AllCteCanMpp,
 }
 
-/// Go `property.SortItem` for operators that evaluate the ordering column.
-#[derive(Clone, Debug)]
-pub struct ColumnSortItem {
-    /// Go `Col`.
-    pub col: tidb_expr::column::Column,
-    /// Go `Desc`.
-    pub desc: bool,
-}
-
-impl ColumnSortItem {
-    /// A sort item on `col`, descending when `desc`.
-    #[must_use]
-    pub const fn new(col: tidb_expr::column::Column, desc: bool) -> Self {
-        Self { col, desc }
-    }
-}
-
 /// One column of a required order, and the direction it is required in.
 ///
 /// `property.SortItem`. Go's `Hash64`/`Equals` use the complete expression

@@ -1695,7 +1695,7 @@ pub(crate) fn go_test_add_index_args() {
 
     for version in [JobVersion::V1, JobVersion::V2] {
         let mut finished = index.clone();
-        finished.is_global = false;
+        finished.is_global = true;
         let mut job = encoded_finished_job(
             version,
             ActionType::ACTION_ADD_INDEX,
@@ -1709,8 +1709,27 @@ pub(crate) fn go_test_add_index_args() {
         let decoded_read = decoded.read();
         let decoded_index = decoded_read.index_args.get(0).unwrap();
         assert_eq!(decoded_index.read().index_id, 1);
+        assert!(decoded_index.read().is_global);
         assert_eq!(decoded_read.partition_ids.snapshot(), [100, 101, 102]);
     }
+
+    // Each rollback step decodes the drop arguments and persists them for the next owner.
+    let mut job = encoded_finished_job(
+        JobVersion::V1,
+        ActionType::ACTION_ADD_INDEX,
+        GoShared::new(ModifyIndexArgs {
+            index_args: vec![index].into(),
+            partition_ids: GoSharedSlice::from_vec(vec![100, 101, 102]),
+            op_type: IndexOp::ROLLBACK_ADD_INDEX,
+        }),
+    );
+    job.state = JobState::ROLLINGBACK;
+    get_drop_index_args(&mut job).unwrap();
+    let data = job.encode(true).unwrap();
+    let mut next = Job::default();
+    next.decode(&data).unwrap();
+    let rollback_args = get_finished_modify_index_args(&mut next).unwrap().unwrap();
+    assert_eq!(rollback_args.read().partition_ids.snapshot(), [100, 101, 102]);
 }
 
 #[test]
@@ -2356,6 +2375,33 @@ fn test_alter_table_affinity_args() {
                 assert_eq!(level(&decoded.affinity), level(&new_affinity));
                 assert_eq!(level(&decoded.old_affinity), level(&old_affinity));
             }
+        }
+    }
+}
+
+/// Go `TestAffinityTableGroupArgs`.
+#[test]
+fn test_affinity_table_group_args() {
+    let group = crate::AffinityTableGroupInfo {
+        id: 100,
+        name: CiString::new("Group1"),
+        partitions: 4,
+        member_slots: 8,
+        start_id: 101,
+        ..Default::default()
+    };
+    for action in [
+        ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+        ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP,
+    ] {
+        for version in [JobVersion::V1, JobVersion::V2] {
+            let args = GoShared::new(crate::AffinityTableGroupArgs {
+                group_info: GoField::new(Some(GoShared::new(group.clone()))),
+            });
+            let mut job = encoded_job(version, action, args);
+            let decoded = crate::get_affinity_table_group_args(&mut job).unwrap().unwrap();
+            let decoded = decoded.read().group_info.get().unwrap();
+            assert_eq!(*decoded.read(), group);
         }
     }
 }

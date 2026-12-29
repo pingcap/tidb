@@ -21,7 +21,7 @@ impl UserRecord {
         let mut raw = self.user_attributes.as_deref().map(|text| {
             serde_json::from_str::<serde_json::Value>(text).expect("validated account JSON")
         });
-        let original = PasswordLocking::from_attributes(self.user_attributes.as_deref())
+        let original = PasswordLocking::parse_json(self.user_attributes.as_deref())
             .expect("validated locking JSON");
         if original == self.password_locking {
             return self.user_attributes.clone();

@@ -8,9 +8,8 @@ select * from t use index (j) where a = '2'
 => RS 2|20
 admin check table t
 alter table t rename index k to K, modify column b varchar(5)
-=> ERR 8200 Unsupported operate same index 'k'
 show create table t
-=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `k` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+=> RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` varchar(5) DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `K` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
 alter table t modify column b bigint, rename index k to z
 show create table t
 => RS t|CREATE TABLE `t` (\n  `a` char(10) DEFAULT NULL,\n  `b` bigint DEFAULT NULL,\n  KEY `j` (`a`),\n  KEY `z` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin

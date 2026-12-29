@@ -63,6 +63,7 @@ mod in_func_decimal_collation_source;
 mod json_merge_patch_integration_source;
 mod math;
 mod operand_dispatch;
+mod operator_signatures;
 mod regexp_like;
 mod regexp_vec_cache_source;
 mod scalar_function_semantics_source;
@@ -276,19 +277,6 @@ fn json_schema_valid_rewrites_and_short_circuits_like_go() {
     );
 }
 
-#[test]
-fn avg() {
-    // AVG grows the sum's scale by 4 (MySQL's div_precision_increment)
-    // and ROUNDS to it, unlike DIV's exact truncation.
-    assert_eq!(avg_of(v("6"), 3).unwrap().label(), "DEC:2.0000"); // Int sum promotes to scale 0
-    assert_eq!(avg_of(v("8.00"), 3).unwrap().label(), "DEC:2.666667"); // scale 2+4=6, rounds up
-    assert_eq!(avg_of(v("4.0000"), 2).unwrap().label(), "DEC:2.00000000"); // scale 4+4=8, exact
-    assert!(matches!(
-        avg_of(Datum::new_string_datum("x".to_string()), 1),
-        Err(EvalError::Unsupported(_))
-    ));
-}
-
 /// `BIN` receives an implicit `ETInt` argument in
 /// `pkg/expression/builtin_string.go`. Keep the coercion boundary explicit:
 /// the Go source-table test's non-empty string, integer, float, negative and
@@ -300,6 +288,7 @@ fn avg() {
 /// instead of being hidden by a synthetic special case.
 #[test]
 fn bin_follows_tidb_implicit_integer_coercion() {
+    use crate::arg_eval_type::int_argument;
     for (input, want) in [
         ("'10'", "STR:1010"),
         ("'10.2'", "STR:1010"),
@@ -326,24 +315,20 @@ fn bin_follows_tidb_implicit_integer_coercion() {
     // A Go `float64` table datum selects `builtinCastRealAsIntSig`, whose
     // ties-to-even rule is distinct from decimal's half-up rule.
     assert_eq!(
-        string_fn::bin(&[Datum::Real(10.0)], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::Real(10.0))).unwrap(),
         Datum::new_string_datum("1010".to_string())
     );
     assert_eq!(
-        string_fn::bin(&[Datum::Real(10.5)], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::Real(10.5))).unwrap(),
         Datum::new_string_datum("1010".to_string())
     );
     assert_eq!(
-        string_fn::bin(&[Datum::new_bytes_datum(b"10".to_vec())], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::new_bytes_datum(b"10".to_vec()))).unwrap(),
         Datum::new_string_datum("1010".to_string())
     );
     assert_eq!(
-        string_fn::bin(&[Datum::new_bytes_datum(vec![0xff])], &NoColumns).unwrap(),
+        string_fn::bin(&int_argument(Datum::new_bytes_datum(vec![0xff]))).unwrap(),
         Datum::new_string_datum("0".to_string())
-    );
-    assert_eq!(
-        string_fn::bin(&[], &NoColumns),
-        Err(EvalError::Unsupported("bad BIN arity"))
     );
 }
 
@@ -1688,10 +1673,10 @@ fn concat_source_vectors_preserve_scalar_and_binary_coercion() {
         assert_eq!(e(expr), want, "{expr}");
     }
     assert_eq!(
-        string_fn::concat(&[Datum::new_bytes_datum(vec![0xff]), Datum::new_string_datum("a")]).unwrap(),
+        string_fn::concat_with_context(&[Datum::new_bytes_datum(vec![0xff]), Datum::new_string_datum("a")], &NoColumns).unwrap(),
         Datum::new_string_datum(vec![0xff, b'a'])
     );
-    assert!(string_fn::concat(&[]).is_err());
+    assert!(string_fn::concat_with_context(&[], &NoColumns).is_err());
 }
 
 /// Scalar and separator rows from

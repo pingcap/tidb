@@ -320,6 +320,17 @@ fn test_type_to_str() {
     ] {
         assert_eq!(type_to_str(code, charset), expected, "{code:?}");
     }
+
+    use tidb_datatype::{type_to_str_with_subtype, GeometryType as G};
+    for (code, charset, geo, expected) in [
+        (C::Geometry, "binary", G::Geometry, "geometry"),
+        (C::Geometry, "binary", G::Point, "point"),
+        (C::Geometry, "binary", G::GeometryCollection, "geomcollection"),
+        (C::Varchar, "binary", G::Geometry, "varbinary"),
+        (C::Blob, "utf8", G::Geometry, "text"),
+    ] {
+        assert_eq!(type_to_str_with_subtype(code, charset, geo), expected);
+    }
 }
 
 /// Source: `pkg/types/field_type_test.go::TestFieldType`.

@@ -174,8 +174,12 @@ impl BindingCallbacks {
         if let Some(observer) = observer {
             observer(binding);
         }
-        tidb_logutil::bg_logger().warn(
-            &format!("binding cache memory limit reached, evict or reject binding: sqlDigest={}, bindSQL={}", binding.sql_digest, binding.bind_sql), &[],
+        crate::binding_utils::binding_logger().warn(
+            "binding cache memory limit reached, evict or reject binding",
+            &[
+                tidb_log::Field::string("sqlDigest", &*binding.sql_digest),
+                tidb_log::Field::string("bindSQL", &*binding.bind_sql),
+            ],
         );
     }
 }
@@ -349,8 +353,10 @@ impl BindingCache {
             .filter_map(|digest| self.store.get(digest.as_str()))
             .collect()
     }
-    /// Go SetBinding parses its bound SQL, then issues Set and Wait.
-    pub fn set_binding(&self, digest: &str, mut binding: Binding) -> Result<(), DriverError> {
+    /// Go `SetBinding`: parses the bound SQL for its digest without database
+    /// names, then sets the binding and waits for the cache to admit it.
+    pub fn set_binding(&self, sql_digest: &str, binding: impl Into<Arc<Binding>>) -> Result<(), DriverError> {
+        let binding = binding.into();
         let stmt = tidb_parser::parse(&binding.bind_sql).map_err(|error| {
             DriverError::unsupported(format!(
                 "cannot parse binding SQL {:?}: {}",
@@ -358,19 +364,13 @@ impl BindingCache {
                 error.compatibility_message(&binding.bind_sql)
             ))
         })?;
-        binding.no_db_digest = crate::binding::no_db_digest(&stmt);
-        binding.sql_digest = digest.to_owned();
-        self.insert_prepared(Arc::new(binding));
-        Ok(())
-    }
-    fn insert_prepared(&self, binding: Arc<Binding>) {
-        let digest = binding.sql_digest.clone();
         self.digest_bi_map
             .write()
             .unwrap()
-            .add(&binding.no_db_digest, &digest);
-        self.store.set(digest.as_str(), binding, 0);
+            .add(&crate::binding::no_db_digest(&stmt), sql_digest);
+        self.store.set(sql_digest, binding, 0);
         self.store.wait();
+        Ok(())
     }
     /// Go `applyBindings` (8c05d01e496): resolves each digest's ordered
     /// history before publishing changes, so a historical deletion cannot
@@ -417,7 +417,9 @@ impl BindingCache {
             let current = &selected[digest];
             if let Some(binding) = &current.binding {
                 if current.insertion == i {
-                    self.insert_prepared(Arc::clone(binding));
+                    if let Err(error) = self.set_binding(digest, Arc::clone(binding)) {
+                        crate::binding_utils::binding_logger().warn("BindingHandle.Update", &[tidb_logutil::zap_error(&error)]);
+                    }
                 }
             }
         }

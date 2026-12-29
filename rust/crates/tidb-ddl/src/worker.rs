@@ -163,6 +163,20 @@ pub trait ClusterDdl: Send + Sync {
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError>;
 
+    /// Go `executor.CreateAffinityTableGroup`.
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
+    /// Go `executor.DropAffinityTableGroup`.
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError>;
+
     /// Go `executor.CreatePlacementPolicy`.
     fn create_placement_policy(
         &self,
@@ -534,6 +548,8 @@ pub trait ClusterDdl: Send + Sync {
                 tidb_ast::DdlStmt::CreatePlacementPolicy(statement) => {
                     self.create_placement_policy(statement, context)
                 }
+                tidb_ast::DdlStmt::CreateAffinityTableGroup(stmt) => self.create_affinity_table_group(stmt, context),
+                tidb_ast::DdlStmt::DropAffinityTableGroup(stmt) => self.drop_affinity_table_group(stmt, context),
                 tidb_ast::DdlStmt::CreateDatabase {
                     name,
                     if_not_exists,
@@ -1338,6 +1354,7 @@ where
         // Go `jobScheduler.seqAllocator`: a new scheduler, so a new count, on
         // every owner term.
         let seq_allocator: Arc<AtomicU64> = Arc::default();
+        let unsynced_jobs = Arc::new(crate::ddl_job_scheduler::UnSyncedJobTracker::new());
         let reorg_cnt = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4)
             .clamp(1, REORG_WORKER_CNT);
         let reorg_worker_pool = WorkerPool::new(reorg_cnt);
@@ -1473,6 +1490,7 @@ where
                             let running_jobs = Arc::clone(&running_jobs);
                             let schema_ver = Arc::clone(&schema_ver);
                             let seq_allocator = Arc::clone(&seq_allocator);
+                            let unsynced_jobs = Arc::clone(&unsynced_jobs);
                             let pool = Arc::clone(target_pool);
                             let job_desc = job.to_string();
                             let running_count = running_count.clone();
@@ -1491,6 +1509,7 @@ where
                                 let backfiller =
                                     KvTableIndexBackfiller::new(&row_ids, &session_pool, &schema_ver)
                                         .with_seq_allocator(seq_allocator)
+                                        .with_unsynced_jobs(unsynced_jobs)
                                         .with_region_store(region_store)
                                         .with_auto_ids(auto_ids)
                                         .with_start_mode(start_mode)
@@ -2331,6 +2350,11 @@ where
                 }
             };
             if let Some(job) = history {
+                crate::sanity_check::check_history_job_in_test(
+                    job_context,
+                    self.scheduler.session_pool.as_ref(),
+                    &job,
+                );
                 // Go `DoDDLJob`: a synced history job succeeded whatever
                 // error a step recorded on it (a non-revertible sub-job that
                 // failed and cancelled itself); only a rolled-back or
@@ -2955,9 +2979,11 @@ mod schema_sync_tests {
         .unwrap();
         let before_waits = barrier.0.lock().unwrap().len();
         run(job.id).unwrap();
+        // The second step waits for the first one's version once more: Go
+        // calls `setAlreadyRunOnce` only for a job that had started.
         assert_eq!(
             &barrier.0.lock().unwrap()[before_waits..],
-            &[(602, start + 1), (602, start + 2), (602, start + 3)]
+            &[(602, start + 1), (602, start + 1), (602, start + 2), (602, start + 3)]
         );
         assert!(
             load_history_persisted_ddl_job(opener.clone(), job.id)
@@ -4066,7 +4092,7 @@ mod schema_sync_tests {
     /// Go `flakyStateSyncer`: a watch channel and a state read the test sets.
     #[derive(Default)]
     struct FlakyStateSyncer {
-        watch: tidb_goruntime::sync::Mutex<Option<tidb_ddl_serverstate::WatchChannel>>,
+        watch: tidb_goruntime::sync::Mutex<Option<tidb_ddl_serverstate::WatchChan>>,
         rewatches: std::sync::atomic::AtomicUsize,
         fail_read: std::sync::atomic::AtomicBool,
     }
@@ -4102,7 +4128,7 @@ mod schema_sync_tests {
         fn is_upgrading_state(&self) -> bool {
             false
         }
-        fn watch_chan(&self) -> Option<tidb_ddl_serverstate::WatchChannel> {
+        fn watch_chan(&self) -> Option<tidb_ddl_serverstate::WatchChan> {
             self.watch.lock().unwrap().clone()
         }
         fn rewatch(&self, _: &GoContext) {
@@ -4404,6 +4430,22 @@ where
         context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
     ) -> Result<ClusterDdlReport, MysqlError> {
         executor::create_placement_policy(self, statement, context)
+    }
+
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        executor::create_affinity_table_group(self, stmt, context)
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        executor::drop_affinity_table_group(self, stmt, context)
     }
 
     fn refresh_meta(
@@ -5026,6 +5068,8 @@ struct KvTableIndexBackfiller {
     schema_ver: Arc<crate::SchemaVersionManager>,
     /// Go `jobScheduler.seqAllocator` of the delivering owner term.
     seq_allocator: Arc<AtomicU64>,
+    /// Go `jobScheduler.unSyncedTracker` of the delivering owner term.
+    unsynced_jobs: Arc<crate::ddl_job_scheduler::UnSyncedJobTracker>,
 }
 
 impl KvTableIndexBackfiller {
@@ -5037,6 +5081,7 @@ impl KvTableIndexBackfiller {
         Self {
             schema_ver: Arc::clone(schema_ver),
             seq_allocator: Arc::default(),
+            unsynced_jobs: Arc::default(),
             row_ids: Arc::clone(row_ids),
             session_pool: Arc::clone(session_pool),
             region_store: None,
@@ -5048,6 +5093,11 @@ impl KvTableIndexBackfiller {
 
     fn with_seq_allocator(mut self, seq_allocator: Arc<AtomicU64>) -> Self {
         self.seq_allocator = seq_allocator;
+        self
+    }
+
+    fn with_unsynced_jobs(mut self, unsynced_jobs: Arc<crate::ddl_job_scheduler::UnSyncedJobTracker>) -> Self {
+        self.unsynced_jobs = unsynced_jobs;
         self
     }
 
@@ -5103,6 +5153,96 @@ fn is_owner(owner: &dyn tidb_owner::Manager) -> bool {
     is_owner
 }
 
+/// Go `reorgPartitionWorker.BackfillData`: the table as the job sees it, with
+/// the counters a colliding heap row's fresh handle comes from, read and
+/// bumped in this batch's transaction.
+fn reorg_partition_batch(
+    storage: &ClusterTableStorage,
+    reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
+    physical_id: i64,
+    start: &[u8],
+    end: &[u8],
+    batch_size: usize,
+    context: &tidb_tblctx::StaticMutateContext,
+) -> Result<tidb_ddl_build::backfilling::ReorgBatch, MysqlError> {
+    let ids = DdlTransactionAutoIds { storage: storage.clone() };
+    cluster_table(&reorg.table, &AutoIdSource::In { db_id: reorg.schema_id, ids: &ids })?
+        .with_new_collation_mode(tidb_datatype::new_collation_enabled())
+        .reorg_partition_batch(&mut storage.clone(), physical_id, start, end, batch_size, context)
+        .map_err(backfill_failure)
+}
+
+/// Go `updateColumnWorker.BackfillData`.
+fn update_column_batch(
+    table: &mut tidb_table::tables::TableCommon,
+    storage: &mut ClusterTableStorage,
+    reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
+    start: &[u8],
+    end: &[u8],
+    batch_size: usize,
+    context: &tidb_tblctx::StaticMutateContext,
+) -> Result<tidb_ddl_build::backfilling::ReorgBatch, MysqlError> {
+    let spec = reorg.column.as_ref().ok_or_else(|| {
+        exchange_validation_internal("a column rewrite names no column".to_owned())
+    })?;
+    let old_offset = table
+        .columns()
+        .iter()
+        .position(|column| column.read().id == spec.old_column_id)
+        .ok_or_else(|| {
+            exchange_validation_internal("the modified column is absent".to_owned())
+        })?;
+    let changing = table
+        .deletable_columns()
+        .iter()
+        .position(|column| column.read().id == spec.changing_column_id)
+        .ok_or_else(|| {
+            exchange_validation_internal("the changing column is absent".to_owned())
+        })?;
+    table
+        .update_column_batch(
+            storage,
+            old_offset,
+            changing,
+            start,
+            end,
+            batch_size,
+            &RowDecodeContext::for_ddl(context),
+            context,
+        )
+        .map_err(tidb_ddl_build::column_changes::modify_column_error)
+}
+
+impl KvTableIndexBackfiller {
+    /// The column `check` changes, through Go `checkModifyColumnData` on a
+    /// pooled session: a found row is the change's error, any other failure
+    /// the step's.
+    fn check_column_data(
+        &self,
+        check: &crate::cluster_ddl::add_index::ColumnDataCheck,
+    ) -> Result<Option<MysqlError>, MysqlError> {
+        let old_column = check
+            .table
+            .columns
+            .iter_deref()
+            .find(|column| column.read().id == check.old_column_id)
+            .map(|column| column.read().clone_like_go())
+            .ok_or_else(|| exchange_validation_internal("the modified column is absent".to_owned()))?;
+        match crate::cluster_ddl::modify_column::check_modify_column_data(
+            self.session_pool.as_ref(),
+            &check.schema,
+            check.table.name.original(),
+            &old_column,
+            &check.new_column,
+            check.check_value_range,
+        ) {
+            Ok(()) => Ok(None),
+            Err((true, error)) => Ok(Some(error)),
+            Err((false, error)) => Err(error),
+        }
+    }
+}
+
 impl IndexBackfiller for KvTableIndexBackfiller {
     fn shared(&self) -> Arc<dyn IndexBackfiller + Send> {
         Arc::new(self.clone())
@@ -5114,6 +5254,10 @@ impl IndexBackfiller for KvTableIndexBackfiller {
 
     fn seq_allocator(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.seq_allocator)
+    }
+
+    fn unsynced_jobs(&self) -> Arc<crate::ddl_job_scheduler::UnSyncedJobTracker> {
+        Arc::clone(&self.unsynced_jobs)
     }
 
     fn check_owner(&self) -> Result<(), String> {
@@ -5212,103 +5356,23 @@ impl IndexBackfiller for KvTableIndexBackfiller {
         use crate::real_tikv_ddl::{AddIndexReorgAnswer, AddIndexReorgWork};
         let storage = ClusterTableStorage::new(buffer.clone(), snapshot);
         let context = &reorg_table_mutate_context(&reorg.session_vars);
-        // Go `reorgPartitionWorker.BackfillData`: the table as the job sees
-        // it, with the counters a colliding heap row's fresh handle comes
-        // from, read and bumped in this batch's transaction.
-        if let AddIndexReorgWork::PartitionCopy {
-            physical_id,
-            start,
-            end,
-            batch_size,
-        } = &work
-        {
-            let ids = DdlTransactionAutoIds {
-                storage: storage.clone(),
-            };
-            let mut table = cluster_table(&reorg.table, &AutoIdSource::In {
-                    db_id: reorg.schema_id,
-                    ids: &ids,
-                },
-            )?
-            .with_new_collation_mode(tidb_datatype::new_collation_enabled());
-            return table
-                .reorg_partition_batch(
-                    &mut storage.clone(),
-                    *physical_id,
-                    start,
-                    end,
-                    *batch_size,
-                    context,
-                )
-                .map(AddIndexReorgAnswer::Batch)
-                .map_err(backfill_failure);
-        }
-        // Go `checkModifyColumnData`: a restricted query on a pooled
-        // session; a found row is the change's error, any other failure the
-        // step's.
-        if let AddIndexReorgWork::CheckColumn(check) = &work {
-            let old_column = check
-                .table
-                .columns
-                .iter_deref()
-                .find(|column| column.read().id == check.old_column_id)
-                .map(|column| column.read().clone_like_go())
-                .ok_or_else(|| {
-                    exchange_validation_internal("the modified column is absent".to_owned())
-                })?;
-            return match crate::cluster_ddl::modify_column::check_modify_column_data(
-                self.session_pool.as_ref(),
-                &check.schema,
-                check.table.name.original(),
-                &old_column,
-                &check.new_column,
-                check.check_value_range,
-            ) {
-                Ok(()) => Ok(AddIndexReorgAnswer::Checked(None)),
-                Err((true, error)) => Ok(AddIndexReorgAnswer::Checked(Some(error))),
-                Err((false, error)) => Err(error),
-            };
-        }
-        let mut table = reorg_table(reorg)?;
+        let mut table = match work {
+            AddIndexReorgWork::PartitionCopy { physical_id, start, end, batch_size } => {
+                return reorg_partition_batch(&storage, reorg, physical_id, start, end, batch_size, context)
+                    .map(AddIndexReorgAnswer::Batch);
+            }
+            AddIndexReorgWork::CheckColumn(check) => {
+                return self.check_column_data(check).map(AddIndexReorgAnswer::Checked);
+            }
+            _ => reorg_table(reorg)?,
+        };
         match work {
             AddIndexReorgWork::CheckColumn(_) | AddIndexReorgWork::PartitionCopy { .. } => {
                 unreachable!("answered above")
             }
-            // Go `updateColumnWorker.BackfillData`.
             AddIndexReorgWork::UpdateColumn { start, end, batch_size, .. } => {
-                let spec = reorg.column.as_ref().ok_or_else(|| {
-                    exchange_validation_internal("a column rewrite names no column".to_owned())
-                })?;
-                let old_offset = table
-                    .columns()
-                    .iter()
-                    .position(|column| column.read().id == spec.old_column_id)
-                    .ok_or_else(|| {
-                        exchange_validation_internal("the modified column is absent".to_owned())
-                    })?;
-                let changing = table
-                    .deletable_columns()
-                    .iter()
-                    .position(|column| column.read().id == spec.changing_column_id)
-                    .ok_or_else(|| {
-                        exchange_validation_internal("the changing column is absent".to_owned())
-                    })?;
-                table
-                    .update_column_batch(
-                        &mut storage.clone(),
-                        old_offset,
-                        changing,
-                        start,
-                        end,
-                        batch_size,
-                        &RowDecodeContext::for_ddl(context),
-                        context,
-                    )
+                update_column_batch(&mut table, &mut storage.clone(), reorg, start, end, batch_size, context)
                     .map(AddIndexReorgAnswer::Batch)
-                    .map_err(|error| {
-                        let error = tidb_ddl_build::column_changes::modify_column_error(error);
-                        error
-                    })
             }
             AddIndexReorgWork::TableRange { physical_id } => table
                 .physical_record_range(&mut storage.clone(), physical_id)
@@ -5456,8 +5520,7 @@ fn backfill_failure(error: tidb_table::tables::KvTableError) -> MysqlError {
 
 
 /// The table an ADD INDEX backfill writes through: the indexes being added
-/// as public ones and, outside a column rewrite, a MODIFY COLUMN's changing
-/// columns as ordinary ones.
+/// as public ones.
 fn reorg_table(
     reorg: &crate::cluster_ddl::add_index::AddIndexReorg,
 ) -> Result<tidb_table::tables::TableCommon, MysqlError> {
@@ -5467,19 +5530,6 @@ fn reorg_table(
         if reorg.index_ids.contains(&index.id) {
             index.state = tidb_model::SchemaState::PUBLIC;
             index.backfill_state = tidb_model::BackfillState::INAPPLICABLE;
-        }
-    }
-    // A MODIFY COLUMN's changing indexes are backfilled from its changing
-    // column, which the row rewrite filled: the backfill reads it as an
-    // ordinary column.
-    if reorg.column.is_none() {
-        for column in info.columns.iter_deref() {
-            let mut column = column.write();
-            if column.change_state_info.is_some()
-                && column.state != tidb_model::SchemaState::PUBLIC
-            {
-                column.state = tidb_model::SchemaState::PUBLIC;
-            }
         }
     }
     Ok(cluster_table(&info, &AutoIdSource::Unavailable)?

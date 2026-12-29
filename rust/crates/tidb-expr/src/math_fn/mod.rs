@@ -39,7 +39,7 @@ use std::cmp::Ordering;
 
 
 use crate::coerce::{coerce_str, coerce_str_bytes};
-use crate::ops::{to_f64, to_f64_with_mysql_string};
+use crate::coerce::to_f64_with_mysql_string;
 use crate::{Columns, Datum, EvalError, MysqlRng};
 
 
@@ -280,17 +280,7 @@ pub(crate) fn sign(vals: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError
 pub(crate) fn numeric_arg(v: &Datum, ctx: &dyn Columns) -> Result<Option<f64>, EvalError> {
     match v {
         Datum::Null => Ok(None),
-        Datum::String(_) | Datum::Bytes(_) => Ok(Some(to_f64_with_mysql_string(v, ctx)?)),
-        Datum::Int(_) | Datum::UInt(_) | Datum::Decimal(_) | Datum::Real(_) => {
-            Ok(Some(to_f64(v.clone())))
-        }
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel numeric argument"))
-        }
-        other => other
-            .to_f64()
-            .map(|converted| Some(converted.value))
-            .map_err(|_| EvalError::Unsupported("numeric argument conversion")),
+        value => to_f64_with_mysql_string(value, ctx).map(Some),
     }
 }
 
@@ -612,36 +602,13 @@ pub(crate) fn eval_rand_values(
     }
 }
 
+/// The seed as `randFunctionClass` casts its argument, `types.ETInt`; a NULL
+/// seeds with zero.
 fn rand_seed(value: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
-    match value {
-        Datum::Null => Ok(0),
-        Datum::Int(value) => Ok(*value),
-        Datum::UInt(value) => Ok(*value as i64),
-        Datum::Decimal(value) => value.round_to_i64().ok_or(EvalError::IntOverflow),
-        Datum::Real(value) => Ok(*value as i64),
-        Datum::String(text) => rand_string_seed(text.bytes(), value, cols),
-        Datum::Bytes(text) => rand_string_seed(text, value, cols),
-        Datum::MinNotNull | Datum::MaxValue => {
-            Err(EvalError::Unsupported("range sentinel RAND seed"))
-        }
-        other => other
-            .to_i64()
-            .map(|converted| converted.value)
-            .map_err(|_| EvalError::Unsupported("RAND seed conversion")),
+    if value.is_null() {
+        return Ok(0);
     }
-}
-
-/// go's `builtinRandWithSeedFirstGenSig` takes the seed argument through
-/// `types.ToInt`: the INTEGER PREFIX is the seed, and a remainder the scan
-/// did not consume warns `Truncated incorrect INTEGER value: '%s'` through
-/// `Context.HandleTruncate` (oracle: `RAND('x')` answers the zero seed with
-/// exactly that 1292 warning). The value half is [`str_int_prefix`]'s scan
-/// and the warning half is [`report_int_truncation`]'s -- the SAME pair the
-/// string-cast tier already verifies, so the two callers cannot drift.
-fn rand_string_seed(text: &[u8], datum: &Datum, cols: &dyn Columns) -> Result<i64, EvalError> {
-    let seed = crate::cast::str_int_prefix(&tidb_goruntime::go_utf8_text(text));
-    crate::cast::report_int_truncation(datum, cols)?;
-    Ok(seed)
+    crate::cast::to_i64_signed_with_warnings(value, cols)
 }
 
 /// Typed scalar evaluation for `CEIL`/`FLOOR`.
@@ -669,11 +636,7 @@ pub(crate) fn ceil_floor_with_result_domain(
                 .declared_shape()
                 .map(|(flen, decimal)| flen - decimal > 18);
             let payload_decimal_result = || {
-                d.coefficient_digits()
-                    .len()
-                    .saturating_sub(d.storage_scale() as usize)
-                    .max(1)
-                    > 18
+                d.significant_integer_digits() > 18
             };
             if decimal_result
                 .or(declared_decimal_result)
@@ -681,9 +644,9 @@ pub(crate) fn ceil_floor_with_result_domain(
             {
                 Datum::Decimal(r)
             } else {
-                match r.round_to_i64() {
-                    Some(i) => Datum::Int(i),
-                    None => Datum::Decimal(r),
+                match r.to_int() {
+                    (i, None) => Datum::Int(i),
+                    _ => Datum::Decimal(r),
                 }
             }
         }
@@ -808,7 +771,8 @@ pub(crate) fn round_or_truncate_with_result_decimal(
                 .filter(|decimal| *decimal >= 0)
                 .map_or(target_scale, |decimal| target_scale.min(decimal))
                 as i32;
-            Datum::Decimal(crate::constant::round_decimal(dec, target_scale, round)?)
+            let mode = if round { tidb_datatype::RoundMode::HalfUp } else { tidb_datatype::RoundMode::Truncate };
+            Datum::Decimal(crate::constant::round_decimal(dec, target_scale, mode)?)
         }
         Datum::Real(f) => Datum::Real(if round {
             tidb_datatype::round(*f, d)

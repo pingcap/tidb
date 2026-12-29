@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use prost::bytes::{Buf, Bytes};
+use prost::Message;
 use tidb_chunk::chunk::Chunk as DecodedChunk;
 use tidb_chunk::codec::Codec as ChunkCodec;
 use tidb_chunk::codec::Decoder as ChunkDecoder;
@@ -29,7 +30,7 @@ use tidb_codec::ChunkValueDecoder;
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_proto::{Chunk as ResponseChunk, EncodeType, ExecutorExecutionSummary, SelectResponse};
 
-use crate::chunk_decode::{decode_chunk, decode_select_response, ChunkDecodeError, RawChunk};
+use crate::chunk_decode::decode_default_rows;
 use crate::distsql_runtime::{SelectResultMetadata};
 use crate::select_result_stats::{DistSqlStats, SelectResultRuntimeStats};
 use tidb_kv::LimiterWaitStats;
@@ -314,15 +315,8 @@ impl DecodedChannel {
     ) -> Result<Option<SelectResultRow<Vec<Datum>>>, ResponseChannelError> {
         match self {
             Self::DefaultRows { bytes, .. } => {
-                let raw = RawChunk {
-                    encode_type: EncodeType::TypeDefault,
-                    rows_data: bytes,
-                    rows: Vec::new(),
-                };
-                let mut rows: VecDeque<_> = raw
-                    .decode_default_datums_in_timezone(field_types, time_zone)
-                    .map_err(map_chunk_error)?
-                    .into();
+                let mut rows: VecDeque<_> =
+                    decode_default_rows(bytes, field_types, time_zone).map_err(row_decode_error)?.into();
                 let first = rows
                     .pop_front()
                     .map(|row| SelectResultRow::new(channel_index, row));
@@ -375,10 +369,8 @@ impl DecodedChannel {
         match self {
             Self::DefaultRows { bytes, decoder: value_decoder } => {
                 if field_types.is_empty() {
-                    return Err(map_chunk_error(ChunkDecodeError::DefaultCodec(
-                        tidb_codec::CodecError::InvalidEncoding(
-                            "nonempty default chunk has no fields",
-                        ),
+                    return Err(row_decode_error(tidb_codec::CodecError::InvalidEncoding(
+                        "nonempty default chunk has no fields",
                     )));
                 }
                 let start_rows = output.num_rows();
@@ -395,7 +387,7 @@ impl DecodedChannel {
                             Ok(rest) => remaining = rest,
                             Err(error) => {
                                 output.truncate_to(start_rows);
-                                return Err(map_chunk_error(ChunkDecodeError::DefaultCodec(error)));
+                                return Err(row_decode_error(error));
                             }
                         }
                     }
@@ -1002,7 +994,9 @@ impl SelectResponseIter {
             // Go's `Consume` panics here: the read ends with that error.
             consumed.map_err(|stop| response_channel_error(stop.into()))?;
         }
-        let response = decode_select_response(bytes)
+        // An owned payload decodes through `Bytes`, so the chunks' `rows_data`
+        // are slices of it instead of copies.
+        let response = SelectResponse::decode(bytes)
             .map_err(|error| ResponseChannelError::Decode(error.to_string()))?;
         self.install_response(response, runtime_stats)
     }
@@ -1146,19 +1140,15 @@ fn decode_channel(
     decoder: &mut ChunkDecoder,
 ) -> Result<DecodedChannel, ResponseChannelError> {
     let raw_encode_type = raw_encode_type.unwrap_or(EncodeType::TypeDefault as i32);
-    let encode_type = EncodeType::try_from(raw_encode_type).map_err(|_| {
-        ResponseChannelError::RowDecode(format!("invalid tipb encode type {raw_encode_type}"))
-    })?;
     let Some(rows_data) = chunk.rows_data.as_ref().filter(|data| !data.is_empty()) else {
         return Ok(DecodedChannel::Rows(VecDeque::new()));
     };
-    decode_chunk(chunk, encode_type).map_err(map_chunk_error)?;
-    match encode_type {
-        EncodeType::TypeDefault => Ok(DecodedChannel::DefaultRows {
+    match EncodeType::try_from(raw_encode_type) {
+        Ok(EncodeType::TypeDefault) => Ok(DecodedChannel::DefaultRows {
             bytes: rows_data.clone(),
             decoder: ChunkValueDecoder::default(),
         }),
-        EncodeType::TypeChunk => {
+        Ok(EncodeType::TypeChunk) => {
             // Go `respChunkDecoder.Reset`: the columns share the response
             // payload (`decodeColumn`).
             decoder
@@ -1166,9 +1156,10 @@ fn decode_channel(
                 .map_err(|error| ResponseChannelError::RowDecode(error.to_string()))?;
             Ok(DecodedChannel::TypeChunk { rows: None })
         }
-        EncodeType::TypeChBlock => Err(ResponseChannelError::RowDecode(
-            "TypeCHBlock row materialization is not implemented".to_owned(),
-        )),
+        other => {
+            let name = other.map_or_else(|_| raw_encode_type.to_string(), |known| known.as_str_name().to_owned());
+            Err(ResponseChannelError::RowDecode(format!("unsupported encode type:{name}")))
+        }
     }
 }
 
@@ -1176,7 +1167,7 @@ fn append_warning(collector: &WarningCollector, warning: Warning) {
     collector.append_owned_warning(warning);
 }
 
-fn map_chunk_error(error: ChunkDecodeError) -> ResponseChannelError {
+fn row_decode_error(error: tidb_codec::CodecError) -> ResponseChannelError {
     ResponseChannelError::RowDecode(error.to_string())
 }
 

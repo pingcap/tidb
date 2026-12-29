@@ -121,7 +121,7 @@ impl tidb_executor::mview::MvSession for Session {
     > {
         // Go `Compile`: the preprocessor, then `PlanBuilder.Build`.
         self.ddl_preprocess(stmt)?;
-        Session::build_statement_plan(self, stmt)
+        Session::build_statement_plan(self, stmt, false)
     }
 
     fn optimize_refresh_implement(
@@ -200,7 +200,7 @@ impl tidb_executor::mview::MvSession for Session {
         sql: &str,
         stmt: &tidb_ast::Stmt,
     ) -> Result<(u64, u64), tidb_terror::MysqlError> {
-        self.node_conn().run_ordinary_write(sql, stmt)
+        self.node_conn().run_ordinary_write(sql, stmt, None)
     }
 
     fn refresh_latest_info_schema(&self) -> Arc<SessionExtendedInfoSchema> {

@@ -14,7 +14,7 @@
 //! Complete structural translation of `pkg/parser/ddl_resource_group_parser.go`.
 
 use tidb_ast::{
-    AlterResourceGroupStmt, CreateResourceGroupStmt, DdlStmt, DropResourceGroupStmt,
+    AlterResourceGroupStmt, CreateResourceGroupStmt, DropResourceGroupStmt,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
     ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction,
     ResourceGroupRunawayOption, ResourceGroupRunawayRule, ResourceGroupRunawayWatch,
@@ -25,29 +25,7 @@ use tidb_lexer::kw;
 use crate::{PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn is_resource_group_source_statement(&self) -> bool {
-        (self.is_kw(kw::CREATE) || self.is_kw(kw::ALTER) || self.is_kw(kw::DROP))
-            && self.is_kw_at(1, kw::RESOURCE)
-            && self.is_kw_at(2, kw::GROUP)
-    }
-
-    pub(crate) fn parse_resource_group_source_statement(&mut self) -> PResult<DdlStmt> {
-        if self.is_kw(kw::CREATE) {
-            Ok(DdlStmt::CreateResourceGroup(Box::new(
-                self.parse_create_resource_group()?,
-            )))
-        } else if self.is_kw(kw::ALTER) {
-            Ok(DdlStmt::AlterResourceGroup(Box::new(
-                self.parse_alter_resource_group()?,
-            )))
-        } else {
-            Ok(DdlStmt::DropResourceGroup(Box::new(
-                self.parse_drop_resource_group()?,
-            )))
-        }
-    }
-
-    fn parse_create_resource_group(&mut self) -> PResult<CreateResourceGroupStmt> {
+    pub(crate) fn parse_create_resource_group_stmt(&mut self) -> PResult<CreateResourceGroupStmt> {
         self.expect_kw(kw::CREATE)?;
         self.expect_kw(kw::RESOURCE)?;
         self.expect_kw(kw::GROUP)?;
@@ -61,7 +39,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    fn parse_alter_resource_group(&mut self) -> PResult<AlterResourceGroupStmt> {
+    pub(crate) fn parse_alter_resource_group_stmt(&mut self) -> PResult<AlterResourceGroupStmt> {
         self.expect_kw(kw::ALTER)?;
         self.expect_kw(kw::RESOURCE)?;
         self.expect_kw(kw::GROUP)?;
@@ -75,7 +53,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    fn parse_drop_resource_group(&mut self) -> PResult<DropResourceGroupStmt> {
+    pub(crate) fn parse_drop_resource_group_stmt(&mut self) -> PResult<DropResourceGroupStmt> {
         self.expect_kw(kw::DROP)?;
         self.expect_kw(kw::RESOURCE)?;
         self.expect_kw(kw::GROUP)?;

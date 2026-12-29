@@ -35,6 +35,11 @@ use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
 use tidb_exprctx::NoColumns;
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
+use tidb_funcdep::FdSet;
+use tidb_intset::FastIntSet;
+use crate::functional_dependencies::{
+    expression_determinants, is_null_rejected_by_schema, schema_columns, FdExtractionContext,
+};
 use crate::schema_producer;
 use crate::BaseLogicalPlan;
 use tidb_planner_core_base::{
@@ -739,7 +744,7 @@ impl LogicalAggregation {
         }
         schema.pk_or_uk.iter().any(|key| {
             key.len() >= 2
-                && key.iter().any(|col| col.unique_id == group.unique_id)
+                && group.in_column_array(&key)
                 && key.iter().all(|col| col.unique_id == group.unique_id || fixed.contains(&col.unique_id))
         })
     }
@@ -809,6 +814,64 @@ pub fn agg_func_result_matches_arg_for_non_empty_group(func: &AggFuncDesc) -> bo
 }
 
 impl LogicalAggregation {
+    /// Go `LogicalAggregation.ExtractFD` (`logical_aggregation.go`).
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let mut fds = self.base.extract_fd(ctx);
+        let schema = self.base.schema_or_child_schema().map(|schema| &**schema);
+        let mut not_null = FastIntSet::default();
+        let mut group_by_cols = FastIntSet::default();
+        let mut group_by_output_cols = FastIntSet::default();
+        for expression in &self.group_by_items {
+            match expression {
+                Expression::Column(column) => group_by_cols.insert(column.unique_id),
+                Expression::ScalarFunction(_) => {
+                    let hash = expression.clone().hash_code().to_vec();
+                    // "retrieve unique plan column id. 1: completely new one,
+                    // allocating new unique id. 2: registered by projection
+                    // earlier, using it."
+                    let id = fds.is_hash_code_registered(&hash).unwrap_or_else(|| {
+                        let projected = ctx.projected_expression_ids.get(&hash).copied();
+                        let id = projected.unwrap_or_else(|| ctx.column_ids.alloc());
+                        fds.register_unique_id(hash, id);
+                        id
+                    });
+                    group_by_cols.insert(id);
+                    let determinants = expression_determinants(expression);
+                    group_by_output_cols.union_with(&determinants);
+                    if is_null_rejected_by_schema(ctx, expression, schema)
+                        || determinants.subset_of(&fds.not_null_cols)
+                    {
+                        not_null.insert(id);
+                    }
+                    fds.add_strict_functional_dependency(determinants, FastIntSet::new([id]));
+                }
+                _ => {}
+            }
+        }
+
+        // "every firstRow aggDes in the agg logical operator is meaningless
+        // to build the FD with. Let's only store the non-firstRow FD down:
+        // {group by items} ~~> {real aggDes}"
+        let outputs = schema.map_or(&[][..], |schema| &schema.columns[..]);
+        let real_agg_funcs = self.agg_funcs.iter().zip(outputs).filter(|(agg, _)| agg.name() != AGG_FUNC_FIRST_ROW);
+        if self.group_by_items.is_empty() {
+            // "when there is no group by items, we will store a FD: {0} ->
+            // {real aggDes}. 0 unique id is only used for here."
+            group_by_cols.insert(0);
+        } else {
+            // "eliminating input columns that are un-projected."
+            fds.project_cols(&schema_columns(schema).union(&group_by_output_cols).union(&group_by_cols));
+        }
+        // "{a} --> {b,c} is not same with {a} --> {b} and {a} --> {c}"
+        for (_, output) in real_agg_funcs {
+            fds.add_strict_functional_dependency(group_by_cols.clone(), FastIntSet::new([output.unique_id]));
+        }
+        fds.make_not_null(not_null);
+        fds.group_by_cols = group_by_cols;
+        fds.has_agg_built = true;
+        fds
+    }
+
     /// This operator's own fields with NO children; see
     /// [`crate::LogicalPlan::clone_shallow`].
     #[must_use]

@@ -21,7 +21,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering a
 use std::sync::OnceLock;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_mysql::to_lowercase as go_simple_lowercase;
+use tidb_mysql::{to_lowercase as go_simple_lowercase, to_lowercase_cow};
 
 /// Serializes the tests that change the process-wide charset registry.
 #[cfg(test)]
@@ -861,7 +861,7 @@ pub fn valid_charset_and_collation(charset: &str, collation: &str) -> bool {
         collation.is_empty()
             || info
                 .collations
-                .contains_key(utf8_alias(&lookup_name(collation)))
+                .contains_key(utf8_alias(&to_lowercase_cow(collation)))
     })
     .unwrap_or(false)
 }
@@ -940,18 +940,6 @@ pub fn get_charset_maxlen(charset: &str) -> Result<usize, CharsetError> {
     with_charset_info(charset, |info| info.maxlen)
 }
 
-// Most lookup keys already have their canonical ASCII spelling.
-fn lookup_name(name: &str) -> Cow<'_, str> {
-    if name
-        .bytes()
-        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
-    {
-        Cow::Borrowed(name)
-    } else {
-        Cow::Owned(go_simple_lowercase(name))
-    }
-}
-
 fn with_charset_info<T>(
     charset: &str,
     read: impl FnOnce(&CharsetInfo) -> T,
@@ -959,7 +947,7 @@ fn with_charset_info<T>(
     let canonical = if let Some(known) = Charset::from_name(charset) {
         Cow::Borrowed(known.name())
     } else {
-        lookup_name(charset)
+        to_lowercase_cow(charset)
     };
     let guard = registry().load();
     if let Some(info) = guard.supported.get(canonical.as_ref()) {
@@ -1007,7 +995,7 @@ pub fn known_charset_name(cs: &str) -> Option<&'static str> {
 pub fn collation_name(name: &str) -> Option<&'static str> {
     static NAMES: OnceLock<HashSet<&'static str>> = OnceLock::new();
     let names = NAMES.get_or_init(|| ALL_COLLATIONS.iter().map(|row| row.name).collect());
-    names.get(utf8_alias(&lookup_name(name))).copied()
+    names.get(utf8_alias(&to_lowercase_cow(name))).copied()
 }
 
 /// Looks up any registered collation name.
@@ -1023,7 +1011,7 @@ pub fn get_collation_id_by_name(name: &str) -> Option<i32> {
 }
 
 fn with_collation_by_name<T>(name: &str, read: impl FnOnce(&CollationInfo) -> T) -> Option<T> {
-    let name = lookup_name(name);
+    let name = to_lowercase_cow(name);
     registry()
         .load()
         .collations_by_name

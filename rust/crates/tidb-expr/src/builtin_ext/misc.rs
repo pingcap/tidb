@@ -552,27 +552,16 @@ fn format_uuid_swapped(uuid: &[u8; 16]) -> String {
 /// TiDB first casts the one argument to signed `ETInt`, then Vitess-hashes its
 /// two's-complement `uint64` bits and takes the big-endian ciphertext's low
 /// byte. The bucket count is 256, so the low byte is exactly the modulo.
-pub(crate) fn tidb_shard(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    if matches!(value, Datum::Null) {
-        return Ok(Datum::Null);
-    }
-    // `WrapWithCastAsInt` selects the ETInt cast signature before
-    // `builtinTidbShardSig.evalInt` runs. Reuse the same integer-prefix
-    // conversion used by this evaluator's SIGNED cast for scalar values.
-    let shard_key = crate::cast::to_i64_signed_with_warnings(value, ctx)? as u64;
-    Ok(Datum::UInt(hash_uint64(shard_key) % 256))
+pub(crate) fn tidb_shard(value: &Datum) -> Result<Datum, EvalError> {
+    Ok(crate::arg_eval_type::eval_int(value)?.map_or(Datum::Null, |shard_key| Datum::UInt(hash_uint64(shard_key as u64) % 256)))
 }
 
 /// `VITESS_HASH(shard_key)`, ported from `builtinVitessHashSig.evalInt`. Like
 /// `TIDB_SHARD`, the ETInt-coerced argument is Vitess-hashed, but the whole
 /// 64-bit digest is returned. The result column is UNSIGNED, so it is a
 /// `Datum::UInt`.
-pub(crate) fn vitess_hash(value: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError> {
-    if matches!(value, Datum::Null) {
-        return Ok(Datum::Null);
-    }
-    let shard_key = crate::cast::to_i64_signed_with_warnings(value, ctx)? as u64;
-    Ok(Datum::UInt(hash_uint64(shard_key)))
+pub(crate) fn vitess_hash(value: &Datum) -> Result<Datum, EvalError> {
+    Ok(crate::arg_eval_type::eval_int(value)?.map_or(Datum::Null, |shard_key| Datum::UInt(hash_uint64(shard_key as u64))))
 }
 
 /// `IS_UUID(value)`, ported from `builtinIsUUIDSig.evalInt` in

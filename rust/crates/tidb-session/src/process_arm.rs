@@ -94,16 +94,7 @@ impl Session {
     pub(crate) fn has_process_privilege(&self) -> bool {
         self.privilege_checks_bypassed()
             || self.has_process_priv
-            || self.privileges.as_ref().is_some_and(|registry| {
-                self.current_identity().is_some_and(|(user, host)| {
-                    registry.has_global_priv_with_roles(
-                        user,
-                        host,
-                        self.active_roles(),
-                        tidb_mysql::ProcessPriv,
-                    )
-                })
-            })
+            || self.privilege_context().is_some() && self.has_scoped_privilege("", "", tidb_mysql::ProcessPriv)
             || self.vars.user.is_none()
     }
 

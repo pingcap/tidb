@@ -18,7 +18,11 @@ use tidb_executor::analyze::panic_recovery::recover_analyze_panic;
 use tidb_executor::stats_exec::StatsExec as _;
 use tidb_executor::stmt_ctx_build::ResetContextOfStmt;
 
+use tidb_domain_core::sys_session::{AnalyzeHandleWithoutCache, DomainSysSessionPool, StatsPool};
+use tidb_stats_handle_storage::stats_read_writer::{new_analyze_storage, StatsSessionPool as _};
 use tidb_terror::MysqlError;
+
+use crate::domain_services::AnalyzeStatsHandle;
 use tidb_executor::ddl_exec::WriteOutcome;
 
 use super::ClusterServerSession;
@@ -89,7 +93,7 @@ impl<'s> ClusterServerSession<'s> {
         sql: &str,
     ) -> Result<WriteOutcome, MysqlError> {
         self.run_on_instances(cluster, sql, &FLUSH_STATS_DELTA_LOGS, |node, service| {
-            node.session.run_flush_stats_delta(objects, service)
+            node.session.flush_stats_delta_on_current_instance(objects, &|ids| service.flush_stats_delta(ids))
         })
     }
 
@@ -208,7 +212,7 @@ impl<'s> ClusterServerSession<'s> {
             self.node.txn.activate_current()?;
             self.session.begin_implicit_transaction().map_err(MysqlError::from)?;
         }
-        let analyze = Arc::clone(&self.domain_services().analyze);
+        let analyze = Arc::clone(&self.analyze_stats_handle().exec);
         let service = analyze(&self.session);
         // A temporary table is sampled in-process (see
         // `AnalyzeExec::with_temporary_table_snapshot`); the node, which
@@ -229,75 +233,151 @@ impl<'s> ClusterServerSession<'s> {
     }
 }
 
-/// The statistics handle as the planner's `buildAnalyze` reads it.
-pub(super) struct ClusterAnalyzePlanService {
-    stats: Arc<tidb_stats_handle_syncload::stats_watch::SharedStats>,
-    session_pool: Option<Arc<tidb_domain_core::sys_session::DomainSysSessionPool>>,
+/// Go `Handle.AnalyzeHandle()` of the domain's statistics handle.
+pub(super) fn analyze_handle(domain: &super::Domain) -> AnalyzeStatsHandle {
+    AnalyzeStatsHandle {
+        exec: analyze_service_over(domain, super::node_services(domain).analyze()),
+        plan: Arc::new(ClusterAnalyzePlanService {
+            versions: AnalyzeVersions::Cache(Arc::clone(&domain.stats)),
+            session_pool: domain
+                .binding_session_factory
+                .upgrade()
+                .map(|domain| domain.advanced_sys_session_pool()),
+        }),
+    }
 }
 
-/// The domain's [`ClusterAnalyzePlanService`].
-pub(super) fn analyze_plan_service(domain: &super::Domain) -> Arc<dyn crate::domain_services::AnalyzePlanService + Send + Sync> {
-    Arc::new(ClusterAnalyzePlanService {
-        stats: Arc::clone(&domain.stats),
-        session_pool: domain
-            .binding_session_factory
-            .upgrade()
-            .map(|domain| domain.advanced_sys_session_pool()),
-    })
+/// Go `analyze.NewHandleWithoutCache` for a session of `target`: the
+/// statistics are read in the storage and saved into no cache, and the
+/// analyze jobs name the dispatcher's process, not the local one, because
+/// KILL can reach the dispatcher but not this next-gen DXF service node.
+pub(super) fn new_handle_without_cache(
+    target: &Arc<super::CrossKsSessionResources>,
+    handle: AnalyzeHandleWithoutCache,
+) -> AnalyzeStatsHandle {
+    let AnalyzeHandleWithoutCache { pool, stats_lease, process_id } = handle;
+    let plan = ClusterAnalyzePlanService {
+        versions: AnalyzeVersions::Storage(stats_lease),
+        session_pool: Some(Arc::clone(&pool)),
+    };
+    let target = Arc::clone(target);
+    let analyze = (target.new_analyzer)(stats_lease);
+    AnalyzeStatsHandle {
+        exec: Arc::new(move |session: &crate::Session| {
+            Box::new(ClusterAnalyzeService {
+                statement_memory: session.routed_statement_memory(),
+                resource_group: session.active_resource_group().to_owned(),
+                instance: session.analyze_job_instance(),
+                process_id,
+                deltas: None,
+                analyze: Arc::clone(&analyze),
+                approximate_table_counts: Arc::new(super::ClusterApproximateTableCountProvider::new_cross_ks(
+                    Arc::clone(&target.transactions),
+                    target.keyspace.clone(),
+                    Arc::clone(&pool),
+                    session.snapshot_schema.as_ref().map(|(_, schema)| schema.clone()),
+                )),
+                session_pool: Some(Arc::clone(&pool)),
+            }) as Box<dyn tidb_executor::analyze::exec::AnalyzeService>
+        }),
+        plan: Arc::new(plan),
+    }
+}
+
+/// Go `AnalyzeVersionChecker`.
+enum AnalyzeVersions {
+    /// Go `tableStatsVersionChecker` over the statistics cache.
+    Cache(Arc<super::SharedStats>),
+    /// Go `AnalyzeStorage`, with its lease.
+    Storage(std::time::Duration),
+}
+
+/// The statistics handle as the planner's `buildAnalyze` reads it.
+struct ClusterAnalyzePlanService {
+    versions: AnalyzeVersions,
+    session_pool: Option<Arc<DomainSysSessionPool>>,
+}
+
+impl ClusterAnalyzePlanService {
+    fn stats_pool(&self) -> StatsPool<'_> {
+        StatsPool { session_pool: self.session_pool.as_ref() }
+    }
 }
 
 impl crate::domain_services::AnalyzePlanService for ClusterAnalyzePlanService {
     fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, tidb_driver_error::DriverError> {
         let mut columns = Vec::new();
-        tidb_stats_handle_storage::stats_read_writer::StatsSessionPool::call_with_sctx(
-            &tidb_domain_core::sys_session::StatsPool {
-                session_pool: self.session_pool.as_ref(),
-            },
+        self.stats_pool().call_with_sctx(
             &mut |sctx| {
                 columns = tidb_stats_handle_usage_predicatecolumn::predicate_column::get_predicate_columns(sctx, table)?;
                 Ok(())
             },
             &[tidb_stats_handle_util::FLAG_WRAP_TXN],
-        )
-        .map_err(tidb_driver_error::DriverError::from)?;
+        )?;
         Ok(columns)
     }
 
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool {
-        // Go master `tableStatsVersionChecker` (48db2c32147) reads the cache
-        // with `GetNonPseudoPhysicalTableStats`: a miss creates no pseudo
-        // table, and missing stats match any version, as pseudo ones do.
-        let stats = self.stats.get_physical_table_stats(physical_id, table.partition.is_some(), false, || {
-            tidb_stats::pseudo_table(table, false, true)
-        });
-        tidb_stats::analyze_version_policy::analyze_version_matches(
-            stats.as_ref().map(|stats| i64::from(stats.hist_coll.stats_version)),
-            stats.as_ref().is_some_and(|stats| stats.hist_coll.pseudo),
-            version,
-        )
+    fn exec_rows(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        sql: &str,
+        args: &[tidb_sqlescape::SqlArg],
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, tidb_driver_error::DriverError> {
+        let mut rows = Vec::new();
+        self.stats_pool().call_with_sctx(
+            &mut |sctx| {
+                rows = tidb_stats_handle_util::exec_rows_with_ctx(ctx, sctx, sql, args)?.0;
+                Ok(())
+            },
+            &[],
+        )?;
+        Ok(rows)
     }
 
+    fn analyze_version_matches(
+        &self,
+        physical_ids: &[i64],
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> Result<bool, tidb_driver_error::DriverError> {
+        let stats = match &self.versions {
+            AnalyzeVersions::Storage(lease) => {
+                let pool = self.stats_pool();
+                return Ok(new_analyze_storage(&pool, *lease).analyze_version_matches(physical_ids, version)?);
+            }
+            AnalyzeVersions::Cache(stats) => stats,
+        };
+        Ok(physical_ids.iter().all(|physical_id| {
+            // Go master `tableStatsVersionChecker` (48db2c32147) reads the
+            // cache with `GetNonPseudoPhysicalTableStats`: a miss creates no
+            // pseudo table, and missing stats match any version, as pseudo
+            // ones do.
+            let stats = stats.get_physical_table_stats(*physical_id, table.partition.is_some(), false, || {
+                tidb_stats::pseudo_table(table, false, true)
+            });
+            tidb_stats::analyze_version_policy::analyze_version_matches(
+                stats.as_ref().map(|stats| i64::from(stats.hist_coll.stats_version)),
+                stats.as_ref().is_some_and(|stats| stats.hist_coll.pseudo),
+                version,
+            )
+        }))
+    }
 }
 
-/// The cluster analyzer as the session's [`AnalyzeService`], for the
-/// statement running on the session it is built from: its memory, its
+/// `analyze`, the domain's analyzer, as the session's [`AnalyzeService`], for
+/// the statement running on the session it is built from: its memory, its
 /// active resource group and its analyze-job identity.
 ///
-/// [`AnalyzeService`]: crate::analyze_service::AnalyzeService
-pub(super) fn analyze_service(
-    domain: &super::Domain,
-) -> crate::domain_services::StatementService<dyn tidb_executor::analyze::exec::AnalyzeService> {
-    analyze_service_over(domain, super::node_services(domain).analyze())
-}
-
-/// [`analyze_service`] over `analyze`, the domain's analyzer.
+/// [`AnalyzeService`]: tidb_executor::analyze::exec::AnalyzeService
 pub(super) fn analyze_service_over(
     domain: &super::Domain,
     analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
 ) -> crate::domain_services::StatementService<dyn tidb_executor::analyze::exec::AnalyzeService> {
-    let stats_usage = Arc::clone(&domain.stats_usage);
-    let catalog = Arc::clone(&domain.catalog);
-    let stats = Arc::clone(&domain.stats);
+    let deltas = StatsDeltas {
+        stats_usage: Arc::clone(&domain.stats_usage),
+        catalog: Arc::clone(&domain.catalog),
+        stats: Arc::clone(&domain.stats),
+    };
     let approximate_table_counts = Arc::clone(&domain.approximate_table_counts);
     let session_pool = domain
         .binding_session_factory
@@ -308,10 +388,8 @@ pub(super) fn analyze_service_over(
             statement_memory: session.routed_statement_memory(),
             resource_group: session.active_resource_group().to_owned(),
             instance: session.analyze_job_instance(),
-            connection_id: session.connection_id(),
-            stats_usage: Arc::clone(&stats_usage),
-            catalog: Arc::clone(&catalog),
-            stats: Arc::clone(&stats),
+            process_id: session.connection_id(),
+            deltas: Some(deltas.clone()),
             analyze: Arc::clone(&analyze),
             approximate_table_counts: Arc::clone(&approximate_table_counts),
             session_pool: session_pool.clone(),
@@ -349,37 +427,53 @@ pub(super) fn stats_statement_service(
         }) as Box<dyn tidb_executor::stats_exec::StatsStatementService>
     })
 }
+
+/// Go `statsHandle.DumpStatsDeltaToKV(true, targetIDs...)`.
+fn dump_stats_delta_to_kv(
+    stats_usage: &tidb_stats_handle_usage::StatsUsageHandle,
+    catalog: &super::InfoCache,
+    stats: &super::SharedStats,
+    session_pool: Option<&Arc<DomainSysSessionPool>>,
+    target_ids: &[i64],
+) -> Result<(), tidb_driver_error::DriverError> {
+    let pool = StatsPool { session_pool };
+    super::Domain::dump_stats_delta_to_kv_parts(stats_usage, catalog, stats, &pool, true, target_ids)
+        .map_err(tidb_driver_error::DriverError::unsupported)
+}
+
 /// The cluster analyzer as the session's [`AnalyzeService`]: owned handles,
 /// because the session runs the statement while the node is borrowed.
 ///
-/// [`AnalyzeService`]: crate::analyze_service::AnalyzeService
+/// [`AnalyzeService`]: tidb_executor::analyze::exec::AnalyzeService
 struct ClusterAnalyzeService {
     statement_memory: tidb_executor::StatementMemory,
     resource_group: String,
     instance: String,
-    connection_id: u64,
-    stats_usage: Arc<tidb_stats_handle_usage::StatsUsageHandle>,
-    catalog: Arc<super::InfoCache>,
-    stats: Arc<super::SharedStats>,
+    /// The process the analyze jobs name.
+    process_id: u64,
+    /// `None` for a cross keyspace session, whose node holds no deltas of the
+    /// table.
+    deltas: Option<StatsDeltas>,
     analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
     approximate_table_counts: Arc<super::ClusterApproximateTableCountProvider>,
     /// Go `statsHandle.SPool()`: the analyze jobs' statements run on it.
-    session_pool: Option<Arc<tidb_domain_core::sys_session::DomainSysSessionPool>>,
+    session_pool: Option<Arc<DomainSysSessionPool>>,
+}
+
+/// What the domain's own statistics handle dumps its deltas from.
+#[derive(Clone)]
+struct StatsDeltas {
+    stats_usage: Arc<tidb_stats_handle_usage::StatsUsageHandle>,
+    catalog: Arc<super::InfoCache>,
+    stats: Arc<super::SharedStats>,
 }
 
 impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
     fn flush_stats_delta(&self, target_ids: &[i64]) -> Result<(), tidb_driver_error::DriverError> {
-        super::Domain::dump_stats_delta_to_kv_parts(
-            self.stats_usage.as_ref(),
-            self.catalog.as_ref(),
-            self.stats.as_ref(),
-            &tidb_domain_core::sys_session::StatsPool {
-                session_pool: self.session_pool.as_ref(),
-            },
-            true,
-            target_ids,
-        )
-        .map_err(tidb_driver_error::DriverError::unsupported)
+        let Some(StatsDeltas { stats_usage, catalog, stats }) = &self.deltas else {
+            return Ok(());
+        };
+        dump_stats_delta_to_kv(stats_usage, catalog, stats, self.session_pool.as_ref(), target_ids)
     }
 
     fn execute(
@@ -393,7 +487,7 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
                 pool as Arc<dyn tidb_syssession::Pool<dyn tidb_domain_core::sys_session::DomainSysSession>>
             }),
             self.instance.clone(),
-            self.connection_id,
+            self.process_id,
         );
         let report = recover_analyze_panic(|_| {}, || {
             self.analyze.execute(
@@ -403,7 +497,7 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
                 self.approximate_table_counts.as_ref(),
                 self.statement_memory.sql_killer(),
                 &jobs,
-                &tidb_domain_core::sys_session::StatsPool {
+                &StatsPool {
                     session_pool: self.session_pool.as_ref(),
                 },
             )
@@ -423,7 +517,7 @@ impl tidb_executor::analyze::exec::AnalyzeService for ClusterAnalyzeService {
             .update_stats_cache(
                 physical_ids.to_vec(),
                 local_temporary_tables,
-                &tidb_domain_core::sys_session::StatsPool {
+                &StatsPool {
                     session_pool: self.session_pool.as_ref(),
                 },
             )
@@ -446,7 +540,7 @@ struct ClusterStatsStatementService {
     analyze: Arc<dyn tidb_executor::cluster_analyze_seam::ClusterAnalyze>,
     /// Go `statsHandle.SPool()`: the sessions `statsLockImpl` runs its
     /// statements on.
-    session_pool: Option<Arc<tidb_domain_core::sys_session::DomainSysSessionPool>>,
+    session_pool: Option<Arc<DomainSysSessionPool>>,
 }
 
 impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementService {
@@ -502,17 +596,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
     }
 
     fn flush_stats_delta(&self, target_ids: &[i64]) -> Result<(), tidb_driver_error::DriverError> {
-        super::Domain::dump_stats_delta_to_kv_parts(
-            self.stats_usage.as_ref(),
-            self.catalog.as_ref(),
-            self.stats.as_ref(),
-            &tidb_domain_core::sys_session::StatsPool {
-                session_pool: self.session_pool.as_ref(),
-            },
-            true,
-            target_ids,
-        )
-        .map_err(tidb_driver_error::DriverError::unsupported)
+        dump_stats_delta_to_kv(&self.stats_usage, &self.catalog, &self.stats, self.session_pool.as_ref(), target_ids)
     }
 
     fn init_stats(
@@ -554,7 +638,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         self.analyze
             .drop_stats(
                 physical_ids,
-                &tidb_domain_core::sys_session::StatsPool {
+                &StatsPool {
                     session_pool: self.session_pool.as_ref(),
                 },
             )
@@ -587,7 +671,7 @@ impl tidb_executor::stats_exec::StatsStatementService for ClusterStatsStatementS
         self.analyze
             .load_stats(
                 json,
-                &tidb_domain_core::sys_session::StatsPool {
+                &StatsPool {
                     session_pool: self.session_pool.as_ref(),
                 },
             )

@@ -188,7 +188,7 @@ fn vectorized_time_format_empty_format_returns_null() {
 fn vec_month_zero_dates_stay_warning_free_in_both_flag_modes() {
     struct WarnSink {
         warnings: RefCell<Vec<(u16, String)>>,
-        level: ErrorLevel,
+        level: Level,
     }
 
     impl Columns for WarnSink {
@@ -200,14 +200,14 @@ fn vec_month_zero_dates_stay_warning_free_in_both_flag_modes() {
             self.warnings.borrow_mut().push((code, message.to_string()));
         }
 
-        fn truncate_level(&self) -> ErrorLevel {
+        fn truncate_level(&self) -> Level {
             self.level
         }
     }
 
     let zero =
         Datum::Time(Time::new(CoreTime::default(), TimeType::DateTime, 0).expect("zero datetime"));
-    for level in [ErrorLevel::Warn, ErrorLevel::Error] {
+    for level in [Level::Warn, Level::Error] {
         let sink = WarnSink {
             warnings: RefCell::new(Vec::new()),
             level,

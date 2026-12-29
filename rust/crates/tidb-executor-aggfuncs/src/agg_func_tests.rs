@@ -439,7 +439,7 @@ fn distinct_update_mem_deltas_with_value(p: &AggTest, value_bytes: i64) -> Vec<i
                     let Datum::Decimal(value) = row.get_datum(0, &p.key_type) else {
                         unreachable!("a decimal column")
                     };
-                    value.to_hash_key().expect("a hash key").0.len() as i64
+                    value.to_hash_key().expect("a hash key").len() as i64
                 }
                 FieldTypeCode::String => GoString::from(row.get_bytes(0).to_vec()).len() as i64,
                 _ => 0,
@@ -648,7 +648,7 @@ fn test_mem_sum() {
 }
 
 fn decimal_text(text: &str) -> Datum {
-    Datum::Decimal(Decimal::parse_mysql(text).0)
+    Datum::Decimal(Decimal::from_string(text).0)
 }
 
 /// Go `TestMergePartialResult4Avg`.
@@ -1270,13 +1270,13 @@ fn test_merge_partial_result_4_group_concat() {
 /// so a cut fails), and the warnings it keeps.
 struct GroupConcatCtx {
     max_len: u64,
-    level: tidb_exprctx::ErrorLevel,
+    level: tidb_exprctx::Level,
     warnings: std::cell::RefCell<Vec<u16>>,
 }
 
 impl GroupConcatCtx {
     fn new(max_len: u64) -> Self {
-        Self { max_len, level: tidb_exprctx::ErrorLevel::Error, warnings: std::cell::RefCell::new(Vec::new()) }
+        Self { max_len, level: tidb_exprctx::Level::Error, warnings: std::cell::RefCell::new(Vec::new()) }
     }
 }
 
@@ -1289,7 +1289,7 @@ impl tidb_exprctx::Columns for GroupConcatCtx {
         (name == "group_concat_max_len").then_some(Datum::UInt(self.max_len))
     }
 
-    fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
+    fn truncate_level(&self) -> tidb_exprctx::Level {
         self.level
     }
 
@@ -1463,7 +1463,7 @@ fn a_cut_separator_is_kept_like_go() {
 #[test]
 fn a_cut_warns_once_where_truncation_is_a_warning() {
     let mut ctx = GroupConcatCtx::new(4);
-    ctx.level = tidb_exprctx::ErrorLevel::Warn;
+    ctx.level = tidb_exprctx::Level::Warn;
     let rows = gc_rows(&[&["0", "0"], &["1", "1"], &["2", "2"], &["3", "3"], &["4", "4"], &["NULL", "NULL"]]);
     let (_, deltas, got) = run_group_concat(&ctx, &rows, " ", false, false);
     assert!(deltas.iter().all(|(_, failed)| !failed), "{deltas:?}");

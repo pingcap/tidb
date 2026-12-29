@@ -905,12 +905,6 @@ impl ClusterTableExtractor {
         trim_explain(&parts)
     }
 
-    /// Go `infoschema.FilterClusterServerInfo`'s test for one server.
-    #[must_use]
-    pub fn matches(&self, node_type: &str, instance: &str) -> bool {
-        (self.node_types.is_empty() || self.node_types.contains(node_type))
-            && (self.instances.is_empty() || self.instances.contains(instance))
-    }
 }
 
 /// Go `ClusterLogTableExtractor`, for `CLUSTER_LOG`.

@@ -17,15 +17,25 @@
 //!
 //! Each test cites its Go file and function; golden strings are byte-exact.
 
-use tidb_datatype::Datum;
+use tidb_datatype::{Datum, FieldType, FieldTypeCode, SessionTimeZone};
+use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::analyze_version_matches;
-use tidb_stats::builder::{build_hist_and_topn, BuildOptions, SampleCollector, SampleItem};
+use tidb_stats::builder::{build_hist_and_topn, SampleCollector, SampleItem};
 use tidb_stats::histogram::Histogram;
-use tidb_stats::row_sample_collector::{
-    RowSampleCollector, RowSampleRng, SamplePolicy, ScannedRow, SlotValue,
-};
+use tidb_stats::row_sampler::{RowSampleBuilder, RowSampleCollector, RowSampleRng, SamplePolicy};
 use tidb_stats::topn_decoded_string;
 use tidb_kv::{Handle, IntHandle};
+
+/// Go `analyzeSettings.resolve`'s histogram options under the registry
+/// defaults of 256 buckets and 100 TopN values.
+fn histogram_options(num_buckets: i64, num_top_n: i64) -> HistogramOptions {
+    HistogramOptions {
+        num_buckets: num_buckets as u64,
+        num_top_n: num_top_n as u64,
+        allow_top_n_pruning: num_top_n == 100,
+        allow_bucket_reduction: num_buckets == 256,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Shared fixtures
@@ -104,30 +114,29 @@ impl RowSampleRng for StepRng {
     }
 }
 
-fn handle_of(columns: &[Datum]) -> Result<Handle, std::convert::Infallible> {
-    match columns.first() {
-        Some(Datum::Int(value)) => Ok(IntHandle::new(*value).into()),
-        _ => Ok(IntHandle::new(0).into()),
+/// Go `RowSampleBuilder.Collect` over one BIGINT column that holds `rows`.
+fn collect_ints(rows: std::ops::Range<i64>, sample_num: usize, rng: StepRng) -> RowSampleCollector {
+    RowSampleBuilder {
+        rng,
+        cols_field_type: &[FieldType::new(FieldTypeCode::LongLong)],
+        time_zone: &SessionTimeZone::utc(),
+        col_groups: &[],
+        policy: SamplePolicy::Reservoir { max_sample_size: sample_num },
+        max_fm_sketch_size: 1000,
     }
+    .collect(|collect_row| rows.into_iter().try_for_each(|row| collect_row(&[Datum::Int(row)])))
+    .map_err(|error: tidb_tablecodec::TableRowError| error)
+    .unwrap()
 }
 
-/// Feeds one non-NULL int row to the collector.
-fn offer_int(collector: &mut RowSampleCollector, value: i64, rng: &mut StepRng) {
-    let encoded = value.to_be_bytes().to_vec();
-    let columns = [Datum::Int(value)];
-    let slots = [SlotValue {
-        encoded_value: &encoded,
-        size: encoded.len() as i64,
-        is_null: false,
-    }];
-    collector
-        .collect_with_rng(
-            &ScannedRow {
-                columns: &columns,
-                slots: &slots,
-            },
-            rng,
-        );
+/// Decodes the BIGINT of a sample, which is also its handle.
+fn decode_int(columns: &mut Vec<Datum>) -> Result<Handle, std::convert::Infallible> {
+    let value = tidb_codec::decode_value(columns[0].go_bytes()).unwrap().1.decode_datum().unwrap();
+    let Datum::Int(handle) = value else {
+        panic!("fixture stores ints");
+    };
+    columns[0] = value;
+    Ok(IntHandle::new(handle).into())
 }
 
 // ---------------------------------------------------------------------------
@@ -188,11 +197,7 @@ fn build_stats_on_row_sample() {
     let out = build_hist_and_topn(
         1,
         &collector,
-        BuildOptions {
-            num_buckets: 5,
-            num_topn: 4,
-            ..BuildOptions::default()
-        },
+        histogram_options(5, 4),
         true,
     );
     let topn_string =
@@ -245,11 +250,7 @@ fn build_sample_full_ndv() {
     let out = build_hist_and_topn(
         1,
         &collector,
-        BuildOptions {
-            num_buckets: 0,
-            num_topn: 100,
-            ..BuildOptions::default()
-        },
+        histogram_options(0, 100),
         true,
     );
     let topn_string =
@@ -269,32 +270,11 @@ fn build_sample_full_ndv() {
 
 #[test]
 fn build_hist_and_topn_uses_analyze_default_globals() {
-    use std::sync::atomic::Ordering;
-
-    struct RestoreDefaults {
-        buckets: u64,
-        top_n: u64,
-    }
-
-    impl Drop for RestoreDefaults {
-        fn drop(&mut self) {
-            tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.store(self.buckets, Ordering::SeqCst);
-            tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(self.top_n, Ordering::SeqCst);
-        }
-    }
-
-    // Go stores the session defaults into vardef globals; the Rust entrypoint
-    // reads those same process globals.
-    let _restore = RestoreDefaults {
-        buckets: tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.load(Ordering::SeqCst),
-        top_n: tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.load(Ordering::SeqCst),
-    };
-    tidb_vardef::ANALYZE_DEFAULT_NUM_BUCKETS.store(4, Ordering::SeqCst);
-    tidb_vardef::ANALYZE_DEFAULT_NUM_TOP_N.store(4, Ordering::SeqCst);
-    let options = |num_buckets: isize, num_topn: isize| BuildOptions {
+    let options = |num_buckets, num_top_n, allow_top_n_pruning, allow_bucket_reduction| HistogramOptions {
         num_buckets,
-        num_topn,
-        defaults: tidb_stats::builder::AnalyzeDefaults::current(),
+        num_top_n,
+        allow_top_n_pruning,
+        allow_bucket_reduction,
     };
     let mut samples = Vec::new();
     let mut ordinal = 0_isize;
@@ -314,16 +294,16 @@ fn build_hist_and_topn_uses_analyze_default_globals() {
         total_size: 35 * 8,
     };
 
-    let out = build_hist_and_topn(1, &collector, options(4, 4), true);
+    let out = build_hist_and_topn(1, &collector, options(4, 4, true, true), true);
     let topn = out.topn.expect("topn requested");
     assert_eq!(topn.num(), 1);
     assert_eq!(out.histogram.buckets.len(), 2);
 
-    let explicit = build_hist_and_topn(1, &collector, options(4, 5), true);
+    let explicit = build_hist_and_topn(1, &collector, options(4, 5, false, true), true);
     let explicit_topn = explicit.topn.expect("topn requested");
     assert_eq!(explicit_topn.num(), 5);
 
-    let explicit = build_hist_and_topn(1, &collector, options(5, 4), true);
+    let explicit = build_hist_and_topn(1, &collector, options(5, 4, true, false), true);
     let explicit_topn = explicit.topn.expect("topn requested");
     assert_eq!(explicit_topn.num(), 1);
     assert!(explicit.histogram.buckets.len() > out.histogram.buckets.len());
@@ -343,17 +323,8 @@ fn weighted_sampling() {
     const LOOP_CNT: u32 = 1000;
     let mut item_cnt = vec![0_u64; ROW_NUM as usize];
     for loop_index in 0..LOOP_CNT {
-        let mut collector = RowSampleCollector::new(
-            1,
-            SamplePolicy::Reservoir {
-                max_sample_size: SAMPLE_NUM,
-            },
-        );
-        let mut rng = StepRng((loop_index as u64) | 1);
-        for row in 0..ROW_NUM {
-            offer_int(&mut collector, row, &mut rng);
-        }
-        let (_, _, sampled) = collector.into_parts(handle_of).expect("infallible handles");
+        let collector = collect_ints(0..ROW_NUM, SAMPLE_NUM, StepRng((loop_index as u64) | 1));
+        let (_, _, sampled) = collector.into_decoded_parts(decode_int).expect("infallible handles");
         assert_eq!(sampled.len(), SAMPLE_NUM);
         for row in sampled {
             let Datum::Int(value) = row.columns[0] else {
@@ -395,19 +366,10 @@ fn distributed_weighted_sampling() {
             },
         );
         for batch in 0..BATCH {
-            let mut node = RowSampleCollector::new(
-                1,
-                SamplePolicy::Reservoir {
-                    max_sample_size: SAMPLE_NUM,
-                },
-            );
-            let mut rng = StepRng(((loop_index * 31 + batch) as u64) | 1);
-            for row in 0..BATCH_SIZE {
-                offer_int(&mut node, row + BATCH_SIZE * batch, &mut rng);
-            }
-            root.merge(node);
+            let rng = StepRng(((loop_index * 31 + batch) as u64) | 1);
+            root.merge(collect_ints(BATCH_SIZE * batch..BATCH_SIZE * (batch + 1), SAMPLE_NUM, rng));
         }
-        let (_, _, sampled) = root.into_parts(handle_of).expect("infallible handles");
+        let (_, _, sampled) = root.into_decoded_parts(decode_int).expect("infallible handles");
         assert_eq!(sampled.len(), SAMPLE_NUM);
         for row in sampled {
             let Datum::Int(value) = row.columns[0] else {

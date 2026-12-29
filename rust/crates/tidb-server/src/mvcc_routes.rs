@@ -42,29 +42,34 @@ fn to_json(value: &impl Serialize) -> Result<String, String> {
     serde_json::to_string(value).map_err(|error| error.to_string())
 }
 
-/// Go `MvccTxnHandler.ServeHTTP` for the routes this module serves.
-pub fn mvcc_response(path: &str, store: &dyn RegionStore, schema: &Schema) -> Option<Result<String, String>> {
-    let route = &*crate::http_status::url_path(path);
-    let rest = route.strip_prefix("/mvcc/")?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    let raw_query = crate::http_status::raw_query(path);
-    match parts.as_slice() {
-        ["hex", hex_key] => Some(handle_mvcc_get_by_hex(store, hex_key)),
-        ["key", db_name, table_name] => Some(parse_query(raw_query).and_then(|values| {
-            handle_mvcc_get_by_key(store, schema, db_name, table_name, None, &values)
-        })),
-        ["key", db_name, table_name, handle] => Some(parse_query(raw_query).and_then(|values| {
-            handle_mvcc_get_by_key(store, schema, db_name, table_name, Some(handle), &values)
-        })),
-        ["index", db_name, table_name, index_name] => Some(parse_query(raw_query).and_then(|values| {
-            handle_mvcc_get_by_idx(store, schema, db_name, table_name, index_name, None, &values)
-        })),
-        ["index", db_name, table_name, index_name, handle] => Some(parse_query(raw_query).and_then(|values| {
-            handle_mvcc_get_by_idx(store, schema, db_name, table_name, index_name, Some(handle), &values)
-        })),
-        ["txn", start_ts, db_name, table_name] => Some(handle_mvcc_get_by_txn(store, schema, start_ts, db_name, table_name)),
-        _ => None,
-    }
+/// The store and the schema the MVCC routes answer from.
+fn mvcc_sources<'a>(r: &'a crate::http_status::Request<'_>) -> Result<(&'a dyn RegionStore, &'a Schema), String> {
+    use crate::http_status::served;
+    Ok((served(&r.server.mvcc)?.as_ref(), served(&r.server.schema)?.as_ref()))
+}
+
+/// Go `MvccTxnHandler.ServeHTTP` for `opMvccGetByHex`.
+pub(crate) fn mvcc_get_by_hex_response(r: &crate::http_status::Request<'_>) -> Result<String, String> {
+    handle_mvcc_get_by_hex(mvcc_sources(r)?.0, r.vars[0])
+}
+
+/// Go `MvccTxnHandler.ServeHTTP` for `opMvccGetByIdx`.
+pub(crate) fn mvcc_get_by_idx_response(r: &crate::http_status::Request<'_>) -> Result<String, String> {
+    let (store, schema) = mvcc_sources(r)?;
+    let handle = r.vars.get(3).copied();
+    handle_mvcc_get_by_idx(store, schema, r.vars[0], r.vars[1], r.vars[2], handle, &parse_query(r.query)?)
+}
+
+/// Go `MvccTxnHandler.ServeHTTP` for `opMvccGetByKey`.
+pub(crate) fn mvcc_get_by_key_response(r: &crate::http_status::Request<'_>) -> Result<String, String> {
+    let (store, schema) = mvcc_sources(r)?;
+    handle_mvcc_get_by_key(store, schema, r.vars[0], r.vars[1], r.vars.get(2).copied(), &parse_query(r.query)?)
+}
+
+/// Go `MvccTxnHandler.ServeHTTP` for `opMvccGetByTxn`.
+pub(crate) fn mvcc_get_by_txn_response(r: &crate::http_status::Request<'_>) -> Result<String, String> {
+    let (store, schema) = mvcc_sources(r)?;
+    handle_mvcc_get_by_txn(store, schema, r.vars[0], r.vars[1], r.vars[2])
 }
 
 #[derive(Serialize)]
@@ -76,26 +81,14 @@ struct RowKeyDeleteResponse {
 /// `/test/delete/rowkey/{db}/{table}` and
 /// `/test/delete/indexkey/{db}/{table}/{index}`: POST deletes the row's
 /// record key, or its index entry, in a new internal `tools` transaction.
-pub fn delete_key_response(
-    path: &str,
-    request: &str,
-    schema: &Schema,
-    transactions: &std::sync::Arc<dyn tidb_domain_core::cluster_transactions::ClusterTransactions>,
-) -> Option<Result<String, String>> {
-    let route = &*crate::http_status::url_path(path);
-    let (db_name, table_name, index_name) = match route.split('/').collect::<Vec<_>>().as_slice() {
-        ["", "test", "delete", "rowkey", db_name, table_name] => (*db_name, *table_name, ""),
-        ["", "test", "delete", "indexkey", db_name, table_name, index_name] => (*db_name, *table_name, *index_name),
-        _ => return None,
-    };
-    tidb_failpoint::eval("github.com/pingcap/tidb/pkg/server/enableTestAPI")?;
-    if request.split(' ').next() != Some("POST") {
-        return Some(Err("This api only support POST method".to_owned()));
+pub(crate) fn delete_key_response(r: &crate::http_status::Request<'_>) -> Result<String, String> {
+    use crate::http_status::served;
+    if r.method != "POST" {
+        return Err("This api only support POST method".to_owned());
     }
-    let raw_query = crate::http_status::raw_query(path);
-    Some(parse_query(raw_query).and_then(|values| {
-        handle_delete_key(schema, transactions, db_name, table_name, index_name, &values)
-    }))
+    let (schema, transactions) = (served(&r.server.schema)?, served(&r.server.transactions)?);
+    let index_name = r.vars.get(2).copied().unwrap_or_default();
+    handle_delete_key(schema.as_ref(), transactions, r.vars[0], r.vars[1], index_name, &parse_query(r.query)?)
 }
 
 fn handle_delete_key(
@@ -145,7 +138,7 @@ fn handle_delete_key(
         };
         let idx_row = form_value2_datum_row(values, &idx_cols)?;
         kv_table
-            .gen_index_key(idx, idx_row, Some(&handle), physical_id, tidb_datatype::SessionTimeZone::utc_ref())
+            .gen_index_key(idx, &idx_row, Some(&handle), physical_id, tidb_datatype::SessionTimeZone::utc_ref())
             .map_err(|error| format!("{error:?}"))?
             .0
     };
@@ -280,11 +273,7 @@ fn form_value2_datum_row(
     // HTTP request is not a database session, set timezone to UTC directly
     // here (Go `stmtctx.NewStmtCtxWithTimeZone(time.UTC)`).
     let utc = tidb_datatype::SessionTimeZone::utc();
-    let context = tidb_datatype::ConversionContext::new(
-        tidb_datatype::STRICT_FLAGS,
-        tidb_datatype::ConversionLocation::from_time_zone(&utc),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-    );
+    let context = tidb_datatype::ConversionContext::without_warnings(tidb_datatype::STRICT_FLAGS, &utc);
     let mut data = Vec::with_capacity(idx_cols.len());
     for col in idx_cols {
         let col = col.read();
@@ -372,7 +361,7 @@ fn get_mvcc_by_idx_value(
 ) -> Result<String, String> {
     let idx_row = form_value2_datum_row(values, idx_cols)?;
     let (mut encoded_key, _) = kv_table
-        .gen_index_key(idx, idx_row, Some(handle), physical_id, tidb_datatype::SessionTimeZone::utc_ref())
+        .gen_index_key(idx, &idx_row, Some(handle), physical_id, tidb_datatype::SessionTimeZone::utc_ref())
         .map_err(|error| format!("{error:?}"))?;
     let data = store.mvcc_get_by_key(&encoded_key)?;
     let region_id = store.region_id_by_key(&encoded_key)?;

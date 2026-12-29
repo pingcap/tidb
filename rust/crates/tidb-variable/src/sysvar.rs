@@ -961,6 +961,7 @@ use tidb_mysql::errors::{FormatArg, SqlError};
 mod catalog;
 mod ldap_hooks;
 mod process_hooks;
+pub use process_hooks::get_gc_global;
 
 /// Go `variable.GenerateBinaryPlan.Load()`.
 #[must_use]
@@ -1143,11 +1144,6 @@ pub fn effective_default(definition: &SysVarDef) -> String {
 /// that only inspect a value should not have to clone its backing bytes.
 #[must_use]
 pub fn effective_default_value(definition: &SysVarDef) -> Cow<'static, str> {
-    // go's `server.setSystemTimeZoneVariable` replaces the static `CST`
-    // default with the inferred IANA name before serving any session.
-    if definition.name == "system_time_zone" {
-        return Cow::Owned(system_time_zone_name().to_owned());
-    }
     // go's `setGlobalVars` runs `variable.SetSysVar(vardef.TiDBSlowQueryFile,
     // cfg.Log.SlowQueryFile)`, and `NewSessionVars` seeds `SlowQueryFile`
     // from the same config: the file SLOW_QUERY reads is the configured one.
@@ -1168,36 +1164,6 @@ pub fn effective_default_value(definition: &SysVarDef) -> Cow<'static, str> {
         return Cow::Owned(value);
     }
     Cow::Borrowed(definition.value)
-}
-/// go `server.setSystemTimeZoneVariable` -> `timeutil.InferSystemTZ`
-/// (`pkg/util/timeutil/time_zone.go`): the IANA name inferred from `$TZ` or
-/// the resolved `/etc/localtime` path, falling back to `UTC`. go overwrites
-/// the static `system_time_zone` default (`CST`) with this at server start.
-fn system_time_zone_name() -> &'static str {
-    static TZ: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    TZ.get_or_init(|| {
-        // `$TZ=""` means UTC; a `$TZ` that loads wins outright.
-        if let Ok(tz) = std::env::var("TZ") {
-            if !tz.is_empty() && tz != "UTC" {
-                return tz;
-            }
-            if tz == "UTC" {
-                return "UTC".to_owned();
-            }
-        }
-        let Ok(resolved) = std::fs::canonicalize("/etc/localtime") else {
-            return "UTC".to_owned();
-        };
-        let path = resolved.to_string_lossy();
-        // macOS Mojave keeps the zoneinfo tree under `zoneinfo.default`.
-        for marker in ["zoneinfo.default", "zoneinfo"] {
-            if let Some(index) = path.find(marker) {
-                return path[index + marker.len() + 1..].to_owned();
-            }
-        }
-        "UTC".to_owned()
-    })
-    .as_str()
 }
 
 /// Go `SysVar.AllowEmpty`: the empty string means "read the value from the

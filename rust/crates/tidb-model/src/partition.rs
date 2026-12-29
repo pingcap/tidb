@@ -192,16 +192,7 @@ impl PartitionDefinition {
     /// Go `json.Unmarshal` into an existing `*PartitionDefinition`, including
     /// whole-input syntax preflight and ordered partial receiver mutation.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
-        use crate::serde_helpers::GoJsonMerge;
-
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Go `PartitionDefinition.Clone`: `LessThan` and storage transitions use
@@ -297,7 +288,7 @@ where
 {
     match value {
         None => serializer.serialize_none(),
-        Some(value) => crate::serde_helpers::go_int_key_map(&value.read(), serializer),
+        Some(value) => crate::serde_helpers::go_int_key_map(&*value.read(), serializer),
     }
 }
 
@@ -552,16 +543,7 @@ impl PartitionInfo {
     /// Go `json.Unmarshal` into an existing `*PartitionInfo`, retaining shared
     /// slice/map aliases and applying later fields after recoverable errors.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
-        use crate::serde_helpers::GoJsonMerge;
-
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Go `PartitionInfo.Clone`: Columns uses `slices.Clone`; definition

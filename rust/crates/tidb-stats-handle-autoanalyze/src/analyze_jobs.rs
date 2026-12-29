@@ -83,6 +83,33 @@ where
     }
 }
 
+/// Go `FailUnfinishedAnalyzeJobs`: fails the pending and running jobs of the
+/// table that have `proc_id` as their process. Call it only after the ANALYZE
+/// statement of these jobs has stopped.
+///
+/// # Errors
+/// The statement failed.
+pub fn fail_unfinished_analyze_jobs(
+    sctx: &dyn tidb_stats_handle_util::StatsSessionContext,
+    schema: &str,
+    table: &str,
+    proc_id: u64,
+) -> Result<(), tidb_sqlexec::SqlExecError> {
+    use tidb_sqlescape::SqlArg;
+    tidb_stats_handle_util::exec_rows(
+        sctx,
+        "UPDATE mysql.analyze_jobs SET state = 'failed', fail_reason = %?, process_id = NULL \
+         WHERE table_schema = %? AND table_name = %? AND state IN ('pending', 'running') AND process_id = %?",
+        &[
+            SqlArg::from("The auto analyze task stopped before the job ended"),
+            SqlArg::from(schema),
+            SqlArg::from(table),
+            SqlArg::Unsigned(proc_id),
+        ],
+    )
+    .map(drop)
+}
+
 /// Go `failpoint.Inject("DebugAnalyzeJobOperations", ...)`: logs the job
 /// operation when the failpoint's value is true.
 fn debug_analyze_job_operation(message: &str, fields: impl FnOnce() -> Vec<tidb_log::Field>) {
@@ -220,40 +247,18 @@ where
                 let reason = reason.as_bytes();
                 &reason[..reason.len().min(TEXT_MAX_LENGTH)]
             });
-            let table_job = kind == tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind::Table;
-            let (sql, args): (&str, Vec<SqlArg<'_>>) = match (fail_reason, table_job) {
-                (Some(reason), true) => (
-                    "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?",
-                    vec![
-                        SqlArg::Signed(processed_rows),
-                        SqlArg::from(end_time.as_str()),
-                        SqlArg::from(ANALYZE_FAILED),
-                        SqlArg::String(reason),
-                        SqlArg::Unsigned(job_id),
-                    ],
-                ),
-                (Some(reason), false) => (
-                    "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?",
-                    vec![
-                        SqlArg::from(end_time.as_str()),
-                        SqlArg::from(ANALYZE_FAILED),
-                        SqlArg::String(reason),
-                        SqlArg::Unsigned(job_id),
-                    ],
-                ),
-                (None, true) => (
-                    "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, process_id = NULL WHERE id = %?",
-                    vec![
-                        SqlArg::Signed(processed_rows),
-                        SqlArg::from(end_time.as_str()),
-                        SqlArg::from(ANALYZE_FINISHED),
-                        SqlArg::Unsigned(job_id),
-                    ],
-                ),
-                (None, false) => (
-                    "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, process_id = NULL WHERE id = %?",
-                    vec![SqlArg::from(end_time.as_str()), SqlArg::from(ANALYZE_FINISHED), SqlArg::Unsigned(job_id)],
-                ),
+            // NULL clears the reason of a cleanup that marked the job failed while its save still ran.
+            let (state, fail_reason) = match fail_reason {
+                Some(reason) => (ANALYZE_FAILED, SqlArg::String(reason)),
+                None => (ANALYZE_FINISHED, SqlArg::Null),
+            };
+            // process_id is NULL once the job ended, so that `KILL` cannot hit another process.
+            let mut args = vec![SqlArg::from(end_time.as_str()), SqlArg::from(state), fail_reason, SqlArg::Unsigned(job_id)];
+            let sql = if kind == tidb_stats_handle_types::analyze_jobs::AnalyzeJobKind::Table {
+                args.insert(0, SqlArg::Signed(processed_rows));
+                "UPDATE mysql.analyze_jobs SET processed_rows = processed_rows + %?, end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
+            } else {
+                "UPDATE mysql.analyze_jobs SET end_time = CONVERT_TZ(%?, '+00:00', @@TIME_ZONE), state = %?, fail_reason = %?, process_id = NULL WHERE id = %?"
             };
             tidb_stats_handle_util::exec_rows(sctx, sql, &args)?;
             Ok(())

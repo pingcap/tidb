@@ -14,6 +14,7 @@
 
 //! Go `pkg/statistics/handle/storage/read.go`'s statements.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use tidb_datatype::DatumRow as _;
@@ -820,6 +821,49 @@ fn column_stats_from_storage<C: StatsSessionContext + ?Sized>(
         table.hist_coll.set_column(hist_id, col);
     }
     Ok(())
+}
+
+/// Go `AnalyzedStatsVersions`: the stats version of each table in `table_ids`
+/// that has analyzed stats: the last non-zero `stats_ver` of its histograms,
+/// in the order that [`table_stats_from_storage`] reads them.
+///
+/// # Errors
+/// A statement failed.
+pub fn analyzed_stats_versions<C: StatsSessionContext + ?Sized>(
+    sctx: &C,
+    table_ids: &[i64],
+) -> Result<HashMap<i64, i64>, SqlExecError> {
+    let mut versions = HashMap::with_capacity(table_ids.len());
+    if table_ids.is_empty() {
+        return Ok(versions);
+    }
+    let table_ids = table_ids.iter().map(i64::to_string).collect::<Vec<_>>();
+    let table_ids = table_ids.iter().map(String::as_bytes).collect::<Vec<_>>();
+    let table_ids = [SqlArg::Strings(&table_ids)];
+    // `table_stats_from_storage` loads no stats for a table without a row in
+    // mysql.stats_meta.
+    let (meta_rows, _) = exec_rows(sctx, "select table_id from mysql.stats_meta where table_id in (%?)", &table_ids)?;
+    let has_meta: HashSet<i64> = meta_rows.iter().map(|row| row.get_int64(0)).collect();
+    // The partitions of a table can have a row for each of their columns. A
+    // join that finds the last row scans the rows two times.
+    let (rows, _) = exec_rows(
+        sctx,
+        "select table_id, is_index, hist_id, stats_ver from mysql.stats_histograms where table_id in (%?) and stats_ver != 0",
+        &table_ids,
+    )?;
+    // The largest (is_index, hist_id) of each table: an index is after all
+    // the columns. The rows have no order.
+    let mut last_keys: HashMap<i64, (i64, i64)> = HashMap::with_capacity(has_meta.len());
+    for row in &rows {
+        let table_id = row.get_int64(0);
+        let key = (row.get_int64(1), row.get_int64(2));
+        if !has_meta.contains(&table_id) || last_keys.get(&table_id).is_some_and(|last| key < *last) {
+            continue;
+        }
+        last_keys.insert(table_id, key);
+        versions.insert(table_id, row.get_int64(3));
+    }
+    Ok(versions)
 }
 
 /// Go `TableStatsFromStorage`: `table` is the cached table (`None` when

@@ -332,7 +332,7 @@ fn get_binding_plan_digest(sctx: &mut dyn PlanExploreSession, schema: &str, bind
         _ => String::new(),
     }))
     .unwrap_or_else(|panic| {
-        tidb_logutil::with_category(&tidb_logutil::bg_logger(), "sql-bind").error(
+        crate::binding_utils::binding_logger().error(
             "panic when filling plan digest for binding",
             &[
                 tidb_log::Field::new("binding_sql", tidb_log::Value::Str(binding_sql.to_owned())),

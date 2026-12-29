@@ -189,16 +189,6 @@ impl LogicalLock {
         used
     }
 
-    /// Go `LogicalLock.PushDownTopN(topN)` (`logical_lock.go:85`): a TopN is
-    /// pushed THROUGH the lock into its child, and the lock stays where it is.
-    ///
-    /// It never collapses: the lock must still be taken on whichever rows
-    /// survive. Returns whether the driver should push into `children[0]`.
-    #[must_use]
-    pub const fn pushes_topn_into_child(has_topn: bool) -> bool {
-        has_topn
-    }
-
     /// This operator's own fields with NO children; see
     /// [`crate::LogicalPlan::clone_shallow`].
     #[must_use]

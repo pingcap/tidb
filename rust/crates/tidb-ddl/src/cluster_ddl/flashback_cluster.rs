@@ -306,6 +306,8 @@ fn is_flashback_supported_ddl_action(action: ActionType) -> bool {
             | ActionType::ACTION_MODIFY_SCHEMA_DEFAULT_PLACEMENT
             | ActionType::ACTION_ALTER_TABLE_ATTRIBUTES
             | ActionType::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES
+            | ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP
+            | ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP
     )
 }
 
@@ -520,6 +522,32 @@ fn check_and_set_flashback_cluster_info(
             &flashback_ts_string,
             &affinity_diffs,
         )?;
+    }
+    check_flashback_affinity_table_groups(
+        &store.affinity_table_groups_at(flashback_ts)?,
+        &meta.affinity_table_groups().map_err(meta_error)?,
+        &flashback_ts_string,
+    )
+}
+
+/// Go `checkFlashbackAffinityTableGroups`: the group sets at both endpoints
+/// must be equal, because the affinity groups in PD do not flash back with
+/// the metadata, and a schema diff in between may be missing.
+fn check_flashback_affinity_table_groups(
+    before: &[tidb_model::AffinityTableGroupInfo],
+    now: &[tidb_model::AffinityTableGroupInfo],
+    flashback_ts_string: &str,
+) -> Result<(), DdlPlanError> {
+    let group_states = |groups: &[tidb_model::AffinityTableGroupInfo]| {
+        groups
+            .iter()
+            .map(|group| (group.id, group.state))
+            .collect::<std::collections::HashMap<_, _>>()
+    };
+    if group_states(before) != group_states(now) {
+        return Err(unknown(format!(
+            "Detected affinity table group changes during [{flashback_ts_string}, now), can't do flashback"
+        )));
     }
     Ok(())
 }
@@ -872,7 +900,7 @@ pub(super) fn on_flashback_cluster(
         SchemaState::WRITE_REORGANIZATION => {
             // TODO: Support flashback in unistore.
             if in_flashback_test {
-                async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
+                async_notify_event(txn, SchemaChangeEvent::new_flashback_cluster_event(), &active.job, NO_SUB_JOB)?;
                 active.job.state = JobState::DONE;
                 active.job.schema_state = SchemaState::PUBLIC;
                 return Ok(action_step(job_only_write(active.job.id, Vec::new())));
@@ -900,7 +928,7 @@ pub(super) fn on_flashback_cluster(
                     )
                     .map_err(flashback_failed)?;
             }
-            async_notify_event(txn, SchemaChangeEvent::flashback_cluster(), &active.job, NO_SUB_JOB)?;
+            async_notify_event(txn, SchemaChangeEvent::new_flashback_cluster_event(), &active.job, NO_SUB_JOB)?;
             let write = update_schema_version(txn, active, &[])?;
             active.job.state = JobState::DONE;
             active.job.schema_state = SchemaState::PUBLIC;
@@ -1038,6 +1066,12 @@ mod tests {
             ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY,
         ] {
             assert!(is_flashback_supported_ddl_action(action), "{action}");
+        }
+        for action in [
+            ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+            ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP,
+        ] {
+            assert!(!is_flashback_supported_ddl_action(action), "{action}");
         }
     }
 }

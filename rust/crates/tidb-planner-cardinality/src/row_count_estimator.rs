@@ -1154,7 +1154,7 @@ impl<'a> IndexEstimationStats<'a> {
     }
 }
 
-/// Go GetRowCountByIndexRanges's common full-range, validity and version
+/// Go `GetRowCountByIndexRanges` over pinned statistics: the full-range,
 /// dispatch. Empty virtual_columns corresponds to nil idxCols on recursion.
 /// `record_column` is Go `GetRowCountByColumnRanges`'s
 /// `recordUsedItemStatsStatus`: called with the position (in index order) of
@@ -1221,17 +1221,37 @@ pub fn get_index_row_count(
             stats.unique_columns,
         )?));
     };
-    if index.stats_version != VERSION1 || index.cmsketch.is_none() {
-        return get_index_row_count_for_stats_v2(
-            index,
-            &stats.columns,
-            virtual_columns,
-            recursive_indexes,
-            ranges,
-            stats.row_counts,
-            options,
-        );
+    if index.cmsketch.is_some() && index.stats_version == VERSION1 {
+        return get_index_row_count_for_stats_v1(index, stats, recursive_indexes, ranges, options)
+            .map(tidb_stats::default_row_est);
     }
+    get_index_row_count_for_stats_v2(
+        index,
+        &stats.columns,
+        virtual_columns,
+        recursive_indexes,
+        ranges,
+        stats.row_counts,
+        options,
+    )
+}
+
+/// Go `isSingleColIdxNullRange`: the CM Sketch holds no NULL.
+fn is_single_col_idx_null_range(index: &tidb_stats::index::Index, range: &Range) -> bool {
+    index.info.as_ref().map_or(0, |info| info.read().columns.len()) <= 1
+        && range.low_val.first().is_some_and(Datum::is_null)
+        && range.high_val.first().is_some_and(Datum::is_null)
+}
+
+/// Go `getIndexRowCountForStatsV1`.
+fn get_index_row_count_for_stats_v1(
+    index: &tidb_stats::index::Index,
+    stats: &IndexEstimationStats<'_>,
+    recursive_indexes: &[Vec<RecursiveIndexStats<'_>>],
+    ranges: &[Range],
+    options: &EstimatorOptions,
+) -> Result<f64, EstimationError> {
+    let encode_key = |values: &[Datum]| tidb_codec::encode_key_in_timezone(options.time_zone.as_ref(), values);
     let mut total = 0.0;
     for range in ranges {
         let mut position = ordinal_of_range_cond(range);
@@ -1248,10 +1268,7 @@ pub fn get_index_row_count(
         if values.is_some() {
             position += 1;
         }
-        let single_null = index.info.as_ref().map_or(0, |info| info.read().columns.len()) <= 1
-            && range.low_val.first().is_some_and(Datum::is_null)
-            && range.high_val.first().is_some_and(Datum::is_null);
-        if position == 0 || single_null {
+        if position == 0 || is_single_col_idx_null_range(index, range) {
             total += get_index_row_count_for_stats_v2(
                 index,
                 &Vec::new(),
@@ -1264,71 +1281,20 @@ pub fn get_index_row_count(
             .est;
             continue;
         }
-        let equal_selectivity = |encoded: &[u8]| -> Result<f64, EstimationError> {
-            let mut column_counts = Vec::new();
-            // Go skips cross validation entirely for a full unique key or
-            // an out-of-range prefix; errors in unused columns must not leak.
-            if !(index.info.as_ref().is_some_and(|info| info.read().unique)
-                && position == index.info.as_ref().map_or(0, |info| info.read().columns.len()))
-                && !out_of_range_on_index(index, &Datum::Bytes(encoded.to_vec()))
-            {
-                for (column_position, column) in stats
-                    .columns
-                    .iter()
-                    .take(position.min(stats.column_ndvs.len()))
-                    .enumerate()
-                {
-                    let count = if let Some(column) = column {
-                        Some(
-                            get_column_row_count(
-                                column,
-                                &[ColumnRange::new(
-                                    range.low_val[column_position].clone(),
-                                    range.high_val[column_position].clone(),
-                                    false,
-                                    false,
-                                )],
-                                range.collators[column_position],
-                                stats.row_counts.table_realtime,
-                                stats.row_counts.table_modify,
-                                stats
-                                    .column_is_handle
-                                    .get(column_position)
-                                    .copied()
-                                    .unwrap_or(false),
-                                options,
-                            )?
-                            .est,
-                        )
-                    } else {
-                        None
-                    };
-                    column_counts.push(count);
-                }
-            }
-            Ok(get_equal_cond_selectivity(EqualCondSelectivityInputs {
-                index,
-                encoded_value: encoded,
-                used_cols_len: position,
-                prefix_column_ndvs: &stats.column_ndvs,
-                prefix_column_row_counts: &column_counts,
-                realtime_row_count: stats.row_counts.index_realtime,
-                modify_count: stats.row_counts.index_modify,
-                options,
-            }))
-        };
+        let equal_selectivity =
+            |encoded: &[u8]| get_equal_cond_selectivity(stats, index, encoded, position, range, options);
         let mut selectivity = if let Some(values) = values {
-            let mut encoded = tidb_codec::encode_key_in_timezone(options.time_zone.as_ref(), &range.low_val[..position - 1])?;
+            let mut encoded = encode_key(&range.low_val[..position - 1])?;
             let prefix_len = encoded.len();
             let mut result = 0.0;
             for value in values {
                 encoded.truncate(prefix_len);
-                encoded.extend(tidb_codec::encode_key_in_timezone(options.time_zone.as_ref(), &[value])?);
+                encoded.extend(encode_key(&[value])?);
                 result += equal_selectivity(&encoded)?;
             }
             result
         } else {
-            equal_selectivity(&tidb_codec::encode_key_in_timezone(options.time_zone.as_ref(), &range.low_val[..position])?)?
+            equal_selectivity(&encode_key(&range.low_val[..position])?)?
         };
         if position < range.low_val.len() {
             let suffix = Range {
@@ -1373,7 +1339,7 @@ pub fn get_index_row_count(
     if total > index.total_row_count() {
         total = index.total_row_count();
     }
-    Ok(tidb_stats::default_row_est(total))
+    Ok(total)
 }
 
 /// Go `expBackoffEstimation`.
@@ -1584,8 +1550,7 @@ pub fn get_index_row_count_for_stats_v2(
             }
             if full_len {
                 if index.info.as_ref().is_some_and(|info| info.read().unique) {
-                    let only_null = range.low_val.iter().all(Datum::is_null);
-                    if !only_null {
+                    if !range.is_only_null() {
                         total.add_all(1.0);
                     } else {
                         total = tidb_stats::default_row_est(index.histogram.null_count as f64);
@@ -1753,32 +1718,6 @@ pub fn get_index_row_count_for_stats_v2(
     Ok(total)
 }
 
-/// The inputs Go's `getEqualCondSelectivity`
-/// (`pkg/planner/cardinality/selectivity.go`) assembles for one equality
-/// condition over an index: the encoded value, how many equality columns
-/// cover the index prefix, and the per-prefix-column NDV/row-count
-/// estimates the cross validation consults.
-pub struct EqualCondSelectivityInputs<'a> {
-    /// The index the equality condition targets.
-    pub index: &'a tidb_stats::index::Index,
-    /// The encoded equality value (index-key bytes).
-    pub encoded_value: &'a [u8],
-    /// How many of the index's leading columns the equality covers.
-    pub used_cols_len: usize,
-    /// Per used prefix column: `Histogram.NDV`, `None` when that column has
-    /// no loaded histogram.
-    pub prefix_column_ndvs: &'a [Option<i64>],
-    /// Per used prefix column: the column's row-count estimate over the
-    /// point range, `None` when the column has no usable statistics.
-    pub prefix_column_row_counts: &'a [Option<f64>],
-    /// `coll.GetScaledRealtimeAndModifyCnt(idx)`'s realtime half.
-    pub realtime_row_count: i64,
-    /// The modify-count half.
-    pub modify_count: i64,
-    /// Estimator knobs.
-    pub options: &'a EstimatorOptions,
-}
-
 /// Go `getEqualCondSelectivity`
 /// (`pkg/planner/cardinality/selectivity.go`): the selectivity of one
 /// equality condition over an index.
@@ -1792,49 +1731,40 @@ pub struct EqualCondSelectivityInputs<'a> {
 /// 3. otherwise the CMSketch/TopN/histogram count competes with the
 ///    per-column cross validation: the cross validation wins while its
 ///    minimum row count is below the sketch count.
-pub fn get_equal_cond_selectivity(inputs: EqualCondSelectivityInputs<'_>) -> f64 {
-    let index = inputs.index;
+fn get_equal_cond_selectivity(
+    stats: &IndexEstimationStats<'_>,
+    index: &tidb_stats::index::Index,
+    encoded: &[u8],
+    used_cols_len: usize,
+    idx_point_range: &Range,
+    options: &EstimatorOptions,
+) -> Result<f64, EstimationError> {
     let cover_all =
-        inputs.used_cols_len == index.info.as_ref().map_or(0, |info| info.read().columns.len());
+        used_cols_len == index.info.as_ref().map_or(0, |info| info.read().columns.len());
     if index.info.as_ref().is_some_and(|info| info.read().unique) && cover_all {
-        return 1.0 / index.total_row_count();
+        return Ok(1.0 / index.total_row_count());
     }
-    let value = Datum::Bytes(inputs.encoded_value.to_vec());
+    let value = Datum::Bytes(encoded.to_vec());
     if out_of_range_on_index(index, &value) {
-        if index.histogram.ndv > 0 && cover_all {
-            return out_of_range_eq_selectivity(
-                index.histogram.ndv,
-                inputs.realtime_row_count,
-                index.total_row_count() as i64,
-            );
-        }
-        let mut ndv = 0_i64;
-        for position in 0..inputs.used_cols_len.min(inputs.prefix_column_ndvs.len()) {
-            if let Some(Some(column_ndv)) = inputs.prefix_column_ndvs.get(position) {
-                ndv = (*column_ndv).max(ndv);
-            }
-        }
-        return out_of_range_eq_selectivity(
+        let ndv = if index.histogram.ndv > 0 && cover_all {
+            index.histogram.ndv
+        } else {
+            // The equality uses only a prefix of the index's columns.
+            stats.column_ndvs.iter().take(used_cols_len).flatten().fold(0, |ndv, column| ndv.max(*column))
+        };
+        return Ok(out_of_range_eq_selectivity(
             ndv,
-            inputs.realtime_row_count,
+            stats.row_counts.index_realtime,
             index.total_row_count() as i64,
-        );
+        ));
     }
-    let (min_row_count, cross_valid) = crate::selectivity_greedy::cross_validation_selectivity(
-        inputs.prefix_column_row_counts,
-        inputs.used_cols_len,
-        index.total_row_count(),
-    );
+    let (min_row_count, cross_valid) =
+        cross_validation_selectivity(stats, index, used_cols_len, idx_point_range, options)?;
     let idx_count = index
         .top_n
         .as_ref()
-        .and_then(|topn| topn.query_bytes(inputs.encoded_value))
-        .or_else(|| {
-            index
-                .cmsketch
-                .as_ref()
-                .map(|cms| cms.query_bytes(inputs.encoded_value))
-        })
+        .and_then(|topn| topn.query_bytes(encoded))
+        .or_else(|| index.cmsketch.as_ref().map(|cms| cms.query_bytes(encoded)))
         .unwrap_or_else(|| {
             index
                 .histogram
@@ -1842,16 +1772,56 @@ pub fn get_equal_cond_selectivity(inputs: EqualCondSelectivityInputs<'_>) -> f64
                 .0 as u64
         }) as f64;
     if min_row_count < idx_count {
-        return cross_valid;
+        return Ok(cross_valid);
     }
-    idx_count / index.total_row_count()
+    Ok(idx_count / index.total_row_count())
+}
+
+/// Go `crossValidationSelectivity`: `(minRowCount, crossValidationSelectivity)`
+/// of a multi-column equality by the statistics of its columns. The minimum
+/// stays `f64::MAX` when no column has any, so the caller takes the index's
+/// count; a zero total divides as in Go, unguarded.
+fn cross_validation_selectivity(
+    stats: &IndexEstimationStats<'_>,
+    index: &tidb_stats::index::Index,
+    used_cols_len: usize,
+    idx_point_range: &Range,
+    options: &EstimatorOptions,
+) -> Result<(f64, f64), EstimationError> {
+    let mut min_row_count = f64::MAX;
+    let mut selectivity = 1.0;
+    for (i, column) in stats.columns.iter().take(used_cols_len.min(stats.column_ndvs.len())).enumerate() {
+        let Some(column) = column else {
+            continue;
+        };
+        // A point: with either end excluded the column's estimate would be 0.
+        let point = ColumnRange::new(
+            idx_point_range.low_val[i].clone(),
+            idx_point_range.high_val[i].clone(),
+            false,
+            false,
+        );
+        let row_count = get_column_row_count(
+            column,
+            &[point],
+            idx_point_range.collators[i],
+            stats.row_counts.table_realtime,
+            stats.row_counts.table_modify,
+            stats.column_is_handle.get(i).copied().unwrap_or(false),
+            options,
+        )?
+        .est;
+        selectivity *= row_count / index.total_row_count();
+        min_row_count = row_count.min(min_row_count);
+    }
+    Ok((min_row_count, selectivity))
 }
 
 #[cfg(test)]
 mod equal_cond_selectivity_tests {
     use super::{
-        EqualCondSelectivityInputs, EstimatorOptions,
-        get_equal_cond_selectivity, out_of_range_on_index,
+        get_equal_cond_selectivity, out_of_range_on_index, Collation, EstimatorOptions,
+        IndexEstimationStats, IndexRowCounts, Range,
     };
     use tidb_datatype::Datum;
 
@@ -1889,24 +1859,36 @@ mod equal_cond_selectivity_tests {
         }
     }
 
-    fn inputs<'a>(
-        index: &'a tidb_stats::index::Index,
-        encoded: &'a [u8],
-        used: usize,
-        ndvs: &'a [Option<i64>],
-        row_counts: &'a [Option<f64>],
-    ) -> EqualCondSelectivityInputs<'a> {
-        static OPTIONS: std::sync::LazyLock<EstimatorOptions> = std::sync::LazyLock::new(EstimatorOptions::default);
-        EqualCondSelectivityInputs {
-            index,
-            encoded_value: encoded,
-            used_cols_len: used,
-            prefix_column_ndvs: ndvs,
-            prefix_column_row_counts: row_counts,
-            realtime_row_count: 20,
-            modify_count: 5,
-            options: &OPTIONS,
-        }
+    /// The selectivity of `value`, the first index column's, whose own
+    /// statistics have the NDV `ndv` and count `rows` rows of `m`.
+    fn selectivity(index: &tidb_stats::index::Index, value: &[u8], ndv: Option<i64>, rows: Option<u64>) -> f64 {
+        let column = rows.map(|rows| {
+            let mut topn = tidb_stats::TopN::new(1);
+            topn.append(&super::encode_key(&[Datum::Bytes(b"m".to_vec())]).unwrap(), rows);
+            tidb_stats::column::Column {
+                histogram: super::Histogram { ndv: 1, ..super::Histogram::default() },
+                top_n: Some(topn),
+                stats_version: super::VERSION2,
+                ..Default::default()
+            }
+        });
+        let row_counts = IndexRowCounts {
+            table_realtime: rows.unwrap_or_default() as i64,
+            table_modify: 0,
+            index_realtime: 20,
+            index_modify: 5,
+        };
+        let mut stats = IndexEstimationStats::new(Some(index), vec![column.as_ref()], row_counts);
+        stats.column_ndvs = vec![ndv];
+        let point = tidb_ranger::types::RangeBound::one(Datum::Bytes(b"m".to_vec()));
+        let range = Range {
+            low_val: point.clone(),
+            high_val: point,
+            collators: tidb_ranger::types::Collators::from_iter([Collation::Binary]),
+            low_exclude: false,
+            high_exclude: false,
+        };
+        get_equal_cond_selectivity(&stats, index, value, 1, &range, &EstimatorOptions::default()).unwrap()
     }
 
     /// Go: a UNIQUE index whose equality columns cover the whole index holds
@@ -1915,7 +1897,7 @@ mod equal_cond_selectivity_tests {
     fn unique_cover_all_answers_one_over_total() {
         let index = index(5, 1, true);
         let value = b"m";
-        let result = get_equal_cond_selectivity(inputs(&index, value, 1, &[], &[]));
+        let result = selectivity(&index, value, None, None);
         assert!(
             (result - 0.1).abs() < 1e-9,
             "1 / total 10 = 0.1, got {result}"
@@ -1930,7 +1912,7 @@ mod equal_cond_selectivity_tests {
         let value = b"zz";
         assert!(out_of_range_on_index(&index, &Datum::Bytes(value.to_vec())));
         let result =
-            get_equal_cond_selectivity(inputs(&index, value, 1, &[Some(100)], &[Some(5.0)]));
+            selectivity(&index, value, Some(100), Some(5));
         let expected = super::out_of_range_eq_selectivity(5, 20, 10);
         assert!(
             (result - expected).abs() < 1e-9,
@@ -1944,7 +1926,7 @@ mod equal_cond_selectivity_tests {
     fn out_of_range_prefix_uses_the_prefix_ndv() {
         let index = index(5, 2, false);
         let value = b"zz";
-        let result = get_equal_cond_selectivity(inputs(&index, value, 1, &[Some(100)], &[]));
+        let result = selectivity(&index, value, Some(100), None);
         let expected = super::out_of_range_eq_selectivity(100, 20, 10);
         assert!(
             (result - expected).abs() < 1e-9,
@@ -1962,7 +1944,7 @@ mod equal_cond_selectivity_tests {
         cms.insert_bytes_by_count(b"m", 100_000);
         assert!(cms.query_with_topn(None, b"m") >= 100_000);
         index.cmsketch = Some(cms);
-        let result = get_equal_cond_selectivity(inputs(&index, b"m", 1, &[], &[Some(2.0)]));
+        let result = selectivity(&index, b"m", None, Some(2));
         assert!(
             (result - 0.2).abs() < 1e-9,
             "cross_valid 2/10 = 0.2 must beat a maximally noisy CMS count, got {result}"
@@ -1980,7 +1962,7 @@ mod equal_cond_selectivity_tests {
         topn.append(b"m", 3);
         index.top_n = Some(topn);
 
-        let result = get_equal_cond_selectivity(inputs(&index, b"m", 1, &[], &[Some(5.0)]));
+        let result = selectivity(&index, b"m", None, Some(5));
         let expected = 3.0 / index.total_row_count();
         assert!(
             (result - expected).abs() < 1e-9,
@@ -2419,7 +2401,7 @@ mod version_one_value_tests {
                 let mut topn = TopN::default();
                 for (value, count) in values.iter().zip([1, 2, 7, 13, 77]) {
                     cms.insert_bytes_by_count(
-                        &tidb_tablecodec::encode_table_value(Some(&options.time_zone), value).unwrap(),
+                        &tidb_tablecodec::encode_value(Some(&options.time_zone), value).unwrap(),
                         count,
                     );
                     topn.append(
@@ -2557,7 +2539,7 @@ mod version_one_value_tests {
         let mut cms = CmsSketch::new(5, 2048);
         for (value, count) in values.iter().zip([1, 2, 7, 13, 77]) {
             cms.insert_bytes_by_count(
-                &tidb_tablecodec::encode_table_value(None, value).unwrap(),
+                &tidb_tablecodec::encode_value(None, value).unwrap(),
                 count,
             );
         }
@@ -2629,7 +2611,7 @@ mod version_one_value_tests {
             );
             let mut topn = TopN::new(1);
             topn.append(
-                &tidb_tablecodec::encode_table_value(None, &values[2]).unwrap(),
+                &tidb_tablecodec::encode_value(None, &values[2]).unwrap(),
                 9,
             );
             column.top_n = Some(topn);

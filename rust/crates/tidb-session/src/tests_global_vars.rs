@@ -2468,10 +2468,9 @@ fn a_sysvar_name_is_case_insensitive_but_the_column_header_keeps_its_case() {
     }
 }
 
-/// #181: Go's overflow message ends `in '<expr>'`, naming the expression, and
-/// this tier stops at the class. The seam is REPORTED here rather than
-/// half-built, because two separate pieces of plumbing are missing and an
-/// approximation would diverge on both.
+/// Go's overflow message ends `in '<expr>'`, the text of each argument's own
+/// `Expression.String()`: a column by its qualified name, a literal by its
+/// value.
 ///
 /// # Capture (throwaway probe printing `err.Error()`; `gorun` prints bare ERR)
 ///
@@ -2495,40 +2494,6 @@ fn a_sysvar_name_is_case_insensitive_but_the_column_header_keeps_its_case() {
 /// select 1e308 + 1e308
 ///   [types:1690]DOUBLE value is out of range in '(1e+308 + 1e+308)'
 /// ```
-///
-/// # Where the text comes from in Go, and why it cannot be restored here
-///
-/// It is built AT THE SIGNATURE, not from the statement: `builtin_arithmetic.go`
-/// writes `fmt.Sprintf("(%s + %s)", s.args[0].StringWithCtx(...),
-/// s.args[1].StringWithCtx(...))` -- each ARGUMENT's own `Expression.String()`,
-/// after resolution. Two consequences make a hand-written approximation wrong:
-///
-/// * a column renders FULLY QUALIFIED, `test.t.a`, which is resolution output.
-///   This tier's rewritten `tidb_expr::Expr::Column` holds the path AS
-///   WRITTEN (`["a"]`); the resolved `db.table.column` lives in the
-///   executor's `FromScope`, and the `Columns` trait the evaluator holds
-///   exposes no way to ask for it. So the qualifier is not merely unformatted
-///   here -- it is not present at the raising frame at all.
-/// * a literal renders as Go's own formatting of the VALUE, not the source
-///   text: `1e308` in the statement comes back as `1e+308`. An AST restore of
-///   the source diverges even for a constant-only expression, which is the
-///   case that otherwise looks trivially portable.
-///
-/// #74's generated-column `expr_text` is NOT reusable: it is restored with
-/// `WITHOUT_SCHEMA_NAME | WITHOUT_TABLE_NAME | NAME_BACK_QUOTES`, so it
-/// produces `` (`a` + 1) `` -- it strips exactly the qualifiers this message
-/// requires and back-quotes the names it leaves bare.
-///
-/// # The exact insertion point, when the plumbing exists
-///
-/// `tidb_expr::eval_in`'s `Expr::Binary(op, l, r)` arm
-/// (`crates/tidb-expr/src/lib.rs`, the
-/// `eval_binary_with_div_precision(*op, ...)` call): that frame holds the
-/// operator and BOTH argument expressions, which is Go's `s.args`. What it
-/// still needs is a way to render one argument the way Go's
-/// `Expression.String()` does -- which means the resolver must record the
-/// qualified name on the rewritten `Column` node, or `Columns` must be able
-/// to answer it for a path.
 #[test]
 fn an_overflow_names_its_class_and_folded_constants_name_their_expression() {
     let mut session = Session::new();

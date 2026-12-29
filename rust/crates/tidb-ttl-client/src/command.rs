@@ -23,7 +23,7 @@ use tidb_goruntime::chan::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
-use tidb_pd_client::EtcdClient;
+use tidb_pd_client::{EtcdClient, WatchOptions, WatchResponse};
 
 use crate::context::Context;
 
@@ -292,16 +292,7 @@ impl EtcdCommandClient {
         let (ctx, _cancel) =
             Context::with_timeout(ctx, Duration::from_secs(TTL_CMD_KEY_LEASE_SECONDS as u64));
         let key = format!("{TTL_CMD_KEY_RESPONSE_PREFIX}{req_id}");
-        let (watch_tx, watch_rx) = tidb_goruntime::chan::unbounded::<Vec<u8>>();
-        // A failed watch leaves only the polling, as Go's closed watcher does.
-        let _watcher = self
-            .etcd_cli
-            .watch_key(key.clone(), 0, move |event| {
-                if !event.deleted {
-                    let _ = watch_tx.send(event.value.clone());
-                }
-            })
-            .ok();
+        let mut ch = self.etcd_cli.watch(&ctx, &key, WatchOptions::default());
         let ticker = tidb_goruntime::chan::tick(Duration::from_secs(1));
         let resp_data = loop {
             tidb_goruntime::select! {
@@ -315,9 +306,16 @@ impl EtcdCommandClient {
                         Err(error) => return Err(error.to_string()),
                     }
                 }
-                recv(watch_rx) -> value => {
-                    if let Ok(value) = value {
-                        break value;
+                recv(ch) -> resp => {
+                    let Ok(resp) = resp else {
+                        bg_logger().info("watcher is closed", &[]);
+                        // to make ch always block
+                        ch = tidb_goruntime::chan::never().into();
+                        tidb_goruntime::proc::sleep(Duration::from_secs(1));
+                        continue;
+                    };
+                    if let Some(event) = resp.events.into_iter().find(|event| !event.deleted) {
+                        break event.value;
                     }
                 }
             }
@@ -338,61 +336,38 @@ impl CommandClient for EtcdCommandClient {
 
     fn watch_command(&self, ctx: &Context) -> Receiver<CmdRequest> {
         let (ch_tx, ch_rx) = tidb_goruntime::chan::bounded::<CmdRequest>(0);
-        let (ctx, cancel) = Context::with_cancel(ctx);
-        let done = ctx.done();
-        let watcher = {
-            let ctx = ctx.clone();
-            self.etcd_cli.watch_prefix_responses(
-                TTL_CMD_KEY_REQUEST_PREFIX,
-                0,
-                {
-                    let ctx = ctx.clone();
-                    move || ctx.err().is_some()
-                },
-                move |response| {
-                    for event in &response.events {
-                        if event.deleted {
-                            continue;
-                        }
-                        let request = match CmdRequest::unmarshal(&event.value) {
-                            Ok(request) => request,
-                            Err(error) => {
-                                bg_logger().error(
-                                    "failed to parse ttl cmd payload",
-                                    &[
-                                        Field::new("error", Value::Str(error)),
-                                        Field::new("key", Value::ByteString(event.key.clone())),
-                                        Field::new("value", Value::ByteString(event.value.clone())),
-                                    ],
-                                );
-                                // Go sends the zero request it failed to fill.
-                                CmdRequest::default()
-                            }
-                        };
-                        tidb_goruntime::select! {
-                            send(ch_tx, request) -> _ => {}
-                            recv(ctx.done()) -> _ => return,
-                        }
+        let (etcd_cli, ctx) = (Arc::clone(&self.etcd_cli), ctx.clone());
+        tidb_goruntime::goroutine::spawn(move || {
+            let options = WatchOptions { with_prefix: true, ..WatchOptions::default() };
+            let etcd_ch = etcd_cli.watch(&ctx, TTL_CMD_KEY_REQUEST_PREFIX, options);
+            loop {
+                let resp = tidb_goruntime::select! {
+                    recv(ctx.done()) -> _ => return,
+                    recv(etcd_ch) -> resp => match resp {
+                        Ok(resp) => resp,
+                        Err(_) => return,
+                    },
+                };
+                for event in resp.events.iter().filter(|event| !event.deleted) {
+                    // Go sends the zero request it failed to fill.
+                    let request = CmdRequest::unmarshal(&event.value).unwrap_or_else(|error| {
+                        bg_logger().error(
+                            "failed to parse ttl cmd payload",
+                            &[
+                                Field::new("error", Value::Str(error)),
+                                Field::new("key", Value::ByteString(event.key.clone())),
+                                Field::new("value", Value::ByteString(event.value.clone())),
+                            ],
+                        );
+                        CmdRequest::default()
+                    });
+                    tidb_goruntime::select! {
+                        send(ch_tx, request) -> _ => {}
+                        recv(ctx.done()) -> _ => return,
                     }
-                },
-            )
-        };
-        match watcher {
-            Ok(watcher) => {
-                // Go's goroutine: the channel closes when the context ends,
-                // which is when the watcher (and the sender it owns) drops.
-                tidb_goruntime::go::Builder::new()
-                    .name("ttl-cmd-watch".to_owned())
-                    .spawn(move || {
-                        let _ = done.recv();
-                        drop(watcher);
-                        drop(cancel);
-                    })
-                    .expect("ttl command watch thread spawns");
+                }
             }
-            // Go's `etcdCh` closes at once, and so does the channel.
-            Err(_) => cancel.cancel(),
-        }
+        });
         ch_rx
     }
 
@@ -429,7 +404,7 @@ enum MockStoreValue {
 pub(crate) struct MockState {
     store: HashMap<String, MockStoreValue>,
     command_watchers: Vec<Sender<CmdRequest>>,
-    pub(crate) notification_watchers: HashMap<String, Vec<Sender<()>>>,
+    pub(crate) notification_watchers: HashMap<String, Vec<Sender<WatchResponse>>>,
 }
 
 /// Go `mockClient`: the in-memory command and notification client.

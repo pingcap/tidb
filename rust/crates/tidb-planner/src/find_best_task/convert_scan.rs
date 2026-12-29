@@ -48,7 +48,7 @@ use super::skyline_pruning::CandidatePath;
 /// `ds.StatsInfo().ScaleByExpectCnt(prop.ExpectedCnt)`: what the filters of
 /// a scan leave for `prop`.
 fn filtered_stats(ds: &DataSource, prop: &PhysicalProperty, ctx: &DispatchContext<'_>) -> Option<Shared<StatsInfo>> {
-    ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.skew_ratio))
+    ds.base.base.stats_shared().map(|stats| stats.scale_by_expect_cnt(prop.expected_cnt, ctx.session.scale_ndv_skew_ratio))
 }
 
 /// Whether `ds` reads the partitions of its table in one scan.
@@ -105,7 +105,7 @@ pub(super) fn get_original_physical_table_scan(
         row_count =
             adjust_row_count_for_table_scan_by_limit(ds, path, row_count, prop.expected_cnt, is_match_prop, desc, ctx);
     }
-    ts.base.base.set_stats_shared(table_stats.map(|stats| stats.scale_by_expect_cnt(row_count, ctx.skew_ratio)));
+    ts.base.base.set_stats_shared(table_stats.map(|stats| stats.scale_by_expect_cnt(row_count, ctx.session.scale_ndv_skew_ratio)));
     if is_match_prop && prop.vector_prop.search_info.is_none() {
         ts.desc = desc;
         ts.keep_order = true;
@@ -140,10 +140,13 @@ pub(super) fn get_original_physical_index_scan(
     let mut row_count = path.count_after_access().unwrap_or(table_rows);
     let ds_rows = ds.base.base.stats_info().map_or(0.0, StatsInfo::row_count);
     let has_filters = !path.index_filters.is_empty() || !path.table_filters.is_empty();
-    if (is_match_prop || prop.is_sort_item_empty())
-        && prop.expected_cnt < ds_rows
+    let scales_by_expected = (is_match_prop || prop.is_sort_item_empty()) && prop.expected_cnt < ds_rows;
+    if scales_by_expected && has_filters {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_THRESH);
+    }
+    if scales_by_expected
         && !ignore_index_scan_expected_count(
-            ctx.ordering_index_selectivity_threshold,
+            ctx.sctx.opt_ordering_idx_sel_thresh(),
             ds.access_path_min_selectivity,
             has_filters,
         )
@@ -153,7 +156,7 @@ pub(super) fn get_original_physical_index_scan(
             prop.expected_cnt,
             ds_rows,
             has_filters,
-            ctx.ordering_index_selectivity_ratio,
+            ctx.sctx.opt_ordering_idx_sel_ratio(),
         );
     }
     // ScaleByExpectCnt only allows to scale the row count smaller than the
@@ -162,9 +165,9 @@ pub(super) fn get_original_physical_index_scan(
     let reads_mv_index = path.index.as_ref().is_some_and(|index| index.read().mv_index);
     is.base.base.set_stats_shared(table_stats.map(|stats| {
         if reads_mv_index && row_count > table_rows {
-            stats.scale(row_count / table_rows, ctx.skew_ratio).into()
+            stats.scale(row_count / table_rows, ctx.session.scale_ndv_skew_ratio).into()
         } else {
-            stats.scale_by_expect_cnt(row_count, ctx.skew_ratio)
+            stats.scale_by_expect_cnt(row_count, ctx.session.scale_ndv_skew_ratio)
         }
     }));
     // The order comes from SortItems or from PartialOrderInfo.
@@ -176,10 +179,10 @@ pub(super) fn get_original_physical_index_scan(
 }
 
 /// The task `prop` asks for, made of a finished cop task.
-fn finish_cop_task(prop: &PhysicalProperty, cop: CopTask, ctx: &DispatchContext<'_>) -> Result<Task, PlanError> {
+pub(super) fn finish_cop_task(prop: &PhysicalProperty, cop: CopTask, ctx: &DispatchContext<'_>) -> Result<Task, PlanError> {
     let task = Task::Cop(Box::new(cop));
     if prop.task_tp == TaskType::Root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, Some(ctx.sctx));
     }
     Ok(task)
 }
@@ -328,13 +331,13 @@ pub(super) fn convert_to_table_scan(
     let is_tiflash_path = ds.has_tiflash() && ts.store_type == StoreType::TiFlash;
     // In disaggregated TiFlash mode only MPP is allowed: a root task has to
     // be an MPP task converted to the root one.
-    let only_mpp = is_tiflash_path && (ctx.disaggregated_tiflash || ctx.tiflash_cop_banned);
-    let can_mpp_convert_to_root = only_mpp && ctx.mpp_allowed && prop.task_tp == TaskType::Root;
+    let only_mpp = is_tiflash_path && (ctx.session.disaggregated_tiflash || ctx.session.tiflash_cop_banned);
+    let can_mpp_convert_to_root = only_mpp && ctx.session.mpp_allowed && prop.task_tp == TaskType::Root;
     let use_mpp = prop.task_tp == TaskType::Mpp || can_mpp_convert_to_root;
     let vector_index = path.index.as_ref().filter(|index| index.read().vector_info.is_some());
 
     // Fast checks. TiFlash's fast mode does not keep the order of a scan.
-    if is_tiflash_path && ts.keep_order && (ts.desc || ctx.tiflash_fast_scan) {
+    if is_tiflash_path && ts.keep_order && (ts.desc || ctx.session.tiflash_fast_scan) {
         return Ok(Task::invalid_task());
     }
     let refused = if use_mpp {
@@ -356,12 +359,10 @@ pub(super) fn convert_to_table_scan(
         let virtual_column =
             ds.base.base.schema().and_then(|schema| schema.columns.iter().find(|column| column.virtual_expr.is_some()));
         if let Some(column) = virtual_column {
-            if let Some(sink) = ctx.mpp_warning_sink {
-                sink.raise_mpp_warning(format_args!(
-                    "MPP mode may be blocked because column `{}` is a virtual column which is not supported now.",
-                    column.orig_name
-                ));
-            }
+            ctx.sctx.raise_warning_when_mpp_enforced(format_args!(
+                "MPP mode may be blocked because column `{}` is a virtual column which is not supported now.",
+                column.orig_name
+            ));
             if !can_mpp_convert_to_root {
                 return Ok(Task::invalid_task());
             }
@@ -374,7 +375,7 @@ pub(super) fn convert_to_table_scan(
         }
         // Such as when the build side of a HashJoin is a Projection TiFlash
         // cannot evaluate: the join runs in TiDB, the scan still on TiFlash.
-        return Task::Mpp(Box::new(mpp)).into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return Task::Mpp(Box::new(mpp)).into_root_task_in(ctx.allocator, ctx.expression_evaluator, Some(ctx.sctx));
     }
 
     let mut cop = CopTask {
@@ -437,8 +438,8 @@ fn add_pushed_down_selection_to_mpp_task_4_physical_table_scan(
     let (pushed, root_task_conds) = split_scan_filters(
         std::mem::take(&mut ts.filter_condition),
         ts.store_type,
-        &ctx.expr_pushdown_blacklist,
-        &push_down_reporter(ctx.mpp_warning_sink),
+        ctx.sctx.expr_pushdown_blacklist(),
+        &push_down_reporter(Some(ctx.sctx)),
     );
     ts.filter_condition = pushed;
     let conditions = pushed_down_selection_conditions(&mut ts, ds, ctx);

@@ -11,7 +11,6 @@ description = "Go `pkg/domain/infosync`: the PD-facing label, resource-manager a
 workspace = true
 
 [dependencies]
-tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-util-engine = { path = "../tidb-util-engine" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-go-net = { path = "../tidb-go-net" }
@@ -24,6 +23,7 @@ tidb-terror = { path = "../tidb-terror" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-config-kerneltype = { path = "../tidb-config-kerneltype" }
 tidb-domain-affinity = { path = "../tidb-domain-affinity" }
+tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-sessmgr = { path = "../tidb-sessmgr" }
 tikv-client.workspace = true

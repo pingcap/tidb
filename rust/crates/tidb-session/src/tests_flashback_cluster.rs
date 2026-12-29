@@ -469,6 +469,14 @@ impl tidb_domain_affinity::PdAffinityClient for FlashbackAffinityPdClient {
         self.manager.get_affinity_groups_by_prefix(prefix)
     }
 
+    /// Go's embedded nil `pdhttp.Client`: never called.
+    fn get_region_label_rules_by_ids(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+        unreachable!("GetRegionLabelRulesByIDs")
+    }
+
     fn update_affinity_group_policies(
         &self,
         ids: &[String],
@@ -670,6 +678,45 @@ impl AffinityFlashbackTest {
             })));
             meta.add_history_ddl_job(&mut job, true)
         });
+    }
+}
+
+/// Go `TestFlashbackClusterWithAffinityTableGroups`.
+#[test]
+fn flashback_cluster_with_affinity_table_groups_like_go() {
+    if tidb_config_kerneltype::is_next_gen() {
+        // FLASHBACK CLUSTER is not supported in nextgen (Go 872f496b83)
+        return;
+    }
+    let _keep = tidb_domain_serverinfo::serverinfo_syncer::set_affinity_table_group_capability_for_test();
+    let mut test = new_affinity_flashback_test();
+    tidb_domain_affinity::init_manager(None);
+    test.exec("use test");
+    test.exec("set global tidb_enable_affinity_table_group = on");
+    test.exec("create affinity table group g partitions 2 member_slots = 2");
+
+    // Existing groups do not block flashback if they are unchanged.
+    assert_eq!(test.flashback_after(&["create table t (a int)"]), None);
+
+    // Without schema diffs, comparing the groups at both endpoints finds the
+    // changes.
+    for sql in ["create affinity table group g2 partitions 1 member_slots = 1", "drop affinity table group g2"] {
+        let error = test.flashback_after_fn(|test| {
+            let schema_version = |test: &AffinityFlashbackTest| {
+                let version = std::cell::Cell::new(0);
+                test.in_meta_txn(|meta| {
+                    version.set(meta.schema_version()?);
+                    Ok(())
+                });
+                version.get()
+            };
+            let before = schema_version(test);
+            test.exec(sql);
+            for version in before + 1..=schema_version(test) {
+                test.session.delete_store_key_for_test(&tidb_meta::key::schema_diff_kv_key(version)).unwrap();
+            }
+        });
+        require_error_contains(error, "Detected affinity table group changes");
     }
 }
 

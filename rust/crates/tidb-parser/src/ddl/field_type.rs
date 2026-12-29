@@ -27,7 +27,7 @@ impl<'sql> Parser<'sql> {
     /// Go's `FieldOpts`: `UNSIGNED` sets the flag, `SIGNED` says nothing, and
     /// `ZEROFILL` sets both flags. `BIT` deliberately never accepts
     /// them (see below).
-    pub(super) fn parse_plain_column_type(&mut self) -> PResult<ColumnType> {
+    pub(super) fn parse_field_type(&mut self) -> PResult<ColumnType> {
         let accepts_double_precision = self.is_kw(kw::DOUBLE) || self.is_kw(kw::FLOAT8);
         let nchar_type = self.is_kw(kw::NCHAR);
         let char_type = self.is_kw(kw::CHAR) || self.is_kw(kw::CHARACTER) || nchar_type;

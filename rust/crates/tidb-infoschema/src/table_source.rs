@@ -480,9 +480,7 @@ pub struct SourceView {
     /// projection presents.
     pub columns: Vec<SourceColumn>,
     /// Go `TableInfo.View.Definer`: the account a `DEFINER` view is verified as.
-    pub definer_user: String,
-    /// The definer's host.
-    pub definer_host: String,
+    pub definer: Option<Box<tidb_parser::auth::UserIdentity>>,
     /// Go `TableInfo.View.Security == ast.SecurityDefiner`.
     pub security_definer: bool,
     /// The view's schema and its own metadata, as the preprocessor resolves
@@ -582,16 +580,14 @@ mod tests {
 /// Go `privilege.Manager.RequestVerificationWithUser`, which the planner asks
 /// while it expands a `SQL SECURITY DEFINER` view (`pm.RequestVerificationWithUser`).
 pub trait PrivilegeVerifier {
-    /// Whether `user`@`host` -- matched against the stored accounts by host
-    /// pattern -- holds `privilege` on `database`.`table`.
-    fn verify_with_user(
+    /// Whether `user` holds `privilege` on `column` of `database`.`table`.
+    fn request_verification_with_user(
         &self,
-        user: &str,
-        host: &str,
         database: &str,
         table: &str,
         column: &str,
         privilege: PrivilegeType,
+        user: &tidb_parser::auth::UserIdentity,
     ) -> bool;
 
     /// Go `privilege.Manager.RequestVerification(activeRoles, ...)`: whether

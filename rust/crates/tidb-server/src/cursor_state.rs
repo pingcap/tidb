@@ -540,7 +540,8 @@ mod tests {
         use tidb_executor::stmt_ctx_build::{ResetContextOfStmt as _, StmtCtxSession as _};
         use tidb_session::domain::cluster_session_node::DomainSessions as _;
 
-        let status_port = crate::node_status::free_status_port().to_string();
+        let (_listener, port) = crate::node_status::listen_status_for_test();
+        let status_port = port.to_string();
         let config = crate::parse_node_config([
             "tidb-server", "--store", "unistore", "-P", "0", "--status", status_port.as_str(),
         ])

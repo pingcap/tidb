@@ -53,17 +53,16 @@
 use std::collections::BTreeMap;
 
 use tidb_ast::{CreateViewStmt, Expr, QueryStmt, SelectField, SelectStmt, SetOprTermBody};
-use tidb_datatype::FieldName;
 use tidb_hack::GoToLower;
 
 use super::aggregation::{
     has_window_flag, is_aggregate_call, resolve_from_select_fields, visit_exprs,
 };
 use tidb_infoschema::table_source::TableSource;
+use super::having_window_order_by_resolver::{resolve_from_plan, source_column};
 use super::marker::{MarkerKind, PlanMarker};
-use super::{
-    find_field_name, lower_name_matches, snapshot_schema_and_names, PlanBuilder, ProjectionField,
-};
+use super::{field_is_column, PlanBuilder, ProjectionField};
+use crate::expression_rewriter::ClauseCode;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
 use tidb_planner_core_base::PlanError;
 
@@ -187,82 +186,6 @@ pub fn apply_expanded_selects(query: &mut QueryStmt, expanded: &BTreeMap<i32, Ex
     tidb_ast::Visitable::accept(query, &mut Applier { expanded });
 }
 
-/// Go `ast.ColumnName.Match(b)` with `written` as the receiver: each part
-/// `written` carries equals `b`'s, and the names agree. `resolved` is
-/// `(DBName, TblName, ColName)`, any of the first two possibly empty.
-fn column_name_match(written: &[tidb_ast::Name], resolved: (&str, &str, &str)) -> bool {
-    let (schema, table, column) = match written {
-        [column] => ("", "", column.as_str()),
-        [table, column] => ("", table.as_str(), column.as_str()),
-        [schema, table, column] => (schema.as_str(), table.as_str(), column.as_str()),
-        _ => return false,
-    };
-    (schema.is_empty() || lower_name_matches(&resolved.0.go_to_lower(), schema))
-        && (table.is_empty() || lower_name_matches(&resolved.1.go_to_lower(), table))
-        && lower_name_matches(&resolved.2.go_to_lower(), column)
-}
-
-/// Go `havingWindowAndOrderbyExprResolver.resolveFromPlan`'s name: the
-/// `FieldName` a column reference resolves to in `plan`, looking through the
-/// operators that keep their child's columns and into a join's `FullNames`,
-/// and remapping a redundant `USING`/`NATURAL` column to the canonical one.
-/// `None` is Go's `-1`, a hidden column included.
-fn resolve_from_plan_name(plan: &LogicalPlan, path: &[tidb_ast::Name]) -> Option<FieldName> {
-    let (schema, names) = snapshot_schema_and_names(plan);
-    let (column, name, full) = match find_field_name(&names, path).ok()? {
-        Some(index) => (
-            schema.columns.get(index)?.clone(),
-            names.get(index)?.clone(),
-            None,
-        ),
-        None => match plan {
-            LogicalPlan::Limit(_)
-            | LogicalPlan::Selection(_)
-            | LogicalPlan::TopN(_)
-            | LogicalPlan::Sort(_)
-            | LogicalPlan::MaxOneRow(_) => {
-                return resolve_from_plan_name(plan.children().first()?, path);
-            }
-            LogicalPlan::Join(join) if !join.full_names.is_empty() => {
-                let full_schema = join.full_schema.as_ref()?;
-                let index = find_field_name(&join.full_names, path).ok()??;
-                (
-                    full_schema.columns.get(index)?.clone(),
-                    join.full_names.get(index)?.clone(),
-                    Some(&**join),
-                )
-            }
-            LogicalPlan::Apply(apply) if !apply.join.full_names.is_empty() => {
-                let full_schema = apply.join.full_schema.as_ref()?;
-                let index = find_field_name(&apply.join.full_names, path).ok()??;
-                (
-                    full_schema.columns.get(index)?.clone(),
-                    apply.join.full_names.get(index)?.clone(),
-                    Some(&apply.join),
-                )
-            }
-            _ => return None,
-        },
-    };
-    if column.is_hidden {
-        return None;
-    }
-    let join = full.or(match plan {
-        LogicalPlan::Join(join) => Some(join),
-        LogicalPlan::Apply(apply) => Some(&apply.join),
-        _ => None,
-    });
-    if let Some(join) = join {
-        if name.redundant && !name.names.original_table.original.is_empty() {
-            if let Some((_, Some(mapped))) = join.resolve_redundant_column(&column, &schema, &names)
-            {
-                return Some(mapped.clone());
-            }
-        }
-    }
-    Some(name)
-}
-
 /// Go's `inAggFunc` arm of `havingWindowAndOrderbyExprResolver.Leave`: a
 /// column inside an aggregate resolves through the plan first
 /// (`resolveFieldsFirst` is false there) and is REPLACED by the select field
@@ -301,27 +224,10 @@ fn expand_aggregate_columns<N: tidb_ast::Visitable>(
                 let Expr::Column(path) = inner else {
                     return false;
                 };
-                if let Some(name) = resolve_from_plan_name(plan, path) {
-                    let resolved = (
-                        name.names.database.original.as_str(),
-                        name.names.table.original.as_str(),
-                        name.names.column.original.as_str(),
-                    );
-                    let written = fields.iter().find_map(|field| match &field.expr {
-                        Expr::Column(own) if column_name_match(own, resolved) => {
-                            Some(field.expr.clone())
-                        }
-                        _ => None,
-                    });
-                    *inner = written.unwrap_or_else(|| {
-                        Expr::Column(
-                            [resolved.0, resolved.1, resolved.2]
-                                .into_iter()
-                                .filter(|part| !part.is_empty())
-                                .map(str::to_owned)
-                                .collect(),
-                        )
-                    });
+                // "We should ignore the err when resolving from schema."
+                if let Ok(Some(name)) = resolve_from_plan(plan, path, ClauseCode::FieldList) {
+                    let written = fields.iter().find(|field| field_is_column(field, name));
+                    *inner = written.map_or_else(|| source_column(name), |field| field.expr.clone());
                 } else if select_list_fallback {
                     if let Ok(Some(index)) = resolve_from_select_fields(path, fields, false) {
                         *inner = fields[index].expr.clone();

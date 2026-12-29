@@ -64,8 +64,10 @@ impl Session {
             },
         );
         self.append_restricted_sql_warnings();
-        let loaded =
-            loaded.map_err(|error| DriverError::unsupported(format!("FLUSH PRIVILEGES: {error}")))?;
+        let loaded = loaded.map_err(|error| match error {
+            tidb_syssession::mysql_system_tables::SystemTableError::Sql(error) => DriverError::from(error),
+            error => DriverError::unsupported(error.to_string()),
+        })?;
         registry.replace_from(&tidb_privilege::load::registry_from_cluster(&loaded).registry);
         Ok(())
     }

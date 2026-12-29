@@ -247,6 +247,33 @@ fn test_task_table() {
     gm.paused_task(&tidb_gocontext::Context::background(), task.base.id).unwrap();
     let task = gm.get_task_by_id(&tidb_gocontext::Context::background(), id).unwrap();
     assert_eq!(task.base.state, TASK_STATE_PAUSED);
+
+    // get active tasks by key prefix, in which \, _ and % match themselves;
+    // the meta of each task is its key
+    let ctx = tidb_gocontext::Context::background();
+    let create = |key: &str| {
+        gm.create_task(&ctx, key, &tp("test"), "", 4, "", 0, &ExtraParams::default(), key.as_bytes()).unwrap()
+    };
+    for key in ["ks_a/1/a", "ksXa/1/a", "ks%a/1/a", r"ks\a/1/a"] {
+        create(key);
+    }
+    let task = gm.get_task_by_id(&ctx, create("ks_a/1/b")).unwrap();
+    gm.switch_task_step(&ctx, &task, &TASK_STATE_RUNNING, STEP_ONE, &[]).unwrap();
+    gm.fail_task(&ctx, create("ks_a/1/c"), &TASK_STATE_PENDING, Some(&err("test error"))).unwrap();
+    // a task with a larger ID can be created earlier, for example on another node
+    gm.execute_sql_with_new_session(
+        &ctx,
+        "update mysql.tidb_global_task set create_time = timestampadd(minute, -10, create_time) where task_key = 'ks_a/1/b'",
+        &[],
+    )
+    .unwrap();
+    for (prefix, keys) in
+        [("ks_a/1/", &["ks_a/1/b", "ks_a/1/a"][..]), ("ks%a/", &["ks%a/1/a"]), (r"ks\a/", &[r"ks\a/1/a"])]
+    {
+        let tasks = gm.get_active_tasks_by_key_prefix(&ctx, prefix).unwrap();
+        let metas = tasks.into_iter().map(|task| String::from_utf8(task.meta).unwrap()).collect::<Vec<_>>();
+        assert_eq!(metas, keys);
+    }
 }
 
 /// Go `checkAfterSwitchStep`.

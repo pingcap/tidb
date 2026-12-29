@@ -548,7 +548,7 @@ mod tests {
     }
 
     fn event(id: i64) -> SchemaChangeEvent {
-        SchemaChangeEvent::create_table(TableInfo {
+        SchemaChangeEvent::new_create_table_event(TableInfo {
             id,
             name: CiString::new(format!("t{id}")),
             ..TableInfo::default()

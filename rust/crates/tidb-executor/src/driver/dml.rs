@@ -19,6 +19,7 @@
 //! the `executor` package's `InsertExec` / `UpdateExec` / `DeleteExec`.
 
 pub use tidb_planner::plan_cache::{PlanCacheExecution, PlanCacheStmt};
+pub use tidb_planner::dml_optimize::DmlWrite;
 pub(crate) use tidb_planner::dml_optimize::*;
 use super::*;
 use crate::insert::InsertExec;
@@ -106,67 +107,9 @@ pub fn run_insert_stmt(
     run_insert_stmt_with_physical(insert, catalog, current_db, ctx, None, None)
 }
 
-/// The ordinary INSERT executor with an optional already-selected physical
-/// source. A fresh statement builds its `Insert.SelectPlan` here; a prepared
-/// cache hit passes the child rebuilt by the shared cache visitor.
-pub fn run_insert_stmt_with_physical(
-    insert: &tidb_ast::InsertStmt,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
-) -> Result<(u64, Option<u64>), DriverError> {
-    run_insert_stmt_with_physical_and_visits(insert, catalog, current_db, ctx, physical_plan, None, batch)
-}
-
-/// Go `InsertExec`: execute the plan and expressions of one build. EXPLAIN
-/// ANALYZE hands its completed build in; a cache hit supplies its source.
-pub(crate) fn run_insert_stmt_with_physical_and_visits(
-    insert: &tidb_ast::InsertStmt,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
-    built: Option<PlannedInsert>,
-    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
-) -> Result<(u64, Option<u64>), DriverError> {
-    let Some(physical) = physical_plan else {
-        let mut compiled = compile_insert_plan(insert, catalog, current_db, ctx)?;
-        return run_compiled_insert(insert, catalog, current_db, ctx, &mut compiled, batch);
-    };
-    let optimize = super::start_optimize_region();
-    // A cache hit's plan, or EXPLAIN ANALYZE's completed build. Its target
-    // was resolved when the plan was built (Go `buildInsert`); the execution
-    // below resolves the columns it writes.
-    let check_visits = built.is_some();
-    let planned = match built {
-        Some(planned) => planned,
-        None => {
-            let expressions = match &**physical {
-                tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =>
-                    root.insert_expressions.clone(),
-                _ => None,
-            };
-            let expressions = match expressions {
-                Some(expressions) => expressions,
-                None => std::sync::Arc::new(super::planner_bridge::cached_insert_expressions(&crate::driver::planner_bridge::driver_hooks(catalog), insert, physical, catalog, current_db, ctx,
-                ).map_err(super::planner_error_to_driver)?),
-            };
-            PlannedInsert::new(expressions, physical, Vec::new(), Vec::new(), Vec::new())
-        }
-    };
-    if check_visits {
-        crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
-        tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
-    }
-    optimize.end();
-    execute_insert_plan(insert, catalog, current_db, ctx, physical, &planned, batch)
-}
-
 /// Go `Compiler.Compile` for an INSERT: `buildInsert`'s target resolution,
-/// `planner.Optimize` and `CheckPrivilege` over the build's visit infos,
-/// answering the plan [`run_compiled_insert`] executes.
+/// then `planner.Optimize`; the plan [`run_insert_stmt_with_physical`]
+/// executes.
 ///
 /// # Errors
 ///
@@ -176,54 +119,32 @@ pub fn compile_insert_plan(
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<CompiledInsert, DriverError> {
+) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
     let layout = std::sync::Arc::new(resolve_insert_target(insert, catalog, current_db, ctx)?);
-    let optimize = super::start_optimize_region();
-    // Go `Optimize`'s warm-up: an INSERT has no fast plan (`optimize.go:361`).
-    ctx.advise_txn_warmup();
-    let (physical, planned) = build_insert_plan(&crate::driver::planner_bridge::driver_hooks(catalog), insert, catalog, current_db, ctx, false)?;
-    crate::table_privilege::check_plan_privilege(ctx, catalog, &planned.visits)?;
-    tidb_planner::privilege_check::check_table_mode_check_tables(&planned.table_mode_check_tables)?;
-    optimize.end();
+    let region = super::start_optimize_region();
+    let (physical, _) = super::optimize_insert_stmt(insert, catalog, current_db, ctx)?;
+    region.end();
     // Go's `Insert` plan keeps its `Columns`: the execution reads the target
     // resolved here.
     layout.keep_in(&dml_root(&physical, "Insert")?.exec_memo);
-    Ok(CompiledInsert { physical: std::sync::Arc::new(physical), planned })
+    Ok(physical)
 }
 
-/// An INSERT's final plan and the planner's expressions over its target, as
-/// [`compile_insert_plan`] built them (Go's `ExecStmt.Plan`).
-pub struct CompiledInsert {
-    physical: std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    planned: PlannedInsert,
-}
-
-/// Go `ExecStmt.Exec` for a compiled INSERT: the executor over the final
-/// plan, run by `handleNoDelayExecutor`.
-///
-/// # Errors
-///
-/// The execution's errors.
-pub fn run_compiled_insert(
+/// Go `InsertExec` over an INSERT's final plan, compiling one when the caller
+/// has none.
+pub fn run_insert_stmt_with_physical(
     insert: &tidb_ast::InsertStmt,
     catalog: &mut SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-    compiled: &mut CompiledInsert,
+    physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
     batch: Option<&mut super::batch_dml::BatchDml<'_>>,
 ) -> Result<(u64, Option<u64>), DriverError> {
-    execute_insert_plan(insert, catalog, current_db, ctx, &mut compiled.physical, &compiled.planned, batch)
-}
-
-fn execute_insert_plan(
-    insert: &tidb_ast::InsertStmt,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    plan: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
-    planned: &PlannedInsert,
-    batch: Option<&mut super::batch_dml::BatchDml<'_>>,
-) -> Result<(u64, Option<u64>), DriverError> {
+    let Some(plan) = physical_plan else {
+        let mut plan = std::sync::Arc::new(compile_insert_plan(insert, catalog, current_db, ctx)?);
+        return run_insert_stmt_with_physical(insert, catalog, current_db, ctx, Some(&mut plan), batch);
+    };
+    let planned = &PlannedInsert::of(dml_root(plan, "Insert")?);
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     crate::mem_table_retrieval::prepare_execution_plan(PhysicalPlan::make_unique(plan), catalog, ctx)?;
     crate::isolation_advise::advise_optimize_with_plan(ctx, plan, insert.replace || !insert.on_duplicate.is_empty());
@@ -259,29 +180,6 @@ fn execute_insert_plan(
         }
     }
     written
-}
-
-/// Go `PlanBuilder.buildInsert`: consume the planner's complete build,
-/// preserving its visit infos and scalar subquery registration for callers.
-pub(crate) fn build_insert_plan(
-    hooks: &super::planner_bridge::DriverHooks<'_>,
-    insert: &tidb_ast::InsertStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-    use_plan_cache: bool,
-) -> Result<(tidb_planner_core_operator_physicalop::PhysicalPlan, PlannedInsert), DriverError> {
-    let (built, visits, scalar_subqueries, table_mode_check_tables) =
-        super::planner_bridge::insert_plan(hooks, insert, catalog, current_db, ctx, use_plan_cache)
-            .map_err(super::planner_error_to_driver)?;
-    let mut physical = built;
-    let tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) = &mut physical else {
-        unreachable!("build_insert returned a physical INSERT");
-    };
-    let expressions = root.insert_expressions.take().expect("a fresh INSERT has expressions");
-    crate::explain::prepare_plan_for_explain(&mut physical, catalog, ctx)?;
-    let planned = PlannedInsert::new(expressions, &physical, visits, scalar_subqueries, table_mode_check_tables);
-    Ok((physical, planned))
 }
 
 /// The DML root of `plan`, which must be `operator`'s (Go's type assertion on
@@ -386,21 +284,11 @@ fn build_dml_visit_info(
     no_execution: bool,
 ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
     let hooks = &super::planner_bridge::driver_hooks(catalog).with_no_execution(no_execution);
-    let write = match dml {
-        tidb_ast::DmlStmt::Update(update) => MultiDmlRef::Update(update),
-        tidb_ast::DmlStmt::Delete(delete) => MultiDmlRef::Delete(delete),
-        // Go `buildInsert`: the source, then the VALUES lists and the ON
-        // DUPLICATE assignments.
-        tidb_ast::DmlStmt::Insert(insert) => {
-            let (_, planned) = build_insert_plan(hooks, insert, catalog, current_db, ctx, false)?;
-            return Ok(planned.visits);
-        }
-        _ => return Ok(Vec::new()),
-    };
     let mut visits = Vec::new();
+    let collect = super::planner_bridge::BuildVisits::Collect(&mut visits);
     let state = tidb_planner::optimize::PlanState::default();
     let parts = state.parts(hooks, catalog, current_db, ctx);
-    optimize_dml(&parts, write, super::planner_bridge::BuildVisits::Collect(&mut visits))?;
+    tidb_planner::dml_optimize::optimize_write(&parts, dml, collect)?;
     Ok(visits)
 }
 
@@ -471,116 +359,16 @@ pub(crate) struct PlannedInsert {
     pub(crate) expressions: std::sync::Arc<tidb_planner_core_operator_physicalop::InsertExpressions>,
     /// Go `actualColLen`.
     pub(crate) actual_col_len: Option<usize>,
-    /// Go `SessionVars.MapScalarSubQ`, in this build's registration order.
-    pub(crate) scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryPlan>>,
-    /// Go `PlanBuilder.GetVisitInfo`, in the order this builder collected it.
-    pub(crate) visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-    /// Go `PlanBuilder.GetTableModeCheckTables` (Go master 53dfbb9d6d): the
-    /// tables a view in the statement expanded to, which `CheckTableMode`
-    /// checks after `CheckPrivilege`.
-    pub(crate) table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
 }
 
 impl PlannedInsert {
-    /// Go `physicalop.Insert`: retain the expressions and source output width.
-    fn new(
-        expressions: std::sync::Arc<tidb_planner_core_operator_physicalop::InsertExpressions>,
-        physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
-        visits: Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-        scalar_subqueries: Vec<std::sync::Arc<super::planner_bridge::ScalarSubqueryPlan>>,
-        table_mode_check_tables: Vec<(String, tidb_model::TableMode)>,
-    ) -> Self {
-        let actual_col_len = match physical {
-            tidb_planner_core_operator_physicalop::PhysicalPlan::Dml(root) =>
-                root.insert_select.as_ref().and_then(|output| output.actual_col_len),
-            _ => None,
-        };
+    /// What the executor reads of an INSERT's plan.
+    fn of(root: &tidb_planner_core_operator_physicalop::PhysicalDmlRoot) -> Self {
         Self {
-            expressions,
-            actual_col_len,
-            visits,
-            scalar_subqueries,
-            table_mode_check_tables,
+            expressions: std::sync::Arc::clone(root.insert_expressions.as_ref().expect("an INSERT plan has expressions")),
+            actual_col_len: root.insert_select.as_ref().and_then(|output| output.actual_col_len),
         }
     }
-}
-
-/// The rows a `LOAD DATA` statement hands Go's `InsertValues`: each already
-/// laid out in the statement's insert-column order, to be cast and filled by
-/// `getRow` as an `INSERT ... SELECT` row is.
-pub struct LoadDataRows<'a> {
-    /// Go `encodeWorker.parserData2TableData`: the next row, or `None` at
-    /// the end of the batch. It is pulled once per row so that a row's
-    /// parse warnings precede its cast warnings, as Go encodes row by row.
-    pub next_row: &'a mut dyn FnMut() -> Result<Option<Vec<Datum>>, DriverError>,
-    /// Go `LoadDataController.Restrictive`: a strict SQL mode without
-    /// `IGNORE`. Otherwise every value-level error is a warning
-    /// (`setNonRestrictiveFlags`).
-    pub restrictive: bool,
-    /// How many file rows earlier batches encoded: Go's `rowCount` names a
-    /// row by its place in the whole file.
-    pub first_row: usize,
-}
-
-/// Go's statement counters a `LOAD DATA` message reports.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LoadDataCounts {
-    /// `StmtCtx.RecordRows`.
-    pub records: u64,
-    /// `StmtCtx.DeletedRows`.
-    pub deleted: u64,
-    /// `StmtCtx.CopiedRows`.
-    pub copied: u64,
-}
-
-/// Go `commitWorker.checkAndInsertOneBatch`: writes `LOAD DATA`'s rows
-/// through the INSERT executor -- `batchCheckAndInsert` for IGNORE and
-/// REPLACE, `addRecord` otherwise -- and answers Go's counters and the
-/// first allocated id. `insert` names the table, the insert columns and the
-/// duplicate action; it has no values of its own.
-pub fn check_and_insert_one_batch(
-    insert: &tidb_ast::InsertStmt,
-    rows: LoadDataRows<'_>,
-    catalog: &mut SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<(LoadDataCounts, Option<u64>), DriverError> {
-    // Go `batchCheckAndInsert`'s and the normal arm's `Txn(true)`: the rows
-    // are staged in an open transaction. A start timestamp of zero is an
-    // activation that failed, which the second call reports.
-    let store = crate::statement_store_ref(ctx);
-    if store.start_ts() == 0 {
-        store.stmt_for_update_ts()?;
-    }
-    let layout = resolve_insert_target(insert, catalog, current_db, ctx)?;
-    let mlogs = MLogTables::wrap(
-        catalog,
-        [(layout.database.as_str(), layout.table_name.as_str())],
-        tidb_table::tables::mview_log::MLogSourceStmt::LoadData,
-    )?;
-    // Go's LOAD DATA `InsertValues` carries no foreign-key checks.
-    let fk = std::cell::RefCell::new(crate::foreign_key::WithForeignKeyTrigger::empty());
-    let mut values =
-        InsertValues::new(insert, &layout, None, Some(rows.restrictive), catalog, ctx, &fk, &mlogs, None)?;
-    values.row_count = rows.first_row;
-    let mut batch = Vec::new();
-    while let Some(row) = (rows.next_row)()? {
-        values.row_count += 1;
-        batch.push(values.get_row(row)?);
-    }
-    values.record_rows = batch.len() as u64;
-    if insert.replace || insert.ignore {
-        values.batch_check_and_insert(&batch, insert.replace)?;
-    } else {
-        values.add_records(&batch)?;
-    }
-    crate::txn_may_flush(ctx)?;
-    let counts = LoadDataCounts {
-        records: values.record_rows,
-        deleted: values.deleted_rows,
-        copied: values.copied_rows,
-    };
-    Ok((counts, (values.last_insert_id != 0).then_some(values.last_insert_id)))
 }
 
 /// Go `executorBuilder.buildInsert` / `buildReplace`, the executor's `Open`,
@@ -876,37 +664,23 @@ pub fn run_update_stmt(
     run_update_stmt_with_physical(update, catalog, current_db, ctx, None)
 }
 
-/// The ordinary UPDATE executor, optionally consuming the cached
-/// `Update.SelectPlan` selected by the shared physical planner.
-/// Go `Compiler.Compile` for an UPDATE: `buildUpdate`'s refusals,
-/// `planner.Optimize` and `CheckPrivilege` over the build's visit infos,
-/// answering the final plan [`run_update_stmt_with_physical`] executes.
+/// Go `Compiler.Compile` for an UPDATE or DELETE: the final plan
+/// [`run_update_stmt_with_physical`] or [`run_delete_stmt_with_physical`]
+/// executes.
 ///
 /// # Errors
 ///
 /// The build's refusals, the optimizer's and the privilege check's errors.
-pub fn compile_update_plan(
-    update: &tidb_ast::UpdateStmt,
+pub fn compile_dml_plan(
+    write: DmlWrite<'_>,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    // Go `buildUpdateLists` resolves a CTE target's assignment columns and
-    // then refuses it (1288); `update_target_columns` takes the same steps.
-    if let tidb_ast::UpdateKind::Single(table) = &update.kind {
-        if super::planner_bridge::is_cte(update.with.as_ref(), table) {
-            super::planner_bridge::update_target_columns(update, catalog, current_db, ctx)?;
-            return Err(DriverError::from(
-                tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                    .gen_with_stack_by_args(&[(table.name.join(".")).into(), "UPDATE".into()]),
-            ));
-        }
-    }
-    // Go `planner.Optimize`.
-    let optimize = super::start_optimize_region();
-    let (physical, _) = super::optimize_dml_stmt(MultiDmlRef::Update(update), catalog, current_db, ctx)?;
-    optimize.end();
-    Ok(std::sync::Arc::new(physical))
+) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, DriverError> {
+    let region = super::start_optimize_region();
+    let (physical, _) = super::optimize_dml_stmt(write, catalog, current_db, ctx)?;
+    region.end();
+    Ok(physical)
 }
 
 /// Runs an UPDATE through its already optimized physical plan (Go
@@ -921,14 +695,14 @@ pub fn run_update_stmt_with_physical(
     physical_plan: Option<&mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>>,
 ) -> Result<u64, DriverError> {
     let Some(plan) = physical_plan else {
-        let mut plan = compile_update_plan(update, catalog, current_db, ctx)?;
+        let mut plan = std::sync::Arc::new(compile_dml_plan(DmlWrite::Update(update), catalog, current_db, ctx)?);
         return run_update_stmt_with_physical(update, catalog, current_db, ctx, Some(&mut plan));
     };
     if is_table_dual(plan) {
         crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
         return Ok(0);
     }
-    prepare_update_plan(
+    prepare_dml_plan(
         tidb_planner_core_operator_physicalop::PhysicalPlan::make_unique(plan),
         catalog,
         ctx,
@@ -951,8 +725,9 @@ fn is_table_dual(plan: &tidb_planner_core_operator_physicalop::PhysicalPlan) -> 
     matches!(plan, tidb_planner_core_operator_physicalop::PhysicalPlan::TableDual(_))
 }
 
-/// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE plan.
-fn prepare_update_plan(
+/// Go `ExecStmt.buildExecutor`'s preparation of an UPDATE or DELETE
+/// plan.
+fn prepare_dml_plan(
     plan: &mut tidb_planner_core_operator_physicalop::PhysicalPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
@@ -1018,45 +793,20 @@ pub fn try_point_plan(
         tidb_ast::Stmt::Query(query) => match query.as_ref() {
             tidb_ast::QueryStmt::Select(select) => (
                 PointPlanKind::Select,
-                super::point_get_plan::try_fast_plan_checked(select, catalog, current_db, ctx, &|database, table| {
-                    crate::table_privilege::check_fast_plan_privilege(
-                        ctx,
-                        catalog,
-                        database,
-                        table,
-                        &[tidb_mysql::SelectPriv],
-                    )
-                }),
+                super::point_get_plan::try_fast_plan(select, catalog, current_db, ctx),
             ),
             tidb_ast::QueryStmt::SetOpr(_) => (PointPlanKind::Other, Ok(None)),
         },
         tidb_ast::Stmt::Dml(dml) => {
-            let (source, write_privilege) = match dml.as_ref() {
-                tidb_ast::DmlStmt::Update(update) if try_update_point_plan(update) => {
-                    (update_source_query(update), tidb_mysql::UpdatePriv)
-                }
-                tidb_ast::DmlStmt::Delete(delete) => (delete_source_query(delete), tidb_mysql::DeletePriv),
-                _ => (None, tidb_mysql::UpdatePriv),
+            let write = match dml.as_ref() {
+                tidb_ast::DmlStmt::Update(update) => Some(DmlWrite::Update(update)),
+                tidb_ast::DmlStmt::Delete(delete) => Some(DmlWrite::Delete(delete)),
+                _ => None,
             };
-            match source {
-                Some(select) => (
+            match write {
+                Some(write) => (
                     PointPlanKind::Dml,
-                    super::point_get_plan::try_dml_point_plan(
-                        &select,
-                        catalog,
-                        current_db,
-                        ctx,
-                        &plan_ids,
-                        &|database, table| {
-                            crate::table_privilege::check_fast_plan_privilege(
-                                ctx,
-                                catalog,
-                                database,
-                                table,
-                                &[tidb_mysql::SelectPriv, write_privilege],
-                            )
-                        },
-                    ),
+                    Ok(tidb_planner::dml_optimize::try_dml_point_plan(write, catalog, current_db, ctx, &plan_ids)),
                 ),
                 None => (PointPlanKind::Other, Ok(None)),
             }
@@ -1146,76 +896,6 @@ pub fn run_delete_stmt(
     run_delete_stmt_with_physical(delete, catalog, current_db, ctx, None, None)
 }
 
-/// Go `buildDelete`'s refusals of a single-table DELETE's target. The outer
-/// error is a name without a database, which Go's preprocessor raises.
-fn check_delete_target(
-    delete: &tidb_ast::DeleteStmt,
-    table_ref: &tidb_ast::TableRef,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<Result<(), tidb_planner_core_base::PlanError>, DriverError> {
-    use tidb_planner_core_base::PlanError;
-    // `isCTE(tblW)` comes first: a CTE shadows any table of its name.
-    if super::planner_bridge::is_cte(delete.with.as_ref(), table_ref) {
-        return Ok(Err(PlanError::from(
-            tidb_plannererrors::ERR_NON_UPDATABLE_TABLE
-                .gen_with_stack_by_args(&[(table_ref.name.join(".")).into(), "DELETE".into()]),
-        )));
-    }
-    let (database, name) = single_table_name(table_ref, current_db)?;
-    Ok(match catalog.get_in(&database, &name) {
-        Some(TableEntry::View(_)) => {
-            Err(PlanError::internal(format!("delete view {name} is not supported now")))
-        }
-        Some(TableEntry::Sequence(_)) => {
-            Err(PlanError::internal(format!("delete sequence {name} is not supported now")))
-        }
-        Some(TableEntry::Kv(kv)) => tidb_planner::util::check_mview_updatable(
-            &tidb_planner::util::MViewSessionVars::of(ctx),
-            &kv.read_meta(),
-            &name,
-            "DELETE",
-        ),
-        _ => Ok(()),
-    })
-}
-
-/// The ordinary DELETE executor, optionally consuming the cached
-/// `Delete.SelectPlan` selected by the shared physical planner.
-/// Go `Compiler.Compile` for a DELETE: `buildDelete`'s refusals,
-/// `planner.Optimize` and `CheckPrivilege` over the build's visit infos,
-/// answering the final plan [`run_delete_stmt_with_physical`] executes.
-///
-/// # Errors
-///
-/// The build's refusals, the optimizer's and the privilege check's errors.
-pub fn compile_delete_plan(
-    delete: &tidb_ast::DeleteStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_db: &str,
-    ctx: &crate::StmtContext,
-) -> Result<std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>, DriverError> {
-    let source = delete_source_query(delete);
-    if let (tidb_ast::DeleteKind::Single(table_ref), Some(source)) = (&delete.kind, &source) {
-        if let Err(refusal) = check_delete_target(delete, table_ref, catalog, current_db, ctx)? {
-            return Err(super::planner_error_to_driver(super::planner_bridge::refusal_after_source(
-                &super::planner_bridge::driver_hooks(catalog),
-                source,
-                refusal,
-                catalog,
-                current_db,
-                ctx,
-            )));
-        }
-    }
-    // Go `planner.Optimize`.
-    let optimize = super::start_optimize_region();
-    let (physical, _) = super::optimize_dml_stmt(MultiDmlRef::Delete(delete), catalog, current_db, ctx)?;
-    optimize.end();
-    Ok(std::sync::Arc::new(physical))
-}
-
 /// Runs a DELETE through its already optimized physical plan (Go
 /// `DeleteExec`).
 pub fn run_delete_stmt_with_physical(
@@ -1228,17 +908,14 @@ pub fn run_delete_stmt_with_physical(
 ) -> Result<u64, DriverError> {
     use tidb_planner_core_operator_physicalop::PhysicalPlan;
     let Some(plan) = physical_plan else {
-        let mut plan = compile_delete_plan(delete, catalog, current_db, ctx)?;
+        let mut plan = std::sync::Arc::new(compile_dml_plan(DmlWrite::Delete(delete), catalog, current_db, ctx)?);
         return run_delete_stmt_with_physical(delete, catalog, current_db, ctx, Some(&mut plan), batch);
     };
     if is_table_dual(plan) {
         crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
         return Ok(0);
     }
-    let prepared = PhysicalPlan::make_unique(plan);
-    mark_dml_point_source_lock(prepared, ctx.pessimistic_transaction());
-    crate::mem_table_retrieval::prepare_execution_plan(prepared, catalog, ctx)?;
-    crate::isolation_advise::advise_optimize_with_plan(ctx, prepared, false);
+    prepare_dml_plan(PhysicalPlan::make_unique(plan), catalog, ctx)?;
     crate::explain::publish_shared_physical_process_info(ctx, plan, catalog)?;
     crate::isolation_advise::update_for_update_ts(ctx, catalog)?;
     // Go `runStmt` -> `handleNoDelayExecutor` -> the DML executor's `Next`.

@@ -20,6 +20,8 @@ use tidb_store_driver_txn::cluster_storage::*;
 use tidb_store_driver_txn::cluster_storage_test_util::*;
 use tidb_kv::storage::StorageError;
 use std::sync::Arc;
+use crate::driver::update_record::update_record_opt;
+use tidb_table::tables::{AddRecordOpt, DupKeyCheckMode};
 use tidb_kv::Key;
     fn mutation_batch_table() -> tidb_table::tables::TableCommon {
         use tidb_table::tables::TableCommon;
@@ -79,14 +81,14 @@ use tidb_kv::Key;
         for (pessimistic, ignore, expected_reads) in
             [(true, false, 0), (false, false, 1), (true, true, 1)]
         {
-            let (mut store, snapshot, buffer) = storage(&[]);
+            let (store, snapshot, buffer) = storage(&[]);
             let table = mutation_batch_table();
             let old = [Datum::Int(1), Datum::Int(10)];
             let new = [Datum::Int(1), Datum::Int(20)];
             let ctx = crate::StmtContext::for_dml(false, true, ignore).with_txn_store(Box::new(store.clone()))
                 .with_pessimistic_transaction(pessimistic);
             table
-                .insert_row_with_row_id_checked(&mut store, &old, None, 0, &ctx, false)
+                .add_record(&store, &old, None, AddRecordOpt::new(), &ctx)
                 .unwrap();
             for key in buffer.staged_keys() {
                 snapshot
@@ -98,7 +100,7 @@ use tidb_kv::Key;
             buffer.reset();
             snapshot.lock().unwrap().gets.clear();
             table
-                .update_row_with_old_context(&mut store, &TableHandle::Int(1), Some(&old), &new, &ctx)
+                .update_row(&store, &TableHandle::Int(1), &old, &new, update_record_opt(false, ctx.ignore_err(), &ctx), &ctx)
                 .unwrap();
             assert_eq!(
                 snapshot.lock().unwrap().gets.len(),
@@ -120,13 +122,13 @@ use tidb_kv::Key;
     fn table_mutation_batch_moved_primary_defers_check_with_duplicate_hint() {
         use tidb_table::tables::TableHandle;
         use tidb_datatype::Datum;
-        let (mut store, snapshot, buffer) = storage(&[]);
+        let (store, snapshot, buffer) = storage(&[]);
         let table = mutation_batch_table();
         let old = [Datum::Int(1), Datum::Null];
         let new = [Datum::Int(2), Datum::Null];
         let ctx = crate::StmtContext::default().with_txn_store(Box::new(store.clone())).with_pessimistic_transaction(true);
         table
-            .insert_row_with_row_id_checked(&mut store, &old, None, 0, &ctx, false)
+            .add_record(&store, &old, None, AddRecordOpt::new(), &ctx)
             .unwrap();
         for key in buffer.staged_keys() {
             snapshot
@@ -138,7 +140,7 @@ use tidb_kv::Key;
         buffer.reset();
         snapshot.lock().unwrap().gets.clear();
         table
-            .update_row_with_old_context(&mut store, &TableHandle::Int(1), Some(&old), &new, &ctx)
+            .update_row(&store, &TableHandle::Int(1), &old, &new, update_record_opt(false, ctx.ignore_err(), &ctx), &ctx)
             .unwrap();
         assert!(snapshot.lock().unwrap().gets.is_empty());
         let key = Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
@@ -152,14 +154,12 @@ use tidb_kv::Key;
         );
     }
 
-    #[test]
-    fn table_mutation_batch_partition_move_preserves_repeated_hidden_handle() {
-        use tidb_table::tables::TableHandle;
+    /// A heap table hashed by `v` into the partitions 43 and 44.
+    fn hash_partitioned_table() -> (tidb_table::tables::TableCommon, tidb_table::partition_routing::PartitionExpr) {
         use tidb_table::tables::TableCommon;
         use tidb_table::partition_routing::{PartitionKind, PartitionExpr};
-        use tidb_datatype::{Datum, FieldType, FieldTypeCode};
+        use tidb_datatype::{FieldType, FieldTypeCode};
         use tidb_expr::expression::{Column, Expression};
-        let (mut store, _, buffer) = storage(&[]);
         let mut table = TableCommon::new(
             42,
             ["v", "payload"]
@@ -182,11 +182,12 @@ use tidb_kv::Key;
         );
         let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
         column.index = 0;
-        table.set_partition(PartitionExpr {
+        let partition = PartitionExpr {
             kind: PartitionKind::Hash,
             expr: Expression::Column(column),
             dependencies: vec!["v".into()],
-        });
+        };
+        table.set_partition(partition.clone());
         table.meta().write().partition = Some(tidb_model::GoShared::new(
             tidb_model::partition::PartitionInfo {
                 enable: true,
@@ -202,24 +203,93 @@ use tidb_kv::Key;
                 ..Default::default()
             },
         ));
+        (table, partition)
+    }
+
+    /// The record key of `handle` in the partition `id`.
+    fn partition_record_key(id: i64, handle: i64) -> Key {
+        Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
+            id,
+            &tidb_tablecodec::table_key::RecordHandle::Int(handle),
+        ))
+    }
+
+    /// Go writes a row of a partition being reorganized through
+    /// `TableCommon.addRecord`/`removeRecord`/`updateRecord` in both
+    /// partitions: each counts in its own partition's statistics delta.
+    #[test]
+    fn a_partition_reorganization_counts_its_double_writes() {
+        use tidb_datatype::Datum;
+        use tidb_table::tables::{PartitionDoubleWrite, TableHandle};
+        let (store, _, buffer) = storage(&[]);
+        let (mut table, partition) = hash_partitioned_table();
+        // Both definition sets are the same scheme here, so what the row's own
+        // partition is, its copy's is too: only 43 is being reorganized.
+        table.set_partition_reorg(Some(PartitionDoubleWrite {
+            spec: partition,
+            reorganize: [43].into(),
+            double_write: [45, 46].into(),
+            delete_only: false,
+            index_modes: std::collections::BTreeMap::new(),
+        }));
+        {
+            let partition = table.meta().read().partition.clone().unwrap();
+            let mut partition = partition.write();
+            partition.adding_definitions = [45, 46]
+                .into_iter()
+                .map(|id| tidb_model::partition::PartitionDefinition { id, ..Default::default() })
+                .collect::<Vec<_>>()
+                .into();
+        }
+        let writes = Arc::new(tidb_variable::table_delta::TxnWrites::default());
+        let ctx = crate::StmtContext::default()
+            .with_txn_store(Box::new(store.clone()))
+            .with_txn_writes(Arc::clone(&writes));
+        let deltas = || {
+            [43, 44, 45, 46].map(|id| {
+                writes.table_delta_map.snapshot().get(&id).map_or((0, 0), |delta| (delta.delta, delta.count))
+            })
+        };
+        let stored = |id| buffer.get(&partition_record_key(id, 1)).flatten().is_some();
+
+        let row = [Datum::Int(0), Datum::Int(10)];
+        table.add_record(&store, &row, Some(1), AddRecordOpt::new(), &ctx).unwrap();
+        assert_eq!((stored(43), stored(45)), (true, true));
+        assert_eq!(deltas(), [(1, 1), (0, 0), (1, 1), (0, 0)]);
+
+        let new = [Datum::Int(0), Datum::Int(20)];
+        let opt = update_record_opt(false, false, &ctx);
+        table.update_row(&store, &TableHandle::Int(1), &row, &new, opt, &ctx).unwrap();
+        // The copy is removed and added again.
+        assert_eq!((stored(43), stored(45)), (true, true));
+        assert_eq!(deltas(), [(1, 2), (0, 0), (1, 3), (0, 0)]);
+
+        table.remove_record(&store, &TableHandle::Int(1), &new, &ctx).unwrap();
+        assert_eq!((stored(43), stored(45)), (false, false));
+        assert_eq!(deltas(), [(0, 3), (0, 0), (0, 4), (0, 0)]);
+    }
+
+    #[test]
+    fn table_mutation_batch_partition_move_preserves_repeated_hidden_handle() {
+        use tidb_table::tables::TableHandle;
+        use tidb_datatype::Datum;
+        let (store, _, buffer) = storage(&[]);
+        let (table, _) = hash_partitioned_table();
         let ctx = crate::StmtContext::default().with_txn_store(Box::new(store.clone()));
         let first = [Datum::Int(0), Datum::Int(10)];
         let second = [Datum::Int(1), Datum::Int(20)];
+        // Go `adjustImplicitRowID`: a written row id moves the counter past it.
+        table.rebase_implicit_row_id(1, Some(&ctx)).unwrap();
         for row in [&first, &second] {
             table
-                .insert_row_with_row_id_checked(&mut store, row, Some(1), 0, &ctx, false)
+                .add_record(&store, row, Some(1), AddRecordOpt::new(), &ctx)
                 .unwrap();
         }
-        let key = |id, handle| {
-            Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(
-                id,
-                &tidb_tablecodec::table_key::RecordHandle::Int(handle),
-            ))
-        };
+        let key = partition_record_key;
         let original_first = buffer.get(&key(43, 1));
         let new = [Datum::Int(0), Datum::Int(20)];
         table
-            .update_row_with_old_context(&mut store, &TableHandle::Int(1), Some(&second), &new, &ctx)
+            .update_row(&store, &TableHandle::Int(1), &second, &new, update_record_opt(false, ctx.ignore_err(), &ctx), &ctx)
             .unwrap();
         assert_eq!(buffer.get(&key(43, 1)), original_first);
         assert_eq!(buffer.get(&key(44, 1)), Some(None));
@@ -303,7 +373,7 @@ use tidb_kv::Key;
             let row = [Datum::Int(7)];
             let handle = TableHandle::Int(1);
             table
-                .insert_row_with_row_id_checked(&mut store, &row, Some(1), 0, &ctx, lazy)
+                .add_record(&store, &row, Some(1), AddRecordOpt::new().with_dup_key_check(if lazy { DupKeyCheckMode::Lazy } else { DupKeyCheckMode::InPlace }), &ctx)
                 .unwrap();
             let keys = buffer.staged_keys();
             assert_eq!(keys.len(), 3);
@@ -324,7 +394,7 @@ use tidb_kv::Key;
 
             let checkpoint = buffer.checkpoint();
             table
-                .delete_row_with_old_context(&mut store, &handle, &row, &ctx)
+                .remove_record(&store, &handle, &row, &ctx)
                 .unwrap();
             for key in &keys {
                 let flag = flags(&buffer, key);
@@ -341,7 +411,7 @@ use tidb_kv::Key;
 
             let updated = [Datum::Int(8)];
             table
-                .update_row_with_old_context(&mut store, &handle, Some(&row), &updated, &ctx)
+                .update_row(&store, &handle, &row, &updated, update_record_opt(false, ctx.ignore_err(), &ctx), &ctx)
                 .unwrap();
             assert_eq!(buffer.staged_keys().len(), 5);
             for key in buffer.staged_keys() {
@@ -369,7 +439,7 @@ use tidb_kv::Key;
             }
             // A reinsert over a local deletion retains the first assertion.
             table
-                .insert_row_with_row_id_checked(&mut store, &updated, Some(1), 0, &ctx, true)
+                .add_record(&store, &updated, Some(1), AddRecordOpt::new().with_dup_key_check(DupKeyCheckMode::Lazy), &ctx)
                 .unwrap();
             for key in buffer.staged_keys() {
                 assert!(flags(&buffer, &key).has_assert_exist());
@@ -398,7 +468,7 @@ use tidb_kv::Key;
                 buffer.delete(key).unwrap();
             }
             table
-                .insert_row_with_row_id_checked(&mut store, &updated, Some(1), 0, &ctx, true)
+                .add_record(&store, &updated, Some(1), AddRecordOpt::new().with_dup_key_check(DupKeyCheckMode::Lazy), &ctx)
                 .unwrap();
             for key in buffer.staged_keys() {
                 let flag = flags(&buffer, &key);
@@ -416,11 +486,11 @@ use tidb_kv::Key;
             snapshot.lock().unwrap().data.clear();
             table.set_pk_handle_offset(0);
             table
-                .insert_row_with_row_id_checked(&mut store, &row, None, 0, &ctx, false)
+                .add_record(&store, &row, None, AddRecordOpt::new(), &ctx)
                 .unwrap();
             publish(&buffer, &snapshot);
             table
-                .update_row_with_old_context(&mut store, &TableHandle::Int(7), Some(&row), &updated, &ctx)
+                .update_row(&store, &TableHandle::Int(7), &row, &updated, update_record_opt(false, ctx.ignore_err(), &ctx), &ctx)
                 .unwrap();
             assert_eq!(buffer.staged_keys().len(), 6);
             for key in buffer.staged_keys() {
@@ -450,7 +520,7 @@ use tidb_kv::Key;
         let snapshot = std::sync::Arc::new(SharedMockSnapshot::new(snapshot));
         let buffer = MutationBuffer::new();
         let handle: Arc<dyn ClusterSnapshot> = Arc::clone(&snapshot) as _;
-        let mut store = ClusterTableStorage::new(buffer.clone(), handle);
+        let store = ClusterTableStorage::new(buffer.clone(), handle);
         let mut table = TableCommon::new(
             42,
             vec![tidb_table::column::Column {
@@ -496,7 +566,7 @@ use tidb_kv::Key;
         // In place: the committed duplicate is reported at statement time,
         // exactly Go's eager `txn.Get` arm finding the key.
         let error = table
-            .insert_row_with_row_id_checked(&mut store, &row, Some(1), 0, &ctx, false)
+            .add_record(&store, &row, Some(1), AddRecordOpt::new(), &ctx)
             .unwrap_err();
         assert!(matches!(
             error,
@@ -509,7 +579,7 @@ use tidb_kv::Key;
         // and stages the row presumed absent for the commit to verify.
         let error_count = snapshot.lock().unwrap().gets.len();
         table
-            .insert_row_with_row_id_checked(&mut store, &row, Some(1), 0, &ctx, true)
+            .add_record(&store, &row, Some(1), AddRecordOpt::new().with_dup_key_check(DupKeyCheckMode::Lazy), &ctx)
             .unwrap();
         assert_eq!(snapshot.lock().unwrap().gets.len(), error_count);
         let marks = buffer.take_presume_not_exists();
@@ -528,7 +598,7 @@ use tidb_kv::Key;
         let checkpoint = buffer.checkpoint();
         assert!(
             matches!(
-                table.insert_row_with_row_id_checked(&mut store, &row, Some(2), 0, &ctx, true),
+                table.add_record(&store, &row, Some(2), AddRecordOpt::new().with_dup_key_check(DupKeyCheckMode::Lazy), &ctx),
                 Err(tidb_table::tables::KvTableError::Mysql(error))
                     if error.equal(&tidb_kv::kv_errors::ERR_KEY_EXISTS)
                         && error.message.starts_with("Duplicate entry '7' for key")
@@ -538,7 +608,7 @@ use tidb_kv::Key;
         buffer.restore(checkpoint);
         buffer.delete(index_key.clone()).unwrap();
         table
-            .insert_row_with_row_id_checked(&mut store, &row, Some(2), 0, &ctx, true)
+            .add_record(&store, &row, Some(2), AddRecordOpt::new().with_dup_key_check(DupKeyCheckMode::Lazy), &ctx)
             .unwrap();
         assert!(
             !buffer.take_presume_not_exists().contains(&index_key),
@@ -550,13 +620,14 @@ use tidb_kv::Key;
         snapshot.lock().unwrap().fail_with =
             Some(StorageError::Backend("index read failed".to_owned()));
         let error = table
-            .insert_row_with_row_id_checked_without_primary_duplicate_check(&mut store, &[Datum::Int(8)],
+            .add_record(
+                &store,
+                &[Datum::Int(8)],
                 Some(3),
-                0,
+                AddRecordOpt::new(),
                 &ctx,
-                false,
             )
-            .expect_err("a failed eager index read is not an absent key");
+            .expect_err("a failed eager read is not an absent key");
         assert!(
             matches!(error, tidb_table::tables::KvTableError::Storage(StorageError::Backend(detail)) if detail.contains("index read failed"))
         );
@@ -664,9 +735,12 @@ use tidb_kv::Key;
                 let candidate = [Datum::Int(3), Datum::Int(3)];
                 let result = match operation {
                     "insert" => table.insert_row(&mut store, &candidate, &ctx).map(|_| ()),
-                    "update" | "partial_update" => table.update_row_with_old_context(&mut store, &TableHandle::Int(1),
-                        Some(&old),
+                    "update" | "partial_update" => table.update_row(
+                        &store,
+                        &TableHandle::Int(1),
+                        &old,
                         &[Datum::Int(1), Datum::Int(3)],
+                        update_record_opt(false, ctx.ignore_err(), &ctx),
                         &ctx,
                     ),
                     "conflicts" => {

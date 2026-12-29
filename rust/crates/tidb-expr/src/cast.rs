@@ -22,9 +22,9 @@ use crate::Decimal;
 use crate::{Datum, EvalError};
 use tidb_ast::CastType;
 use tidb_datatype::{
-    number_to_duration, ConversionFlags, Converted, DatumValueError, EvalType, FieldType, FieldTypeCode,
-    ScalarConversionEvent, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME, JSON_TYPE_CODE_DURATION,
-    JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP,
+    number_to_duration, ConversionFlags, Converted, DatumValueError, EvalType, FieldType,
+    FieldTypeCode, ScalarConversionEvent, JSON_TYPE_CODE_DATE, JSON_TYPE_CODE_DATETIME,
+    JSON_TYPE_CODE_DURATION, JSON_TYPE_CODE_STRING, JSON_TYPE_CODE_TIMESTAMP,
 };
 
 /// Go's protobuf cast-as-string signatures retain the complete wire field
@@ -72,9 +72,8 @@ pub(crate) fn finish_string_cast(
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &warnings,
     );
-    let converted =
-        tidb_datatype::produce_str_with_specified_tp(bytes, target, false, &context)
-            .map_err(|_| EvalError::Unsupported("protobuf string production"))?;
+    let converted = tidb_datatype::produce_str_with_specified_tp(bytes, target, false, &context)
+        .map_err(|_| EvalError::Unsupported("protobuf string production"))?;
     if let Some(error) = converted.error {
         return Err(EvalError::Conversion(error));
     }
@@ -114,7 +113,6 @@ pub(crate) fn eval_numeric_cast_with_type(
     in_union: bool,
     ctx: &dyn crate::Columns,
 ) -> Result<Datum, EvalError> {
-    use tidb_datatype::{DecimalError, MyDecimal};
     let warnings = crate::constant::ConversionWarnings(ctx);
     let zone = ctx.time_zone();
     let context = tidb_datatype::ConversionContext::new(
@@ -122,11 +120,6 @@ pub(crate) fn eval_numeric_cast_with_type(
         tidb_datatype::ConversionLocation::from_time_zone(&zone),
         &warnings,
     );
-    let handle = |error| {
-        context
-            .handle_truncate(error)
-            .map_or(Ok(()), |error| Err(EvalError::Conversion(error)))
-    };
     let in_union_unsigned = in_union && target.is_unsigned();
     let value = match value {
         // Go `builtinCastIntAs{Real,Decimal}Sig`: `b.inUnion &&
@@ -170,256 +163,328 @@ pub(crate) fn eval_numeric_cast_with_type(
         }
         value => value,
     };
+    let cast = NumericCast {
+        source,
+        arg,
+        source_field,
+        target,
+        in_union,
+        ctx,
+        context,
+    };
     match target.eval_type() {
-        EvalType::Decimal => {
-            let decimal = if source == EvalType::String {
-                let bytes = value
-                    .as_raw_bytes()
-                    .ok_or(EvalError::Unsupported("decimal cast string"))?;
-                let text = String::from_utf8_lossy(bytes);
-                let text = text.trim();
-                // Go `builtinCastStringAsDecimalSig`: the negative text is
-                // not parsed, so it reports no truncation.
-                let text = if in_union_unsigned && text.len() > 1 && text.starts_with('-') {
-                    "0"
-                } else {
-                    text
-                };
-                let (decimal, error) = MyDecimal::from_string(text.as_bytes());
-                let error = error.map(|error| match error {
-                    DecimalError::Truncated => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                        .generate(tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text)),
-                    DecimalError::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-                    DecimalError::BadNumber => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
-                    // Go `MyDecimal.FromString` names what follows the sign.
-                    DecimalError::TruncatedWrongValue => tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                        .generate(tidb_datatype::types_errors::truncated_wrong_value_text(
+        EvalType::Decimal => cast.as_decimal(value),
+        EvalType::Real => cast.as_real(value),
+        EvalType::Int => cast.as_int(value),
+        _ => Err(EvalError::Unsupported("non-numeric cast result")),
+    }
+}
+
+/// What the numeric cast signatures share.
+struct NumericCast<'a> {
+    source: EvalType,
+    arg: Option<&'a crate::expression::Expression>,
+    source_field: Option<&'a FieldType>,
+    target: &'a FieldType,
+    in_union: bool,
+    ctx: &'a dyn crate::Columns,
+    context: tidb_datatype::ConversionContext<'a>,
+}
+
+impl NumericCast<'_> {
+    fn in_union_unsigned(&self) -> bool {
+        self.in_union && self.target.is_unsigned()
+    }
+
+    fn handle(&self, error: Option<tidb_terror::TerrorError>) -> Result<(), EvalError> {
+        self.context
+            .handle_truncate(error)
+            .map_or(Ok(()), |error| Err(EvalError::Conversion(error)))
+    }
+
+    /// Go `builtinCast*AsDecimalSig`.
+    fn as_decimal(&self, value: Datum) -> Result<Datum, EvalError> {
+        use tidb_datatype::{DecimalError, MyDecimal};
+        let decimal = if self.source == EvalType::String {
+            let bytes = value
+                .as_raw_bytes()
+                .ok_or(EvalError::Unsupported("decimal cast string"))?;
+            let text = String::from_utf8_lossy(bytes);
+            let text = text.trim();
+            // Go `builtinCastStringAsDecimalSig`: the negative text is
+            // not parsed, so it reports no truncation.
+            let text = if self.in_union_unsigned() && text.len() > 1 && text.starts_with('-') {
+                "0"
+            } else {
+                text
+            };
+            let (decimal, error) = MyDecimal::from_string(text.as_bytes());
+            let error = error.map(|error| match error {
+                DecimalError::Truncated => {
+                    tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(
+                        tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &text),
+                    )
+                }
+                // Go `MyDecimal.FromString` names what follows the sign.
+                DecimalError::TruncatedWrongValue => {
+                    tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(
+                        tidb_datatype::types_errors::truncated_wrong_value_text(
                             "DECIMAL",
                             text.strip_prefix(['-', '+']).unwrap_or(text),
-                        )),
-                });
-                handle(error)?;
-                Decimal::from_my_decimal(&decimal)
-            } else if let Datum::Real(value) | Datum::Float32(value) = value {
-                // Go `builtinCastRealAsDecimalSig`: `!b.inUnion || val >= 0`
-                // reads the float, whatever the target's sign.
-                let value = if in_union && value < 0.0 { 0.0 } else { value };
-                let (decimal, error) = MyDecimal::from_float64(value);
-                match error {
-                    // The cast signature explicitly ignores fraction loss.
-                    None | Some(DecimalError::Truncated) => {}
-                    Some(DecimalError::Overflow) => match ctx.truncate_level() {
-                        crate::ErrorLevel::Error => {
-                            return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()))
-                        }
-                        crate::ErrorLevel::Warn => ctx.append_go_warning(
-                            &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                            &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", arg.and_then(|arg| crate::scalar_function::string_with_ctx(arg, ctx))
-                                    .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(value)))),
-                                crate::ErrorLevel::Ignore => {}
-                                },
-                                Some(_) => {
-                                return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone()))
-                                }
-                                }
-                                Decimal::from_my_decimal(&decimal)
-                                } else {
-                                let (decimal, error) = value
-                                .to_decimal_with_context(&context)
-                                .map_err(|_| EvalError::Unsupported("numeric cast decimal source"))?;
-                                // JSON conversion already applies its type context; numeric
-                                // sources return their original diagnostic to the expression.
-                                handle(error)?;
-                                decimal
-                                };
-                                let result =
-                                tidb_datatype::produce_dec_with_specified_tp(decimal, target, &context);
-                                handle(result.error)?;
-                                Ok(result.value)
-                                }
-                                EvalType::Real => {
-                                if source == EvalType::String {
-                                let result = str_to_real_for_cast(&value, ctx)?;
-                                let result = if in_union_unsigned && result < 0.0 { 0.0 } else { result };
-                                let result =
-                                tidb_datatype::produce_float_with_type_in_context(result, target, &context);
-                                return result
-                                .error
-                                .map_or(Ok(result.value), |error| Err(EvalError::Conversion(error)));
-                                }
-                                if matches!(value, Datum::Json(_)) {
-                                let converted = value
-                                .to_f64_in_context(&context)
-                                .map_err(|_| EvalError::Unsupported("JSON real conversion"))?;
-                                return converted.error.map_or(Ok(converted.value), |error| {
-                                Err(EvalError::Conversion(error))
-                                });
-                                }
-                                let converted = value
-                                .to_f64()
-                                .map_err(|_| EvalError::Unsupported("real cast source"))?;
-                                if converted.event.is_some() {
-                                handle(Some(tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(
-                                tidb_datatype::types_errors::truncated_wrong_value_text("FLOAT", datum_sql_string(&value)?),
-                                )))?;
-                                }
-                                // Go `builtinCastRealAsRealSig`.
-                                if in_union_unsigned && source == EvalType::Real && converted.value < 0.0 {
-                                return Ok(Datum::Real(0.0));
-                                }
-                                Ok(Datum::Real(converted.value))
-                                }
-                                EvalType::Int => {
-                                // Go `builtinCastDurationAsIntSig`: a YEAR result
-                                // type converts through `Duration.ConvertToYear`.
-                                if let (Datum::Duration(_), FieldTypeCode::Year) = (&value, target.code()) {
-                                return cast_to_year(&value, ctx);
-                                }
-                                let unsigned = target.is_unsigned();
-                                let integer = |value: i64| {
-                                if unsigned {
-                                Datum::UInt(value as u64)
-                                } else {
-                                Datum::Int(value)
-                                }
-                                };
-                                match value {
-                                // Go `builtinCastIntAsIntSig`: the int64 the
-                                // argument evaluates to, negative, is 0.
-                                Datum::Int(value) if in_union_unsigned && value < 0 => Ok(integer(0)),
-                                Datum::UInt(value) if in_union_unsigned && (value as i64) < 0 => {
-                                Ok(integer(0))
-                                }
-                                Datum::Int(value) => Ok(integer(value)),
-                                Datum::UInt(value) => Ok(integer(value as i64)),
-                                // Go `builtinCastRealAsIntSig`.
-                                Datum::Real(value) | Datum::Float32(value)
-                                if in_union_unsigned && value < 0.0 =>
-                                {
-                                Ok(integer(0))
-                                }
-                                // Go `builtinCastStringAsIntSig`.
-                                Datum::String(_) | Datum::Bytes(_)
-                                if in_union_unsigned
-                                && source == EvalType::String
-                                && value.as_raw_bytes().is_some_and(|bytes| {
-                                let text = String::from_utf8_lossy(bytes);
-                                let text = text.trim();
-                                text.len() > 1 && text.starts_with('-')
-                                }) =>
-                                {
-                                Ok(integer(0))
-                                }
-                                Datum::Real(value) | Datum::Float32(value) => {
-                                let result = if unsigned {
-                                tidb_datatype::convert_float_to_uint(
-                                ctx.type_flags(),
-                                value,
-                                u64::MAX,
-                                FieldTypeCode::LongLong,
-                                )
-                                .map(|value| value as i64)
-                                .map_err(|(value, error)| (value as i64, error))
-                                } else {
-                                tidb_datatype::convert_float_to_int(
-                                value,
-                                i64::MIN,
-                                i64::MAX,
-                                FieldTypeCode::LongLong,
-                                )
-                                };
-                                // Numeric conversion primitives return a saturated value beside the error.
-                                match result {
-                                Ok(value) => Ok(integer(value)),
-                                Err((converted, _error)) => {
-                                handle(Some(tidb_datatype::types_errors::ERR_OVERFLOW.generate(format!(
+                        ),
+                    )
+                }
+                error => error.to_error(),
+            });
+            self.handle(error)?;
+            Decimal::from_my_decimal(&decimal)
+        } else if let Datum::Real(value) | Datum::Float32(value) = value {
+            // Go `builtinCastRealAsDecimalSig`: `!b.inUnion || val >= 0`
+            // reads the float, whatever the target's sign.
+            let value = if self.in_union && value < 0.0 {
+                0.0
+            } else {
+                value
+            };
+            let (decimal, error) = MyDecimal::from_float64(value);
+            match error {
+                // The cast signature explicitly ignores fraction loss.
+                None | Some(DecimalError::Truncated) => {}
+                Some(DecimalError::Overflow) => match self.ctx.truncate_level() {
+                    crate::Level::Error => {
+                        return Err(EvalError::Conversion(
+                            tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+                        ))
+                    }
+                    crate::Level::Warn => self.ctx.append_go_warning(
+                        &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
+                        &tidb_datatype::types_errors::truncated_wrong_value_text(
+                            "DECIMAL",
+                            self.arg
+                                .and_then(|arg| {
+                                    crate::scalar_function::string_with_ctx(arg, self.ctx)
+                                })
+                                .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(value)),
+                        ),
+                    ),
+                    crate::Level::Ignore => {}
+                },
+                Some(_) => {
+                    return Err(EvalError::Conversion(
+                        tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
+                    ))
+                }
+            }
+            Decimal::from_my_decimal(&decimal)
+        } else {
+            let (decimal, error) = value
+                .to_decimal_with_context(&self.context)
+                .map_err(|_| EvalError::Unsupported("numeric cast decimal source"))?;
+            // JSON conversion already applies its type context; numeric
+            // sources return their original diagnostic to the expression.
+            self.handle(error)?;
+            decimal
+        };
+        let result =
+            tidb_datatype::produce_dec_with_specified_tp(decimal, self.target, &self.context);
+        self.handle(result.error)?;
+        Ok(result.value)
+    }
+
+    /// Go `builtinCast*AsRealSig`.
+    fn as_real(&self, value: Datum) -> Result<Datum, EvalError> {
+        if self.source == EvalType::String {
+            let result = str_to_real_for_cast(&value, self.ctx)?;
+            let result = if self.in_union_unsigned() && result < 0.0 {
+                0.0
+            } else {
+                result
+            };
+            let result = tidb_datatype::produce_float_with_type_in_context(
+                result,
+                self.target,
+                &self.context,
+            );
+            return result
+                .error
+                .map_or(Ok(result.value), |error| Err(EvalError::Conversion(error)));
+        }
+        if matches!(value, Datum::Json(_)) {
+            let converted = value
+                .to_f64_in_context(&self.context)
+                .map_err(|_| EvalError::Unsupported("JSON real conversion"))?;
+            return converted.error.map_or(Ok(converted.value), |error| {
+                Err(EvalError::Conversion(error))
+            });
+        }
+        let converted = value
+            .to_f64()
+            .map_err(|_| EvalError::Unsupported("real cast source"))?;
+        if converted.event.is_some() {
+            self.handle(Some(
+                tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(
+                    tidb_datatype::types_errors::truncated_wrong_value_text(
+                        "FLOAT",
+                        datum_sql_string(&value)?,
+                    ),
+                ),
+            ))?;
+        }
+        // Go `builtinCastRealAsRealSig`.
+        if self.in_union_unsigned() && self.source == EvalType::Real && converted.value < 0.0 {
+            return Ok(Datum::Real(0.0));
+        }
+        Ok(Datum::Real(converted.value))
+    }
+
+    /// Go `builtinCast*AsIntSig`.
+    fn as_int(&self, value: Datum) -> Result<Datum, EvalError> {
+        // Go `builtinCastDurationAsIntSig`: a YEAR result
+        // type converts through `Duration.ConvertToYear`.
+        if let (Datum::Duration(_), FieldTypeCode::Year) = (&value, self.target.code()) {
+            return cast_to_year(&value, self.ctx);
+        }
+        let unsigned = self.target.is_unsigned();
+        let integer = |value: i64| {
+            if unsigned {
+                Datum::UInt(value as u64)
+            } else {
+                Datum::Int(value)
+            }
+        };
+        match value {
+            // Go `builtinCastIntAsIntSig`: the int64 the
+            // argument evaluates to, negative, is 0.
+            Datum::Int(value) if self.in_union_unsigned() && value < 0 => Ok(integer(0)),
+            Datum::UInt(value) if self.in_union_unsigned() && (value as i64) < 0 => Ok(integer(0)),
+            Datum::Int(value) => Ok(integer(value)),
+            Datum::UInt(value) => Ok(integer(value as i64)),
+            // Go `builtinCastRealAsIntSig`.
+            Datum::Real(value) | Datum::Float32(value)
+                if self.in_union_unsigned() && value < 0.0 =>
+            {
+                Ok(integer(0))
+            }
+            // Go `builtinCastStringAsIntSig`.
+            Datum::String(_) | Datum::Bytes(_)
+                if self.in_union_unsigned()
+                    && self.source == EvalType::String
+                    && value.as_raw_bytes().is_some_and(|bytes| {
+                        let text = String::from_utf8_lossy(bytes);
+                        let text = text.trim();
+                        text.len() > 1 && text.starts_with('-')
+                    }) =>
+            {
+                Ok(integer(0))
+            }
+            Datum::Real(value) | Datum::Float32(value) => {
+                let result = if unsigned {
+                    tidb_datatype::convert_float_to_uint(
+                        self.ctx.type_flags(),
+                        value,
+                        u64::MAX,
+                        FieldTypeCode::LongLong,
+                    )
+                    .map(|value| value as i64)
+                    .map_err(|(value, error)| (value as i64, error))
+                } else {
+                    tidb_datatype::convert_float_to_int(
+                        value,
+                        i64::MIN,
+                        i64::MAX,
+                        FieldTypeCode::LongLong,
+                    )
+                };
+                // Numeric conversion primitives return a saturated value beside the error.
+                match result {
+                    Ok(value) => Ok(integer(value)),
+                    Err((converted, _error)) => {
+                        self.handle(Some(tidb_datatype::types_errors::ERR_OVERFLOW.generate(
+                            format!(
                                 "constant {} overflows bigint",
                                 tidb_datatype::format_float_g_shortest(tidb_datatype::round_float(
-                                value
+                                    value
                                 )),
-                                ))))?;
-                                Ok(integer(converted))
-                                }
-                                }
-                                }
-                                Datum::Decimal(value) => {
-                                let rounded = value.round_to_scale(0);
-                                let (result, error) = if unsigned {
-                                let (value, error) = rounded.to_u64_trunc();
-                                (value as i64, error)
-                                } else {
-                                rounded.to_i64_trunc()
-                                };
-                                if error.is_some() {
-                                let error = tidb_datatype::types_errors::ERR_OVERFLOW.clone();
-                                match ctx.truncate_level() {
-                                crate::ErrorLevel::Error => return Err(EvalError::Conversion(error)),
-                                crate::ErrorLevel::Warn => ctx.append_go_warning(
-                                    &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                                    &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value),
-                                ),
-                                crate::ErrorLevel::Ignore => {}
-                                }
-                                }
-                                Ok(integer(result))
-                                }
-                                value @ Datum::Json(_) => {
-                                let converted = value
-                                .convert_to_in_context(
-                                &FieldType::new(FieldTypeCode::LongLong).with_unsigned(unsigned),
-                                &context,
-                                &zone,
-                                )
-                                .map_err(|_| EvalError::Unsupported("JSON integer conversion"))?;
-                                handle(converted.error)?;
-                                Ok(converted.value)
-                                }
-                                value => eval_cast_value(
-                                if unsigned {
-                                &CastType::Unsigned
-                                } else {
-                                &CastType::Signed
-                                },
-                                value,
-                                source_field,
-                                ctx,
-                                ),
-                                }
-                                }
-                                _ => Err(EvalError::Unsupported("non-numeric cast result")),
-                                }
-                                }
-                                
-                                /// Internal marker used when a wrapper carries Go's `UnspecifiedLength`
-                                /// decimal scale through the AST-facing `CastType::Decimal` (whose fields are
-                                /// unsigned).  A wrapper cast with an unspecified scale must preserve the
-                                /// source value; mapping `-1` to the ordinary `0` scale would round every
-                                /// fractional value to an integer before Go's constant-refinement step.
-                                pub(crate) const UNSPECIFIED_CAST_SCALE: u32 = u32::MAX;
-                                
-                                /// Go `castJSONAsArrayFunctionSig.evalJSON` (`builtin_cast.go`): the JSON
-                                /// array a multi-valued index stores, each element converted to the array's
-                                /// element type. A scalar is a one-element array; an object is refused.
-                                /// Conversions run under Go's `fakeSctx` (`StrictFlags`), so any truncation
-                                /// or overflow is an error rather than a warning.
-                                pub(crate) fn eval_json(
-                                value: Datum,
-                                ret_type: &FieldType,
-                                ) -> Result<Datum, EvalError> {
-                                let json = match value {
-                                Datum::Null => return Ok(Datum::Null),
-                                Datum::Json(json) => json,
-                                _ => {
-                                return Err(EvalError::Unsupported(
-                                "CAST(... AS ... ARRAY) received a non-JSON argument",
-                                ))
-                                }
-                                };
-                                if json.type_code() == tidb_datatype::JSON_TYPE_CODE_OBJECT {
-                                return Err(EvalError::NotImplemented(
-                                "CAST-ing JSON OBJECT type to array".into(),
                             ),
-                        );
+                        )))?;
+                        Ok(integer(converted))
+                    }
+                }
+            }
+            Datum::Decimal(value) => {
+                let rounded = value.round_to_scale(0);
+                let (result, error) = if unsigned {
+                    let (value, error) = rounded.to_uint();
+                    (value as i64, error)
+                } else {
+                    rounded.to_int()
+                };
+                if error.is_some() {
+                    let error = tidb_datatype::types_errors::ERR_OVERFLOW.clone();
+                    match self.ctx.truncate_level() {
+                        crate::Level::Error => return Err(EvalError::Conversion(error)),
+                        crate::Level::Warn => self.ctx.append_go_warning(
+                            &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
+                            &tidb_datatype::types_errors::truncated_wrong_value_text(
+                                "DECIMAL", &value,
+                            ),
+                        ),
+                        crate::Level::Ignore => {}
+                    }
+                }
+                Ok(integer(result))
+            }
+            value @ Datum::Json(_) => {
+                let converted = value
+                    .convert_to_in_context(
+                        &FieldType::new(FieldTypeCode::LongLong).with_unsigned(unsigned),
+                        &self.context,
+                        &self.ctx.time_zone(),
+                    )
+                    .map_err(|_| EvalError::Unsupported("JSON integer conversion"))?;
+                self.handle(converted.error)?;
+                Ok(converted.value)
+            }
+            value => eval_cast_value(
+                if unsigned {
+                    &CastType::Unsigned
+                } else {
+                    &CastType::Signed
+                },
+                value,
+                self.source_field,
+                self.ctx,
+            ),
+        }
+    }
+}
+
+/// Internal marker used when a wrapper carries Go's `UnspecifiedLength`
+/// decimal scale through the AST-facing `CastType::Decimal` (whose fields are
+/// unsigned).  A wrapper cast with an unspecified scale must preserve the
+/// source value; mapping `-1` to the ordinary `0` scale would round every
+/// fractional value to an integer before Go's constant-refinement step.
+pub(crate) const UNSPECIFIED_CAST_SCALE: u32 = u32::MAX;
+
+/// Go `castJSONAsArrayFunctionSig.evalJSON` (`builtin_cast.go`): the JSON
+/// array a multi-valued index stores, each element converted to the array's
+/// element type. A scalar is a one-element array; an object is refused.
+/// Conversions run under Go's `fakeSctx` (`StrictFlags`), so any truncation
+/// or overflow is an error rather than a warning.
+pub(crate) fn eval_json(value: Datum, ret_type: &FieldType) -> Result<Datum, EvalError> {
+    let json = match value {
+        Datum::Null => return Ok(Datum::Null),
+        Datum::Json(json) => json,
+        _ => {
+            return Err(EvalError::Unsupported(
+                "CAST(... AS ... ARRAY) received a non-JSON argument",
+            ))
+        }
+    };
+    if json.type_code() == tidb_datatype::JSON_TYPE_CODE_OBJECT {
+        return Err(EvalError::NotImplemented(
+            "CAST-ing JSON OBJECT type to array".into(),
+        ));
     }
     let element = ret_type.array_type();
     // Go resolves `convertJSON2Tp` before reading any element, so an
@@ -469,10 +534,14 @@ pub fn convert_json_2_tp(
             let text = item.as_string().unwrap_or_default().to_vec();
             // Go `ProduceStrWithSpecifiedTp`: only truncation can fail it,
             // which the port reports as an event.
-            let produced = tidb_datatype::produce_string_with_type(text, target, false)
-                .map_err(|_| EvalError::Unsupported("a multi-valued string element did not convert"))?;
+            let produced =
+                tidb_datatype::produce_string_with_type(text, target, false).map_err(|_| {
+                    EvalError::Unsupported("a multi-valued string element did not convert")
+                })?;
             if produced.event.is_some() {
-                return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_DATA_TOO_LONG.clone()));
+                return Err(EvalError::Conversion(
+                    tidb_datatype::types_errors::ERR_DATA_TOO_LONG.clone(),
+                ));
             }
             Ok(Datum::new_string_datum(produced.value))
         }
@@ -493,15 +562,17 @@ pub fn convert_json_2_tp(
                 Some(tidb_datatype::ScalarConversionEvent::Overflow(
                     tidb_datatype::ScalarConversionError::Overflow { value, target },
                 )) => {
-                    return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.generate(
-                        format!(
+                    return Err(EvalError::Conversion(
+                        tidb_datatype::types_errors::ERR_OVERFLOW.generate(format!(
                             "constant {value} overflows {}",
                             tidb_datatype::type_str(target)
-                        ),
-                    )));
+                        )),
+                    ));
                 }
                 Some(_) => {
-                    return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
+                    return Err(EvalError::Conversion(
+                        tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+                    ));
                 }
             }
             Ok(if unsigned {
@@ -519,7 +590,9 @@ pub fn convert_json_2_tp(
             }
             let converted = tidb_datatype::json_to_float(item);
             if converted.event.is_some() {
-                return Err(EvalError::Conversion(tidb_datatype::types_errors::ERR_OVERFLOW.clone()));
+                return Err(EvalError::Conversion(
+                    tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
+                ));
             }
             Ok(Datum::Real(converted.value))
         }
@@ -555,7 +628,9 @@ pub fn convert_json_2_tp(
             if code != JSON_TYPE_CODE_DURATION {
                 return Err(err_invalid_json_for_func_index());
             }
-            Ok(Datum::Duration(item.as_duration().map_err(json_eval_error)?))
+            Ok(Datum::Duration(
+                item.as_duration().map_err(json_eval_error)?,
+            ))
         }
         _ => Err(err_invalid_json_for_func_index()),
     }
@@ -575,7 +650,11 @@ fn array_element_json(value: Datum) -> Result<tidb_datatype::BinaryJSONValue, Ev
         Datum::Duration(duration) => {
             BinaryJSONValue::Binary(tidb_datatype::BinaryJSON::from_duration(duration))
         }
-        _ => return Err(EvalError::Unsupported("an array element of an unexpected type")),
+        _ => {
+            return Err(EvalError::Unsupported(
+                "an array element of an unexpected type",
+            ))
+        }
     })
 }
 
@@ -583,7 +662,9 @@ fn array_element_json(value: Datum) -> Result<tidb_datatype::BinaryJSONValue, Ev
 /// index name: the DML that evaluated the expression names the index
 /// (`completeError`).
 pub fn err_invalid_json_for_func_index() -> EvalError {
-    EvalError::Conversion(tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression).new_std(3903))
+    EvalError::Conversion(
+        tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression).new_std(3903),
+    )
 }
 
 fn json_eval_error(_: tidb_datatype::BinaryJSONError) -> EvalError {
@@ -593,10 +674,7 @@ fn json_eval_error(_: tidb_datatype::BinaryJSONError) -> EvalError {
 /// Go `builtinCastStringAsVectorFloat32Sig.evalVectorFloat32`
 /// (`ParseVectorFloat32`) and `builtinCastVectorFloat32AsVectorFloat32Sig`:
 /// the vector, then `CheckDimsFitColumn` of the target's length.
-pub(crate) fn cast_as_vector_float32(
-    v: Datum,
-    target: &FieldType,
-) -> Result<Datum, EvalError> {
+pub(crate) fn cast_as_vector_float32(v: Datum, target: &FieldType) -> Result<Datum, EvalError> {
     let converted = v
         .convert_to_in_context(
             target,
@@ -672,7 +750,15 @@ pub(crate) fn eval_cast(
         Datum::Enum(..) | Datum::Set(..) => EvalType::Int,
         _ => inferred.eval_type(),
     };
-    eval_numeric_cast_with_type(v, domain, None, Some(source.unwrap_or(&inferred)), &target, false, ctx)
+    eval_numeric_cast_with_type(
+        v,
+        domain,
+        None,
+        Some(source.unwrap_or(&inferred)),
+        &target,
+        false,
+        ctx,
+    )
 }
 
 fn eval_cast_value(
@@ -714,11 +800,12 @@ fn eval_cast_value(
         CastType::Unsigned => {
             report_int_truncation(&v, ctx)?;
             report_negative_string_unsigned(&v, ctx);
-            Ok(Datum::UInt(to_u64_unsigned(&v, ctx)))
+            Ok(Datum::UInt(to_u64_unsigned(&v, ctx)?))
         }
         CastType::Char { len, charset } => {
-            let (connection_charset, connection_collation) =
-                ctx.parser_charset_info().unwrap_or_else(|| ctx.connection_charset_info());
+            let (connection_charset, connection_collation) = ctx
+                .parser_charset_info()
+                .unwrap_or_else(|| ctx.connection_charset_info());
             let target_charset = charset
                 .as_deref()
                 .unwrap_or(connection_charset)
@@ -729,9 +816,7 @@ fn eval_cast_value(
                 None => connection_collation.to_owned(),
             };
             let target = FieldType::new(FieldTypeCode::VarString)
-                .with_flen(
-                    len.unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
-                )
+                .with_flen(len.unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH))
                 .with_charset_name(&target_charset)
                 .with_collation_name(&target_collation);
             // A binary argument reaches this cast already decoded: Go's
@@ -741,9 +826,7 @@ fn eval_cast_value(
         }
         CastType::Binary { len } => {
             let target = FieldType::new(FieldTypeCode::String)
-                .with_flen(
-                    len.unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH),
-                )
+                .with_flen(len.unwrap_or(tidb_datatype::UNSPECIFIED_LENGTH))
                 .with_charset_name("binary")
                 .with_collation_name("binary");
             eval_string_cast_with_type(v, source, &target, ctx)
@@ -768,17 +851,21 @@ fn eval_cast_value(
             let source_name = source
                 .map(|field_type| tidb_datatype::type_str(field_type.code()))
                 .unwrap_or("unspecified");
-            v.convert_to_in_context(&target, &tidb_datatype::ConversionContext::strict(), tidb_datatype::SessionTimeZone::utc_ref())
-                .map_err(|error| match error {
-                    DatumValueError::Unsupported(_, _) => {
-                        EvalError::Vector(format!("cannot cast from {source_name} to vector"))
-                    }
-                    error => EvalError::Vector(error.to_string()),
-                })
-                .and_then(|converted| match converted.error {
-                    None => Ok(converted.value),
-                    Some(error) => Err(EvalError::Vector(error.message().to_owned())),
-                })
+            v.convert_to_in_context(
+                &target,
+                &tidb_datatype::ConversionContext::strict(),
+                tidb_datatype::SessionTimeZone::utc_ref(),
+            )
+            .map_err(|error| match error {
+                DatumValueError::Unsupported(_, _) => {
+                    EvalError::Vector(format!("cannot cast from {source_name} to vector"))
+                }
+                error => EvalError::Vector(error.to_string()),
+            })
+            .and_then(|converted| match converted.error {
+                None => Ok(converted.value),
+                Some(error) => Err(EvalError::Vector(error.message().to_owned())),
+            })
         }
         CastType::Time { fsp } => cast_to_duration(&v, source, ctx, fsp.unwrap_or(0)),
         CastType::Json => crate::builtin_ext::cast_as_json(&v),
@@ -798,6 +885,100 @@ pub(crate) fn cast_to_duration(
     fsp: i64,
 ) -> Result<Datum, EvalError> {
     cast_to_duration_in(v, source, ctx, fsp, false)
+}
+
+/// Go `builtinCastJSONAsDurationSig.evalDuration`.
+fn cast_json_as_duration<'a>(
+    value: &tidb_datatype::BinaryJSON,
+    ctx: &dyn crate::Columns,
+    fsp: i64,
+    vectorized: bool,
+    shown: &dyn Fn() -> std::borrow::Cow<'a, str>,
+) -> Result<Datum, EvalError> {
+    match value.type_code() {
+        JSON_TYPE_CODE_DURATION => {
+            value
+                .as_duration()
+                .map(Datum::Duration)
+                .map_err(|_| EvalError::Unsupported("JSON duration payload"))
+        }
+        JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
+            let time = value
+                .as_time(fsp)
+                .map_err(|_| EvalError::Unsupported("JSON time payload"))?;
+            let duration = time
+                .to_duration()
+                .map_err(|_| EvalError::Unsupported("JSON time conversion"))?;
+            duration
+                .round_frac(fsp)
+                .map(Datum::Duration)
+                .map_err(|_| EvalError::Unsupported("JSON time precision"))
+        }
+        JSON_TYPE_CODE_STRING => {
+            let text = value
+                .unquote()
+                .map_err(|_| EvalError::Unsupported("JSON string payload"))?;
+            let parsed = parse_duration(ctx, &text, fsp);
+            let value = match parsed {
+                Ok(parsed) if parsed.event.is_none() => {
+                    return Ok(Datum::Duration(parsed.value))
+                }
+                Ok(parsed) => parsed.value,
+                Err(_) => tidb_datatype::MySqlDuration::from_raw_parts(0, 0),
+            };
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::truncated_wrong_value_text("time", &text),
+            )?;
+            Ok(Datum::Duration(value))
+        }
+        _ => {
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::truncated_wrong_value_text(
+                    if vectorized { "time" } else { "TIME" },
+                    shown(),
+                ),
+            )?;
+            Ok(Datum::Null)
+        }
+    }
+}
+
+/// Go `builtinCastIntAsDurationSig.evalDuration`.
+fn cast_int_as_duration(v: &Datum, ctx: &dyn crate::Columns, fsp: i64) -> Result<Datum, EvalError> {
+    let number = match v {
+        Datum::Int(value) => *value,
+        // Go's ETInt ABI is `int64`: an unsigned source reaches this
+        // signature through the same low-64-bit representation.
+        Datum::UInt(value) => *value as i64,
+        _ => return Err(EvalError::Unsupported("CAST AS TIME integer datum")),
+    };
+    match number_to_duration(number, fsp) {
+        Ok(Converted {
+            event: Some(ScalarConversionEvent::Overflow(_)),
+            ..
+        }) => {
+            ctx.handle_truncate_error(
+                tidb_datatype::types_errors::ERR_OVERFLOW
+                    .generate(tidb_datatype::types_errors::overflow_text("Duration", number)),
+            )?;
+            Ok(Datum::Null)
+        }
+        Ok(Converted {
+            event: None | Some(ScalarConversionEvent::RoundedToScale),
+            value,
+        }) => Ok(Datum::new_duration(value)),
+        // Go `NumberToDuration` makes the number positive before it reads
+        // the clock fields.
+        _ => {
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::truncated_wrong_value_text("time", number.unsigned_abs()),
+            )?;
+            Ok(Datum::Null)
+        }
+    }
 }
 
 /// [`cast_to_duration`] as Go's `builtinCast*AsDurationSig` runs it: a JSON
@@ -820,45 +1001,7 @@ pub(crate) fn cast_to_duration_in(
     let source_eval_type = source.map(FieldType::eval_type);
 
     if let Datum::Json(value) = v {
-        match value.type_code() {
-            JSON_TYPE_CODE_DURATION => {
-                return value
-                    .as_duration()
-                    .map(Datum::Duration)
-                    .map_err(|_| EvalError::Unsupported("JSON duration payload"))
-            }
-            JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
-                let time = value
-                    .as_time(fsp)
-                    .map_err(|_| EvalError::Unsupported("JSON time payload"))?;
-                let duration = time
-                    .to_duration()
-                    .map_err(|_| EvalError::Unsupported("JSON time conversion"))?;
-                return duration
-                    .round_frac(fsp)
-                    .map(Datum::Duration)
-                    .map_err(|_| EvalError::Unsupported("JSON time precision"));
-            }
-            JSON_TYPE_CODE_STRING => {
-                let text = value
-                    .unquote()
-                    .map_err(|_| EvalError::Unsupported("JSON string payload"))?;
-                let parsed = parse_duration(ctx, &text, fsp);
-                let value = match parsed {
-                    Ok(parsed) if parsed.event.is_none() => {
-                        return Ok(Datum::Duration(parsed.value))
-                    }
-                    Ok(parsed) => parsed.value,
-                    Err(_) => tidb_datatype::MySqlDuration::from_raw_parts(0, 0),
-                };
-                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", &text))?;
-                return Ok(Datum::Duration(value));
-            }
-            _ => {
-                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text(if vectorized { "time" } else { "TIME" }, shown()))?;
-                return Ok(Datum::Null);
-            }
-        }
+        return cast_json_as_duration(value, ctx, fsp, vectorized, &shown);
     }
 
     let numeric = matches!(
@@ -869,53 +1012,25 @@ pub(crate) fn cast_to_duration_in(
             v,
             Datum::Int(_) | Datum::UInt(_) | Datum::Real(_) | Datum::Float32(_) | Datum::Decimal(_)
         ));
-    let converted = if source_eval_type == Some(EvalType::Int)
+    if source_eval_type == Some(EvalType::Int)
         || (source_eval_type.is_none() && matches!(v, Datum::Int(_) | Datum::UInt(_)))
     {
-        let number = match v {
-            Datum::Int(value) => *value,
-            // Go's ETInt ABI is `int64`: an unsigned source reaches this
-            // signature through the same low-64-bit representation.
-            Datum::UInt(value) => *value as i64,
-            _ => return Err(EvalError::Unsupported("CAST AS TIME integer datum")),
-        };
-        let converted = number_to_duration(number, fsp);
-        match &converted {
-            Ok(Converted { event: Some(ScalarConversionEvent::Overflow(_)), .. }) => {
-                ctx.handle_truncate_error(
-                    tidb_datatype::types_errors::ERR_OVERFLOW.generate(
-                        tidb_datatype::types_errors::overflow_text("Duration", number),
-                    ),
-                )?;
-                return Ok(Datum::Null);
-            }
-            // Go `NumberToDuration` makes the number positive before it reads
-            // the clock fields.
-            Ok(Converted { event: Some(ScalarConversionEvent::Truncated), .. }) => {
-                crate::expression_errors::handle_truncate(
-                    ctx,
-                    &tidb_datatype::types_errors::truncated_wrong_value_text("time", number.unsigned_abs()),
-                )?;
-                return Ok(Datum::Null);
-            }
-            _ => {}
-        }
-        converted
-            .map(|converted| (Datum::new_duration(converted.value), converted.event))
-            .map_err(|error| DatumValueError::Comparison(error.to_string()))
-    } else if matches!(v, Datum::Time(_) | Datum::Duration(_)) {
+        return cast_int_as_duration(v, ctx, fsp);
+    }
+    let converted = if matches!(v, Datum::Time(_) | Datum::Duration(_)) {
         let zone = ctx.time_zone();
         v.convert_to_in_context(
             &target,
-            &tidb_datatype::ConversionContext::new(
-                ctx.type_flags(),
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
+            &tidb_datatype::ConversionContext::without_warnings(ctx.type_flags(), &zone),
             &zone,
         )
         // The conversion's error is the truncation this cast reports itself.
-        .map(|converted| (converted.value, converted.error.map(|_| ScalarConversionEvent::Truncated)))
+        .map(|converted| {
+            (
+                converted.value,
+                converted.error.map(|_| ScalarConversionEvent::Truncated),
+            )
+        })
     } else {
         parse_duration(ctx, &input, fsp)
             .map(|converted| (Datum::Duration(converted.value), converted.event))
@@ -925,14 +1040,20 @@ pub(crate) fn cast_to_duration_in(
     match converted {
         Ok((value, None | Some(ScalarConversionEvent::RoundedToScale))) => Ok(value),
         Ok((value, Some(_))) => {
-            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", shown()))?;
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::truncated_wrong_value_text("time", shown()),
+            )?;
             Ok(if numeric { Datum::Null } else { value })
         }
         Err(DatumValueError::Unsupported(_, _)) => {
             Err(EvalError::Unsupported("CAST AS TIME source datum"))
         }
         Err(_) => {
-            crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("time", shown()))?;
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::truncated_wrong_value_text("time", shown()),
+            )?;
             Ok(Datum::Null)
         }
     }
@@ -952,9 +1073,7 @@ pub(crate) fn cast_arg_as_duration(
         return Ok(value.clone());
     }
     let fsp = source
-        .filter(|field_type| {
-            field_type.code().is_type_time()
-        })
+        .filter(|field_type| field_type.code().is_type_time())
         .map_or(6, FieldType::decimal);
     cast_to_duration(value, source, ctx, fsp)
 }
@@ -1072,7 +1191,7 @@ pub(crate) fn to_i64_signed_in(v: &Datum, zone: &tidb_datatype::SessionTimeZone)
     match v {
         Datum::Int(i) => *i,
         Datum::UInt(i) => *i as i64,
-        Datum::Decimal(d) => d.round_to_i64_saturating(),
+        Datum::Decimal(d) => d.round_to_int().0,
         Datum::Real(f) => f.round_ties_even() as i64,
         Datum::String(_) | Datum::Bytes(_) => {
             str_int_prefix(&string_text(v).expect("a string value"))
@@ -1110,9 +1229,91 @@ pub(crate) fn to_i64_signed_with_warnings(
             _ => Err(EvalError::Unsupported("JSON signed conversion result")),
         };
     }
+    if let Some(integer) = number_as_int(v, false, ctx) {
+        return integer;
+    }
     report_int_truncation(v, ctx)?;
-    report_signed_overflow(v, ctx);
+    if let Some(text) = string_text(v) {
+        report_positive_string_signed_complement(&text, ctx);
+    }
     Ok(to_i64_signed_in(v, &ctx.time_zone()))
+}
+
+/// Go `builtinCastDecimalAsIntSig.evalInt`: the integer, the nearest bound for
+/// a value outside the target, and the error where the statement refuses a
+/// truncation. `warning` is the text where it warns. `clamp_negative` is Go's
+/// `b.inUnion` of an unsigned target.
+pub(crate) fn cast_decimal_as_int(
+    value: &tidb_datatype::MyDecimal,
+    unsigned: bool,
+    clamp_negative: bool,
+    ctx: &dyn crate::Columns,
+    warning: impl FnOnce() -> String,
+) -> (i64, Result<(), EvalError>) {
+    let mut to = tidb_datatype::MyDecimal::default();
+    if let Some(error) = value.round(&mut to, 0, tidb_datatype::RoundMode::HalfUp) {
+        return (0, Err(EvalError::Conversion(error.to_error())));
+    }
+    let (integer, error) = if !unsigned {
+        to.to_int()
+    } else if clamp_negative && to.is_negative() {
+        (0, None)
+    } else {
+        let (integer, error) = to.to_uint();
+        (integer as i64, error)
+    };
+    let handled = error.map_or(Ok(()), |error| match ctx.truncate_level() {
+        crate::Level::Error => Err(EvalError::Conversion(error.to_error())),
+        crate::Level::Warn => {
+            ctx.append_go_warning(&tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL, &warning());
+            Ok(())
+        }
+        crate::Level::Ignore => Ok(()),
+    });
+    (integer, handled)
+}
+
+/// Go `builtinCastRealAsIntSig.evalInt`, as [`cast_decimal_as_int`]. An
+/// unsigned target keeps the low 64 bits of a negative value
+/// (`AllowNegativeToUnsigned`).
+pub(crate) fn cast_real_as_int(
+    value: f64,
+    unsigned: bool,
+    clamp_negative: bool,
+    ctx: &dyn crate::Columns,
+) -> (i64, Result<(), EvalError>) {
+    let converted = if !unsigned {
+        tidb_datatype::convert_float_to_int(value, i64::MIN, i64::MAX, FieldTypeCode::LongLong)
+    } else if clamp_negative && value < 0.0 {
+        Ok(0)
+    } else {
+        tidb_datatype::convert_float_to_uint(ctx.type_flags(), value, u64::MAX, FieldTypeCode::LongLong)
+            .map(|value| value as i64)
+            .map_err(|(value, error)| (value as i64, error))
+    };
+    match converted {
+        Ok(integer) => (integer, Ok(())),
+        Err((bound, _)) => (
+            bound,
+            ctx.handle_truncate_error(tidb_datatype::types_errors::ERR_OVERFLOW.generate(format!(
+                "constant {} overflows bigint",
+                tidb_datatype::format_float_g_shortest(tidb_datatype::round_float(value))
+            ))),
+        ),
+    }
+}
+
+/// The integer of a decimal or a real for the row cast to BIGINT, `None` for
+/// any other value.
+fn number_as_int(v: &Datum, unsigned: bool, ctx: &dyn crate::Columns) -> Option<Result<i64, EvalError>> {
+    let (integer, handled) = match v {
+        Datum::Real(value) | Datum::Float32(value) => cast_real_as_int(*value, unsigned, false, ctx),
+        Datum::Decimal(value) => cast_decimal_as_int(value, unsigned, false, ctx, || {
+            tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", value)
+        }),
+        _ => return None,
+    };
+    Some(handled.map(|()| integer))
 }
 
 /// `UNSIGNED`'s own coercion. Integer and integer-string sources preserve
@@ -1141,8 +1342,11 @@ pub(crate) fn to_i64_signed_with_warnings(
 /// The result is [`Datum::UInt`], so downstream comparisons and arithmetic
 /// retain the domain instead of silently reinterpreting it as signed display
 /// text.
-fn to_u64_unsigned(v: &Datum, ctx: &dyn crate::Columns) -> u64 {
-    match v {
+fn to_u64_unsigned(v: &Datum, ctx: &dyn crate::Columns) -> Result<u64, EvalError> {
+    if let Some(integer) = number_as_int(v, true, ctx) {
+        return integer.map(|integer| integer as u64);
+    }
+    Ok(match v {
         // TiDB's integer cast reuses the low 64 bits for an ETInt source.
         // That is observable for `CAST(-5 AS UNSIGNED)`, which is
         // 18446744073709551611 rather than an error or a display-only wrap.
@@ -1157,88 +1361,11 @@ fn to_u64_unsigned(v: &Datum, ctx: &dyn crate::Columns) -> u64 {
         | Datum::Time(_)
         | Datum::Duration(_) => to_i64_signed_in(v, &ctx.time_zone()) as u64,
         Datum::UInt(i) => *i,
-        // A decimal rounds half-up then converts through the full u64 range
-        // (Go `MyDecimal.ToUint`): a negative value becomes 0, and a magnitude in
-        // `(i64::MAX, u64::MAX]` — the upper half of `UNSIGNED BIGINT` — is kept
-        // rather than saturated at `i64::MAX` by the signed path.
-        Datum::Decimal(d) => {
-            // Go's `convertDecimalStrToUint` reports the clamp, and the
-            // message carries the decimal's ORIGINAL text -- `'-2.0'`, not the
-            // rounded `-2`. The test is on the ROUNDED value, which is why
-            // `cast(-0.4 as unsigned)` is a silent 0 (it rounds to `-0`) while
-            // `cast(-1.5 as unsigned)` warns. Captured (`gorun`, default
-            // sql_mode): `select cast(-2.0 as unsigned)` -> 0 with
-            // `1292 Truncated incorrect DECIMAL value: '-2.0'`;
-            // `cast(1.5 as unsigned)` -> 2 with no warning at all.
-            if d.round_to_i64_saturating() < 0 {
-                ctx.append_go_warning(
-                    &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-                    &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &d),
-                );
-            }
-            d.round_to_u64_saturating()
-        }
-        // A real rounds half-to-even then converts across the full u64 range
-        // (Go `ConvertFloatToUint`), so its own upper half is kept too -- and
-        // its NEGATIVE half is kept as the low 64 bits rather than clamped.
-        Datum::Real(f) | Datum::Float32(f) => real_to_u64_saturating(*f, ctx),
         Datum::Null | Datum::MinNotNull | Datum::MaxValue => unreachable!("guarded by caller"),
         other => other
             .to_decimal()
-            .map_or(0, |converted| converted.value.round_to_u64_saturating()),
-    }
-}
-
-/// `CAST(real AS UNSIGNED)`: round half to even (Go `RoundFloat` =
-/// `math.RoundToEven`, the same rounding the signed real path uses), then Go
-/// `ConvertFloatToUint` across the full `u64` range. A magnitude past
-/// `u64::MAX` saturates to `u64::MAX` and reports overflow
-/// (`ConvertFloatToUint`'s `upperBound` clamp). Routing through the signed
-/// path instead would lose the upper half of `UNSIGNED BIGINT` at `i64::MAX`.
-///
-/// A NEGATIVE rounded value takes Go's `AllowNegativeToUnsigned` arm
-/// (`convert.go:171-176`): `uint64(int64(val))`, the SAME low-64-bit
-/// reinterpretation an integer source gets -- see [`to_u64_unsigned`]'s doc
-/// for the captures, and for why the DECIMAL source really does answer 0 here
-/// while this one does not.
-fn real_to_u64_saturating(f: f64, ctx: &dyn crate::Columns) -> u64 {
-    let rounded = f.round_ties_even();
-    if rounded < 0.0 {
-        // Go raises the overflow event on this arm and returns the value
-        // anyway. `overflow(val, tp)` prints the ROUNDED value with `%v`,
-        // which for a float64 is `strconv.FormatFloat(f, 'g', -1, 64)`.
-        // Captured under the DEFAULT (strict) sql_mode, where this is still a
-        // WARNING rather than a statement error, because
-        // `builtinCastRealAsIntSig` routes it through `HandleOverflow`.
-        ctx.append_go_warning(
-            &tidb_datatype::types_errors::ERR_OVERFLOW,
-            &format!(
-                "constant {} overflows bigint",
-                tidb_datatype::format_float_g_shortest(rounded)
-            ),
-        );
-        // Rust's saturating `as i64` reproduces Go's out-of-range `int64(...)`
-        // landing on `i64::MIN`, which is what makes `cast(-1e300 as
-        // unsigned)` 9223372036854775808 rather than 0.
-        (rounded as i64) as u64
-    } else if !rounded.is_finite() || rounded >= (u64::MAX as f64) {
-        // Go's big.Float.Uint64 returns the upper bound and an overflow
-        // status for +Inf and every rounded value at or beyond 2^64.  The
-        // statement context turns that status into the 1690 warning used by
-        // `builtinCastRealAsIntSig`.
-        ctx.append_go_warning(
-            &tidb_datatype::types_errors::ERR_OVERFLOW,
-            &format!(
-                "constant {} overflows bigint",
-                tidb_datatype::format_float_g_shortest(rounded)
-            ),
-        );
-        u64::MAX
-    } else {
-        // Rust's float-to-int cast is exact for the remaining in-range
-        // integral values, including the full upper half of UNSIGNED BIGINT.
-        rounded as u64
-    }
+            .map_or(0, |converted| converted.value.round_to_scale(0).to_uint().0),
+    })
 }
 
 /// Scans a MySQL-style INTEGER numeric prefix: optional leading
@@ -1273,64 +1400,6 @@ fn valid_int_prefix(text: &str) -> &str {
     &text[..valid_len]
 }
 
-/// Applies the statement's truncation level when `CAST(<string> AS
-/// SIGNED/UNSIGNED)` did not consume the whole operand, which is the point
-/// Go's `getValidIntPrefix` calls `Context.HandleTruncate`.
-///
-/// The `CAST(<number> AS SIGNED)` clamp's own warning, which is the only
-/// thing that says the value saturated:
-///
-///  * `builtinCastRealAsIntSig` (`builtin_cast.go:1367`) returns
-///    `ConvertFloatToInt`'s `ErrOverflow` (1690)
-///    "constant %v overflows bigint" -- printing the ROUNDED value.
-///  * `builtinCastDecimalAsIntSig` (`:1566`) aliases its own `ErrOverflow`
-///    to `ErrTruncatedWrongVal` (1292)
-///    "Truncated incorrect DECIMAL value: '%v'" -- printing the ORIGINAL
-///    decimal, not the rounded one.
-///
-/// Both are WARNINGS in the default (strict) sql_mode, captured: reads never
-/// fail. Go compares against `float64(upperBound)`, so the check is exact
-/// only in `f64`: `CAST(9223372036854775806.9e0 AS SIGNED)` is `i64::MAX`
-/// with NO warning, because the bound itself rounds up to the same `f64`.
-/// Go's `val >= float64(upperBound)` spares exactly that equal case and
-/// `val < float64(lowerBound)` is strict, which is why the range below is
-/// INCLUSIVE at both ends.
-///
-/// `RoundFloat` is `math.RoundToEven`, mirrored here, but NO input can
-/// observe it: an `f64` keeps a fractional part only below 2^52, while this
-/// arm fires only past 2^63, so the rounding is the identity for both the
-/// comparison and the printed text. It is kept because Go rounds; a fixture
-/// that pins it cannot exist.
-///
-/// SIGNED only. Go's UNSIGNED target takes the other branch of the same
-/// signature (`ConvertFloatToUint`/`MyDecimal.ToUint`), whose warning
-/// [`to_u64_unsigned`] already raises -- calling both would double it.
-fn report_signed_overflow(v: &Datum, ctx: &dyn crate::Columns) {
-    match v {
-        Datum::Real(value) | Datum::Float32(value) => {
-            let rounded = value.round_ties_even();
-            if !(i64::MIN as f64..=i64::MAX as f64).contains(&rounded) {
-                ctx.append_go_warning(
-                    &tidb_datatype::types_errors::ERR_OVERFLOW,
-                    &format!(
-                        "constant {} overflows bigint",
-                        tidb_datatype::format_float_g_shortest(rounded)
-                    ),
-                );
-            }
-        }
-        Datum::Decimal(value) if value.round_to_i64().is_none() => ctx.append_go_warning(
-            &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-            &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &value),
-        ),
-        _ => {
-            if let Some(text) = string_text(v) {
-                report_positive_string_signed_complement(&text, ctx);
-            }
-        }
-    }
-}
-
 fn report_positive_string_signed_complement(text: &str, ctx: &dyn crate::Columns) {
     let prefix = valid_int_prefix(text.trim());
     if prefix.starts_with('-') {
@@ -1348,9 +1417,13 @@ fn report_positive_string_signed_complement(text: &str, ctx: &dyn crate::Columns
     }
 }
 
+/// Applies the statement's truncation level when `CAST(<string> AS
+/// SIGNED/UNSIGNED)` did not consume the whole operand, which is the point
+/// Go's `getValidIntPrefix` calls `Context.HandleTruncate`.
+///
 /// Only a string-valued operand reaches Go's `builtinCastStringAsIntSig`;
-/// the numeric signatures have their own, overflow-shaped diagnostic, in
-/// [`report_signed_overflow`].
+/// the numeric signatures, [`cast_real_as_int`] and [`cast_decimal_as_int`],
+/// report an overflow.
 pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), EvalError> {
     // go re-reads a JSON document's MarshalJSON text through the same
     // string-integer scanner (`builtinCastJSONAsIntSig`'s StrToInt), so a
@@ -1395,9 +1468,13 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
     // (1690) naming the integer type, in place of the prefix's truncation. A
     // strict write refuses it; `handleOverflow` has a read warn with the
     // truncation's text.
-    if ctx.truncate_level() == crate::ErrorLevel::Error {
+    if ctx.truncate_level() == crate::Level::Error {
         return Err(EvalError::DataOutOfRange {
-            value: if prefix.starts_with('-') { "BIGINT" } else { "BIGINT UNSIGNED" },
+            value: if prefix.starts_with('-') {
+                "BIGINT"
+            } else {
+                "BIGINT UNSIGNED"
+            },
             expression: prefix.strip_prefix('+').unwrap_or(prefix).to_owned(),
         });
     }
@@ -1434,7 +1511,11 @@ fn int_prefix_overflows(prefix: &str) -> bool {
     } else if prefix.starts_with('-') {
         prefix.parse::<i64>().is_err()
     } else {
-        prefix.strip_prefix('+').unwrap_or(prefix).parse::<u64>().is_err()
+        prefix
+            .strip_prefix('+')
+            .unwrap_or(prefix)
+            .parse::<u64>()
+            .is_err()
     }
 }
 
@@ -1522,7 +1603,7 @@ fn exponent_prefix(s: &str) -> i32 {
 }
 
 /// `DOUBLE`/`FLOAT`'s own coercion: `Int`/`Decimal`/`Float` promote the
-/// same way `crate::ops::to_f64` already does for binary arithmetic; a
+/// same way `crate::coerce::to_f64_with_mysql_string` already does for binary arithmetic; a
 /// `Str` source reuses [`decimal_prefix`]'s own numeric-prefix scan
 /// (matching `DECIMAL`'s own string coercion, NOT `SIGNED`'s narrower
 /// digit-run-only one — confirmed via `goeval`: `CAST('3.5e1abc' AS
@@ -1566,7 +1647,13 @@ pub(crate) fn str_to_real_for_cast(v: &Datum, ctx: &dyn crate::Columns) -> Resul
     let text = v.go_bytes();
     let converted = tidb_datatype::str_to_float(text, true);
     if converted.event.is_some() {
-        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(text)))?;
+        crate::expression_errors::handle_truncate(
+            ctx,
+            &tidb_datatype::types_errors::truncated_wrong_value_text(
+                "DOUBLE",
+                tidb_datatype::float_warning_input(text),
+            ),
+        )?;
     }
     Ok(converted.value)
 }
@@ -1592,7 +1679,8 @@ pub(crate) fn parse_duration(
     ctx: &dyn crate::Columns,
     input: impl AsRef<[u8]>,
     fsp: i64,
-) -> Result<tidb_datatype::Converted<tidb_datatype::MySqlDuration>, tidb_datatype::DurationValueError> {
+) -> Result<tidb_datatype::Converted<tidb_datatype::MySqlDuration>, tidb_datatype::DurationValueError>
+{
     tidb_datatype::parse_duration_in_context(
         input,
         fsp,
@@ -1658,28 +1746,6 @@ pub(crate) fn cast_to_time_in(
     Ok(Datum::Time(time))
 }
 
-/// Go's repeated DATE-target rule: preserve the calendar fields and clear the
-/// clock before the typed value leaves the cast signature.
-fn truncate_clock_for_date(
-    mut time: tidb_datatype::Time,
-    kind: tidb_datatype::TimeType,
-) -> tidb_datatype::Time {
-    if kind != tidb_datatype::TimeType::Date {
-        return time;
-    }
-    let core = time.core_time();
-    time.set_core_time(tidb_datatype::CoreTime::from_date(
-        core.year() as u16,
-        core.month(),
-        core.day(),
-        0,
-        0,
-        0,
-        0,
-    ));
-    time
-}
-
 /// The `types.Time` Go's chosen `builtinCast*AsTimeSig` produces. `None` is
 /// Go's NULL (any warning already raised). Both explicit CAST and the
 /// argument-cast seam retain this native temporal value.
@@ -1702,78 +1768,25 @@ fn cast_to_time_value_in(
     fsp: Option<i64>,
     vectorized: bool,
 ) -> Result<Option<tidb_datatype::Time>, EvalError> {
-    let json_string;
     let is_json_string =
         matches!(v, Datum::Json(value) if value.type_code() == JSON_TYPE_CODE_STRING);
-    let v = if let Datum::Json(value) = v {
-        match value.type_code() {
-            JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
-                // Go's native JSON calendar signature only changes type/FSP.
-                // It neither rounds the packed clock nor runs Time.Convert.
-                let mut time = value
-                    .as_time(fsp.unwrap_or(6))
-                    .map_err(|_| EvalError::Unsupported("JSON calendar payload"))?;
-                time.set_kind(kind);
-                return Ok(Some(truncate_clock_for_date(time, kind)));
-            }
-            JSON_TYPE_CODE_DURATION => {
-                let duration = value
-                    .as_duration()
-                    .map_err(|_| EvalError::Unsupported("JSON duration payload"))?;
-                // Both of Go's JSON signatures convert at the duration's own
-                // fsp and round.
-                return cast_to_time_value_in(&Datum::Duration(duration), None, ctx, kind, fsp, false);
-            }
-            JSON_TYPE_CODE_STRING => {
-                json_string = Datum::new_string_datum(
-                    value
-                        .unquote()
-                        .map_err(|_| EvalError::Unsupported("JSON string payload"))?,
-                );
-                &json_string
-            }
-            _ => {
-                let label = match kind {
-                    tidb_datatype::TimeType::Date => "date",
-                    tidb_datatype::TimeType::DateTime => "datetime",
-                    tidb_datatype::TimeType::Timestamp => "timestamp",
-                };
-                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text(&label, &value))?;
-                return Ok(None);
-            }
-        }
-    } else {
-        v
-    };
-    if let Datum::Time(value) = v {
-        let flags = ctx.type_flags();
-        let zone = ctx.time_zone();
-        let (time, adjusted) = match value.convert_kind(
-            kind,
-            flags.ignore_zero_in_date_err(),
-            flags.ignore_invalid_date_err(),
-            &zone,
-        ) {
-            Ok(value) => value,
-            Err(_) => {
-                crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("time", format_args!("{:?}", value.core_time())))?;
-                return Ok(None);
-            }
-        };
-        if adjusted {
-            ctx.append_go_warning(
-                &tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION,
-                &format!("Timestamp is not valid, since it is in Daylight Saving Time transition '{:?}' for time zone '{}'", value.core_time(), zone.dag_zone().0),
+    let json_text;
+    let v = match v {
+        Datum::Json(value) if is_json_string => {
+            json_text = Datum::new_string_datum(
+                value
+                    .unquote()
+                    .map_err(|_| EvalError::Unsupported("JSON string payload"))?,
             );
+            &json_text
         }
-        let time = match fsp {
-            Some(fsp) => time
-                .round_frac(fsp, &zone)
-                .map_err(|_| EvalError::Unsupported("temporal cast rounding"))?,
-            None => time,
-        };
-        return Ok(Some(truncate_clock_for_date(time, kind)));
-    }
+        Datum::Json(value) => return cast_json_as_time(value, ctx, kind, fsp),
+        Datum::Time(value) => return cast_time_as_time(value, ctx, kind, fsp),
+        Datum::Duration(duration) => {
+            return cast_duration_as_time(duration, ctx, kind, fsp, vectorized)
+        }
+        v => v,
+    };
     // A `YEAR` source is the one case the datum kind cannot speak for. Go
     // `builtinCastIntAsTimeSig.evalTime` (`builtin_cast.go:1127-1131`) asks the
     // ARGUMENT'S TYPE, not the integer's digits:
@@ -1794,63 +1807,6 @@ fn cast_to_time_value_in(
         let time = tidb_datatype::parse_time_from_year(year)
             .map_err(|_| EvalError::Unsupported("a YEAR value outside the year range"))?;
         return Ok(Some(time));
-    }
-    // A DURATION source is the second kind whose text cannot speak for it. Go
-    // `builtinCastDurationAsTimeSig.evalTime` (`builtin_cast.go:2275-2291`)
-    // never parses `20:00:01` as a wall clock; it calls
-    // `val.ConvertToTimeWithTimestamp(tc, b.tp.GetType(), ts)`, which takes
-    // the CALENDAR DATE of the statement's own timestamp and mixes the
-    // elapsed time into it (`types/time.go:1500-1507`). Routing the text
-    // through `ParseTime` instead reads the `20` as a YEAR.
-    //
-    // Neither half of this is visible in the recorded corpus: every recorded
-    // statement that reaches it has the OTHER argument winning, so any wrong
-    // conversion still prints the recorded answer. Both are pinned by
-    // `a_duration_beside_a_temporal_literal_lands_on_the_statement_date` in
-    // `tidb-session`, which puts the duration on the winning side and then
-    // moves the session zone across the date line.
-    //
-    // The two date-mode flags SURVIVED their own mutation (hardcoding both to
-    // `false` moves nothing): `mixDateAndDuration` always starts from a real
-    // calendar date, so no zero or invalid component can arise for them to
-    // rule on. They are passed because Go passes its `ctx`, not because a
-    // value distinguishes them.
-    if let Datum::Duration(duration) = v {
-        let modes = ctx.date_modes();
-        let (utc_secs, nanos, tz_offset) = ctx
-            .now()
-            .ok_or(EvalError::Unsupported("no statement clock for a TIME cast"))?;
-        // Go reads the calendar date of `ts.In(ctx.Location())`; `now`'s third
-        // field is that location's offset AT that instant, so a fixed offset
-        // names the same civil day without re-resolving the zone.
-        let zone = chrono::FixedOffset::east_opt(tz_offset).ok_or(EvalError::Unsupported(
-            "session time-zone offset out of range",
-        ))?;
-        let Some(stamp) = chrono::DateTime::from_timestamp(utc_secs, nanos) else {
-            return Ok(None);
-        };
-        // Go `builtinCastDurationAsTimeSig.vecEvalTime` gives the duration the
-        // target's fsp BEFORE the conversion, so `RoundFrac` has nothing to do
-        // and the digits past it stay in the value, unprinted; `evalTime`
-        // converts at the duration's own fsp and rounds.
-        let duration = match fsp {
-            Some(fsp) if vectorized => {
-                tidb_datatype::MySqlDuration::from_raw_parts(duration.nanoseconds(), fsp)
-            }
-            _ => *duration,
-        };
-        return Ok(duration
-            .convert_to_time(
-                stamp.with_timezone(&zone),
-                kind,
-                !modes.no_zero_in_date,
-                modes.allow_invalid_dates,
-            )
-            .and_then(|time| match fsp {
-                Some(fsp) => time.round_frac(fsp, &ctx.time_zone()),
-                None => Ok(time),
-            })
-            .ok());
     }
     let Some(s) = crate::coerce::borrow_str_bytes(v)? else {
         return Ok(None);
@@ -1910,7 +1866,10 @@ fn cast_to_time_value_in(
             // the integers their value (a u64 overflow reads -1).
             let is_float = matches!(v, Datum::Decimal(_) | Datum::Real(_) | Datum::Float32(_));
             if is_float
-                || matches!(v, Datum::String(_) | Datum::Bytes(_) | Datum::Enum(..) | Datum::Set(..))
+                || matches!(
+                    v,
+                    Datum::String(_) | Datum::Bytes(_) | Datum::Enum(..) | Datum::Set(..)
+                )
             {
                 report_datetime_truncation(&s, is_float, ctx);
                 let message = tidb_datatype::parse_time_error_text(
@@ -1921,7 +1880,11 @@ fn cast_to_time_value_in(
                     ctx.type_flags(),
                     &ctx.time_zone(),
                 );
-                handle_invalid_time_error(ctx, tidb_errno::errcode::ErrTruncatedWrongValue, &message)?;
+                handle_invalid_time_error(
+                    ctx,
+                    tidb_errno::errcode::ErrTruncatedWrongValue,
+                    &message,
+                )?;
             } else {
                 // go ParseTimeFromNum consumes the number's INT64 WRAP: a u64
                 // overflow wraps to -1 (not the saturating i64::MAX).
@@ -1972,10 +1935,144 @@ fn cast_to_time_value_in(
     {
         // Only the string signature performs this SQL-mode check, using
         // the parsed target's own type and precision in its diagnostic.
-        crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::wrong_value_text("datetime", &time))?;
+        crate::expression_errors::handle_truncate(
+            ctx,
+            &tidb_datatype::types_errors::wrong_value_text("datetime", &time),
+        )?;
         return Ok(None);
     }
-    Ok(Some(truncate_clock_for_date(time, kind)))
+    Ok(Some(time.truncated_for(kind)))
+}
+
+/// Go `builtinCastJSONAsTimeSig`, but for a JSON string.
+fn cast_json_as_time(
+    value: &tidb_datatype::BinaryJSON,
+    ctx: &dyn crate::Columns,
+    kind: tidb_datatype::TimeType,
+    fsp: Option<i64>,
+) -> Result<Option<tidb_datatype::Time>, EvalError> {
+    match value.type_code() {
+        JSON_TYPE_CODE_DATE | JSON_TYPE_CODE_DATETIME | JSON_TYPE_CODE_TIMESTAMP => {
+            // Go's native JSON calendar signature only changes type/FSP.
+            // It neither rounds the packed clock nor runs Time.Convert.
+            let mut time = value
+                .as_time(fsp.unwrap_or(6))
+                .map_err(|_| EvalError::Unsupported("JSON calendar payload"))?;
+            time.set_kind(kind);
+            Ok(Some(time.truncated_for(kind)))
+        }
+        JSON_TYPE_CODE_DURATION => {
+            let duration = value
+                .as_duration()
+                .map_err(|_| EvalError::Unsupported("JSON duration payload"))?;
+            // Both of Go's JSON signatures convert at the duration's own
+            // fsp and round.
+            cast_duration_as_time(&duration, ctx, kind, fsp, false)
+        }
+        _ => {
+            let label = match kind {
+                tidb_datatype::TimeType::Date => "date",
+                tidb_datatype::TimeType::DateTime => "datetime",
+                tidb_datatype::TimeType::Timestamp => "timestamp",
+            };
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::truncated_wrong_value_text(label, value),
+            )?;
+            Ok(None)
+        }
+    }
+}
+
+/// Go `builtinCastTimeAsTimeSig`.
+fn cast_time_as_time(
+    value: &tidb_datatype::Time,
+    ctx: &dyn crate::Columns,
+    kind: tidb_datatype::TimeType,
+    fsp: Option<i64>,
+) -> Result<Option<tidb_datatype::Time>, EvalError> {
+    let flags = ctx.type_flags();
+    let zone = ctx.time_zone();
+    let (time, adjusted) = match value.convert_kind(
+        kind,
+        flags.ignore_zero_in_date_err(),
+        flags.ignore_invalid_date_err(),
+        &zone,
+    ) {
+        Ok(value) => value,
+        Err(_) => {
+            crate::expression_errors::handle_truncate(
+                ctx,
+                &tidb_datatype::types_errors::wrong_value_text(
+                    "time",
+                    format_args!("{:?}", value.core_time()),
+                ),
+            )?;
+            return Ok(None);
+        }
+    };
+    if adjusted {
+        ctx.append_go_warning(
+            &tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION,
+            &format!("Timestamp is not valid, since it is in Daylight Saving Time transition '{:?}' for time zone '{}'", value.core_time(), zone.dag_zone().0),
+        );
+    }
+    let time = match fsp {
+        Some(fsp) => time
+            .round_frac(fsp, &zone)
+            .map_err(|_| EvalError::Unsupported("temporal cast rounding"))?,
+        None => time,
+    };
+    Ok(Some(time.truncated_for(kind)))
+}
+
+/// Go `builtinCastDurationAsTimeSig`: the calendar date of the statement's own
+/// timestamp with the elapsed time mixed into it, never the text parsed as a
+/// wall clock.
+fn cast_duration_as_time(
+    duration: &tidb_datatype::MySqlDuration,
+    ctx: &dyn crate::Columns,
+    kind: tidb_datatype::TimeType,
+    fsp: Option<i64>,
+    vectorized: bool,
+) -> Result<Option<tidb_datatype::Time>, EvalError> {
+    // Go `mixDateAndDuration` starts from a real calendar date, so no zero or
+    // invalid component arises for the date modes to rule on; Go passes them.
+    let modes = ctx.date_modes();
+    let (utc_secs, nanos, tz_offset) = ctx
+        .now()
+        .ok_or(EvalError::Unsupported("no statement clock for a TIME cast"))?;
+    // Go reads the calendar date of `ts.In(ctx.Location())`; `now`'s third
+    // field is that location's offset AT that instant, so a fixed offset
+    // names the same civil day without re-resolving the zone.
+    let zone = chrono::FixedOffset::east_opt(tz_offset).ok_or(EvalError::Unsupported(
+        "session time-zone offset out of range",
+    ))?;
+    let Some(stamp) = chrono::DateTime::from_timestamp(utc_secs, nanos) else {
+        return Ok(None);
+    };
+    // Go `builtinCastDurationAsTimeSig.vecEvalTime` gives the duration the
+    // target's fsp BEFORE the conversion, so `RoundFrac` has nothing to do
+    // and the digits past it stay in the value, unprinted; `evalTime`
+    // converts at the duration's own fsp and rounds.
+    let duration = match fsp {
+        Some(fsp) if vectorized => {
+            tidb_datatype::MySqlDuration::from_raw_parts(duration.nanoseconds(), fsp)
+        }
+        _ => *duration,
+    };
+    Ok(duration
+        .convert_to_time(
+            stamp.with_timezone(&zone),
+            kind,
+            !modes.no_zero_in_date,
+            modes.allow_invalid_dates,
+        )
+        .and_then(|time| match fsp {
+            Some(fsp) => time.round_frac(fsp, &ctx.time_zone()),
+            None => Ok(time),
+        })
+        .ok())
 }
 
 /// The warning Go's `parseDatetime` appends for a text it cut, before it
@@ -1985,7 +2082,10 @@ pub(crate) fn report_datetime_truncation(text: &[u8], is_float: bool, ctx: &dyn 
     if tidb_datatype::truncates_datetime(text, is_float, ctx.type_flags(), &ctx.time_zone()) {
         ctx.append_go_warning(
             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
-            &tidb_datatype::types_errors::truncated_wrong_value_text("datetime", String::from_utf8_lossy(text)),
+            &tidb_datatype::types_errors::truncated_wrong_value_text(
+                "datetime",
+                String::from_utf8_lossy(text),
+            ),
         );
     }
 }
@@ -2233,37 +2333,6 @@ pub(crate) fn cast_arg_as_string(
     }
 }
 
-/// The result type Go's `WrapWithCastAsString` assigns to `source`.
-///
-/// String-typed arguments take the source function's early return unchanged.
-/// Every other type becomes `VAR_STRING`: an explicit collation survives,
-/// BIT stays binary, and all remaining values use the connection charset.
-/// The width is the same source-backed calculation used by CONCAT metadata.
-pub(crate) fn cast_arg_as_string_type(
-    source: &tidb_datatype::FieldType,
-    explicit_collation: bool,
-    connection: (&str, &str),
-) -> tidb_datatype::FieldType {
-    if source.eval_type() == tidb_datatype::EvalType::String {
-        return source.clone();
-    }
-    let mut target = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::VarString);
-    if explicit_collation {
-        target.set_charset_name(source.charset_name());
-        target.set_collation_name(source.collation_name());
-    } else if source.code() == tidb_datatype::FieldTypeCode::Bit {
-        target.set_charset_name("binary");
-        target.set_collation_name("binary");
-    } else {
-        let (charset, collation) = connection;
-        target.set_charset_name(charset);
-        target.set_collation_name(collation);
-    }
-    target.set_flen(crate::result_type::string_cast_flen(source));
-    target.set_decimal(tidb_datatype::UNSPECIFIED_LENGTH);
-    target
-}
-
 /// The integer a `YEAR`-typed operand carries, or `None` when the operand is
 /// not a `YEAR` at all.
 ///
@@ -2339,12 +2408,9 @@ fn parse_time_by_source(
             let text = value.storage_string();
             if text.starts_with("0.0") {
                 // MySQL compatibility: 0.0 is the zero time, not NULL.
-                let mut zero = tidb_datatype::Time::new(
-                    tidb_datatype::CoreTime::default(),
-                    kind,
-                    0,
-                )
-                .map_err(Some)?;
+                let mut zero =
+                    tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, 0)
+                        .map_err(Some)?;
                 zero.set_kind(kind);
                 return Ok((zero, false, false));
             }
@@ -2408,7 +2474,9 @@ fn real_to_time(
     zone: &tidb_datatype::SessionTimeZone,
 ) -> Result<tidb_datatype::Time, ()> {
     let fv = value.to_string();
-    let zero = |kind| tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, 0).map_err(|_| ());
+    let zero = |kind| {
+        tidb_datatype::Time::new(tidb_datatype::CoreTime::default(), kind, 0).map_err(|_| ())
+    };
     if fv == "0" {
         return zero(tidb_datatype::TimeType::DateTime);
     }
@@ -2439,19 +2507,18 @@ pub(crate) fn handle_invalid_time_error(
     message: &str,
 ) -> Result<(), EvalError> {
     match ctx.truncate_level() {
-        crate::ErrorLevel::Ignore => Ok(()),
-        crate::ErrorLevel::Warn => {
+        crate::Level::Ignore => Ok(()),
+        crate::Level::Warn => {
             ctx.append_warning(code, message);
             Ok(())
         }
-        crate::ErrorLevel::Error
-            if code == tidb_errno::errcode::ErrIncorrectDatetimeValue =>
-        {
+        crate::Level::Error if code == tidb_errno::errcode::ErrIncorrectDatetimeValue => {
             Err(EvalError::Conversion(
-                tidb_datatype::types_errors::ERR_INCORRECT_DATETIME_VALUE.generate(message.to_owned()),
+                tidb_datatype::types_errors::ERR_INCORRECT_DATETIME_VALUE
+                    .generate(message.to_owned()),
             ))
         }
-        crate::ErrorLevel::Error => Err(EvalError::TruncatedWrongValue(message.to_owned())),
+        crate::Level::Error => Err(EvalError::TruncatedWrongValue(message.to_owned())),
     }
 }
 
@@ -2482,7 +2549,6 @@ fn cast_to_year(v: &Datum, ctx: &dyn crate::Columns) -> Result<Datum, EvalError>
     }
     Ok(Datum::Int(to_i64_signed_with_warnings(v, ctx)?))
 }
-
 
 /// Go `builtinJSONSumCRC32Sig.evalInt`: the sum of the IEEE CRC32 of every
 /// element of a JSON array, each converted to the ARRAY type's element type
@@ -2589,7 +2655,14 @@ mod tests {
         let result =
             eval_cast(&CastType::Decimal { flen: 1, scale: 0 }, value, None, &ctx).unwrap();
         assert_eq!(result.sql_string().unwrap(), "9");
-        assert_eq!(ctx.0.borrow().iter().map(|(code, _)| *code).collect::<Vec<_>>(), [1690]);
+        assert_eq!(
+            ctx.0
+                .borrow()
+                .iter()
+                .map(|(code, _)| *code)
+                .collect::<Vec<_>>(),
+            [1690]
+        );
     }
 
     #[test]
@@ -2650,12 +2723,12 @@ mod tests {
     }
 
     fn string_cast_policy(cast: CastType) {
-        struct Policy(tidb_exprctx::context::ErrorLevel, RefCell<Vec<u16>>);
+        struct Policy(tidb_exprctx::context::Level, RefCell<Vec<u16>>);
         impl crate::Columns for Policy {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
+            fn truncate_level(&self) -> tidb_exprctx::context::Level {
                 self.0
             }
             fn append_warning(&self, code: u16, _: &str) {
@@ -2663,13 +2736,13 @@ mod tests {
             }
         }
         for level in [
-            tidb_exprctx::context::ErrorLevel::Error,
-            tidb_exprctx::context::ErrorLevel::Warn,
-            tidb_exprctx::context::ErrorLevel::Ignore,
+            tidb_exprctx::context::Level::Error,
+            tidb_exprctx::context::Level::Warn,
+            tidb_exprctx::context::Level::Ignore,
         ] {
             let ctx = Policy(level, RefCell::new(Vec::new()));
             let result = eval_cast(&cast, Datum::new_string_datum("abc"), None, &ctx);
-            if level == tidb_exprctx::context::ErrorLevel::Error {
+            if level == tidb_exprctx::context::Level::Error {
                 assert!(
                     matches!(result, Err(EvalError::Conversion(ref e)) if e.to_sql_error().code == 1406),
                     "{result:?}"
@@ -2679,7 +2752,7 @@ mod tests {
             }
             assert_eq!(
                 *ctx.1.borrow(),
-                if level == tidb_exprctx::context::ErrorLevel::Warn {
+                if level == tidb_exprctx::context::Level::Warn {
                     vec![1406]
                 } else {
                     vec![]
@@ -2823,8 +2896,13 @@ mod tests {
     #[test]
     fn double_cast_warning_subject_stops_at_nul_like_go() {
         let ctx = WarningContext(RefCell::new(Vec::new()));
-        let got = eval_cast(&CastType::Double, Datum::new_string_datum("\0 12"), None, &ctx)
-            .expect("a truncated DOUBLE cast remains a successful read");
+        let got = eval_cast(
+            &CastType::Double,
+            Datum::new_string_datum("\0 12"),
+            None,
+            &ctx,
+        )
+        .expect("a truncated DOUBLE cast remains a successful read");
         assert_eq!(got, Datum::Real(0.0));
         assert_eq!(
             ctx.0.borrow().as_slice(),
@@ -2841,7 +2919,7 @@ mod tests {
             to_u64_unsigned(
                 &Datum::Decimal(Decimal::from_literal("10000000000000000000")),
                 &NoColumns
-            ),
+            ).unwrap(),
             10_000_000_000_000_000_000,
             "one past i64::MAX is kept, not saturated"
         );
@@ -2849,25 +2927,25 @@ mod tests {
             to_u64_unsigned(
                 &Datum::Decimal(Decimal::from_literal("18446744073709551615")),
                 &NoColumns
-            ),
+            ).unwrap(),
             u64::MAX
         );
         // Half-up rounding and the negative-to-zero rule are unchanged.
         assert_eq!(
-            to_u64_unsigned(&Datum::Decimal(Decimal::from_literal("5.6")), &NoColumns),
+            to_u64_unsigned(&Datum::Decimal(Decimal::from_literal("5.6")), &NoColumns).unwrap(),
             6
         );
         assert_eq!(
             to_u64_unsigned(
                 &Datum::Decimal(Decimal::from_literal("5.6").negate()),
                 &NoColumns
-            ),
+            ).unwrap(),
             0
         );
         // A signed-integer source still reinterprets its low 64 bits:
         // CAST(-5 AS UNSIGNED) stays 18446744073709551611, unaffected by the fix.
         assert_eq!(
-            to_u64_unsigned(&Datum::Int(-5), &NoColumns),
+            to_u64_unsigned(&Datum::Int(-5), &NoColumns).unwrap(),
             18_446_744_073_709_551_611
         );
     }
@@ -2879,16 +2957,16 @@ mod tests {
         // Go rounds half-to-even (RoundFloat) then ConvertFloatToUint across the
         // full u64 range. 1e19 is exactly representable in f64.
         assert_eq!(
-            to_u64_unsigned(&Datum::Real(1.0e19), &NoColumns),
+            to_u64_unsigned(&Datum::Real(1.0e19), &NoColumns).unwrap(),
             10_000_000_000_000_000_000,
             "a real past i64::MAX is kept, not saturated at i64::MAX"
         );
         // A magnitude past u64::MAX saturates to MaxUint64 (upperBound clamp).
-        assert_eq!(to_u64_unsigned(&Datum::Real(1.0e30), &NoColumns), u64::MAX);
+        assert_eq!(to_u64_unsigned(&Datum::Real(1.0e30), &NoColumns).unwrap(), u64::MAX);
         // Half-to-even rounding (Go RoundFloat = math.RoundToEven), the same rule
         // the signed real path uses: 2.5 -> 2, 3.5 -> 4.
-        assert_eq!(to_u64_unsigned(&Datum::Real(2.5), &NoColumns), 2);
-        assert_eq!(to_u64_unsigned(&Datum::Real(3.5), &NoColumns), 4);
+        assert_eq!(to_u64_unsigned(&Datum::Real(2.5), &NoColumns).unwrap(), 2);
+        assert_eq!(to_u64_unsigned(&Datum::Real(3.5), &NoColumns).unwrap(), 4);
         // A negative real does NOT clamp to zero: Go's
         // `AllowNegativeToUnsigned` arm returns `uint64(int64(val))`, the same
         // low-64-bit reinterpretation the integer source above gets. This
@@ -2898,30 +2976,30 @@ mod tests {
         // 18446744073709551615, `cast(-1e300 as unsigned)` ->
         // 9223372036854775808.
         assert_eq!(
-            to_u64_unsigned(&Datum::Real(-1.5), &NoColumns),
+            to_u64_unsigned(&Datum::Real(-1.5), &NoColumns).unwrap(),
             18_446_744_073_709_551_614
         );
         assert_eq!(
-            to_u64_unsigned(&Datum::Real(-1.0), &NoColumns),
+            to_u64_unsigned(&Datum::Real(-1.0), &NoColumns).unwrap(),
             18_446_744_073_709_551_615
         );
         assert_eq!(
-            to_u64_unsigned(&Datum::Real(-5.6), &NoColumns),
+            to_u64_unsigned(&Datum::Real(-5.6), &NoColumns).unwrap(),
             18_446_744_073_709_551_610
         );
         assert_eq!(
-            to_u64_unsigned(&Datum::Real(-1.0e300), &NoColumns),
+            to_u64_unsigned(&Datum::Real(-1.0e300), &NoColumns).unwrap(),
             9_223_372_036_854_775_808
         );
         // -0.4 ROUNDS to -0.0, which is not `< 0`, so it is the one negative
         // input that really is 0 -- with no warning either.
-        assert_eq!(to_u64_unsigned(&Datum::Real(-0.4), &NoColumns), 0);
+        assert_eq!(to_u64_unsigned(&Datum::Real(-0.4), &NoColumns).unwrap(), 0);
         // The DECIMAL source keeps Go's own opposite rule: negative -> 0.
         assert_eq!(
             to_u64_unsigned(
                 &Datum::Decimal(Decimal::from_literal("1.5").negate()),
                 &NoColumns
-            ),
+            ).unwrap(),
             0
         );
     }
@@ -3037,7 +3115,9 @@ mod tests {
         }
 
         let ctx = ZonedWarnings {
-            zone: tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap()),
+            zone: tidb_datatype::SessionTimeZone::Named(
+                tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap(),
+            ),
             warnings: RefCell::new(Vec::new()),
         };
         let got = cast_to_time(

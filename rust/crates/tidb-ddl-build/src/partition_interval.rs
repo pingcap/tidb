@@ -59,11 +59,7 @@ fn convert(
     value
         .convert_to_in_context(
             column,
-            &tidb_datatype::ConversionContext::new(
-                ctx.get_expr_ctx().get_eval_ctx().type_ctx_flags(),
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
+            &tidb_datatype::ConversionContext::without_warnings(ctx.get_expr_ctx().get_eval_ctx().type_ctx_flags(), &zone),
             &zone,
         )
         .map_err(|error| error.to_string())

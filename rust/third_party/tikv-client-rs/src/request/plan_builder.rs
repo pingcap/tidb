@@ -27,7 +27,7 @@ use crate::request::RetryableMultiRegion;
 use crate::request::RpcCancellable;
 use crate::request::Shardable;
 use crate::request::{DefaultProcessor, StoreRequest};
-use crate::resource_control::ResourceGroupControllerHandle;
+use crate::resource_control::{ResourceGroup, ResourceGroupControllerHandle};
 use crate::retry::RetryBackoffer;
 use crate::store::HasKeyErrors;
 use crate::store::HasRegionError;
@@ -105,6 +105,7 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
                 read_source: Default::default(),
                 env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
                 request_shard_decorator: None,
+                resource_context: None,
                 request_preparer: None,
                 request_timeout: None,
                 round_timeouts: None,
@@ -473,9 +474,12 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
     /// In place [`Self::resource_group`]: a builder configured in place is not
     /// moved (its plan is about a kilobyte) at every step.
     /// In place [`Self::resource_group_option`].
-    pub(crate) fn set_resource_group_option(&mut self, resource_group_name: Option<&str>) {
-        if let Some(value) = resource_group_name {
-            self.set_resource_group(value);
+    pub(crate) fn set_resource_group_option(&mut self, resource_group: ResourceGroup<'_>) {
+        if let Some(name) = resource_group.name {
+            self.set_resource_group(name);
+            if let Some(provider) = resource_group.provider {
+                self.plan.env_mut().resource_context = Some((name.to_owned(), provider.clone()));
+            }
         }
     }
 
@@ -543,11 +547,9 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         }
     }
 
-    pub(crate) fn resource_group_option(self, resource_group_name: Option<&str>) -> Self {
-        match resource_group_name {
-            Some(resource_group_name) => self.resource_group(resource_group_name),
-            None => self,
-        }
+    pub(crate) fn resource_group_option(mut self, resource_group: ResourceGroup<'_>) -> Self {
+        self.set_resource_group_option(resource_group);
+        self
     }
 
     pub(crate) fn resource_control_option(

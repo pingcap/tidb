@@ -32,8 +32,7 @@ use tidb_executor::exec_stmt_observation::{
 /// computed for them.
 pub(crate) struct PendingStatementExecDetails {
     source: Arc<tidb_sessionctx::StatementSource>,
-    ru_details: Arc<tikv_client::RuDetails>,
-    exec_details: Arc<tikv_client::util::ExecDetails>,
+    ctx: crate::user_table::StatementCtxDetails,
 }
 
 
@@ -385,12 +384,11 @@ impl Session {
             // `begin_statement` has counted this statement.
             self.reset_stmt_trace_id(self.txn_statement_count.get().saturating_sub(1));
         }
-        let PendingStatementExecDetails { source, ru_details, exec_details } =
-            pending.unwrap_or_else(|| {
-                let crate::user_table::StatementCtxDetails { exec_details, ru_details } =
-                    self.ctx_exec_details.take().unwrap_or_default();
-                PendingStatementExecDetails { source: self.statement_source(sql.into()), ru_details, exec_details }
-            });
+        let PendingStatementExecDetails { source, ctx } = pending.unwrap_or_else(|| PendingStatementExecDetails {
+            ctx: self.ctx_exec_details.take().unwrap_or_default(),
+            source: self.statement_source(sql.into()),
+        });
+        let crate::user_table::StatementCtxDetails { exec_details, ru_details, ruv2_metrics, write_retry_usage } = ctx;
         let parse = self
             .pending_observation_parse
             .take()
@@ -399,7 +397,8 @@ impl Session {
         self.statement_txn_start_ts = 0;
         // Go `executeStmtImpl`: `sessVars.RUV2Metrics` is the statement ctx's,
         // its bypass decided (`shouldBypass`: no internal source type here).
-        let ruv2_metrics = Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new());
+        let ruv2_metrics =
+            ruv2_metrics.unwrap_or_else(|| Arc::new(tidb_execdetails::ruv2_metrics::RUV2Metrics::new()));
         ruv2_metrics.set_bypass(false);
         // Go `ResetContextOfStmt`: `vars.DurationWaitTS = 0`.
         self.phase_durations.reset_context_of_stmt();
@@ -426,6 +425,7 @@ impl Session {
         let runaway = tidb_sessionctx::StatementRunaway::new(
             Arc::clone(&source),
             self.runaway_deriver(start_time),
+            write_retry_usage,
         );
         match std::sync::Arc::get_mut(&mut self.statement_runaway) {
             Some(slot) => *slot = runaway,
@@ -641,6 +641,7 @@ impl Session {
                 resource_group_name,
                 keyspace_name,
                 allow_shared_lock_upgrade: context_shared_lock_upgrade,
+                write_runaway,
             } = context;
             *context_caller = Some(caller_context);
             *session_id = self.vars.connection_id;
@@ -664,6 +665,7 @@ impl Session {
                 keyspace.name().clone_into(keyspace_name);
             }
             *context_shared_lock_upgrade = allow_shared_lock_upgrade;
+            *write_runaway = None;
         });
     }
 
@@ -730,12 +732,10 @@ impl Session {
         // A caller that hands `ExecuteStmt` its own ctx, past no server door
         // (`ExecuteInternal(ctx, sql)`, Go testkit's `MustQueryWithContext`),
         // hands the details it carries too.
-        let crate::user_table::StatementCtxDetails { exec_details, ru_details } =
-            self.ctx_exec_details.take().unwrap_or_default();
+        let ctx = self.ctx_exec_details.take().unwrap_or_default();
         self.reset_stmt_trace_id(self.txn_statement_count.get());
-        self.publish_kv_context(&ru_details, &exec_details, &source.normalized, &source.digest, None);
-        self.pending_statement_exec_details =
-            Some(PendingStatementExecDetails { source, ru_details, exec_details });
+        self.publish_kv_context(&ctx.ru_details, &ctx.exec_details, &source.normalized, &source.digest, None);
+        self.pending_statement_exec_details = Some(PendingStatementExecDetails { source, ctx });
     }
 
     /// Go testkit `context.WithValue(ctx, util.ExecDetailsKey, details)` for
@@ -743,7 +743,31 @@ impl Session {
     #[doc(hidden)]
     pub fn set_ctx_exec_details_for_test(&mut self, details: Arc<tikv_client::util::ExecDetails>) {
         self.ctx_exec_details =
-            Some(crate::user_table::StatementCtxDetails { exec_details: details, ru_details: Arc::default() });
+            Some(crate::user_table::StatementCtxDetails { exec_details: details, ..Default::default() });
+    }
+
+    /// Go `executor.WithWriteRetryUsage` before the server's next attempt at
+    /// the statement that failed: that attempt counts the work of this one.
+    /// `same_ctx` is whether both run under one ctx, whose details the caller
+    /// initialized once (`executePlanCacheStmt`).
+    pub fn with_write_retry_usage(&mut self, same_ctx: bool) {
+        let Some(attempt) = &self.statement_handles.spent_observation else {
+            return;
+        };
+        let keys = self.statement_runaway.checker().and_then(|checker| checker.processed_keys()).unwrap_or(0);
+        let write_retry_usage =
+            Some(tidb_sessionctx::WriteRetryUsage { ru: Arc::clone(&attempt.ctx.ru_details), keys });
+        self.ctx_exec_details = Some(if same_ctx {
+            let ruv2_metrics = self.last_ruv2_metrics.clone();
+            crate::user_table::StatementCtxDetails { ruv2_metrics, write_retry_usage, ..attempt.ctx.clone() }
+        } else {
+            crate::user_table::StatementCtxDetails { write_retry_usage, ..Default::default() }
+        });
+    }
+
+    /// The end of the ctx [`Self::with_write_retry_usage`] made.
+    pub fn clear_write_retry_usage(&mut self) {
+        self.ctx_exec_details = None;
     }
 
     /// The details the running statement's ctx carries, for internal SQL
@@ -752,6 +776,8 @@ impl Session {
         self.statement_observation.as_ref().map(|observation| crate::user_table::StatementCtxDetails {
             exec_details: Arc::clone(&observation.exec_details),
             ru_details: Arc::clone(&observation.ru_details),
+            ruv2_metrics: None,
+            write_retry_usage: None,
         })
     }
 
@@ -817,6 +843,7 @@ impl Session {
                 normalized: normalized.into(),
                 digest,
             });
+            self.statement_runaway = Arc::new(self.statement_runaway.retarget(Arc::clone(&observation.source)));
             observation.label = std::borrow::Cow::Borrowed("");
             observation.prepared = true;
             if let Some(guard) = &self.process {
@@ -958,7 +985,9 @@ impl Session {
     /// [`Self::observe_statement_node_retained`]).
     fn begin_routed_statement_observation_retained(&mut self, sql: &str, stmt: &Stmt, retained: Option<&Arc<Stmt>>) {
         self.begin_statement_observation(sql);
-        self.observe_statement_node_retained(stmt, self.binary_prepared_execution, retained);
+        // Go `inheritContextFromExecuteStmt`: an EXECUTE's body is prepared,
+        // whichever protocol carried it.
+        self.observe_statement_node_retained(stmt, self.binary_prepared_execution || self.in_prepare, retained);
         // The outer routed execution owns one LazyTxn.onStmtStart, including
         // transaction control and SET. Its inner executor only republishes.
         if self.routed_statement_observation_depth == 0 {
@@ -1114,6 +1143,12 @@ impl Session {
         self.statement_handles.spent_observation = Some(crate::SpentObservation {
             phases: observation.phases,
             cop_stats: observation.cop_stats,
+            ctx: crate::user_table::StatementCtxDetails {
+                exec_details: observation.exec_details,
+                ru_details: observation.ru_details,
+                ruv2_metrics: None,
+                write_retry_usage: None,
+            },
         });
     }
 
@@ -2086,6 +2121,28 @@ impl tidb_kv::RunawayCheckerDeriver for SessionRunawayManager {
             sql_digest,
             plan_digest,
             start_time,
+        )
+    }
+
+    fn derive_write_checker(
+        &self,
+        resource_group_name: &str,
+        original_sql: &str,
+        normalized_sql: &str,
+        sql_digest: &str,
+        plan_digest: &str,
+        start_time: std::time::SystemTime,
+        buffered: bool,
+    ) -> Option<Arc<dyn tidb_kv::DmlRunawayChecker>> {
+        tidb_kv::RunawayCheckerDeriver::derive_write_checker(
+            &*self.0,
+            resource_group_name,
+            original_sql,
+            normalized_sql,
+            sql_digest,
+            plan_digest,
+            start_time,
+            buffered,
         )
     }
 }

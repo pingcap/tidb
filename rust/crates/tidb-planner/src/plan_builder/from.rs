@@ -1615,14 +1615,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if view.security_definer {
             if let Some(verifier) = self.source.privilege_verifier() {
                 for visit in &body_visit_info {
-                    if !verifier.verify_with_user(
-                        &view.definer_user,
-                        &view.definer_host,
-                        &visit.database,
-                        &visit.table,
-                        &visit.column,
-                        visit.privilege,
-                    ) {
+                    if !view.definer.as_deref().is_some_and(|definer| {
+                        verifier.request_verification_with_user(
+                            &visit.database,
+                            &visit.table,
+                            &visit.column,
+                            visit.privilege,
+                            definer,
+                        )
+                    }) {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_VIEW_INVALID
                                 .gen_with_stack_by_args(&[
@@ -1637,16 +1638,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             self.visit_info.extend(body_visit_info);
         }
         if self.ctx.in_explain_stmt() {
-            self.visit_info.push(super::visit_info::VisitInfo {
-                privilege: tidb_mysql::ShowViewPriv,
-                database: db_lower.into(),
-                table: view_lower.into(),
-                column: tidb_ast::Name::default(),
-                error: super::visit_info::VisitAuthError::ViewNoExplain,
-                dynamic_privs: Vec::new(),
-                dynamic_with_grant: false,
-                alter_writable: false,
-            });
+            let error = super::visit_info::VisitAuthError::ViewNoExplain;
+            self.append_visit_info(tidb_mysql::ShowViewPriv, db_lower, view_lower, error);
         }
         if let Some(alias) = alias.filter(|alias| !alias.is_empty()) {
             let mut names = plan.output_names().to_vec();

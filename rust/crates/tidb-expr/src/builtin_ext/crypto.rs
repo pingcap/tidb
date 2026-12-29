@@ -608,7 +608,7 @@ pub(crate) fn sm3_hash(value: &Datum) -> Result<Datum, EvalError> {
 /// The bytes themselves are unspecified; the stable SQL contract is the
 /// requested length, NULL propagation, and inclusive 1..=1024 range gate.
 pub(crate) fn random_bytes(length: &Datum) -> Result<Datum, EvalError> {
-    let Some(length) = encryption_int_argument(length)? else {
+    let Some(length) = crate::arg_eval_type::eval_int(length)? else {
         return Ok(Datum::Null);
     };
     if !(1..=1024).contains(&length) {
@@ -655,14 +655,13 @@ fn hash_input(value: &Datum) -> Result<Option<Cow<'_, [u8]>>, EvalError> {
 /// `NULL` in either argument propagates; the switch over `n` maps
 /// `SHA0`(0) and `SHA256`(256) to SHA-256, `SHA224`/`SHA384`/`SHA512` to
 /// their hashes, and leaves the hasher nil for EVERY other value — which
-/// the Go code returns as `NULL` (not an error). Its function class declares
-/// the second argument `ETInt`, so [`encryption_int_argument`] ports that implicit cast
-/// before applying the switch.
+/// the Go code returns as `NULL` (not an error). Its function class
+/// casts the second argument to `ETInt`.
 pub(crate) fn sha2_hash(arg: &Datum, len: &Datum) -> Result<Datum, EvalError> {
     let Some(bytes) = hash_input(arg)? else {
         return Ok(Datum::Null);
     };
-    let Some(n) = encryption_int_argument(len)? else {
+    let Some(n) = crate::arg_eval_type::eval_int(len)? else {
         return Ok(Datum::Null);
     };
     let mut output = [0; 128];
@@ -692,77 +691,6 @@ pub(crate) fn sha2_hex(bytes: &[u8], bits: i64, output: &mut [u8; 128]) -> Optio
         512 => go_hex::encode(output, &Sha512::digest(bytes)),
         _ => return None,
     })
-}
-
-/// Ports the `ETInt` coercion requested by the encryption function classes.
-/// Decimal inputs round half away from zero (`builtinCastDecimalAsIntSig`),
-/// while floats round ties to even (`builtinCastRealAsIntSig` through
-/// `types.ConvertFloatToInt`). String inputs follow `StrToInt`'s leading
-/// numeric-prefix rule; its warnings are intentionally absent because this
-/// evaluator has no statement-context warning channel. An out-of-range input
-/// becomes an invalid hash length, hence `SHA2` returns `NULL` just as Go
-/// does after its saturating integer conversion.
-fn encryption_int_argument(value: &Datum) -> Result<Option<i64>, EvalError> {
-    Ok(match value {
-        Datum::Int(n) => Some(*n),
-        Datum::UInt(n) => Some(*n as i64),
-        Datum::Decimal(d) => Some(d.round_to_i64_saturating()),
-        Datum::Real(f) => Some(crate::string_fn::round_float_to_i64_saturating(*f)),
-        Datum::String(s) => {
-            Some(parse_string_i64_saturating(s.as_utf8().map_err(|_| {
-                EvalError::Unsupported("invalid UTF-8 SHA2 length")
-            })?))
-        }
-        Datum::Bytes(s) => Some(parse_string_i64_saturating(
-            std::str::from_utf8(s)
-                .map_err(|_| EvalError::Unsupported("invalid UTF-8 SHA2 length"))?,
-        )),
-        Datum::Null => None,
-        Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("range sentinel SHA2 length"));
-        }
-        other => Some(
-            other
-                .to_i64()
-                .map_err(|_| EvalError::Unsupported("SHA2 length conversion"))?
-                .value,
-        ),
-    })
-}
-
-/// The result side of Go's `types.StrToInt`: after optional whitespace and a
-/// sign, consume decimal digits until the first non-digit. A missing numeric
-/// prefix becomes zero with a warning; warnings have no observable result in
-/// this evaluator. Overflow clamps, which is sufficient here because neither
-/// endpoint is a recognized SHA-2 hash length.
-fn parse_string_i64_saturating(value: &str) -> i64 {
-    let value = value.trim_start();
-    let (negative, digits) = match value.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => match value.strip_prefix('+') {
-            Some(rest) => (false, rest),
-            None => (false, value),
-        },
-    };
-    let digits = &digits[..digits.bytes().take_while(u8::is_ascii_digit).count()];
-    if digits.is_empty() {
-        return 0;
-    }
-    let Ok(magnitude) = digits.parse::<u64>() else {
-        return if negative { i64::MIN } else { i64::MAX };
-    };
-    if negative {
-        let min_magnitude = i64::MAX as u64 + 1;
-        if magnitude >= min_magnitude {
-            i64::MIN
-        } else {
-            -(magnitude as i64)
-        }
-    } else if magnitude > i64::MAX as u64 {
-        i64::MAX
-    } else {
-        magnitude as i64
-    }
 }
 
 #[cfg(test)]
@@ -1309,14 +1237,15 @@ mod tests {
     /// being lost at the extension dispatch seam.
     #[test]
     fn sha2_hash_length_coercion() {
+        use crate::arg_eval_type::int_argument;
         let sha256 = s("2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881");
         let sha224 = s("54a2f7f92a5f975d8096af77a126edda7da60c5aa872ef1b871701ae");
-        assert_eq!(call("SHA2", &[s("x"), s("abc")]), sha256);
-        assert_eq!(call("SHA2", &[s("x"), s("224suffix")]), sha224);
-        assert_eq!(call("SHA2", &[s("x"), dec("255.5")]), sha256);
-        assert_eq!(call("SHA2", &[s("x"), Datum::Real(256.5)]), sha256);
-        assert_eq!(call("SHA2", &[s("x"), dec("256.5")]), Datum::Null);
-        assert_eq!(call("SHA2", &[s("x"), Datum::Real(255.49)]), Datum::Null);
+        assert_eq!(call("SHA2", &[s("x"), int_argument(s("abc"))]), sha256);
+        assert_eq!(call("SHA2", &[s("x"), int_argument(s("224suffix"))]), sha224);
+        assert_eq!(call("SHA2", &[s("x"), int_argument(dec("255.5"))]), sha256);
+        assert_eq!(call("SHA2", &[s("x"), int_argument(Datum::Real(256.5))]), sha256);
+        assert_eq!(call("SHA2", &[s("x"), int_argument(dec("256.5"))]), Datum::Null);
+        assert_eq!(call("SHA2", &[s("x"), int_argument(Datum::Real(255.49))]), Datum::Null);
     }
 
     /// Go's connection charset conversion turns these source strings into

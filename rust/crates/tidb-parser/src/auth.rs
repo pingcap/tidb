@@ -347,21 +347,9 @@ fn hash_crypt(plaintext: &[u8], salt: &[u8], iterations: i64, plugin: &str) -> V
     output
 }
 
-/// Checks a caching SHA-2 or TiDB SM3 stored password.
+/// Go `CheckHashingPassword`: checks a caching SHA-2 or TiDB SM3 stored
+/// password against a password's bytes.
 pub fn check_hashing_password(
-    password_hash: &[u8],
-    password: &str,
-    plugin: &str,
-) -> Result<bool, AuthError> {
-    check_hashing_password_bytes(password_hash, password.as_bytes(), plugin)
-}
-
-/// Byte-preserving variant of [`check_hashing_password`].
-///
-/// Go strings may contain arbitrary bytes. Authentication callers that have
-/// not decoded a password as UTF-8 must use this entry point so transcreation
-/// does not narrow the source domain.
-pub fn check_hashing_password_bytes(
     password_hash: &[u8],
     password: &[u8],
     plugin: &str,
@@ -596,7 +584,7 @@ mod tests {
             5 * ITERATION_MULTIPLIER as i64,
             AuthCachingSha2Password,
         );
-        assert!(check_hashing_password_bytes(&stored, password, AuthCachingSha2Password,).unwrap());
+        assert!(check_hashing_password(&stored, password, AuthCachingSha2Password,).unwrap());
     }
 
     /// Go `TestHashCryptCompatibility`: digest and block boundaries, and
@@ -618,7 +606,7 @@ mod tests {
         for (length, sha2, sm3) in cases {
             let password: Vec<u8> = b"\x00\xc3\xa9\xff".iter().copied().cycle().take(length).collect();
             for (plugin, digest) in [(AuthCachingSha2Password, sha2), (AuthTiDBSM3Password, sm3)] {
-                assert!(check_hashing_password_bytes(digest.as_bytes(), &password, plugin).unwrap(), "{plugin}/{length}");
+                assert!(check_hashing_password(digest.as_bytes(), &password, plugin).unwrap(), "{plugin}/{length}");
             }
         }
     }
@@ -626,7 +614,7 @@ mod tests {
     #[test]
     fn hashing_password_rejects_a_short_salt_without_panicking() {
         assert_eq!(
-            check_hashing_password_bytes(b"$A$005$short", b"password", AuthCachingSha2Password),
+            check_hashing_password(b"$A$005$short", b"password", AuthCachingSha2Password),
             Err(AuthError::HashParts),
         );
     }
@@ -636,7 +624,7 @@ mod tests {
         let mut stored = b"$A$000$".to_vec();
         stored.extend_from_slice(&[b'x'; SALT_LENGTH + 43]);
         assert_eq!(
-            check_hashing_password_bytes(&stored, b"password", AuthCachingSha2Password),
+            check_hashing_password(&stored, b"password", AuthCachingSha2Password),
             Err(AuthError::Iterations),
         );
     }
@@ -672,7 +660,7 @@ mod tests {
     /// Go's `TestCheckSM3PasswordGood`: a `tidb_sm3_password` authentication
     /// string captured from Go's own `CREATE USER ... IDENTIFIED WITH
     /// tidb_sm3_password BY 'foobar'` must verify through this crate's
-    /// `check_hashing_password_bytes`, proving the SHA-crypt-with-SM3-
+    /// `check_hashing_password`, proving the SHA-crypt-with-SM3-
     /// primitives path (not just the SM3 digest) matches Go exactly.
     #[test]
     fn sm3_password_hash_from_go_verifies() {
@@ -680,9 +668,9 @@ mod tests {
             .step_by(2)
             .map(|i| u8::from_str_radix(&foobar_pwd_sm3_hash_hex()[i..i + 2], 16).unwrap())
             .collect();
-        assert!(check_hashing_password_bytes(&stored, b"foobar", AuthTiDBSM3Password).unwrap());
+        assert!(check_hashing_password(&stored, b"foobar", AuthTiDBSM3Password).unwrap());
         assert!(
-            !check_hashing_password_bytes(&stored, b"not_foobar", AuthTiDBSM3Password).unwrap()
+            !check_hashing_password(&stored, b"not_foobar", AuthTiDBSM3Password).unwrap()
         );
     }
 

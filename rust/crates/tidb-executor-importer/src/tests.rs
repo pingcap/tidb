@@ -10,6 +10,20 @@ fn import(sql: &str) -> ImportIntoStmt {
     *stmt.clone()
 }
 
+/// The plan of `stmt` on a server of `cpu` cores with the cloud storage URI
+/// `uri`, for a session with nothing set.
+pub(crate) fn import_plan(stmt: &ImportIntoStmt, cpu: usize, uri: &str) -> Result<Plan, DriverError> {
+    Plan::new_import_plan_from_input(
+        stmt,
+        "test",
+        1,
+        tidb_model::TableInfo::default(),
+        &ImportSessionInfo::default(),
+        cpu,
+        uri,
+    )
+}
+
 /// Go `TestInitDefaultOptions`.
 #[test]
 fn test_init_default_options() {
@@ -52,7 +66,7 @@ fn test_init_default_options() {
 fn test_init_options_from_query_positive_case() {
     // all allowed options for import from query: thread, disable_precheck, disk_quota
     let sql = "import into t from select * from t2 with thread=4, disable_precheck, disk_quota='100gib'";
-    let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
+    let plan = import_plan(&import(sql), 8, "").unwrap();
     assert_eq!(plan.data_source_type, "query");
     assert_eq!(plan.thread_cnt, 4);
     assert!(plan.disable_precheck);
@@ -60,7 +74,7 @@ fn test_init_options_from_query_positive_case() {
 
     // disk_quota alone should work
     let sql = "import into t from select * from t2 with disk_quota='50gib'";
-    let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
+    let plan = import_plan(&import(sql), 8, "").unwrap();
     assert_eq!(plan.disk_quota, 50 << 30);
 }
 
@@ -68,7 +82,7 @@ fn test_init_options_from_query_positive_case() {
 #[test]
 fn test_init_options_positive_case() {
     let sql = "import into t from '/file.csv' with character_set='utf8', fields_terminated_by='aaa', fields_enclosed_by='|', fields_escaped_by='', fields_defined_null_by='N', lines_terminated_by='END', skip_rows=1, disk_quota='100gib', checksum_table='optional', thread=100000, max_write_speed='200mib', split_file, record_errors=123, detached, disable_tikv_import_mode, __max_engine_size='100gib', disable_precheck";
-    let plan = Plan::new_import_plan(&import(sql), 6, "").unwrap();
+    let plan = import_plan(&import(sql), 6, "").unwrap();
     assert_eq!(plan.charset.as_deref(), Some("utf8"));
     assert_eq!(plan.fields_terminated_by, "aaa");
     assert_eq!(plan.fields_enclosed_by, "|");
@@ -87,7 +101,7 @@ fn test_init_options_positive_case() {
     assert_eq!(plan.max_recorded_errors, 123);
     assert_eq!(plan.max_engine_size, 100 << 30);
     assert!(plan.cloud_storage_uri.is_empty());
-    let plan = Plan::new_import_plan(
+    let plan = import_plan(
         &import(&format!("{sql}, on_duplicate_key='capture'")),
         6,
         "s3://bucket/path/dxf/",
@@ -102,7 +116,7 @@ fn test_init_options_positive_case() {
         "azblob://container/path3",
         "",
     ] {
-        let plan = Plan::new_import_plan(
+        let plan = import_plan(
             &import(&format!("{sql}, cloud_storage_uri='{uri}'")),
             6,
             "s3://bucket/path/dxf/",
@@ -177,7 +191,7 @@ fn test_import_controller_mapping() {
     for line in include_str!("../testdata/import_into_mapping_go.txt").lines() {
         let fields: Vec<_> = line.split('\t').collect();
         let stmt = import(fields[0]);
-        let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+        let plan = import_plan(&stmt, 6, "").unwrap();
         let result = LoadDataController::new(
             plan,
             table.clone(),
@@ -232,7 +246,7 @@ fn field_mapping_uses_go_equal_fold_on_the_original_name() {
     let column = table.visible_columns()[0].1.info.clone();
     column.write().name = tidb_ast::CiString::new("ſ");
     let stmt = import("IMPORT INTO t FROM '/data.csv'");
-    let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+    let plan = import_plan(&stmt, 6, "").unwrap();
     let args = ASTArgs {
         columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column(["s"].into())],
         ..Default::default()
@@ -249,7 +263,7 @@ fn field_mapping_uses_go_equal_fold_on_the_original_name() {
 #[test]
 fn missing_empty_column_returns_column_count_error() {
     let stmt = import("IMPORT INTO t FROM '/data.csv'");
-    let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+    let plan = import_plan(&stmt, 6, "").unwrap();
     let args = ASTArgs {
         columns_and_user_vars: vec![tidb_ast::ColumnOrUserVar::Column([""].into())],
         ..Default::default()
@@ -306,7 +320,7 @@ fn test_import_csv_interpretation() {
     for line in include_str!("../testdata/import_into_csv_go.jsonl").lines() {
         let capture: serde_json::Value = serde_json::from_str(line).unwrap();
         let stmt = import(capture["sql"].as_str().unwrap());
-        let plan = Plan::new_import_plan(&stmt, 6, "").unwrap();
+        let plan = import_plan(&stmt, 6, "").unwrap();
         let ctrl = LoadDataController::new(plan, mapping_table(), ASTArgs::default());
         let expected = capture["error"].as_str().unwrap();
         let expected = expected
@@ -318,6 +332,7 @@ fn test_import_csv_interpretation() {
             Ok(ctrl) => {
                 let convertor =
                     CharsetConvertor::new(ctrl.plan.charset.as_deref().unwrap(), "�").unwrap();
+                use tidb_lightning_mydump::Parser as _;
                 let mut parser = CsvParser::from_bytes(
                     &ctrl.generate_csv_config(),
                     capture["source"].as_str().unwrap().as_bytes().to_vec(),
@@ -328,12 +343,15 @@ fn test_import_csv_interpretation() {
                 loop {
                     match parser.read_row() {
                         Err(error) => break error.to_string(),
-                        Ok(row) => rows.push(
-                            row.into_iter()
+                        Ok(()) => rows.push(
+                            parser
+                                .last_row()
+                                .row
+                                .iter()
                                 .map(|datum| match datum {
                                     tidb_datatype::Datum::Null => None,
-                                    tidb_datatype::Datum::Bytes(bytes) => {
-                                        Some(String::from_utf8(bytes).unwrap())
+                                    tidb_datatype::Datum::String(text) => {
+                                        Some(String::from_utf8(text.bytes().to_vec()).unwrap())
                                     }
                                     other => panic!("CSV field {other:?}"),
                                 })
@@ -369,7 +387,7 @@ fn test_import_parser_contract() {
                     false,
                 ))
             } else {
-                let plan = Plan::new_import_plan(
+                let plan = import_plan(
                     &import("import into t from '/file.csv' format 'csv'"),
                     6,
                     "",
@@ -515,7 +533,7 @@ fn test_supported_suffix_for_server_disk() {
 #[test]
 fn a_hex_or_bit_option_is_the_string_of_its_bytes() {
     let sql = "import into t from '/file.csv' with fields_terminated_by=0x7c, fields_enclosed_by=x'27', lines_terminated_by=0b1010";
-    let plan = Plan::new_import_plan(&import(sql), 8, "").unwrap();
+    let plan = import_plan(&import(sql), 8, "").unwrap();
     assert_eq!(plan.fields_terminated_by, "|");
     assert_eq!(plan.fields_enclosed_by, "'");
     assert_eq!(plan.lines_terminated_by, "\n");
@@ -543,7 +561,9 @@ fn parquet_times_are_read_in_the_plans_location() {
         };
         let first_row = |location: &str| {
             let plan = Plan { format: "parquet".to_owned(), location_id: location.to_owned(), ..Plan::default() };
-            let mut parser = new_load_data_parser(&ctx, &plan, &Default::default(), &store, &meta).unwrap();
+            // A Parquet parser opens the file itself.
+            let info = LoadDataReaderInfo { opener: Box::new(|_| unreachable!()), remote: Some(&meta) };
+            let mut parser = new_load_data_parser(&ctx, &plan, &Default::default(), Some(&store), info).unwrap();
             parser.read_row().unwrap();
             let tidb_datatype::Datum::Time(time) = &parser.last_row().row[0] else { panic!("a timestamp column") };
             time.to_string()
@@ -570,11 +590,7 @@ fn sem_refuses_the_hidden_options() {
     }
     let options = ["__max_engine_size='100G'", "__force_merge_step", "__manual_recovery"];
     let check = |option: &str| {
-        crate::import_into_options::validate_import_into_options_with_cloud_storage(
-            &import(&format!("import into t from 's3://b/a.csv' with {option}")),
-            "s3://b/sort",
-            "",
-        )
+        import_plan(&import(&format!("import into t from 's3://b/a.csv' with {option}")), 1, "s3://b/sort")
     };
     for option in options {
         check(option).unwrap();
@@ -593,10 +609,11 @@ fn sem_refuses_the_hidden_options() {
 #[test]
 fn cloud_storage_uri_names_an_allowed_endpoint() {
     let check = |uri: &str, allowed: &str| {
-        crate::import_into_options::validate_import_into_options_with_cloud_storage(
-            &import(&format!("import into t from 's3://b/a.csv' with cloud_storage_uri='{uri}'")),
+        Plan::default().init_options(
+            &import(&format!("import into t from 's3://b/a.csv' with cloud_storage_uri='{uri}'")).options,
+            1,
             "",
-            allowed,
+            &ImportSessionInfo { cloud_storage_allowed_endpoints: allowed.to_owned(), ..ImportSessionInfo::default() },
         )
         .map_err(|error| error.to_mysql_error())
     };

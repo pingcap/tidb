@@ -253,6 +253,11 @@ pub const TOPICS: &[&str] = &[
     "explain_generate_column_substitute",
     "cte",
     "planner/core/skip_scan_hints",
+    "executor/mview_avg",
+    "executor/runaway_autocommit_write",
+    "planner/core/casetest/rule/rule_correlate",
+    "privilege/privileges",
+    "executor/executor",
 ];
 
 #[cfg(test)]

@@ -64,7 +64,6 @@ use tidb_kv::{REQ_TYPE_ANALYZE, REQ_TYPE_CHECKSUM, REQ_TYPE_DAG};
 use tidb_proto::coprocessor;
 use tidb_proto::tipb;
 
-use tidb_tablecodec::table_key::RecordHandle;
 use tidb_expr::EvalErrorSql;
 
 
@@ -134,7 +133,7 @@ pub fn handle_cop_request(
 ) -> coprocessor::Response {
     match req.tp {
         REQ_TYPE_DAG => handle_cop_dag_request(store, req),
-        REQ_TYPE_ANALYZE => analyze::handle(store, req),
+        REQ_TYPE_ANALYZE => analyze::handle_cop_analyze_request(store, req),
         // Go `handleCopChecksumRequest` (`cop_handler.go:759`): a marshalled
         // `tipb.ChecksumResponse{Checksum:1, TotalKvs:1, TotalBytes:1}` --
         // unistore never computes real checksums.

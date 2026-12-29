@@ -73,7 +73,7 @@ impl CorrelateSolver {
         let LogicalPlan::Join(join) = &p else {
             return unconverted(p);
         };
-        if !is_semi_join(join.join_type) || !join.prefer_correlate {
+        if !join.join_type.is_semi_join() || !join.prefer_correlate {
             return unconverted(p);
         }
         // A table sample does not reset its sampler when it is opened again.
@@ -126,7 +126,7 @@ impl CorrelateSolver {
 
         reset_stats_for_correlated_ds(&mut inner_plan);
 
-        if !has_limit(&inner_plan) {
+        if !crate::expression_rewriter::has_limit(&inner_plan) {
             let mut limit = LogicalLimit::new(
                 BaseLogicalPlan::new(ctx.allocator, LogicalLimit::TYPE, query_block_offset),
                 0,
@@ -197,17 +197,6 @@ impl CorrelateSolver {
             .map_err(|error| PlanError::internal(error.to_string()))?;
         Ok(Some((cond, cor_col)))
     }
-}
-
-/// Go `JoinType.IsSemiJoin()`.
-const fn is_semi_join(join_type: LogicalJoinType) -> bool {
-    matches!(
-        join_type,
-        LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
-    )
 }
 
 fn has_not_null_flag(column: &Column) -> bool {
@@ -356,11 +345,6 @@ fn fresh_access_path(src: &AccessPath) -> AccessPath {
         noncacheable_reason: src.noncacheable_reason.clone(),
         ..AccessPath::default()
     }
-}
-
-/// Go `hasLimit`.
-fn has_limit(plan: &LogicalPlan) -> bool {
-    matches!(plan, LogicalPlan::Limit(_)) || plan.children().iter().any(has_limit)
 }
 
 impl LogicalOptRule for CorrelateSolver {

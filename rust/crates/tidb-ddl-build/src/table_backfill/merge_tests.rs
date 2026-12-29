@@ -158,7 +158,7 @@ fn a_backfill_batch_scans_once_and_reads_its_unique_keys_together() {
     let batch = table.backfill_index_batch(&store, &[1, 2, 3], 1, &start, &end, 7, &decode).unwrap();
     assert_eq!(store.take_requests(), (0, 1, 1));
     assert_eq!((batch.scanned, batch.added, batch.done, batch.locks.len()), (9, 9, false, 3));
-    assert_eq!(batch.next_key, key_next(&table.record_key_of(1, &TableHandle::Int(3))));
+    assert_eq!(batch.next_key, Key::from(table.record_key_of(1, &TableHandle::Int(3)).as_slice()).next().into_bytes());
 
     // The unique entries of the first three rows are there already.
     let batch = table.backfill_index_batch(&store, &[1, 2, 3], 1, &start, &end, 100, &decode).unwrap();
@@ -193,7 +193,7 @@ fn a_temporary_index_merge_reads_the_original_keys_together() {
         store.set(Key::from_bytes(temp_key.clone()), temp_value).unwrap();
         keys.push((normal_key, temp_key));
     }
-    let batch = table.merge_temp_index_batch(&store, 1, 1, &keys[0].1, &key_next(&keys[7].1), 100).unwrap();
+    let batch = table.merge_temp_index_batch(&store, 1, 1, &keys[0].1, &Key::from(keys[7].1.as_slice()).next().into_bytes(), 100).unwrap();
     assert_eq!(store.take_requests(), (0, 1, 1));
     assert_eq!((batch.scanned, batch.added), (8, 8));
     for (handle, (normal_key, _)) in keys.into_iter().enumerate() {
@@ -234,7 +234,7 @@ fn test_merge_temp_index_worker_retires_skipped_history() {
 
         let batch = table.merge_temp_index_batch(&store, 1, 1, &temp_key, &end, 1).unwrap();
         assert!(!batch.done, "{name}");
-        assert_eq!(batch.next_key, key_next(&temp_key), "{name}");
+        assert_eq!(batch.next_key, Key::from(temp_key.as_slice()).next().into_bytes(), "{name}");
         assert_eq!(batch.added, want_added, "{name}");
         assert_eq!(store.get(&Key::from_bytes(normal_key)).unwrap(), unique_value(2), "{name}");
         assert_eq!(store.get(&Key::from_bytes(row_key)).unwrap(), [1], "{name}");

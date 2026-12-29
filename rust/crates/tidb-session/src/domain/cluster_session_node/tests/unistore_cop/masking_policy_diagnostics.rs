@@ -372,6 +372,37 @@ fn masking_policy_diagnostics_plan_cache() {
     assert!(diagnostics(&mut user, "select c from t where id = 1").is_empty());
 }
 
+/// Go `optimizeNoCache` records what a fast plan reads
+/// (`RecordFastPlanMaskingPolicyReads`) for a prepared statement as for a
+/// text one, when its plan is built and when the cache answers it.
+#[test]
+fn masking_policy_reads_of_a_prepared_point_plan() {
+    let (_stack, _users, mut root, mut user) = prepare();
+    for (session, value) in [(&mut root, "plain"), (&mut user, "?")] {
+        run(session, "prepare point from 'select c from t where id = ?'");
+        run(session, "prepare batch from 'select c from t where id in (?, ?)'");
+        run(session, "set @one = 1, @two = 2");
+        for sql in [
+            "select c from t where id = 1",
+            "execute point using @one",
+            "execute point using @one",
+            "select c from t where id in (1, 2)",
+            "execute batch using @one, @two",
+            "execute batch using @one, @two",
+        ] {
+            run(session, "begin");
+            assert!(!text(session, sql).is_empty(), "{sql}");
+            // The read marks its transaction, whose later warnings are redacted.
+            assert_eq!(
+                diagnostics(session, "select 1 from plain where cast(b as signed) > 0"),
+                [truncated("INTEGER", value)],
+                "{sql}"
+            );
+            run(session, "rollback");
+        }
+    }
+}
+
 /// Go `TestMaskingPolicyDiagnosticsCommit`.
 #[test]
 fn masking_policy_diagnostics_commit() {
@@ -459,6 +490,85 @@ fn masking_policy_diagnostics_compile() {
             "{sql}"
         );
     }
+    // A locking read keeps its compiled plan for a retry; its compile error
+    // is redacted as any other's.
+    run(&mut root, "grant all on test.plain to 'u2'@'%'");
+    let locking = "select 1 from plain where 'x' in (uuid_to_bin((select min(c) from ts)), b) for update";
+    assert_eq!(
+        diagnostics(&mut reader, locking),
+        ["Error 1411 (HY000): Incorrect string value: '?' for function uuid_to_bin"]
+    );
+    assert_eq!(
+        diagnostics(&mut root, locking),
+        ["Error 1411 (HY000): Incorrect string value: 'secret' for function uuid_to_bin"]
+    );
+    // Statements that plan or run another one, and those whose executor
+    // evaluates the subquery: the error is redacted and filed once.
+    let evaluated = "uuid_to_bin((select min(c) from ts))";
+    for statement in [
+        format!("explain select 1 from plain where 'x' in ({evaluated}, b)"),
+        format!("set @x = {evaluated}"),
+        format!("set session tidb_opt_agg_push_down = {evaluated}"),
+        format!("start transaction read only as of timestamp {evaluated}"),
+    ] {
+        assert_eq!(
+            diagnostics(&mut reader, &statement),
+            ["Error 1411 (HY000): Incorrect string value: '?' for function uuid_to_bin"],
+            "{statement}"
+        );
+        assert!(text(&mut reader, "show errors").len() <= 1, "{statement}");
+    }
+    // An exploration plans on a session of the domain, which marks no masked
+    // read; it has no snapshot either, so it evaluates no table's value.
+    assert_eq!(
+        diagnostics(&mut reader, &format!("explain explore select 1 from plain where 'x' in ({evaluated}, b)")),
+        ["Error 1105 (HY000): context provider not set"]
+    );
+    run(&mut reader, &format!("plan replayer dump explain select 1 from plain where 'x' in ({evaluated}, b)"));
+    assert_eq!(
+        text(&mut reader, "show warnings"),
+        ["Error 1411 Incorrect string value: '?' for function uuid_to_bin"]
+    );
+    // PREPARE plans the statement and EXECUTE plans it again: their errors
+    // are redacted as well, in the text and in the binary protocol.
+    let prepared = "select 1 from plain where 'x' in (uuid_to_bin((select min(c) from ts)), b, ?)";
+    for (session, value) in [(&mut reader, "?"), (&mut root, "secret")] {
+        let expected = format!("Incorrect string value: '{value}' for function uuid_to_bin");
+        assert_eq!(
+            diagnostics(session, &format!("prepare p from \"{prepared}\"")),
+            [format!("Error 1411 (HY000): {expected}")]
+        );
+        let failure = session.node_conn().prepare_general(prepared).map(drop).unwrap_err();
+        assert_eq!(failure.message, expected);
+    }
+    run(&mut root, "create table tv(c varchar(36))");
+    run(&mut root, "insert into tv values (null)");
+    run(
+        &mut root,
+        "create masking policy pv on tv(c) as case when current_user() = 'root@%' then c else mask_full(c) end \
+         restrict on (insert_into_select, update_select, delete_select, ctas) enable",
+    );
+    let prepared = prepared.replace("ts", "tv");
+    let mut handle = None;
+    for session in [&mut reader, &mut root] {
+        run(session, &format!("prepare p from \"{prepared}\""));
+        run(session, "set @a = 'k'");
+        handle.get_or_insert_with(|| session.node_conn().prepare_general(&prepared).unwrap());
+    }
+    run(&mut root, "update tv set c = 'hidden'");
+    let uncacheable =
+        "Warning 1105 (HY000): skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable";
+    assert_eq!(
+        diagnostics(&mut reader, "execute p using @a"),
+        ["Error 1411 (HY000): Incorrect string value: '?' for function uuid_to_bin", uncacheable]
+    );
+    let values = [tidb_param::PreparedValue::String(b"k".to_vec())];
+    let failure = reader.node_conn().execute_prepared_output(&handle.unwrap(), &values).map(drop).unwrap_err();
+    assert_eq!(failure.to_mysql_error().message, "Incorrect string value: '?' for function uuid_to_bin");
+    assert_eq!(
+        diagnostics(&mut root, "execute p using @a"),
+        ["Error 1411 (HY000): Incorrect string value: 'hidden' for function uuid_to_bin", uncacheable]
+    );
     // An error raised before a masked value is read is kept.
     assert_eq!(
         diagnostics(&mut reader, "select 1 from ts where nosuch = (select min(c) from ts)"),

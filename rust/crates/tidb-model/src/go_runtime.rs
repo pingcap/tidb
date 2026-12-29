@@ -78,6 +78,20 @@ pub enum GoTimeLocation {
     Local,
 }
 
+/// Go `time.Time.String()`.
+impl std::fmt::Display for GoTime {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&match self.location {
+            GoTimeLocation::Local => tidb_go_time_layout::go_unix_milli_string(self.unix_millis),
+            GoTimeLocation::Utc => tidb_go_time_layout::go_parsed_time_string(
+                &chrono::DateTime::from_timestamp_millis(self.unix_millis)
+                    .expect("Unix milliseconds fit Chrono")
+                    .fixed_offset(),
+            ),
+        })
+    }
+}
+
 impl Default for GoTime {
     fn default() -> Self {
         Self {

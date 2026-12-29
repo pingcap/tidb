@@ -18,20 +18,15 @@ use super::{Domain, InternalBindingWriter};
 use tidb_bindinfo::binding::Binding;
 use crate::binding_arm::GlobalBindingWriter;
 use tidb_bindinfo::binding_utils::InternalSqlRunner;
-use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc, Weak,
-};
+use std::sync::{Arc, Weak};
 
 pub(super) struct BindingSessions {
     factory: Weak<Domain>,
-    next_id: AtomicU64,
 }
 impl BindingSessions {
     pub(super) fn new(factory: &Arc<Domain>) -> Self {
         Self {
             factory: Arc::downgrade(factory),
-            next_id: AtomicU64::new(1_u64 << 61),
         }
     }
     /// Go bindinfo `callWithSCtx`: the call runs on a session of the
@@ -91,7 +86,6 @@ impl tidb_bindinfo::cluster_binding_seam::BindingSessionPool for BindingSessions
         let writer = InternalBindingWriter {
             factory: self.factory.clone(),
             bindings: Arc::clone(bindings),
-            connection_id: self.next_id.fetch_add(2, Ordering::Relaxed),
         };
         writer
             .execute(&mut |storage| tidb_bindinfo::binding_operator::gc_binding(storage).map(|()| 0))

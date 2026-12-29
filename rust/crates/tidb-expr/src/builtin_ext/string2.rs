@@ -620,6 +620,7 @@ use tidb_charset::Collation;
             (string(""), Datum::Int(1), Some("0.0")),
             (Datum::Int(1), string(""), Some("1")),
         ] {
+            let precision = crate::arg_eval_type::int_argument(precision);
             let result = format_num(&[number, precision], &crate::NoColumns).unwrap();
             let expected = want
                 .map(|text| Datum::new_bytes_datum(text.as_bytes().to_vec()))
@@ -929,7 +930,7 @@ use tidb_charset::Collation;
             ("Sakila", -100, ""),
         ] {
             assert_eq!(
-                substring(&[string(input), Datum::Int(pos)], &crate::NoColumns, false).unwrap(),
+                substring(&[string(input), Datum::Int(pos)], false).unwrap(),
                 string(want),
                 "SUBSTRING({input:?}, {pos})"
             );
@@ -944,7 +945,6 @@ use tidb_charset::Collation;
             assert_eq!(
                 substring(
                     &[string(input), Datum::Int(pos), Datum::Int(length),],
-                    &crate::NoColumns,
                     false,
                 )
                 .unwrap(),
@@ -957,7 +957,7 @@ use tidb_charset::Collation;
             vec![string("Sakila"), Datum::Null, Datum::Int(3)],
             vec![string("Sakila"), Datum::Int(2), Datum::Null],
         ] {
-            assert_eq!(substring(&args, &crate::NoColumns, false).unwrap(), Datum::Null);
+            assert_eq!(substring(&args, false).unwrap(), Datum::Null);
         }
 
         // LOCATE(substr, str) is the two-argument form.  The source's
@@ -1045,7 +1045,6 @@ use tidb_charset::Collation;
         assert_eq!(
             substring(
                 &[string("Sakila"), Datum::Int(2), Datum::Int(i64::MAX),],
-                &crate::NoColumns,
                 false,
             )
             .unwrap(),
@@ -1056,7 +1055,6 @@ use tidb_charset::Collation;
         assert_eq!(
             substring(
                 &[string("Sakila"), Datum::Int(1), Datum::Int(i64::MAX),],
-                &crate::NoColumns,
                 false,
             )
             .unwrap(),

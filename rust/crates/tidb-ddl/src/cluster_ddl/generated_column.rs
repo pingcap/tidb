@@ -17,6 +17,26 @@
 
 use super::*;
 
+/// Go `hasDependentByGeneratedColumn`: whether a generated column, or an
+/// expression index's hidden one, reads the column named `name` (folded), and
+/// if so whether that column is hidden.
+pub(super) fn has_dependent_by_generated_column(info: &TableInfo, name: &str) -> Option<bool> {
+    info.columns
+        .iter_deref()
+        .find(|column| column.read().dependences.contains(name))
+        .map(|column| column.read().hidden)
+}
+
+/// Go `generatedColumnDependencyError`.
+pub(super) fn generated_column_dependency_error(name: &str, hidden: bool) -> TerrorError {
+    let proto: &TerrorError = if hidden {
+        &tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX
+    } else {
+        &tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN
+    };
+    proto.gen_with_stack_by_args(&[name.to_owned().into()])
+}
+
 /// Go `isGeneratedRelatedColumn`: a change that may rewrite the data may not
 /// touch a generated column or one a generated column reads.
 pub(super) fn is_generated_related_column(
@@ -36,13 +56,8 @@ pub(super) fn is_generated_related_column(
     if old.is_generated() {
         return Err(unsupported("old column is generated".to_owned()));
     }
-    // Go `hasDependentByGeneratedColumn`, whose `dep` is `colName.L`.
     let name = old.name.lowercase();
-    if stored
-        .columns
-        .iter_deref()
-        .any(|candidate| candidate.read().dependences.contains(name))
-    {
+    if has_dependent_by_generated_column(stored, name).is_some() {
         return Err(unsupported(format!(
             "oldCol is a dependent column '{name}' for generated column"
         )));
@@ -168,6 +183,8 @@ pub(super) fn check_modify_generated_column(
             .find(|option| matches!(option, tidb_ast::ColumnOption::Generated { .. }))
         {
             tidb_ddl_build::expression_index::check_illegal_fn_4_generated(
+                &context.metabuild_context(),
+                stored,
                 new.name.lowercase(),
                 tidb_ddl_build::expression_index::GenType::Column,
                 expression,

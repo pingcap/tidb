@@ -37,7 +37,7 @@ pub(crate) enum GeneratedWrite {
     /// Go `InsertValues.fillRow`.
     Insert {
         row_index: usize,
-        null_level: crate::bad_null::NullLevel,
+        null_level: tidb_errctx::Level,
         /// `InsertValues.handleErr` turns an error into a warning.
         lenient: bool,
         /// Go `rowCntInLoadData`: the file row a `LOAD DATA` fills.
@@ -48,16 +48,16 @@ pub(crate) enum GeneratedWrite {
     },
     OnDuplicate {
         row_index: usize,
-        null_level: crate::bad_null::NullLevel,
+        null_level: tidb_errctx::Level,
     },
 }
 
 impl GeneratedWrite {
-    pub(crate) fn null_level(self, ctx: &crate::StmtContext) -> crate::bad_null::NullLevel {
+    pub(crate) fn null_level(self, ctx: &crate::StmtContext) -> tidb_errctx::Level {
         match self {
             Self::Insert { null_level, .. } | Self::OnDuplicate { null_level, .. } => null_level,
             Self::Update { .. } => {
-                crate::bad_null::NullLevel::from_is_error(ctx.strict() && !ctx.ignore_err())
+                tidb_errctx::resolve_err_level(false, !ctx.strict() || ctx.ignore_err())
             }
         }
     }
@@ -1037,11 +1037,7 @@ use tidb_charset::Collation;
         let mut converted = input
             .convert_to_in_context(
                 field_type,
-                &tidb_datatype::ConversionContext::new(
-                    ctx.write_conversion_flags(),
-                    tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                ),
+                &tidb_datatype::ConversionContext::without_warnings(ctx.write_conversion_flags(), &zone),
                 &zone,
             )
             .unwrap();
@@ -1077,11 +1073,7 @@ use tidb_charset::Collation;
         let converted = Datum::new_string_datum("test")
             .convert_to_in_context(
                 &integer,
-                &tidb_datatype::ConversionContext::new(
-                    ctx.write_conversion_flags(),
-                    tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                    &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                ),
+                &tidb_datatype::ConversionContext::without_warnings(ctx.write_conversion_flags(), &zone),
                 &zone,
             )
             .unwrap();
@@ -1207,10 +1199,10 @@ use tidb_charset::Collation;
     fn generated_read_policy_raw_cast_honors_flags_before_force_ignore() {
         let field = FieldType::new(FieldTypeCode::Tiny);
         for (level, force, should_fail, warning_count) in [
-            (tidb_exprctx::ErrorLevel::Error, false, true, 0),
-            (tidb_exprctx::ErrorLevel::Error, true, false, 0),
-            (tidb_exprctx::ErrorLevel::Warn, true, false, 1),
-            (tidb_exprctx::ErrorLevel::Ignore, true, false, 0),
+            (tidb_exprctx::Level::Error, false, true, 0),
+            (tidb_exprctx::Level::Error, true, false, 0),
+            (tidb_exprctx::Level::Warn, true, false, 1),
+            (tidb_exprctx::Level::Ignore, true, false, 0),
         ] {
             let ctx = crate::StmtContext::for_dml(false, true, false).with_truncate_level(level);
             let value = cast_value(Datum::Int(300), &field, "b", &ctx, force);

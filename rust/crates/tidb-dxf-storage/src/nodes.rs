@@ -212,7 +212,7 @@ impl TaskManager {
         )?;
         Ok(rows
             .iter()
-            .map(|row| (row.get_string(0), row.get(1).and_then(Datum::as_decimal).map_or(0, |sum| sum.to_i64_trunc().0) as isize))
+            .map(|row| (row.get_string(0), row.get(1).and_then(Datum::as_decimal).map_or(0, |sum| sum.to_int().0) as isize))
             .collect())
     }
 

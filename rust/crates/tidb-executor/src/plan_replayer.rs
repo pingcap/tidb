@@ -210,13 +210,19 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
                 let (file, file_name) = create_file()?;
                 // Go `GetTxnManager(sctx).GetStmtReadTS()`: the statement's read
                 // snapshot.
-                let start_ts = self.statement_read_ts()?;
                 let mut dump_info = PlanReplayerDumpInfo {
                     analyze: *analyze,
                     file: Some(file),
                     file_name,
-                    start_ts,
+                    start_ts: 0,
                 };
+                match self.statement_read_ts() {
+                    Ok(start_ts) => dump_info.start_ts = start_ts,
+                    Err(error) => {
+                        dump_info.close_file();
+                        return Err(error);
+                    }
+                }
                 if let tidb_ast::PlanReplayerTarget::File(_) = target.as_ref() {
                     // As we can only read file from the connection (which
                     // requests the path), the dump info waits on the session

@@ -22,7 +22,7 @@
 ["create materialized view mv10 (g, c) as select g, count(*) from t group by g limit 1", "ERR 8200 CREATE MATERIALIZED VIEW does not support LIMIT clause"]
 ["create materialized view mv11 (g, c) as select distinct g, count(*) from t group by g", "ERR 8200 CREATE MATERIALIZED VIEW does not support SELECT DISTINCT"]
 ["create materialized view mv12 (g, c) as select g, count(distinct v) from t group by g", "ERR 8200 CREATE MATERIALIZED VIEW does not support DISTINCT aggregate function"]
-["create materialized view mv13 (g, c) as select g, avg(v) from t group by g", "ERR 8200 unsupported aggregate function in CREATE MATERIALIZED VIEW: agg avg"]
+["create materialized view mv13 (g, c) as select g, avg(v) from t group by g", "ERR 8200 CREATE MATERIALIZED VIEW must contain count(*)/count(1)"]
 ["create materialized view mv14 (g, c) as select g + 1, count(*) from t group by g", "ERR 8200 unsupported SELECT expression in CREATE MATERIALIZED VIEW"]
 ["create materialized view mv15 (g, c) as select g, count(*) from t group by g + 1", "ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'e29.t.g' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"]
 ["create materialized view mv16 (g, c, s) as select g, count(*), sum(d) from t group by g", "ERR 8200 CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column"]

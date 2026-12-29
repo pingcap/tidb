@@ -1969,9 +1969,6 @@ impl TransactionSession {
             ) => Err(MysqlError::unknown(
                 "savepoints are not part of this test",
             )),
-            Some(TransactionControl::Unsupported(feature)) => Err(MysqlError::unknown(format!(
-                "{feature} is not supported by the read-only Rust SQL node"
-            ))),
         }
     }
 

@@ -349,7 +349,7 @@ impl ReplayBackend for UnistoreConnections {
         let recording_config =
             difftest_result_tests::replay::integrationtest_dir().join("config.toml");
         let recording_config = recording_config.to_string_lossy().into_owned();
-        let status_port = crate::node_status::free_status_port().to_string();
+        let (status_listener, status_port) = crate::node_status::listen_status_for_test();
         let config = crate::parse_node_config([
             "tidb-server",
             "--store",
@@ -357,7 +357,7 @@ impl ReplayBackend for UnistoreConnections {
             "-P",
             "0",
             "--status",
-            status_port.as_str(),
+            &status_port.to_string(),
             "--config",
             recording_config.as_str(),
         ])
@@ -368,6 +368,8 @@ impl ReplayBackend for UnistoreConnections {
         );
         let stack = unistore_cluster_session_stack(&config, &users, None, None)
             .map_err(|error| format!("unistore stack: {error:?}"))?;
+        // Go `NewServer`.
+        crate::sql_node::set_system_time_zone_variable();
         // The harness is the server's main here: Go `go dom.ExpensiveQueryHandle().
         // SetSessionManager(svr).Run()`, which interrupts a statement past its
         // `max_execution_time`.
@@ -375,7 +377,7 @@ impl ReplayBackend for UnistoreConnections {
             stack.factory.expensive_query_handle(),
             stack.factory.session_manager(),
         );
-        let status = crate::node_status::serve_status_for_test(&config, &stack.factory);
+        let status = crate::node_status::serve_status_for_test(status_listener, &stack.factory);
         // Go `BootstrapSession` ends with `dom.InitDistTaskLoop()`.
         let dist_task_loop = stack.factory.init_dist_task_loop()?;
         let mut pool = UnistoreConnections {
@@ -580,8 +582,8 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// answers `SQL_CALC_FOUND_ROWS` natively where the recording has the noop
 /// refusal; Go master (72f98c5258b) makes `tidb_paging_size_bytes`
 /// GLOBAL-only, so neither a SET_VAR hint nor a session SET changes it; Go
-/// master (07bf72745e) caps a union IndexMerge's rows at the sum of its
-/// partial paths (0.20 where the recording has 8.08). An entry starting with
+/// master (95f8ee9f55) lets one ALTER TABLE add a column after one it adds, so
+/// the statement after it finds that column there. An entry starting with
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
@@ -596,7 +598,8 @@ const STALE_RECORDINGS: &[&str] = &[
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=default;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
-    "[explain_indexmerge_stats] desc select /*+ USE_INDEX_MERGE(t, aid_c1, aid_c2) */ * from t where (aid = 1 and c1='aaa') or (aid = 2 and c2='bbb');",
+    "[ddl/multi_schema_change] alter table t add column b int after a, add column c int after b;",
+    "[ddl/multi_schema_change] alter table t add column c int after b, add column b int;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
@@ -740,27 +743,27 @@ fn integration_corpus_matches_recordings() {
         .iter()
         .filter(|headline| !is_stale(headline) && !is_timing_dependent(headline))
         .collect();
-    let still_stale = STALE_RECORDINGS
+    let no_longer_stale: Vec<&&str> = STALE_RECORDINGS
         .iter()
-        .filter(|entry| divergences.iter().any(|headline| stale_recording_matches(headline, entry)))
-        .count();
+        .filter(|entry| !divergences.iter().any(|headline| stale_recording_matches(headline, entry)))
+        .collect();
     eprintln!(
         "integration corpus: {} topics, {} divergences ({} stale recordings), {} refused",
         finished.len(),
         divergences.len(),
-        still_stale,
+        STALE_RECORDINGS.len() - no_longer_stale.len(),
         refused.len(),
     );
     // One verdict line a reader can grep for, whatever else the run printed.
     eprintln!(
         "REPLAY-VERDICT {} real_divergences={} stale_no_longer_diverging={} refused={}",
-        if real.is_empty() && (subset || still_stale == STALE_RECORDINGS.len()) && refused.is_empty() {
+        if real.is_empty() && (subset || no_longer_stale.is_empty()) && refused.is_empty() {
             "PASS"
         } else {
             "FAIL"
         },
         real.len(),
-        STALE_RECORDINGS.len() - still_stale,
+        no_longer_stale.len(),
         refused.len(),
     );
     // The refusals print before the divergence assertion fires, so one run
@@ -782,10 +785,9 @@ fn integration_corpus_matches_recordings() {
         real.iter().map(|headline| headline.as_str()).collect::<Vec<_>>().join("\n  ")
     );
     if !subset {
-        assert_eq!(
-            still_stale,
-            STALE_RECORDINGS.len(),
-            "a statement on STALE_RECORDINGS no longer diverges: remove it from the list"
+        assert!(
+            no_longer_stale.is_empty(),
+            "statements on STALE_RECORDINGS no longer diverge, remove them from the list: {no_longer_stale:#?}"
         );
     }
     assert!(

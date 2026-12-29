@@ -66,15 +66,17 @@ mod handshake_response;
 mod init_connect;
 pub mod http_settings;
 pub mod http_status;
+mod mux;
 /// Go `IngestConcurrencyHandler`.
 pub mod ingest_handler;
 mod mvcc_routes;
 mod net_listen;
+mod region_cache_handler;
 mod region_routes;
 pub mod upgrade_handler;
 pub mod tikv_handler;
 mod extractor_handler;
-mod dxf_handler;
+mod dxf;
 mod keyspace_jobs;
 mod ddl_check_handler;
 pub mod main_flags;
@@ -256,6 +258,8 @@ fn run_node_with_log(config: NodeConfig) -> Result<(), RunConfiguredNodeError> {
     start_system_time_monitor();
     let spill_storage = open_spill_storage(&config)?;
     let memory_arbitrator = MemoryArbitratorAuthority::open(&config)?;
+    tidb_executor::select::start();
+    let _executor_cleanup = ExecutorCleanup;
     tidb_resourcemanager::instance_resource_manager().start();
     let _resource_manager_cleanup = ResourceManagerCleanup;
     tidb_metrics::metricsutil::register_metrics();
@@ -376,6 +380,14 @@ struct TempDirCleanup;
 struct CgroupMonitorCleanup;
 
 struct ResourceManagerCleanup;
+
+struct ExecutorCleanup;
+
+impl Drop for ExecutorCleanup {
+    fn drop(&mut self) {
+        tidb_executor::select::stop();
+    }
+}
 
 impl Drop for CgroupMonitorCleanup {
     fn drop(&mut self) {

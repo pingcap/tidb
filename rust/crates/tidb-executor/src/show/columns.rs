@@ -86,11 +86,7 @@ pub fn literal_column_default_text(
         value,
         &column.field_type,
         column.version,
-        &tidb_datatype::ConversionContext::new(
-            flags,
-            tidb_datatype::ConversionLocation::from_time_zone(session_zone),
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
-        ),
+        &tidb_datatype::ConversionContext::without_warnings(flags, session_zone),
         session_zone,
     )?;
     if let Some(error) = converted.error {

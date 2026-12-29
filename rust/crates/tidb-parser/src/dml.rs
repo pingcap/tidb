@@ -26,7 +26,7 @@ use tidb_lexer::kw;
 use tidb_lexer::TokenKind;
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_call(&mut self) -> PResult<tidb_ast::CallStmt> {
+    pub(crate) fn parse_call_stmt(&mut self) -> PResult<tidb_ast::CallStmt> {
         self.expect_kw(kw::CALL)?;
         // Go `ProcedureCall`: a bare name is a word that is no keyword, a
         // qualified one takes any identifier.
@@ -49,10 +49,10 @@ impl<'sql> Parser<'sql> {
         if self.is_op("(") {
             self.advance();
             if !self.is_op(")") {
-                args.push(self.parse_expr(prec::NONE)?);
+                args.push(self.parse_expression(prec::NONE)?);
                 while self.is_op(",") {
                     self.advance();
-                    args.push(self.parse_expr(prec::NONE)?);
+                    args.push(self.parse_expression(prec::NONE)?);
                 }
             }
             self.expect_op(")")?;
@@ -60,7 +60,7 @@ impl<'sql> Parser<'sql> {
         Ok(tidb_ast::CallStmt { name, args })
     }
 
-    pub(crate) fn parse_distribute_table(&mut self) -> PResult<DistributeTableStmt> {
+    pub(crate) fn parse_distribute_table_stmt(&mut self) -> PResult<DistributeTableStmt> {
         self.expect_kw(kw::DISTRIBUTE)?;
         self.expect_kw(kw::TABLE)?;
         let table = self.parse_table_name()?;
@@ -196,7 +196,7 @@ impl<'sql> Parser<'sql> {
         };
 
         let dml = if self.is_kw(kw::INSERT) || self.is_kw(kw::REPLACE) {
-            BatchDml::Insert(Box::new(self.parse_insert()?))
+            BatchDml::Insert(Box::new(self.parse_insert_stmt()?))
         } else {
             let with = if self.is_kw(kw::WITH) {
                 Some(self.parse_with_clause()?)
@@ -204,11 +204,11 @@ impl<'sql> Parser<'sql> {
                 None
             };
             if self.is_kw(kw::UPDATE) {
-                let mut update = self.parse_update()?;
+                let mut update = self.parse_update_stmt()?;
                 update.with = with;
                 BatchDml::Update(Box::new(update))
             } else if self.is_kw(kw::DELETE) {
-                let mut delete = self.parse_delete()?;
+                let mut delete = self.parse_delete_stmt()?;
                 delete.with = with;
                 BatchDml::Delete(Box::new(delete))
             } else {
@@ -224,7 +224,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_insert(&mut self) -> PResult<InsertStmt> {
+    pub(crate) fn parse_insert_stmt(&mut self) -> PResult<InsertStmt> {
         // `REPLACE` shares the entire `INSERT ... VALUES` grammar (real
         // TiDB uses the same `InsertStmt` node with `IsReplace`), so it's
         // parsed here rather than as a separate statement — it just never
@@ -449,7 +449,7 @@ impl<'sql> Parser<'sql> {
     /// "this column's declared default", represented by the dedicated
     /// default node and restored as the bare keyword) or an arbitrary expression. A
     /// `DEFAULT(col)` with
-    /// parens is a normal expression handled by `parse_expr`, NOT
+    /// parens is a normal expression handled by `parse_expression`, NOT
     /// intercepted here.
     fn parse_insert_value(&mut self) -> PResult<Expr> {
         self.parse_expr_or_default()
@@ -465,10 +465,10 @@ impl<'sql> Parser<'sql> {
             self.advance();
             return Ok(Expr::Default(None));
         }
-        self.parse_expr(prec::NONE)
+        self.parse_expression(prec::NONE)
     }
 
-    pub(crate) fn parse_update(&mut self) -> PResult<UpdateStmt> {
+    pub(crate) fn parse_update_stmt(&mut self) -> PResult<UpdateStmt> {
         self.expect_kw(kw::UPDATE)?;
         let hints = self.parse_optimizer_hints()?;
         let priority = self.parse_statement_priority();
@@ -504,7 +504,7 @@ impl<'sql> Parser<'sql> {
         }
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
-            Some(self.parse_expr(prec::NONE)?)
+            Some(self.parse_expression(prec::NONE)?)
         } else {
             None
         };
@@ -552,7 +552,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_delete(&mut self) -> PResult<DeleteStmt> {
+    pub(crate) fn parse_delete_stmt(&mut self) -> PResult<DeleteStmt> {
         self.parse_delete_with(true)
     }
 
@@ -609,7 +609,7 @@ impl<'sql> Parser<'sql> {
         };
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
-            Some(self.parse_expr(prec::NONE)?)
+            Some(self.parse_expression(prec::NONE)?)
         } else {
             None
         };

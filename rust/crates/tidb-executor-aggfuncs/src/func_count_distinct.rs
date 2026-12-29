@@ -399,10 +399,9 @@ count_distinct! {
     key: |this, sctx, row| match this.0.eval(sctx, 0, row)? {
         Datum::Null => Ok::<_, ExecError>(None),
         Datum::Decimal(value) => {
-            let (hash, _) = value
-                .to_hash_key()
-                .map_err(crate::aggfuncs::bad_number)?;
-            Ok(Some(GoString::from(hash)))
+            let hash = value
+                .to_hash_key()?;
+            Ok(Some(GoString::from(hash.into_vec())))
         }
         _ => Err(ExecError::internal("COUNT(DISTINCT) over a decimal read a non-decimal")),
     },

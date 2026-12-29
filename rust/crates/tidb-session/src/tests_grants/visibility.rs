@@ -458,4 +458,8 @@ fn user_attributes_rows_follow_go_visibility_rules() {
             "uavictim",
         ],
     );
+
+    boot.run("GRANT CREATE USER ON *.* TO uasystemholder").unwrap();
+    let mut system_holder = session_as(&privs, boot.shared_catalog(), "uasystemholder", "%");
+    assert_eq!(visible_users(&mut system_holder), visible_users(&mut select_user));
 }

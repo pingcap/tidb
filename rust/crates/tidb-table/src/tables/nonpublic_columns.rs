@@ -134,11 +134,7 @@ impl TableCommon {
             None => Ok(value
                 .convert_to_in_context(
                     &column.read().field_type,
-                    &tidb_datatype::ConversionContext::new(
-                        flags,
-                        tidb_datatype::ConversionLocation::from_time_zone(zone),
-                        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                    ),
+                    &tidb_datatype::ConversionContext::without_warnings(flags, zone),
                     zone,
                 )
                 .ok()
@@ -198,7 +194,7 @@ impl TableCommon {
     /// table has no non-public column. A delete-only column gets no value; a
     /// changing column casts the column it replaces; any other its original
     /// default.
-    pub(crate) fn insert_write_row(
+    pub fn insert_write_row(
         &self,
         row: &[Datum],
         columns: &dyn tidb_exprctx::Columns,
@@ -358,7 +354,8 @@ impl TableCommon {
     }
 
     /// The row `RemoveRecord` removes: the public row extended with what the
-    /// record holds for each non-public column (Go `DeletableCols`).
+    /// record holds for each non-public column (Go `DeletableCols`), `None`
+    /// when `old` carries them all.
     pub(crate) fn delete_write_row(
         &self,
         store: &dyn TableStorage,
@@ -367,7 +364,7 @@ impl TableCommon {
         old: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<Option<Vec<Datum>>, KvTableError> {
-        if !self.has_nonpublic_columns() {
+        if !self.has_nonpublic_columns() || old.len() > self.public_columns.len() {
             return Ok(None);
         }
         let zone = ctx.session_zone();

@@ -118,6 +118,34 @@ fn statement_ru_reaches_the_terminal_for_reads_writes_and_commit() {
     assert!(tidb_metrics::ru_v2::RUV2_BY_SQL_TYPE.with_label_values(&["commit"]).get() > commit_before);
 }
 
+/// A write over a cached plan completes in its only Next as one over a fresh
+/// plan does (Go `handleNoDelayExecutor`), so each execution reports its RU.
+#[test]
+fn a_write_from_the_plan_cache_reports_its_statement_ru() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _formula = use_formula(&unit_formula());
+    let mut session = Session::new();
+    run(&mut session, "create table t (a int primary key, b int, key idx_b (b))");
+    run(&mut session, "prepare w1 from 'insert into t values (?, ?)'");
+    run(&mut session, "prepare w2 from 'update t set b = b + ? where b > 0'");
+    run(&mut session, "prepare w3 from 'delete from t where b > ?'");
+    for (statement, cached, params) in [
+        ("w1", false, "@a, @a"),
+        ("w1", true, "@b, @b"),
+        ("w2", false, "@a"),
+        ("w2", true, "@b"),
+        ("w3", false, "@c"),
+        ("w3", true, "@d"),
+    ] {
+        run(&mut session, "set @a = 1, @b = 2, @c = 4, @d = 0");
+        run(&mut session, &format!("execute {statement} using {params}"));
+        assert_eq!(session.vars.found_in_plan_cache, cached, "{statement} {params}");
+        assert!(last_statement_ru(&session) > 0.0, "{statement} {params}");
+    }
+}
+
 /// Go `TestTTLJobRUAttribution`'s counters: a TTL job's restricted statement
 /// adds its RU to the total and to the TTL counter; without a job, or from
 /// another internal source, it adds to neither.

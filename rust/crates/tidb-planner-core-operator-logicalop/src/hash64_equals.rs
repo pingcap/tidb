@@ -34,7 +34,7 @@
 use tidb_expr::expression::Expression;
 use tidb_expression_aggregation::ByItems;
 use tidb_planner_cascades_base::{Hasher, NOT_NIL_FLAG, NIL_FLAG};
-use tidb_planner_property::{ColumnSortItem, SortItem};
+use tidb_planner_property::SortItem;
 use tidb_plancodec as plancodec;
 
 use crate::schema_producer::{self, expression_lists_equal, expressions_equal};
@@ -80,39 +80,15 @@ fn by_items_equal(left: &[ByItems], right: &[ByItems]) -> bool {
             .all(|(left, right)| left.desc == right.desc && expressions_equal(&left.expr, &right.expr))
 }
 
-/// Go `property.SortItem.Hash64`: the column, then `Desc`.
+/// Go `property.SortItem.Hash64`: the column, then `Desc` and `NullsHigh`.
 fn hash_sort_items(h: &mut dyn Hasher, items: &[SortItem]) {
     h.hash_byte(NOT_NIL_FLAG);
     h.hash_int(items.len() as i64);
     for item in items {
         h.hash_uint64(item.col.hash64());
         h.hash_bool(item.desc);
+        h.hash_bool(item.nulls_high);
     }
-}
-
-fn sort_items_equal(left: &[SortItem], right: &[SortItem]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.desc == right.desc && left.col.equals(&right.col))
-}
-
-fn hash_column_sort_items(h: &mut dyn Hasher, items: &[ColumnSortItem]) {
-    h.hash_byte(NOT_NIL_FLAG);
-    h.hash_int(items.len() as i64);
-    for item in items {
-        h.hash_uint64(item.col.hash64());
-        h.hash_bool(item.desc);
-    }
-}
-
-fn column_sort_items_equal(left: &[ColumnSortItem], right: &[ColumnSortItem]) -> bool {
-    left.len() == right.len()
-        && left
-            .iter()
-            .zip(right)
-            .all(|(left, right)| left.desc == right.desc && left.col.equals(&right.col))
 }
 
 impl LogicalPlan {
@@ -256,8 +232,8 @@ impl LogicalPlan {
                     h.hash_string(&desc.base.name);
                     hash_exprs(h, &desc.base.args);
                 }
-                hash_column_sort_items(h, &op.partition_by);
-                hash_column_sort_items(h, &op.order_by);
+                hash_sort_items(h, &op.partition_by);
+                hash_sort_items(h, &op.order_by);
                 match &op.frame {
                     Some(frame) => {
                         h.hash_byte(NOT_NIL_FLAG);
@@ -321,7 +297,7 @@ impl LogicalPlan {
             ),
             (Self::Limit(left), Self::Limit(right)) => {
                 schemas_equal(self, other)
-                    && sort_items_equal(&left.partition_by, &right.partition_by)
+                    && left.partition_by == right.partition_by
                     && left.offset == right.offset
                     && left.count == right.count
             }
@@ -371,7 +347,7 @@ impl LogicalPlan {
             (Self::TopN(left), Self::TopN(right)) => {
                 schemas_equal(self, other)
                     && by_items_equal(&left.by_items, &right.by_items)
-                    && sort_items_equal(&left.partition_by, &right.partition_by)
+                    && left.partition_by == right.partition_by
                     && left.offset == right.offset
                     && left.count == right.count
                     && left.prefer_limit_to_cop == right.prefer_limit_to_cop
@@ -393,8 +369,8 @@ impl LogicalPlan {
                         .iter()
                         .zip(&right.window_func_descs)
                         .all(|(left, right)| left.base.equals(&right.base))
-                    && column_sort_items_equal(&left.partition_by, &right.partition_by)
-                    && column_sort_items_equal(&left.order_by, &right.order_by)
+                    && left.partition_by == right.partition_by
+                    && left.order_by == right.order_by
                     && match (&left.frame, &right.frame) {
                         (None, None) => true,
                         (Some(left), Some(right)) => left.equals(right),

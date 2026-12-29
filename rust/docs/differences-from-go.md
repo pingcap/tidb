@@ -28,6 +28,16 @@ Rules for performance work:
 
 - Slow log: Go logs an autocommit prepared point get as `Prepared: false`, and
   as `Storage_from_kv: false` when its plan is reused. Rust logs what happened.
+- Slow log and statement summary: Go writes the raw text of an EXECUTE whose
+  prepared statement holds a password (`CREATE USER ... IDENTIFIED BY`), or is a
+  `SET`. Rust writes the masked text, as both do without PREPARE.
+- Log of a failed compile (`compile SQL failed`): Go writes the error before
+  `RedactExecError`, so the log holds the value of a masked column that the
+  client sees as `?`. Rust redacts the error first.
+- `SAVEPOINT` in a `START TRANSACTION READ ONLY AS OF TIMESTAMP` transaction:
+  Go activates the transaction a second time, which commits it, so later reads
+  see rows newer than the timestamp. Rust keeps the transaction and its
+  timestamp.
 - Statement summary: Go names no table for a fast batch point get (an `IN` list
   over the primary or a unique key), and has no row for `SHOW TABLE STATUS`.
 - `SELECT COUNT(DISTINCT s)` over TiFlash, with a string column `s` and
@@ -62,6 +72,10 @@ Rules for performance work:
   integer primary key fails with 1105 "runtime error: invalid memory address or nil pointer
   dereference": `checkIndexLookUpPushDownSupported` reads the index of a table path. Rust
   plans the table scan.
+- `LOAD DATA` with `_tidb_rowid` in its field list (`tidb_opt_write_row_id = 1`), `SET b = DEFAULT`
+  or `SET x = 1 IN (SELECT ...)` fails with 1105 "runtime error: invalid memory address or nil
+  pointer dereference". Rust loads the row IDs, and answers the two SET forms with an error of
+  their own.
 - `WHERE _tidb_rowid = '1'` (or `= 1.0`) finds no row: `tryPointGetPlan` reads the integer
   field of a constant that is no integer, which is 0. On a table with a clustered primary
   key `_tidb_rowid` is no column, but Go plans a point read of it, and `SELECT _tidb_rowid`
@@ -79,6 +93,36 @@ Rules for performance work:
 - When a version 2 hash join cannot read a spilled build partition back,
   `startProbeJoinWorkers` drops the error and the join ends without that partition's rows.
   Rust fails the statement.
+- `INSERT INTO t (_tidb_rowid, a) SELECT ...` fails with 1105 "runtime error: index out of
+  range [2] with length 2". Rust inserts the rows with their row IDs.
+- During a partition reorganization two rows may share a `_tidb_rowid`, and an UPDATE or
+  DELETE of one must leave the other's copy in the new partition alone. `dataEqRec` tells them
+  apart by the stored columns only, so a row that differs just in an omitted NULL column loses
+  its copy. Rust compares the missing column too.
+- An ORDER BY item that holds a window function and, outside of it, an aggregate, as in
+  `ORDER BY MAX(c) + SUM(MIN(c)) OVER (ORDER BY a)`, fails with 1111: `resolveWindowFunction`
+  keeps that aggregate in its own map, which `buildSort` is not given. Rust sorts by it.
+- `SELECT ... FROM t FOR SHARE OF t` with `tidb_enable_noop_functions = OFF` fails with 1109
+  "Unknown table 't' in locking clause": after `checkSelectNoopFuncs` refuses the statement,
+  `checkLockClauseTables` still runs without the tables and replaces the error. Rust reports
+  the refusal, 1235.
+- With `tidb_opt_enable_no_decorrelate_in_select = ON`, a subquery's aggregate over outer
+  columns only is no longer evaluated by the outer query (`resolveCorrelatedAggregates` skips
+  a subquery marked `noDecorrelate`), so `SELECT (SELECT COUNT(t.a)) FROM t` returns one row
+  per row of `t`, not one row. An optimizer switch must not change a result; Rust returns one.
+- `GREATEST(d, e)` with an impossible date in `d` (stored under `ALLOW_INVALID_DATES`) and
+  NULL in `e` fails with 1292: `vecEvalTime` converts the row's left-over value too. Rust
+  answers NULL, as Go does with `tidb_enable_vectorized_expression = 0`.
+- The binary `PREPARE` (`COM_STMT_PREPARE`) of a statement that reads a masked
+  column answers the original value in its error: Go `session.PrepareStmt`
+  returns the planner's error without `RedactExecError`, which `ExecuteStmt`
+  applies to the text `PREPARE`. Rust redacts both.
+- `CREATE GLOBAL BINDING` for a statement whose planning fails on a masked value
+  answers the original value in its error. Rust redacts it.
+- `EXPLAIN EXPLORE` misses plans of a statement with a decorrelatable subquery:
+  `genPlanUnderState` plans one tree for every state and takes its hints out again
+  only when the state has a leading or index hint, so a `NO_DECORRELATE` hint stays
+  for all later states. Rust plans each state with its own hints alone.
 
 ## Not ported yet
 

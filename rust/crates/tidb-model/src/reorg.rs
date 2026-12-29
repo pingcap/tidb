@@ -29,7 +29,7 @@ use tidb_goruntime::go_runtime::GoSharedSlice;
 use crate::job::{JobMeta, TimeZoneLocation};
 use crate::serde_helpers::{
     deserialize_go_object, go_json_field_matches, ignore_unknown, impl_go_json_deserialize, impl_go_json_merge_object,
-    FatalSeed, FatalValueSeed, GoJsonMerge, NullDefaultSeed, NullNoopSeed,
+    FatalSeed, FatalValueSeed, NullDefaultSeed, NullNoopSeed,
     OptionSharedAtomicReplaceSeed, OptionSharedMergeSeed, OptionSharedScalarSeed,
 };
 
@@ -420,27 +420,6 @@ impl<'de> DeserializeSeed<'de> for OptionSharedWarningCountMapSeed<'_> {
     }
 }
 
-struct SharedBytesSeed<'a>(&'a mut GoSharedSlice<u8>);
-
-impl<'de> DeserializeSeed<'de> for SharedBytesSeed<'_> {
-    type Value = ();
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        match Option::<String>::deserialize(deserializer)? {
-            None => *self.0 = GoSharedSlice::default(),
-            Some(text) => {
-                let (bytes, capacity) =
-                    crate::serde_helpers::go_bytes::decode_with_capacity(&text)?;
-                *self.0 = GoSharedSlice::from_vec_with_capacity(bytes, capacity);
-            }
-        }
-        Ok(())
-    }
-}
-
 fn zero_terror_error() -> TerrorError {
     TerrorError::compatible(TerrorCode::new(0), "")
 }
@@ -732,14 +711,7 @@ impl BackfillMeta {
         // Validate the whole document before mutating, as Go's scanner does;
         // then retain each raw member so duplicates and post-error members
         // remain independently observable.
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Explicit nullable receiver boundary for Go `(*BackfillMeta).Decode`.
@@ -786,11 +758,11 @@ impl_go_json_merge_object!(BackfillMeta, destination, map, key, {
     } else if go_json_field_matches(&key, "row_count") {
         map.next_value_seed(NullNoopSeed(&mut destination.row_count))?;
     } else if go_json_field_matches(&key, "start_key") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.start_key))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.start_key))?;
     } else if go_json_field_matches(&key, "end_key") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.end_key))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.end_key))?;
     } else if go_json_field_matches(&key, "curr_key") {
-        map.next_value_seed(SharedBytesSeed(&mut destination.current_key))?;
+        map.next_value_seed(crate::serde_helpers::go_shared_bytes::SharedBytesSeed(&mut destination.current_key))?;
     } else if go_json_field_matches(&key, "job_meta") {
         map.next_value_seed(OptionSharedMergeSeed(&mut destination.job_meta))?;
     } else {
@@ -803,6 +775,7 @@ impl_go_json_deserialize!(BackfillMeta);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::serde_helpers::GoJsonMerge;
 
     static TEST_WORKER_COUNT: AtomicI64 = AtomicI64::new(4);
     static TEST_BATCH_SIZE: AtomicI64 = AtomicI64::new(256);

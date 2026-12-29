@@ -134,7 +134,7 @@ where
         let counter =
             ClusterSequenceCounter::new(
                 Arc::new(self.opener.clone()),
-                auto_id_schema(db_id, table),
+                tidb_autoid::cluster_auto_id::auto_id_schema(db_id, table),
                 table.id,
                 self.timeout,
             );
@@ -147,16 +147,6 @@ where
         };
         sequences.insert(table.id, (table.update_ts, def.clone()));
         def
-    }
-}
-
-/// The database whose meta keys hold `table`'s counters: a table or sequence
-/// renamed into another database keeps them where they were (Go
-/// `NewSequenceAllocator` / `NewAllocatorsFromTblInfo`).
-fn auto_id_schema(db_id: i64, table: &TableInfo) -> i64 {
-    match table.auto_id_schema_id {
-        0 => db_id,
-        moved => moved,
     }
 }
 
@@ -230,7 +220,7 @@ where
     S: StoreClient,
 {
     fn allocator(&self, db_id: i64, table: &TableInfo, kind: AutoIdKind) -> TableAutoId {
-        let db_id = auto_id_schema(db_id, table);
+        let db_id = tidb_autoid::cluster_auto_id::auto_id_schema(db_id, table);
         let mut allocators = self
             .allocators
             .lock()

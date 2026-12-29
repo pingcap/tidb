@@ -129,6 +129,9 @@ vardef_snapshot! {
     ttl_running_tasks: AtomicI32 = TTL_RUNNING_TASKS (AtomicI32::new(defaults::DEF_TIDB_TTL_RUNNING_TASKS as i32));
     ttl_enable_index_scan: AtomicBool = TTL_ENABLE_INDEX_SCAN (AtomicBool::new(defaults::DEF_TIDB_TTL_ENABLE_INDEX_SCAN));
     txn_entry_size_limit: AtomicU64 = TXN_ENTRY_SIZE_LIMIT (AtomicU64::new(defaults::DEF_TIDB_TXN_ENTRY_SIZE_LIMIT as u64));
+    enable_dist_task_auto_analyze: AtomicBool = ENABLE_DIST_TASK_AUTO_ANALYZE (AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE));
+    enable_affinity_table_group: AtomicBool = ENABLE_AFFINITY_TABLE_GROUP (AtomicBool::new(defaults::DEF_TIDB_ENABLE_AFFINITY_TABLE_GROUP));
+    affinity_table_group_max_global_id: AtomicI64 = AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID (AtomicI64::new(defaults::DEF_TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID));
     run_auto_analyze: AtomicBool = RUN_AUTO_ANALYZE (AtomicBool::new(defaults::DEF_TIDB_ENABLE_AUTO_ANALYZE));
     auto_analyze_concurrency: AtomicI64 = AUTO_ANALYZE_CONCURRENCY (AtomicI64::new(defaults::DEF_TIDB_AUTO_ANALYZE_CONCURRENCY));
     max_user_connections_value: std::sync::atomic::AtomicU32 = MAX_USER_CONNECTIONS_VALUE (std::sync::atomic::AtomicU32::new(defaults::DEF_MAX_USER_CONNECTIONS as u32));

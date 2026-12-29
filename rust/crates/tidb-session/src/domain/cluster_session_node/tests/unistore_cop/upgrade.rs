@@ -725,6 +725,56 @@ fn test_upgrade_version317_operate_view_privilege() {
     check_operate_view_privilege_bootstrap_schema(&mut tk);
 }
 
+/// Go `TestAdaptiveLimitScanClusterDefaults`: a new cluster turns the
+/// features on; an upgraded one keeps them off, and keeps a stored value.
+#[test]
+fn test_adaptive_limit_scan_cluster_defaults() {
+    if tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    const VARIABLES: [&str; 3] = [
+        "tidb_enable_adaptive_limit_scan",
+        "tidb_analyze_sampled_ndv_threshold",
+        "tidb_enable_dist_task_auto_analyze",
+    ];
+    let (stack, _users) = cop_backed_stack();
+    let check = |connection: u64, want: [[&str; 2]; 3]| {
+        let mut se = stack.factory.open_session(session_context(connection)).expect("session opens");
+        for (name, want) in VARIABLES.into_iter().zip(want) {
+            let sql = format!(
+                "select variable_value, @@global.{name} from mysql.global_variables where variable_name = '{name}'"
+            );
+            assert_eq!(displayed(rows(&mut se, &sql)), [want], "{name}");
+        }
+        assert_eq!(displayed(rows(&mut se, "select @@session.tidb_enable_adaptive_limit_scan")), [[want[0][1]]]);
+        se
+    };
+    let upgrade_from_316 = |se: &mut Session| {
+        store(&stack).finish_bootstrap(316).unwrap();
+        revert_version_and_variables(se, 316);
+        bootstrap_session(&stack);
+        // Go's `BootstrapSession` answers a new domain, which loads the variables.
+        stack.factory.global_vars().rebuild_sys_var_cache().expect("the variables load");
+    };
+    // Initial bootstrap uses the new-cluster policy.
+    let new_cluster = [["ON", "1"], ["100000000", "100000000"], ["ON", "1"]];
+    let mut se = check(101, new_cluster);
+    // The upgrade backfill must preserve an existing value.
+    upgrade_from_316(&mut se);
+    let mut se = check(102, new_cluster);
+
+    // Simulate an existing cluster before the version317 backfill. It has no
+    // ndv_rate column yet, and its saved options must not gain a rate.
+    rows(&mut se, "alter table mysql.analyze_options drop column ndv_rate");
+    rows(&mut se, "insert into mysql.analyze_options (table_id) values (1)");
+    for name in VARIABLES {
+        rows(&mut se, &format!("delete from mysql.global_variables where variable_name = '{name}'"));
+    }
+    upgrade_from_316(&mut se);
+    let mut se = check(103, [["OFF", "0"], ["0", "0"], ["OFF", "0"]]);
+    assert_eq!(displayed(rows(&mut se, "select ndv_rate from mysql.analyze_options where table_id = 1")), [["-1"]]);
+}
+
 /// Go `TestCloudStorageAllowedEndpointsClusterDefaults`: a cluster upgraded
 /// without the setting keeps access to every endpoint, unless it is NextGen or
 /// runs SEM; a set value stays.

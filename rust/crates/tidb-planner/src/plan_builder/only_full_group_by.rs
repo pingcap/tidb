@@ -26,7 +26,7 @@
 //! | [`build_where_func_depend`] | `buildWhereFuncDepend` (:3521) |
 //! | [`build_join_func_depend`] | `buildJoinFuncDepend` (:3538) |
 //! | [`extract_single_value_col_names_from_where`] | `extractSingeValueColNamesFromWhere` (:3748) |
-//! | [`inner_from_parentheses_and_unary_plus`] | `getInnerFromParenthesesAndUnaryPlus` |
+//! | [`get_inner_from_parentheses_and_unary_plus`] | `getInnerFromParenthesesAndUnaryPlus` |
 //!
 //! # Harvest
 //!
@@ -192,7 +192,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut pinned: HashSet<usize> = HashSet::new();
         let mut group_exprs: Vec<&Expr> = Vec::new();
         for item in group_by {
-            let expr = inner_from_parentheses_and_unary_plus(item);
+            let expr = get_inner_from_parentheses_and_unary_plus(item);
             match column_offset(expr, names) {
                 Some(offset) => {
                     pinned.insert(offset);
@@ -852,7 +852,7 @@ fn collect_offenders(
     with_group_clause: bool,
     out: &mut Vec<Offender>,
 ) {
-    let expr = inner_from_parentheses_and_unary_plus(expr);
+    let expr = get_inner_from_parentheses_and_unary_plus(expr);
     if is_exempt(expr, with_group_clause) {
         return;
     }
@@ -883,7 +883,7 @@ fn collect_offenders(
 
 /// The output-name index a column expression resolves to.
 fn column_offset(expr: &Expr, names: &[FieldName]) -> Option<usize> {
-    match inner_from_parentheses_and_unary_plus(expr) {
+    match get_inner_from_parentheses_and_unary_plus(expr) {
         Expr::Column(path) => find_field_name(names, path).ok().flatten(),
         _ => None,
     }
@@ -909,10 +909,10 @@ fn qualified_name(offset: usize, names: &[FieldName]) -> String {
 /// Go `getInnerFromParenthesesAndUnaryPlus(expr)`: parentheses and a unary `+`
 /// are pure notation, so `(k)` and `+k` are the column `k`.
 #[must_use]
-pub fn inner_from_parentheses_and_unary_plus(expr: &Expr) -> &Expr {
+pub fn get_inner_from_parentheses_and_unary_plus(expr: &Expr) -> &Expr {
     match expr {
         Expr::Paren(inner) | Expr::Unary(UnaryOp::Plus, inner) => {
-            inner_from_parentheses_and_unary_plus(inner)
+            get_inner_from_parentheses_and_unary_plus(inner)
         }
         other => other,
     }
@@ -1009,7 +1009,7 @@ fn collect_bare_columns(expr: &Expr, with_group_clause: bool, out: &mut Vec<tidb
 /// Whether an ORDER BY item merely names a select field, which was already
 /// checked in its own right (Go skips such an item explicitly).
 fn names_a_select_field(expr: &Expr, fields: &[ProjectionField]) -> bool {
-    let Expr::Column(path) = inner_from_parentheses_and_unary_plus(expr) else {
+    let Expr::Column(path) = get_inner_from_parentheses_and_unary_plus(expr) else {
         return false;
     };
     let [name] = path.as_slice() else {

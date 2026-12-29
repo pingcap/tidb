@@ -11,6 +11,7 @@ description = "TiDB expression/exprctx: Go pkg/expression/exprctx (Rust rewrite)
 workspace = true
 
 [dependencies]
+tidb-errctx = { path = "../tidb-errctx" }
 tidb-ast = { path = "../tidb-ast" }
 tidb-context = { path = "../tidb-context" }
 tidb-datatype = { path = "../tidb-datatype" }

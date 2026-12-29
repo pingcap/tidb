@@ -189,10 +189,7 @@ impl PlanReplayerRuntime {
         let in_keyspace = tidb_vardef::snapshot::inherit::<Box<dyn FnOnce() + Send>, ()>;
         let sql = PooledSql(domain.advanced_sys_session_pool());
         let handle = Arc::new(PlanReplayerHandle::new(PlanReplayerTaskCollectorHandle::new(sql.clone()), 16));
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: tidb_goruntime::sync::Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let mut threads = Vec::new();
         // Go "PlanReplayerTaskCollectHandle": collect every lease.
         {
@@ -287,8 +284,7 @@ impl PlanReplayerRuntime {
 
 impl Drop for PlanReplayerRuntime {
     fn drop(&mut self) {
-        *self.stop.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
+        self.stop.stop();
         for thread in self.threads.drain(..) {
             let _ = thread.join();
         }

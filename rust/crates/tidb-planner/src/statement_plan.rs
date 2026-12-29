@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `planner.Optimize` over the statements other than UPDATE and DELETE:
+//! Go `planner.Optimize` over the statements other than the writes:
 //! queries (with their scalar subqueries), SHOW, SET, the other statements
 //! `PlanBuilder.Build` plans, IMPORT INTO's query, ADMIN SHOW DDL JOBS,
-//! CREATE VIEW and a view's column types, INSERT, and the visit infos a
-//! discarded build collects.
-
-use tidb_planner_core_base::PlanTree;
+//! CREATE VIEW and a view's column types, and the visit infos a discarded
+//! build collects.
 
 use tidb_driver_error::DriverError;
 use tidb_infoschema::SessionExtendedInfoSchema;
@@ -29,11 +27,13 @@ use tidb_sessionctx::StmtContext;
 
 use crate::catalog_ctx::statement_catalog;
 use crate::optimize::{
-    BuilderParts, DiscardedSubquery, PlanState, ScalarSubqueryPlan, driver_error_to_plan, subquery_output_width,
+    BuilderParts, DiscardedSubquery, PlanState, ScalarSubqueryPlan, subquery_output_width,
 };
+use crate::common_plans::Plan;
 use crate::plan_builder::PlanBuilder;
+use crate::plan_builder::visit_info::VisitInfo;
 use tidb_infoschema::table_source::TableSource as _;
-use tidb_planner_core_rule::flags;
+use tidb_planner_core_base::PlanError;
 
 /// The plan Go's PREPARE builds of a query (`GeneratePlanCacheStmtWithAST`'s
 /// `destBuilder.Build`). It is not optimized: only the uncorrelated
@@ -48,7 +48,7 @@ pub fn prepared_query_plan(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<LogicalPlan, tidb_planner_core_base::PlanError> {
+) -> Result<LogicalPlan, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     crate::optimize::build_logical_plan(&parts, query, None).map(|(plan, ..)| plan)
@@ -71,33 +71,57 @@ pub fn optimize_query_stmt(
     Ok((physical, state.into_scalar_subqueries()))
 }
 
+impl BuilderParts<'_> {
+    /// Go `planner.optimize` for a statement that is no query or write:
+    /// `builder.Build`, `check` over its visit infos (Go's `CheckPrivilege`,
+    /// `CheckTableLock` and `CheckTableMode`), then `DoOptimize` for a logical
+    /// plan. `buildImportInto` optimizes IMPORT INTO's SELECT itself, before
+    /// the check.
+    fn optimize_stmt(
+        &self,
+        build: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> Result<Plan, PlanError>,
+        check: impl FnOnce(Vec<VisitInfo>) -> Result<(), DriverError>,
+    ) -> Result<Plan, PlanError> {
+        let (plan, opt_flag, visits) = timed_build(self.ctx, || {
+            self.build(None, |builder| {
+                let plan = build(builder)?;
+                Ok((plan, builder.get_opt_flag(), std::mem::take(&mut builder.visit_info)))
+            })
+        })?;
+        let optimized = |plan| match plan {
+            Plan::Logical(logical) => self.do_optimize(logical, opt_flag).map(|(_, physical, _)| Plan::Physical(physical)),
+            plan => Ok(plan),
+        };
+        let plan = match plan {
+            Plan::ImportInto(mut import) => {
+                import.select_plan = import.select_plan.take().map(|select| optimized(*select).map(Box::new)).transpose()?;
+                Plan::ImportInto(import)
+            }
+            plan => plan,
+        };
+        check(visits).map_err(crate::optimize::driver_error_to_plan)?;
+        optimized(plan)
+    }
+
+    /// The check of a statement whose every visit needs its grant.
+    fn check_visits(&self, visits: &[VisitInfo]) -> Result<(), DriverError> {
+        crate::privilege_check::check_statement_privilege(self.ctx, self.catalog, visits)
+    }
+}
+
 /// Go `planner.Optimize` for a `ShowStmt`: `PlanBuilder.Build`'s
-/// `buildShow` over the preprocessed statement, then the logical and
-/// physical optimization every plan goes through.
+/// `buildShow` over the preprocessed statement, its privilege check, then the
+/// logical and physical optimization every plan goes through.
 pub fn physical_show_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     show: &tidb_ast::ShowStmt,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<
-    (
-        crate::common_plans::Plan,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
+) -> Result<Plan, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    let (plan, opt_flag, visits) = parts.build(None, |builder| {
-        let plan = builder.build_show(show)?;
-        Ok((plan, builder.get_opt_flag(), builder.visit_info.clone()))
-    })?;
-    let crate::common_plans::Plan::Logical(plan) = plan else {
-        return Ok((plan, visits));
-    };
-    parts.do_optimize(plan, opt_flag).map(|(_, physical, _)| physical)
-        .map(|physical| (crate::common_plans::Plan::Physical(physical), visits))
+    parts.optimize_stmt(|builder| builder.build_show(show), |visits| parts.check_visits(&visits))
 }
 
 /// Go `buildLogicalPlan`'s `RewritePhaseInfo`: reset before `builder.Build`,
@@ -110,30 +134,21 @@ pub(crate) fn timed_build<T, E>(ctx: &StmtContext, build: impl FnOnce() -> Resul
     Ok(built)
 }
 
-/// Go `buildSet` for a `SET` statement: the plan and its visit infos.
+/// Go `planner.Optimize` for a `SET` statement: `buildSet` and its privilege
+/// check.
 pub fn set_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     set: &tidb_ast::SetStmt,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<
-    (
-        crate::common_plans::Set,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
+) -> Result<crate::common_plans::Set, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    timed_build(ctx, || {
-        parts.build(None, |builder| {
-            let crate::common_plans::Plan::Set(plan) = builder.build_set(set)? else {
-                unreachable!("buildSet answers a Set plan");
-            };
-            Ok((plan, builder.visit_info.clone()))
-        })
-    })
+    let Plan::Set(plan) = parts.optimize_stmt(|builder| builder.build_set(set), |visits| parts.check_visits(&visits))? else {
+        unreachable!("buildSet answers a Set plan");
+    };
+    Ok(plan)
 }
 
 /// Go `rewriteAstExprWithPlanCtx(sctx, expr, nil, nil, false)`: an
@@ -144,14 +159,16 @@ pub fn rewrite_ast_expr_with_plan_ctx(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
+) -> Result<tidb_expr::expression::Expression, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
 }
 
-/// Go `PlanBuilder.Build` for a statement that is not a query or DML: the
-/// common plan and its visit infos.
+/// Go `planner.Optimize` for a statement that is not a query or DML: the
+/// common plan and its visit infos after `VisitInfo4PrivCheck`, which are
+/// checked here when `check_privileges` is set. PREPARE's build, and one that
+/// is no statement's, is not checked.
 pub fn statement_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     stmt: &tidb_ast::Stmt,
@@ -159,36 +176,36 @@ pub fn statement_plan(
     current_database: &str,
     ctx: &StmtContext,
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
+    check_privileges: bool,
 ) -> Result<
     (
-        crate::common_plans::Plan,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
+        Plan,
+        Vec<VisitInfo>,
     ),
-    tidb_planner_core_base::PlanError,
+    PlanError,
 > {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
-    let (mut plan, visits, opt_flag) = timed_build(ctx, || {
-        parts.build(None, |builder| {
-            let plan = builder.build_stmt(stmt)?;
-            Ok((plan, builder.visit_info.clone(), builder.get_opt_flag()))
-        })
-    })?;
-    if let crate::common_plans::Plan::ImportInto(import) = &mut plan {
-        if let Some(select) = import.select_plan.take() {
-            let crate::common_plans::Plan::Logical(logical) = *select else {
-                unreachable!("buildImportInto supplies a logical SELECT");
-            };
-            let (_, physical, _) = parts.do_optimize(logical, opt_flag)?;
-            import.select_plan = Some(Box::new(crate::common_plans::Plan::Physical(physical)));
-        }
-    }
-    Ok((plan, visits))
+    let mut checked = Vec::new();
+    let plan = parts.optimize_stmt(
+        |builder| builder.build_stmt(stmt),
+        |visits| {
+            checked = crate::plan_builder::stmt_build::visit_info_4_priv_check(stmt, visits, |database, table| {
+                session_ctx.has_local_temporary_table(database, table)
+            });
+            if check_privileges { parts.check_visits(&checked) } else { Ok(()) }
+        },
+    )?;
+    Ok((plan, checked))
 }
 
 /// Go `Compiler.Compile` of the SELECT of an import query
-/// (`buildImportQueryExecutor`): the query built as `buildImportInto` builds
-/// its source, then optimized into a physical plan.
+/// (`buildImportQueryExecutor`): the query planned as any other
+/// ([`crate::optimize::optimize_query_stmt`]).
+///
+/// # Errors
+///
+/// The planning's failure.
 pub fn import_query_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     query: &tidb_ast::QueryStmt,
@@ -196,34 +213,10 @@ pub fn import_query_plan(
     current_database: &str,
     ctx: &StmtContext,
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
-) -> Result<tidb_planner_core_operator_physicalop::PhysicalPlan, tidb_planner_core_base::PlanError>
-{
+) -> Result<PhysicalPlan, DriverError> {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
-    let (logical, opt_flag) = parts.build(None, |builder| {
-        let logical = builder.build_query_stmt(query, false)?;
-        Ok((logical, builder.get_opt_flag()))
-    })?;
-    parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
-}
-
-/// Go `planner.Optimize` for `ADMIN SHOW DDL JOBS [n] [WHERE ...]`:
-/// `buildAdmin`'s `LogicalShowDDLJobs` under its selection, optimized.
-pub fn physical_admin_show_ddl_jobs_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    job_number: i64,
-    where_clause: Option<&tidb_ast::Expr>,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<PhysicalPlan, tidb_planner_core_base::PlanError> {
-    let state = PlanState::default();
-    let parts = state.parts(hooks, catalog, current_database, ctx);
-    let (plan, opt_flag) = parts.build(None, |builder| {
-        let plan = builder.build_admin_show_ddl_jobs(job_number, where_clause)?;
-        Ok((plan, builder.get_opt_flag()))
-    })?;
-    parts.do_optimize(plan, opt_flag).map(|(_, physical, _)| physical)
+    crate::optimize::optimize_query_stmt(&parts, query)
 }
 
 /// Go `buildDDL`'s `*ast.CreateViewStmt` arm over this catalog: the body is
@@ -237,11 +230,52 @@ pub fn build_create_view(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<Vec<tidb_datatype::FieldType>, tidb_planner_core_base::PlanError> {
+) -> Result<Vec<tidb_datatype::FieldType>, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
     parts.build(None, |builder| {
         let plan = builder.build_create_view(view_schema, create)?;
+        Ok(logical_column_types(&plan))
+    })
+}
+
+/// Go `InferMaterializedViewSchema` (`mview_schema.go`): the SELECT's output
+/// types over a private `base` definition, without running the query. The
+/// catalog's copy stays as it is; `ctx` carries the view's definition
+/// settings.
+///
+/// # Errors
+///
+/// The planner's, for a SELECT the changed table no longer allows.
+pub fn infer_materialized_view_schema(
+    hooks: &dyn crate::optimize::PlanningHooks,
+    ctx: &StmtContext,
+    catalog: &SessionExtendedInfoSchema,
+    select: &tidb_ast::SelectStmt,
+    base: &tidb_model::TableInfo,
+) -> Result<Vec<tidb_datatype::FieldType>, PlanError> {
+    let unknown = |text: &str| PlanError::from(tidb_terror::MysqlError::unknown(text));
+    let schema = catalog
+        .schema_name_by_table_id(base.id)
+        .ok_or_else(|| unknown("materialized view schema inference: base table schema not found"))?;
+    let table = tidb_table::table_from_meta::table_from_meta(
+        base,
+        &tidb_table::table_from_meta::AutoIdSource::Unavailable,
+    )
+    .map_err(PlanError::from)?;
+    // This image belongs only to this inference call.
+    let mut plan_catalog = catalog.clone();
+    let entry = tidb_infoschema::TableEntry::Kv(std::sync::Arc::new(table));
+    plan_catalog.update_table_info(&schema, base.name.lowercase(), std::sync::Arc::new(entry));
+    // Inference never reads rows, so an engine restriction must not eliminate
+    // all access paths while building the logical plan.
+    let ctx = ctx.clone().with_isolation_read_engines("tikv,tiflash,tidb".to_owned());
+    let state = PlanState::default();
+    let parts = state.parts(hooks, &plan_catalog, &schema, &ctx);
+    let _own_fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
+    parts.build(None, |builder| {
+        let query = tidb_ast::QueryStmt::Select(Box::new(select.clone()));
+        let plan = builder.build_query_node(&tidb_resolve::NodeW::new(query), false)?;
         Ok(logical_column_types(&plan))
     })
 }
@@ -259,7 +293,7 @@ pub fn view_column_types(
     columns: &[String],
     catalog: &SessionExtendedInfoSchema,
     ctx: &StmtContext,
-) -> Result<Vec<Option<tidb_datatype::FieldType>>, tidb_planner_core_base::PlanError> {
+) -> Result<Vec<Option<tidb_datatype::FieldType>>, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, database, ctx);
     // Go builds the view on a system session, whose warnings stay there.
@@ -274,7 +308,7 @@ pub fn view_column_types(
             .find_view(database, view_name)
             .cloned()
             .ok_or_else(|| {
-                tidb_planner_core_base::PlanError::from(
+                PlanError::from(
                     tidb_infoschema::err_table_not_exists(database, &view_name),
                 )
             })?;
@@ -306,38 +340,11 @@ pub fn rewrite_statement_value(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<tidb_expr::expression::Expression, tidb_planner_core_base::PlanError> {
+) -> Result<tidb_expr::expression::Expression, PlanError> {
     PlanState::default().parts(hooks, catalog, current_database, ctx).build(None, |builder| {
         let mock_table_plan = builder.mock_table_plan_of(database, table);
         builder.rewrite_over_mock_table_plan(value, mock_table_plan)
     })
-}
-
-/// The error a refused DML answers with: Go builds the statement's source
-/// before it looks at its target, so the source's own build error comes
-/// first.
-pub fn refusal_after_source(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    source: &tidb_ast::SelectStmt,
-    refusal: tidb_planner_core_base::PlanError,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> tidb_planner_core_base::PlanError {
-    let state = PlanState::default();
-    let parts = state.parts(hooks, catalog, current_database, ctx);
-    // Go builds the read without a select list; a sequence has no column for
-    // `*` to list.
-    let mut select = source.clone();
-    select.fields = vec![tidb_ast::SelectField::Expr { expr: tidb_ast::Expr::Int("1".into()), alias: None }].into();
-    let source = tidb_ast::QueryStmt::Select(Box::new(select));
-    match crate::optimize::build_logical_plan(&parts, &source, None) {
-        Ok((plan, ..)) => {
-            plan.dismantle();
-            refusal
-        }
-        Err(error) => error,
-    }
 }
 
 /// The static type of each output column of a built logical plan.
@@ -369,7 +376,7 @@ pub fn query_visit_info(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
+) -> Result<Vec<VisitInfo>, DriverError> {
     crate::privilege_check::check_select_into(query)?;
     // Planning raises warnings (a folded cast, a hint); this pass plans the
     // statement a second time, so its warnings must not reach the statement's.
@@ -386,7 +393,7 @@ fn query_visit_info_inner(
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<Vec<crate::plan_builder::visit_info::VisitInfo>, DriverError> {
+) -> Result<Vec<VisitInfo>, DriverError> {
     let source = statement_catalog(catalog, current_database, ctx);
     let plan_ids = PlanIdAllocator::new();
     let column_ids = ColumnIdAllocator::new();
@@ -429,128 +436,22 @@ fn query_visit_info_inner(
     Ok(std::mem::take(&mut builder.visit_info))
 }
 
-/// Go `PlanBuilder.buildInsert`, using one configured builder and one scalar
-/// subquery registry for the target, SELECT, VALUES and ON DUPLICATE.
-pub fn insert_plan(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    insert: &tidb_ast::InsertStmt,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-    use_plan_cache: bool,
-) -> Result<
-    (
-        PhysicalPlan,
-        Vec<crate::plan_builder::visit_info::VisitInfo>,
-        Vec<std::sync::Arc<ScalarSubqueryPlan>>,
-        Vec<(String, tidb_model::TableMode)>,
-    ),
-    tidb_planner_core_base::PlanError,
-> {
-    let state = PlanState::default();
-    let parts = BuilderParts { use_plan_cache, ..state.parts(hooks, catalog, current_database, ctx) };
-    // Go `buildLogicalPlan`: `builder.Build` of an INSERT optimizes its source
-    // too.
-    ctx.phase_durations().reset_rewrite_phase_info();
-    let begin_rewrite = std::time::Instant::now();
-    let (built, visits) = parts.build(None, |builder| {
-        let built = builder.build_insert(
-            insert,
-            |builder, logical, opt_flag| {
-                ctx.set_block_as_names(builder.statement_block_as_names());
-                ctx.phase_durations().begin_optimize();
-                if ctx.enable_alternative_logical_plans()
-                    && opt_flag & flags::PUSH_DOWN_TOPN != 0
-                    && opt_flag & flags::JOIN_REORDER != 0
-                {
-                    ctx.alternative_logical_plan_signals()
-                        .order_aware_join_reorder
-                        .store(true, std::sync::atomic::Ordering::Release);
-                }
-                parts.do_optimize(logical, opt_flag).map(|(_, physical, _)| physical)
-            },
-            |target, on_duplicate_columns| {
-                let spec = crate::dml_optimize::FkPlanSpec {
-                    database: target.database.clone(),
-                    table: target.table.clone(),
-                    updated_cols: Vec::new(),
-                    replace: insert.replace,
-                    on_duplicate_cols: on_duplicate_columns.to_vec(),
-                };
-                crate::dml_optimize::build_fk_triggers(catalog, ctx, "Insert", &spec, &state.plan_ids)
-                    .map_err(driver_error_to_plan)
-            },
-        )?;
-        ctx.set_block_as_names(builder.statement_block_as_names());
-        // Go `buildInsert`: "The assignments are evaluated on the existing
-        // row" -- `recordMaskingPolicyRowRead` over the target table.
-        if !insert.on_duplicate.is_empty() {
-            let target = builder.resolve_insert_target(insert)?;
-            if let Some((_, tbl_info)) = catalog.table_info_by_name(&target.database, &target.table) {
-                crate::masking_policy_restrict::record_masking_policy_row_read(
-                    catalog,
-                    ctx,
-                    &state.column_ids,
-                    &ctx.session_zone(),
-                    &tbl_info,
-                )?;
-            }
-        }
-        Ok((
-            built,
-            (std::mem::take(&mut builder.visit_info), std::mem::take(&mut builder.table_mode_check_tables)),
-        ))
-    })?;
-    ctx.phase_durations().set_duration_rewrite(begin_rewrite.elapsed());
-    let (visits, table_mode_check_tables) = visits;
-    parts.keep_scalar_subqueries();
-    Ok((built, visits, state.into_scalar_subqueries(), table_mode_check_tables))
-}
-
-/// Go `buildInsert`'s expression phase over a SELECT supplied by the prepared
-/// plan cache. A cache hit does not build or optimize the source again.
-pub fn cached_insert_expressions(
-    hooks: &dyn crate::optimize::PlanningHooks,
-    insert: &tidb_ast::InsertStmt,
-    physical: &PhysicalPlan,
-    catalog: &SessionExtendedInfoSchema,
-    current_database: &str,
-    ctx: &StmtContext,
-) -> Result<crate::plan_builder::insert::InsertExpressions, tidb_planner_core_base::PlanError> {
-    let state = PlanState::default();
-    let parts = state.parts(hooks, catalog, current_database, ctx);
-    parts.build(None, |builder| {
-        let target = builder.resolve_insert_target(insert)?;
-        let select = match physical {
-            PhysicalPlan::Dml(root) => root
-                .select_plan
-                .as_ref()
-                .and_then(PhysicalPlan::schema)
-                .zip(root.insert_select.as_ref()),
-            _ => None,
-        };
-        builder.build_insert_expressions(insert, &target, select)
-    })
-}
-
 /// Go `getAffectCols` of `buildInsert`: the columns an INSERT writes.
 pub fn insert_target(
     insert: &tidb_ast::InsertStmt,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<crate::plan_builder::insert_values::InsertTarget, tidb_planner_core_base::PlanError> {
+) -> Result<crate::plan_builder::insert_values::InsertTarget, PlanError> {
     let source = statement_catalog(catalog, current_database, ctx);
     crate::plan_builder::insert_values::resolve_insert_target(&source, ctx, insert)
 }
 
 /// The Index Advisor's `queryPlanCost` (`pkg/planner/optimize.go`): the
-/// root cost of the plan the optimizer picks for `query`, with the
-/// `tidb_opt_fix_control` 43817 rule the advisor turns on -- a plan that would
-/// evaluate an uncorrelated scalar subquery while planning is refused.
+/// root cost of the plan the optimizer picks for `query`.
 /// # Errors
 ///
-/// The planning's failure, or a plan that evaluated a subquery.
+/// The planning's failure.
 pub fn query_plan_cost(
     hooks: &dyn crate::optimize::PlanningHooks,
     query: &tidb_ast::QueryStmt,
@@ -559,13 +460,7 @@ pub fn query_plan_cost(
     ctx: &StmtContext,
 ) -> Result<f64, DriverError> {
     crate::preprocess::validate_query_usage(query, ctx)?;
-    let (mut physical, scalar_subqueries) =
-        optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
-    if !scalar_subqueries.is_empty() {
-        return Err(DriverError::Mysql(tidb_terror::MysqlError::unknown("evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817"
-                .to_owned(),
-        )));
-    }
+    let (mut physical, _) = optimize_query_stmt(hooks, query, catalog, current_db, ctx)?;
     hooks.prepare_plan(&mut physical, ctx)?;
     let coster = crate::find_best_task::coster::Ver2Coster::of_statement(ctx).with_explain_cache();
     Ok(coster

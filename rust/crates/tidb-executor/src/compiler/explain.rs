@@ -21,10 +21,8 @@
 //! See `crate::explain`'s module doc for every place this tier's plan
 //! text diverges from Go's and why.
 
-#[allow(unused_imports)]
-use super::*;
-
 use tidb_ast::Stmt;
+use tidb_planner::dml_optimize::DmlWrite;
 
 use crate::{DriverError, StmtOutput};
 
@@ -460,10 +458,10 @@ pub trait ExplainCompile: super::CompilerSession {
                     crate::explain_insert_stmt(insert, catalog, current_db, ctx, format)
                 })?,
                 tidb_ast::DmlStmt::Update(update) => self.with_catalog_retrieving(ctx, |catalog| {
-                    crate::explain_update_stmt(update, catalog, current_db, ctx, format)
+                    crate::explain_dml_stmt(DmlWrite::Update(update), catalog, current_db, ctx, format)
                 })?,
                 tidb_ast::DmlStmt::Delete(delete) => self.with_catalog_retrieving(ctx, |catalog| {
-                    crate::explain_delete_stmt(delete, catalog, current_db, ctx, format)
+                    crate::explain_dml_stmt(DmlWrite::Delete(delete), catalog, current_db, ctx, format)
                 })?,
                 tidb_ast::DmlStmt::ImportInto(_) => {
                     let import = self.plan_import_into(target, ctx)?;

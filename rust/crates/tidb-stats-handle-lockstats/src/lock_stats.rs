@@ -97,7 +97,7 @@ pub fn add_locked_tables<T: StatsLockTransaction>(
             }
         }
     }
-    Ok(skipped_tables_message(
+    Ok(generate_stable_skipped_tables_message(
         tables.len(),
         skipped,
         "locking",
@@ -126,7 +126,7 @@ pub fn add_locked_partitions<T: StatsLockTransaction>(
             transaction.insert_lock_and_update_meta_version(partition_id)?;
         }
     }
-    Ok(skipped_partitions_message(
+    Ok(generate_stable_skipped_partitions_message(
         partitions.len(),
         table_name,
         skipped,
@@ -158,7 +158,7 @@ pub fn remove_locked_tables<T: StatsLockTransaction>(
             }
         }
     }
-    Ok(skipped_tables_message(
+    Ok(generate_stable_skipped_tables_message(
         tables.len(),
         skipped,
         "unlocking",
@@ -187,7 +187,7 @@ pub fn remove_locked_partitions<T: StatsLockTransaction>(
             skipped.push(partition_name.clone());
         }
     }
-    Ok(skipped_partitions_message(
+    Ok(generate_stable_skipped_partitions_message(
         partitions.len(),
         table_name,
         skipped,
@@ -216,7 +216,7 @@ fn update_stats_and_unlock_partition<T: StatsLockTransaction>(
     transaction.delete_lock(partition_id)
 }
 
-fn skipped_tables_message(
+fn generate_stable_skipped_tables_message(
     total: usize,
     mut skipped: Vec<String>,
     action: &str,
@@ -237,7 +237,7 @@ fn skipped_tables_message(
     }
 }
 
-fn skipped_partitions_message(
+fn generate_stable_skipped_partitions_message(
     total: usize,
     table_name: &str,
     mut skipped: Vec<String>,
@@ -328,13 +328,13 @@ mod tests {
 
     #[test]
     fn skipped_message_matrices_match_go() {
-        assert_eq!(skipped_tables_message(3, vec![], "locking", "locked"), "");
+        assert_eq!(generate_stable_skipped_tables_message(3, vec![], "locking", "locked"), "");
         assert_eq!(
-            skipped_tables_message(1, vec!["t1".to_owned()], "locking", "locked"),
+            generate_stable_skipped_tables_message(1, vec!["t1".to_owned()], "locking", "locked"),
             "skip locking locked table: t1"
         );
         assert_eq!(
-            skipped_tables_message(
+            generate_stable_skipped_tables_message(
                 4,
                 vec!["t3".to_owned(), "t1".to_owned(), "t2".to_owned()],
                 "locking",
@@ -343,7 +343,7 @@ mod tests {
             "skip locking locked tables: t1, t2, t3, other tables locked successfully"
         );
         assert_eq!(
-            skipped_tables_message(
+            generate_stable_skipped_tables_message(
                 4,
                 vec![
                     "t4".to_owned(),
@@ -358,15 +358,15 @@ mod tests {
         );
 
         assert_eq!(
-            skipped_partitions_message(3, "test.t", vec![], "locking", "locked"),
+            generate_stable_skipped_partitions_message(3, "test.t", vec![], "locking", "locked"),
             ""
         );
         assert_eq!(
-            skipped_partitions_message(1, "test.t", vec!["p1".to_owned()], "locking", "locked",),
+            generate_stable_skipped_partitions_message(1, "test.t", vec!["p1".to_owned()], "locking", "locked",),
             "skip locking locked partition of table test.t: p1"
         );
         assert_eq!(
-            skipped_partitions_message(
+            generate_stable_skipped_partitions_message(
                 4,
                 "test.t",
                 vec!["p3".to_owned(), "p1".to_owned(), "p2".to_owned()],
@@ -376,7 +376,7 @@ mod tests {
             "skip locking locked partitions of table test.t: p1, p2, p3, other partitions locked successfully"
         );
         assert_eq!(
-            skipped_partitions_message(
+            generate_stable_skipped_partitions_message(
                 4,
                 "test.t",
                 vec![

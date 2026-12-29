@@ -54,7 +54,11 @@ use hashbrown::{HashMap, HashSet};
 
 use tidb_planner_core_operator_physicalop::enforce::enforce_property_in;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
+use crate::stmt_ctx::PlannerStmtCtx as _;
+use tidb_planner_core_base::PlanCacheMarker;
+use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
 use tidb_planner_core_operator_physicalop::{self, ExhaustContext, PhysicalPlan};
+use tidb_sessionctx::StmtContext;
 use tidb_planner_property::PhysicalProperty;
 use tidb_planner_core_base::{PlanError, PlanIdAllocator};
 use tidb_planner_core_operator_physicalop::task::Task;
@@ -96,166 +100,22 @@ pub fn compare_task_cost(
 /// from, the coster, the NDV skew ratio the stats scaling reads, and Go's
 /// per-operator task map.
 pub struct DispatchContext<'a> {
-    /// Published expression policy used throughout physical task attachment.
-    pub expr_pushdown_blacklist: tidb_expr::infer_pushdown::ExprPushDownBlacklist,
-    /// Session inputs to Go's histogram cardinality estimators.
-    pub estimator_options: tidb_planner_cardinality::row_count_estimator::EstimatorOptions,
-    /// Session controls for Go's correlated scan-limit estimator.
-    pub correlation_options: tidb_planner_cardinality::cross_estimation::CorrelationOptions,
+    /// Go `lp.SCtx()`: the statement, its session variables and its warnings.
+    pub sctx: &'a StmtContext,
+    /// The session variables the cost model shares with the search.
+    pub session: &'a crate::plan_cost_ver2::CostSessionOpts,
+    /// Go `SessionVars.GetIsolationReadEngines()`.
+    pub isolation_read: crate::access_path::IsolationRead,
     /// The plan id allocator for built physical operators.
     pub allocator: &'a PlanIdAllocator,
     /// The pricing seam.
     pub coster: &'a dyn TaskCoster,
-    /// The `tidb_opt_scale_ndv_skew_ratio` the NDV scaling reads; 1.0 is Go's default.
-    pub skew_ratio: f64,
-    /// Session range memory limit used during initial access-path construction.
-    pub range_max_size: i64,
-    /// Go `SessionVars.SelectivityFactor`, the pseudo estimator's starting
-    /// factor (`tidb_opt_selectivity_factor`).
-    pub selectivity_factor: f64,
-    /// Statement warning and plan-cache fallback state.
-    pub range_fallback_handler: Option<&'a tidb_context::RangeFallbackHandler>,
-    /// Go `StmtCtx.MemTracker`, which `indexJoinPathBuildTmpRange` charges.
-    pub stmt_mem_tracker: Option<std::sync::Arc<tidb_memory::Tracker>>,
     /// Statement parameter values, warnings and coercion settings used by ranger.
     pub expression_evaluator: &'a tidb_ranger::points::ExpressionEvaluator<'a>,
     /// Go `recordUsedItemStatsStatus`'s statement: the physical phase's
     /// cardinality estimates record every statistics item they read, as Go's
     /// `cardinality` calls do.
     pub used_stats_recorder: Option<&'a dyn tidb_planner_core_operator_logicalop::plan_context::UsedStatsRecorder>,
-    /// Go `SessionVars.OptOrderingIdxSelRatio`, used by the ordered LIMIT
-    /// row-count adjustment for table and index scans.
-    pub ordering_index_selectivity_ratio: f64,
-    /// Go `SessionVars.IndexJoinMaxScanRowsRatio`: index joins whose scan
-    /// volume against a hash join's reaches it are pruned (0 disables).
-    pub index_join_max_scan_rows_ratio: f64,
-    /// Go `SessionVars.OptOrderingIdxSelThresh`, which can disable expected-
-    /// count adjustment when any datasource path is sufficiently selective.
-    pub ordering_index_selectivity_threshold: f64,
-    /// Go `SessionVars.AllowProjectionPushDown`, used when Projection
-    /// enumerates its TiKV coprocessor candidate.
-    pub allow_projection_push_down: bool,
-    /// Go `SessionVars.AllowDistinctAggPushDown`: a DISTINCT aggregate
-    /// prefers its cop candidate (`applyLogicalAggregationHint`) and a
-    /// stream aggregate skips the orders its distinct args do not meet.
-    pub allow_distinct_agg_push_down: bool,
-    /// Go fix-control 56318, which enables the heavy-function TopN rewrite.
-    pub heavy_function_optimize: bool,
-    /// Go `SessionVars.EnableINLJoinInnerMultiPattern`
-    /// (`tidb_enable_inl_join_inner_multi_pattern`, default ON): whether
-    /// Selection, Projection, an inner-type Join, or a matching Aggregation
-    /// may sit between an index join's inner `DataSource` and the join
-    /// itself. Read by [`admit_index_join_inner_child_pattern`].
-    pub enable_inl_join_inner_multi_pattern: bool,
-    /// Go `SessionVars.LimitPushDownThreshold`, used by TopN's normal
-    /// coprocessor preference. A physical Limit always prefers cop.
-    pub limit_push_down_threshold: u64,
-    /// Go `SessionVars.EnablePaging`. Reader costing writes the selected
-    /// paging mode back onto `PhysicalIndexLookUpReader`.
-    pub enable_paging: bool,
-    /// Go `SessionVars.HashJoinConcurrency()`, stamped onto every hash-join
-    /// candidate by `NewPhysicalHashJoin`.
-    pub hash_join_concurrency: usize,
-    /// Go `SessionVars.InRestrictedSQL`, which the test failpoints skip.
-    pub in_restricted_sql: bool,
-    /// Go `StmtCtx.InExplainStmt && !StmtCtx.InExplainAnalyzeStmt`: a plain
-    /// EXPLAIN, which never executes the plan it builds.
-    pub in_plain_explain: bool,
-    /// Resolved session settings for the shuffle rewrite.
-    pub shuffle_options: crate::shuffle_optimize::ShuffleOptions,
-    /// Go `SessionVars.RiskGroupNDVSkewRatio` for cardinality estimates.
-    pub group_ndv_skew_ratio: f64,
-    /// Go `SessionVars.UseHashJoinV2`; see `CostSessionOpts::use_hash_join_v2`.
-    pub use_hash_join_v2: bool,
-    /// Go `SessionVars.DisableHashJoin` (`tidb_opt_enable_hash_join` off),
-    /// which `ShouldSkipHashJoin` reads.
-    pub disable_hash_join: bool,
-    /// Go `SessionVars.MemQuotaApplyCache`, used by
-    /// `exhaustPhysicalPlans4LogicalApply` after estimating the correlated
-    /// value hit ratio.
-    pub apply_cache_capacity: i64,
-    /// Go Fix44855's separate NDV upper bound, disabled by default.
-    pub index_join_row_count_upper_bound: bool,
-    /// Go Fix44855's rows-after-access floor for a probe whose ranges use
-    /// only some of the join keys (19a41f0d4a3), enabled unless the fix is
-    /// explicitly OFF.
-    pub index_join_access_rows_floor: bool,
-    /// Whether normal optimization may convert scans to PointGet/BatchPointGet.
-    /// Go fix 52592 disables both conversions when enabled by the session.
-    pub enable_point_get_conversion: bool,
-    /// Go `fixcontrol.Fix45132`: the row-count ratio at which skyline pruning
-    /// prefers one access path over another, for DataSource and IndexJoin
-    /// inner paths alike. A non-positive value disables the empirical rule,
-    /// matching Go's fix-control getter.
-    pub index_join_skyline_threshold: f64,
-    /// Go `SessionVars.RangeMaxCount`, read by `compareEqOrIn`.
-    pub range_max_count: i64,
-    /// Go `SessionVars.IsMPPAllowed()`, which controls MPP candidates.
-    pub mpp_allowed: bool,
-    /// Go `SessionVars.IsTiFlashCopBanned()`.
-    pub tiflash_cop_banned: bool,
-    /// Go `SessionVars.TiFlashFastScan`.
-    pub tiflash_fast_scan: bool,
-    /// Go `SessionVars.EnableLateMaterialization`
-    /// (`tidb_opt_enable_late_materialization`).
-    pub enable_late_materialization: bool,
-    /// Go `config.GetGlobalConfig().DisaggregatedTiFlash`.
-    pub disaggregated_tiflash: bool,
-    /// Go `SessionVars.AllowBatchCop`.
-    pub allow_batch_cop: i64,
-    /// Go `SessionVars`' MPP join switches.
-    pub mpp_join: crate::plan_cost_ver2::MppJoinSession,
-    /// Go `SCtx().GetMPPClient().GetMPPStoreCount()`.
-    pub get_mpp_store_count: &'a dyn Fn() -> Result<usize, String>,
-    /// Go `GetIsolationReadEngines()` holds TiFlash.
-    pub tiflash_in_isolation_read: bool,
-    /// Go `StmtCtx.TiFlashEngineRemovedDueToStrictSQLMode`.
-    pub tiflash_engine_removed_due_to_strict_sql_mode: bool,
-    /// Go `SessionVars.EnableChunkRPC`, which `GetAvgRowSize` reads.
-    pub enable_chunk_rpc: bool,
-    /// Go `SessionVars.EnableSkewDistinctAgg`, which disables one-phase MPP
-    /// aggregation so skew-aware distinct rewrites can retain their exchange.
-    pub enable_skew_distinct_agg: bool,
-    /// Go `SessionVars.Enable3StageDistinctAgg`.
-    pub enable_3_stage_distinct_agg: bool,
-    /// Go `SessionVars.Enable3StageMultiDistinctAgg`.
-    pub enable_3_stage_multi_distinct_agg: bool,
-    /// Go `SessionVars.TiFlashPreAggMode`.
-    pub tiflash_pre_agg_mode: String,
-    /// Go `SessionVars.IsPartialOrderedIndexForTopNEnabled`.
-    pub partial_ordered_index_for_topn: bool,
-    /// Go SessionVars.OptPrefixIndexSingleScan.
-    pub opt_prefix_index_single_scan: bool,
-    /// Go `SessionVars.EnableSkipScan` (`tidb_opt_enable_skip_scan`), read
-    /// through [`ExhaustContext::get_enable_skip_scan`] as Go's `GetEnableSkipScan`.
-    pub enable_skip_scan: bool,
-    /// Go `SessionVars.SQLMode.HasOnlyFullGroupBy()`.
-    pub only_full_group_by: bool,
-    /// Go `StmtCtx.DisableSkipScan`.
-    pub disable_skip_scan: bool,
-    /// Go `SessionVars.TxnCtx.IsExplicit`.
-    pub txn_is_explicit: bool,
-    /// Go `SessionVars.GetIsolationReadEngines()`.
-    pub isolation_read: crate::access_path::IsolationRead,
-    /// Statement-context sink for Go's enforced-MPP refusal warnings.
-    pub mpp_warning_sink: Option<&'a dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink>,
-    /// Go `StmtCtx.SetSkipPlanCache` for decisions physical optimization
-    /// makes; `None` drops them.
-    pub plan_cache_marker: Option<&'a dyn tidb_planner_core_base::PlanCacheMarker>,
-    /// Go `ExprCtx.IsUseCache()`: the statement is planned for the plan cache.
-    pub use_plan_cache: bool,
-    /// Go fix control 44830: the wider safe Batch/PointGet shapes.
-    pub fix_44830: bool,
-    /// Go `SessionVars.GetAllowPreferRangeScan()` (`tidb_opt_prefer_range_scan`,
-    /// default ON): under unreliable statistics a range-scan path carrying an
-    /// `=`/`IN` prefix wins over a full table scan even when its estimated
-    /// cost is higher.
-    pub prefer_range_scan: bool,
-    /// Go fix control 52869 (default false): `skylinePruning`'s
-    /// `preferMerge`.
-    pub prefer_index_merge_by_fix_control: bool,
-    /// Go `exploreEnforcedPlan`: fix control 46177, default true.
-    pub explore_enforced_plan: bool,
     /// Go `BaseLogicalPlan.taskMap`, keyed by the logical plan object and
     /// property. Numeric plan IDs are explain identities and are deliberately
     /// shared by static-partition DataSource copies.
@@ -326,83 +186,18 @@ impl<'a> DispatchContext<'a> {
 
     /// A fresh search context.
     #[must_use]
-    pub fn new(
-        allocator: &'a PlanIdAllocator,
-        coster: &'a dyn TaskCoster,
-        skew_ratio: f64,
-    ) -> Self {
+    pub fn new(sctx: &'a StmtContext, allocator: &'a PlanIdAllocator, coster: &'a dyn TaskCoster) -> Self {
         Self {
-            expr_pushdown_blacklist: Default::default(),
-            estimator_options: Default::default(),
-            correlation_options: Default::default(),
+            sctx,
+            session: &sctx.optimizer_cost_env().session,
+            isolation_read: crate::access_path::IsolationRead::new(
+                sctx.isolation_read_engines(),
+                sctx.tiflash_engine_removed_due_to_strict_sql_mode(),
+            ),
             allocator,
             coster,
-            skew_ratio,
-            range_max_size: 64 * 1024 * 1024,
-            // Go `vardef.DefOptSelectivityFactor`.
-            selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
-            range_fallback_handler: None,
-            stmt_mem_tracker: None,
             expression_evaluator: &tidb_ranger::points::evaluate_static,
             used_stats_recorder: None,
-            ordering_index_selectivity_ratio: 0.01,
-            index_join_max_scan_rows_ratio: 0.0,
-            ordering_index_selectivity_threshold:
-                tidb_vardef::defaults::DEF_TIDB_OPT_ORDERING_IDX_SEL_THRESH,
-            allow_projection_push_down: true,
-            allow_distinct_agg_push_down: false,
-            heavy_function_optimize: true,
-            // Go `vardef.DefTiDBEnableINLJoinMultiPattern` is true.
-            enable_inl_join_inner_multi_pattern: true,
-            // Go `vardef.DefOptLimitPushDownThreshold`.
-            limit_push_down_threshold: 5_000,
-            enable_paging: true,
-            in_plain_explain: false,
-            hash_join_concurrency: 5,
-            in_restricted_sql: false,
-            shuffle_options: Default::default(),
-            group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-            use_hash_join_v2: true,
-            disable_hash_join: false,
-            apply_cache_capacity: 0,
-            index_join_row_count_upper_bound: false,
-            index_join_access_rows_floor: true,
-            enable_point_get_conversion: true,
-            index_join_skyline_threshold: 1_000.0,
-            range_max_count: tidb_vardef::defaults::DEF_TIDB_OPT_RANGE_MAX_COUNT,
-            // Go `vardef.DefTiDBAllowMPPExecution` is true.
-            mpp_allowed: true,
-            // Go `DefTiDBAllowTiFlashCop` is false.
-            tiflash_cop_banned: true,
-            tiflash_fast_scan: false,
-            // Go `DefTiDBOptEnableLateMaterialization`.
-            enable_late_materialization: true,
-            disaggregated_tiflash: false,
-            allow_batch_cop: 1,
-            mpp_join: crate::plan_cost_ver2::MppJoinSession::default(),
-            get_mpp_store_count: &|| Err("the store has no MPP client".to_owned()),
-            tiflash_in_isolation_read: true,
-            tiflash_engine_removed_due_to_strict_sql_mode: false,
-            enable_chunk_rpc: true,
-            enable_skew_distinct_agg: false,
-            enable_3_stage_distinct_agg: true,
-            enable_3_stage_multi_distinct_agg: false,
-            tiflash_pre_agg_mode: tidb_vardef::defaults::DEF_TIFLASH_PRE_AGG_MODE.to_owned(),
-            partial_ordered_index_for_topn: false,
-            opt_prefix_index_single_scan: true,
-            enable_skip_scan: false,
-            only_full_group_by: true,
-            disable_skip_scan: false,
-            txn_is_explicit: false,
-            isolation_read: crate::access_path::IsolationRead::default(),
-            mpp_warning_sink: None,
-            plan_cache_marker: None,
-            use_plan_cache: false,
-            fix_44830: false,
-            // Go `tidb_opt_prefer_range_scan` defaults ON.
-            prefer_range_scan: true,
-            prefer_index_merge_by_fix_control: false,
-            explore_enforced_plan: true,
             task_map: HashMap::new(),
             task_key: Vec::with_capacity(64),
             part_infos: Vec::new(),
@@ -410,16 +205,6 @@ impl<'a> DispatchContext<'a> {
             hint_reset_plans: std::cell::RefCell::default(),
             column_ids: None,
         }
-    }
-
-    /// Uses the session's resolved histogram-estimator options.
-    #[must_use]
-    pub fn with_estimator_options(
-        mut self,
-        options: tidb_planner_cardinality::row_count_estimator::EstimatorOptions,
-    ) -> Self {
-        self.estimator_options = options;
-        self
     }
 
     /// Estimate only the predicates retained in the remote scan.
@@ -440,8 +225,8 @@ impl<'a> DispatchContext<'a> {
             None,
             Some(&record_used_item),
         )
-        .unwrap_or(self.selectivity_factor);
-        input.map(|stats| stats.scale(selectivity, self.skew_ratio).into())
+        .unwrap_or(self.sctx.selectivity_factor());
+        input.map(|stats| stats.scale(selectivity, self.session.scale_ndv_skew_ratio).into())
     }
 
     /// Retain the same statement settings for ordinary and merge task conversion.
@@ -452,44 +237,32 @@ impl<'a> DispatchContext<'a> {
     ) -> tidb_planner_core_operator_physicalop::task::TaskStatsContext {
         tidb_planner_core_operator_physicalop::task::TaskStatsContext {
             tbl_col_hists: source.tbl_col_hists.clone().filter(|_| !root_filters.is_empty()),
-            estimator_options: self.estimator_options.clone(),
-            scale_ndv_skew_ratio: self.skew_ratio,
+            estimator_options: self.session.estimator_options.clone(),
+            scale_ndv_skew_ratio: self.session.scale_ndv_skew_ratio,
             mv_index_filters: Some(&crate::access_path::mv_index::PlannerMvIndexFilters),
-            allow_batch_cop: self.allow_batch_cop,
+            allow_batch_cop: self.session.allow_batch_cop,
         }
     }
 
-    /// Uses the session's group-NDV blend ratio.
-    #[must_use]
-    pub const fn with_group_ndv_skew_ratio(mut self, ratio: f64) -> Self {
-        self.group_ndv_skew_ratio = ratio;
-        self
-    }
-
-    /// Uses the session's correlation-adjustment settings.
-    #[must_use]
-    pub const fn with_correlation_options(
-        mut self,
-        options: tidb_planner_cardinality::cross_estimation::CorrelationOptions,
-    ) -> Self {
-        self.correlation_options = options;
-        self
+    /// Where a build for the plan cache reports that it may not be cached.
+    pub(super) fn plan_cache_marker(&self) -> Option<&'a dyn PlanCacheMarker> {
+        tidb_exprctx::Columns::use_plan_cache(self.sctx).then_some(self.sctx as _)
     }
 
     pub(crate) fn access_path_derivation_context(
         &self,
     ) -> crate::access_path::AccessPathDerivationContext<'_> {
         crate::access_path::AccessPathDerivationContext {
-            opt_prefix_index_single_scan: self.opt_prefix_index_single_scan,
-            expr_pushdown_blacklist: &self.expr_pushdown_blacklist,
-            selectivity_factor: self.selectivity_factor,
-            estimator_options: self.estimator_options.clone(),
-            range_max_size: self.range_max_size,
-            range_fallback_handler: self.range_fallback_handler,
+            opt_prefix_index_single_scan: self.sctx.opt_prefix_index_single_scan(),
+            expr_pushdown_blacklist: self.sctx.expr_pushdown_blacklist(),
+            selectivity_factor: self.sctx.selectivity_factor(),
+            estimator_options: self.session.estimator_options.clone(),
+            range_max_size: self.sctx.range_max_size(),
+            range_fallback_handler: Some(self.sctx.range_fallback_handler()),
             expression_evaluator: self.expression_evaluator,
-            plan_cache_marker: self.plan_cache_marker.filter(|_| self.use_plan_cache),
+            plan_cache_marker: self.plan_cache_marker(),
             used_stats_recorder: self.used_stats_recorder,
-            push_down_warning_sink: self.mpp_warning_sink.map(|sink| sink as _),
+            push_down_warning_sink: Some(self.sctx),
         }
     }
 
@@ -502,40 +275,24 @@ impl<'a> DispatchContext<'a> {
     /// What the enumeration of physical operators reads of the statement.
     pub(crate) fn exhaust_context(&self) -> ExhaustContext<'_> {
         ExhaustContext {
+            sctx: self.sctx,
             allocator: self.allocator,
-            session: self.mpp_warning_sink,
-            blacklist: &self.expr_pushdown_blacklist,
             hint_reset_plans: Some(&self.hint_reset_plans),
-            skew_ratio: self.skew_ratio,
-            mpp_allowed: self.mpp_allowed,
-            tiflash_in_isolation_read: self.tiflash_in_isolation_read,
-            allow_projection_push_down: self.allow_projection_push_down,
-            allow_distinct_agg_push_down: self.allow_distinct_agg_push_down,
-            enable_skew_distinct_agg: self.enable_skew_distinct_agg,
-            partial_ordered_index_for_topn: self.partial_ordered_index_for_topn,
-            disable_skip_scan: self.disable_skip_scan,
-            only_full_group_by: self.only_full_group_by,
-            enable_skip_scan: self.enable_skip_scan,
-            ordering_index_selectivity_ratio: self.ordering_index_selectivity_ratio,
-            disable_hash_join: self.disable_hash_join,
-            hash_join_concurrency: self.hash_join_concurrency,
+            skew_ratio: self.session.scale_ndv_skew_ratio,
+            mpp_allowed: self.session.mpp_allowed,
+            tiflash_in_isolation_read: self.isolation_read.tiflash,
+            enable_skip_scan: self.session.enable_skip_scan,
+            hash_join_concurrency: self.session.hash_join_concurrency.max(1.0) as usize,
         }
     }
 
     /// What the attachments of physical operators read of the statement.
     pub(crate) fn attach_context(&self) -> crate::task::AttachContext<'_> {
         crate::task::AttachContext {
+            sctx: self.sctx,
             column_ids: self.column_ids,
             allocator: self.allocator,
             evaluate: self.expression_evaluator,
-            blacklist: &self.expr_pushdown_blacklist,
-            session: self.mpp_warning_sink.map(|session| session as _),
-            group_ndv_skew_ratio: self.group_ndv_skew_ratio,
-            enable_3_stage_distinct_agg: self.enable_3_stage_distinct_agg,
-            enable_3_stage_multi_distinct_agg: self.enable_3_stage_multi_distinct_agg,
-            tiflash_pre_agg_mode: &self.tiflash_pre_agg_mode,
-            allow_projection_push_down: self.allow_projection_push_down,
-            heavy_function_optimize: self.heavy_function_optimize,
         }
     }
 
@@ -549,13 +306,6 @@ impl<'a> DispatchContext<'a> {
         self
     }
 
-    /// Attach `tidb_opt_selectivity_factor`, the pseudo estimator's start.
-    #[must_use]
-    pub const fn with_selectivity_factor(mut self, selectivity_factor: f64) -> Self {
-        self.selectivity_factor = selectivity_factor;
-        self
-    }
-
     /// Use the live statement evaluator for every candidate's range bounds.
     #[must_use]
     pub fn with_expression_evaluator(
@@ -563,320 +313,6 @@ impl<'a> DispatchContext<'a> {
         evaluator: &'a tidb_ranger::points::ExpressionEvaluator<'a>,
     ) -> Self {
         self.expression_evaluator = evaluator;
-        self
-    }
-
-    /// Attach the statement's range quota and shared fallback state.
-    #[must_use]
-    pub const fn with_range_quota(
-        mut self,
-        quota: i64,
-        handler: &'a tidb_context::RangeFallbackHandler,
-    ) -> Self {
-        self.range_max_size = quota;
-        self.range_fallback_handler = Some(handler);
-        self
-    }
-
-    /// Attach the statement memory tracker (Go `StmtCtx.MemTracker`).
-    #[must_use]
-    pub fn with_stmt_mem_tracker(mut self, tracker: std::sync::Arc<tidb_memory::Tracker>) -> Self {
-        self.stmt_mem_tracker = Some(tracker);
-        self
-    }
-
-    /// The same context with the statement's ordering-index selectivity
-    /// ratio attached.
-    #[must_use]
-    pub const fn with_ordering_index_selectivity_ratio(mut self, ratio: f64) -> Self {
-        self.ordering_index_selectivity_ratio = ratio;
-        self
-    }
-
-    /// The dispatch context with Go's `IndexJoinMaxScanRowsRatio` attached.
-    #[must_use]
-    pub const fn with_index_join_max_scan_rows_ratio(mut self, ratio: f64) -> Self {
-        self.index_join_max_scan_rows_ratio = ratio;
-        self
-    }
-
-    /// Attaches `tidb_opt_ordering_index_selectivity_threshold`.
-    #[must_use]
-    pub const fn with_ordering_index_selectivity_threshold(mut self, threshold: f64) -> Self {
-        self.ordering_index_selectivity_threshold = threshold;
-        self
-    }
-
-    /// The same context with the session's projection-pushdown switch.
-    #[must_use]
-    pub const fn with_projection_push_down(mut self, allow: bool) -> Self {
-        self.allow_projection_push_down = allow;
-        self
-    }
-
-    /// The same context with the session's distinct-aggregate pushdown switch.
-    #[must_use]
-    pub const fn with_distinct_agg_push_down(mut self, allow: bool) -> Self {
-        self.allow_distinct_agg_push_down = allow;
-        self
-    }
-
-    /// Sets Go fix-control 56318 for heavy-function TopN planning.
-    pub const fn with_heavy_function_optimize(mut self, enabled: bool) -> Self {
-        self.heavy_function_optimize = enabled;
-        self
-    }
-
-    /// The same context with the session's index-join inner multi-pattern
-    /// switch (`tidb_enable_inl_join_inner_multi_pattern`).
-    #[must_use]
-    pub const fn with_inl_join_inner_multi_pattern(mut self, enable: bool) -> Self {
-        self.enable_inl_join_inner_multi_pattern = enable;
-        self
-    }
-
-    /// The same context with the session's TopN pushdown threshold.
-    #[must_use]
-    pub const fn with_limit_push_down_threshold(mut self, threshold: u64) -> Self {
-        self.limit_push_down_threshold = threshold;
-        self
-    }
-
-    /// The same context in a plain EXPLAIN (Go `StmtCtx.InExplainStmt &&
-    /// !InExplainAnalyzeStmt`).
-    #[must_use]
-    pub const fn with_plain_explain(mut self, in_plain_explain: bool) -> Self {
-        self.in_plain_explain = in_plain_explain;
-        self
-    }
-
-    /// The same context with the session's coprocessor-paging switch.
-    #[must_use]
-    pub const fn with_paging(mut self, enable: bool) -> Self {
-        self.enable_paging = enable;
-        self
-    }
-
-    /// The same context with the resolved hash-join concurrency.
-    #[must_use]
-    pub const fn with_use_hash_join_v2(mut self, enabled: bool) -> Self {
-        self.use_hash_join_v2 = enabled;
-        self
-    }
-
-    /// Sets Go `SessionVars.DisableHashJoin`.
-    #[must_use]
-    pub const fn with_disable_hash_join(mut self, disabled: bool) -> Self {
-        self.disable_hash_join = disabled;
-        self
-    }
-
-    /// Go `SessionVars.HashJoinConcurrency()`.
-    pub const fn with_hash_join_concurrency(mut self, concurrency: usize) -> Self {
-        self.hash_join_concurrency = concurrency;
-        self
-    }
-
-    /// The same context for a restricted (internal) statement.
-    #[must_use]
-    pub const fn with_in_restricted_sql(mut self, in_restricted_sql: bool) -> Self {
-        self.in_restricted_sql = in_restricted_sql;
-        self
-    }
-
-    /// The same context with Go's per-session Apply-cache quota.
-    #[must_use]
-    pub const fn with_apply_cache_capacity(mut self, capacity: i64) -> Self {
-        self.apply_cache_capacity = capacity;
-        self
-    }
-
-    /// Uses the session's Fix44855 value with the access-rows floor's
-    /// default (true).
-    #[must_use]
-    pub const fn with_index_join_access_rows_floor(mut self, enabled: bool) -> Self {
-        self.index_join_access_rows_floor = enabled;
-        self
-    }
-
-    /// Uses the session's Fix44855 value with the upper-bound default (false).
-    #[must_use]
-    pub const fn with_index_join_row_count_upper_bound(mut self, enabled: bool) -> Self {
-        self.index_join_row_count_upper_bound = enabled;
-        self
-    }
-
-    /// Sets the statement's snapshot of Go `SessionVars.RangeMaxCount` (`tidb_opt_range_max_count`), read by
-    /// `compareEqOrIn`; zero disables the threshold.
-    #[must_use]
-    pub const fn with_range_max_count(mut self, count: i64) -> Self {
-        self.range_max_count = count;
-        self
-    }
-
-    /// Uses the session's resolved Fix45132 ratio for IndexJoin skyline
-    /// pruning. Values at or below zero disable the empirical comparison.
-    #[must_use]
-    pub const fn with_index_join_skyline_threshold(mut self, threshold: f64) -> Self {
-        self.index_join_skyline_threshold = threshold;
-        self
-    }
-
-    /// Carries the session's resolved Go fix 52592 conversion permission.
-    #[must_use]
-    pub const fn with_point_get_conversion(mut self, enabled: bool) -> Self {
-        self.enable_point_get_conversion = enabled;
-        self
-    }
-
-    /// The same context with Go's resolved `IsMPPAllowed()` value.
-    #[must_use]
-    pub const fn with_mpp_allowed(mut self, allowed: bool) -> Self {
-        self.mpp_allowed = allowed;
-        self
-    }
-
-    /// Go `GetMPPClient().GetMPPStoreCount()` of the statement's store.
-    #[must_use]
-    pub fn with_mpp_store_count(mut self, get_mpp_store_count: &'a dyn Fn() -> Result<usize, String>) -> Self {
-        self.get_mpp_store_count = get_mpp_store_count;
-        self
-    }
-
-    /// Go's MPP join inputs: the session switches, TiFlash in
-    /// `IsolationReadEngines`, the strict-mode TiFlash removal and
-    /// `EnableChunkRPC`.
-    #[must_use]
-    pub const fn with_mpp_join_inputs(
-        mut self,
-        session: crate::plan_cost_ver2::MppJoinSession,
-        tiflash_in_isolation_read: bool,
-        tiflash_engine_removed_due_to_strict_sql_mode: bool,
-        enable_chunk_rpc: bool,
-    ) -> Self {
-        self.mpp_join = session;
-        self.tiflash_in_isolation_read = tiflash_in_isolation_read;
-        self.tiflash_engine_removed_due_to_strict_sql_mode = tiflash_engine_removed_due_to_strict_sql_mode;
-        self.enable_chunk_rpc = enable_chunk_rpc;
-        self
-    }
-
-    /// Go `IsTiFlashCopBanned()`, `TiFlashFastScan`, `AllowBatchCop` and
-    /// the disaggregated-TiFlash configuration.
-    #[must_use]
-    pub const fn with_tiflash_switches(
-        mut self,
-        cop_banned: bool,
-        fast_scan: bool,
-        allow_batch_cop: i64,
-        disaggregated: bool,
-    ) -> Self {
-        self.tiflash_cop_banned = cop_banned;
-        self.tiflash_fast_scan = fast_scan;
-        self.allow_batch_cop = allow_batch_cop;
-        self.disaggregated_tiflash = disaggregated;
-        self
-    }
-
-    /// Go `SessionVars.EnableLateMaterialization`.
-    #[must_use]
-    pub const fn with_enable_late_materialization(mut self, enabled: bool) -> Self {
-        self.enable_late_materialization = enabled;
-        self
-    }
-
-    /// Carries Go's `EnableSkewDistinctAgg` session switch into physical
-    /// aggregation enumeration.
-    #[must_use]
-    pub const fn with_enable_skew_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_skew_distinct_agg = enabled;
-        self
-    }
-
-    /// Carries Go's three-stage distinct aggregate switch into physical
-    /// aggregation enumeration and attachment.
-    #[must_use]
-    pub const fn with_enable_3_stage_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_3_stage_distinct_agg = enabled;
-        self
-    }
-
-    /// Carries Go's three-stage multi-distinct aggregate switch.
-    #[must_use]
-    pub const fn with_enable_3_stage_multi_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_3_stage_multi_distinct_agg = enabled;
-        self
-    }
-
-    /// Carries Go's TiFlash hash-aggregate pre-aggregation mode.
-    #[must_use]
-    pub fn with_tiflash_pre_agg_mode(mut self, mode: impl Into<String>) -> Self {
-        self.tiflash_pre_agg_mode = mode.into();
-        self
-    }
-
-    /// Carries the session's prefix-index partial-order TopN switch.
-    #[must_use]
-    pub const fn with_partial_ordered_index_for_topn(mut self, enabled: bool) -> Self {
-        self.partial_ordered_index_for_topn = enabled;
-        self
-    }
-
-    /// Carries the session's prefix-index single-scan switch.
-    #[must_use]
-    pub const fn with_opt_prefix_index_single_scan(mut self, enabled: bool) -> Self {
-        self.opt_prefix_index_single_scan = enabled;
-        self
-    }
-
-    /// Carries the session's skip-scan switch and `ONLY_FULL_GROUP_BY`, and
-    /// the statement's `NO_SKIP_SCAN()`.
-    #[must_use]
-    pub const fn with_skip_scan_session(
-        mut self,
-        enable_skip_scan: bool,
-        only_full_group_by: bool,
-        disable_skip_scan: bool,
-    ) -> Self {
-        self.enable_skip_scan = enable_skip_scan;
-        self.only_full_group_by = only_full_group_by;
-        self.disable_skip_scan = disable_skip_scan;
-        self
-    }
-
-    /// Installs the session state `findBestTask4LogicalDataSource` reads for
-    /// a FOR UPDATE read.
-    #[must_use]
-    pub fn with_for_update_read_session(
-        mut self,
-        txn_is_explicit: bool,
-        isolation_read: crate::access_path::IsolationRead,
-    ) -> Self {
-        self.txn_is_explicit = txn_is_explicit;
-        self.isolation_read = isolation_read;
-        self
-    }
-
-    /// Attach the session statement-context sink used by physical refusal
-    /// warnings. The planner remains usable without a session in unit tests.
-    #[must_use]
-    pub const fn with_mpp_warning_sink(mut self, sink: &'a dyn tidb_planner_core_operator_physicalop::enforce::MppWarningSink) -> Self {
-        self.mpp_warning_sink = Some(sink);
-        self
-    }
-
-    /// The statement's plan-cache state: whether it is planned for the cache,
-    /// where a skip reason goes, and fix control 44830.
-    #[must_use]
-    pub const fn with_plan_cache(
-        mut self,
-        use_plan_cache: bool,
-        marker: &'a dyn tidb_planner_core_base::PlanCacheMarker,
-        fix_44830: bool,
-    ) -> Self {
-        self.use_plan_cache = use_plan_cache;
-        self.plan_cache_marker = Some(marker);
-        self.fix_44830 = fix_44830;
         self
     }
 
@@ -890,39 +326,16 @@ impl<'a> DispatchContext<'a> {
         range_count: usize,
     ) {
         if tidb_expr::expr_util::predicates::maybe_over_optimized_4_plan_cache(
-            self.use_plan_cache,
+            tidb_exprctx::Columns::use_plan_cache(self.sctx),
             access_conds,
         ) && !crate::plan_cache_rebuild::is_safe_point_get_path_4_plan_cache(
             access_conds,
             range_width,
             range_count,
-            self.fix_44830,
+            self.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_44830, false),
         ) {
-            if let Some(marker) = self.plan_cache_marker {
-                marker.set_skip_plan_cache("Batch/PointGet plans may be over-optimized");
-            }
+            PlanCacheMarker::set_skip_plan_cache(self.sctx, "Batch/PointGet plans may be over-optimized");
         }
-    }
-
-    /// Go `SessionVars.GetAllowPreferRangeScan()`.
-    #[must_use]
-    pub const fn with_allow_prefer_range_scan(mut self, value: bool) -> Self {
-        self.prefer_range_scan = value;
-        self
-    }
-
-    /// Go fix control 52869, read by `skylinePruning`.
-    #[must_use]
-    pub const fn with_prefer_index_merge_by_fix_control(mut self, value: bool) -> Self {
-        self.prefer_index_merge_by_fix_control = value;
-        self
-    }
-
-    /// Go fix control 46177, read by `exploreEnforcedPlan`.
-    #[must_use]
-    pub const fn with_explore_enforced_plan(mut self, value: bool) -> Self {
-        self.explore_enforced_plan = value;
-        self
     }
 
     /// The same context with the session's column-id allocator attached.
@@ -1011,7 +424,7 @@ fn finish_best_task(mut best: Task, prop: &PhysicalProperty, ctx: &DispatchConte
         best = Task::invalid_task();
     }
     if let Some(plan) = best.plan_mut() {
-        apply_reader_cost_side_effects(plan, ctx.enable_paging);
+        apply_reader_cost_side_effects(plan, ctx.session.enable_paging);
     }
     best
 }
@@ -1173,9 +586,7 @@ fn admit_index_join_inner_child_pattern(
                 .iter()
                 .filter(|key| schema.contains(key))
                 .all(|key| {
-                    groups
-                        .iter()
-                        .any(|column| column.unique_id == key.unique_id)
+                    key.in_column_array(&groups)
                 })
         }
         LogicalPlan::UnionScan(_) => true,
@@ -1210,12 +621,10 @@ fn can_self_be_pushed_to_cop(plan: &LogicalPlan, tiflash: bool, ctx: &DispatchCo
                 })
         }
         other => {
-            if let Some(sink) = ctx.mpp_warning_sink {
-                sink.raise_mpp_warning(format_args!(
-                    "MPP mode may be blocked because operator `{}` is not supported now.",
-                    other.tp()
-                ));
-            }
+            ctx.sctx.raise_warning_when_mpp_enforced(format_args!(
+                "MPP mode may be blocked because operator `{}` is not supported now.",
+                other.tp()
+            ));
             false
         }
     }
@@ -1242,7 +651,7 @@ fn find_best_task_uncached(
         if !admit_index_join_inner_child_pattern(
             plan,
             index_join_prop,
-            ctx.enable_inl_join_inner_multi_pattern,
+            ctx.sctx.enable_inl_join_inner_multi_pattern(),
         ) {
             return Ok(Task::invalid_task());
         }
@@ -1274,8 +683,8 @@ fn find_best_task_uncached(
                 prop,
                 ctx.allocator,
                 ctx.expression_evaluator,
-                ctx.mpp_warning_sink,
-                &crate::task::CoreTaskAttacher,
+                Some(ctx.sctx),
+                &ctx.attach_context(),
                 self_satisfies_task_type,
             );
         }
@@ -1422,8 +831,8 @@ fn find_best_task_4_logical_mem_table(
             unordered,
             ctx.allocator,
             ctx.expression_evaluator,
-            ctx.mpp_warning_sink,
-            &crate::task::CoreTaskAttacher,
+            Some(ctx.sctx),
+            &ctx.attach_context(),
             None,
         );
     }
@@ -1786,7 +1195,7 @@ fn find_best_task_4_logical_data_source(
     let mut direct_prop = prop.clone();
     direct_prop.can_add_enforcer = false;
     let direct = find_best_task_4_logical_data_source(ds, &direct_prop, ctx)?;
-    if !direct.invalid() && !ctx.explore_enforced_plan {
+    if !direct.invalid() && !explore_enforced_plan(ctx) {
         return Ok(direct);
     }
 
@@ -1802,8 +1211,8 @@ fn find_best_task_4_logical_data_source(
         unordered,
         ctx.allocator,
         ctx.expression_evaluator,
-        ctx.mpp_warning_sink,
-        &crate::task::CoreTaskAttacher,
+        Some(ctx.sctx),
+        &ctx.attach_context(),
         None,
     )?;
     // Go `validateTableSamplePlan`: a sampled read answers in no order, and
@@ -1873,8 +1282,10 @@ pub(super) fn adjust_index_scan_count_by_expected(
         return count_after_access;
     }
     // Go `AdjustRowCountForIndexScanByLimit` records the ratio whenever it
-    // runs.
+    // runs, and the exponent since an index scan has no correlated column
+    // (`crossEstimateIndexRowCount` never answers).
     crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
+    crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_EXP_FACTOR);
     if count_after_access <= 0.0 {
         return count_after_access;
     }
@@ -2033,7 +1444,8 @@ mod cross_estimate_dispatch_tests {
     fn table_limit_costing_uses_cross_estimation_for_one_correlated_filter() {
         let allocator = PlanIdAllocator::new();
         let coster = Ver2Coster::default();
-        let mut context = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = tidb_sessionctx::StmtContext::for_query();
+        let mut context = DispatchContext::new(&sctx, &allocator, &coster);
         let mut handle_type = FieldType::new(FieldTypeCode::LongLong);
         handle_type.set_flag(handle_type.flags() | tidb_datatype::FieldTypeFlags::PRI_KEY);
         let handle = Column::new(1, handle_type);
@@ -2177,14 +1589,14 @@ fn candidate_access_paths<'a>(
         .possible_paths()
         .ok_or_else(|| PlanError::internal("find_best_task: DataSource.possible_access_paths is not derived"))?
         .collect();
-    if prop.skip_scan_info.is_none() && ds.is_for_update_read && ctx.txn_is_explicit && ctx.isolation_read.tikv {
+    if prop.skip_scan_info.is_none() && ds.is_for_update_read && tidb_exprctx::Columns::txn_is_explicit(ctx.sctx) && ctx.isolation_read.tikv {
         let has_point_get_path = paths.iter().any(|path| is_point_get_path(path));
         crate::access_path::filter_path_by_isolation_read(
             &mut paths,
             &ds.table_name(),
             &ds.db_name,
             &ctx.isolation_read,
-            ctx.mpp_warning_sink,
+            Some(ctx.sctx),
         )?;
         if has_point_get_path {
             paths.retain(|path| path.store_type != tidb_kv::store_type::StoreType::TiFlash);
@@ -2205,10 +1617,7 @@ fn find_best_task_4_logical_data_source_without_enforcer(
         return Ok(dual);
     }
     let mut candidates = super::skyline_pruning::skyline_pruning(ds, &paths, prop, ctx);
-    // Only a statement that collects notes reads it.
-    let pruning_info = ctx
-        .mpp_warning_sink
-        .and_then(|_| super::skyline_pruning::get_pruning_info(ds, paths.len(), &candidates, prop));
+    let pruning_info = super::skyline_pruning::get_pruning_info(ds, paths.len(), &candidates, prop);
     super::skyline_pruning::append_pruned_range_candidates(ds, prop, &mut candidates, ctx);
     let mut best = Task::invalid_task();
     for candidate in &candidates {
@@ -2216,10 +1625,8 @@ fn find_best_task_4_logical_data_source_without_enforcer(
         // TableDual.
         let path = &*candidate.path;
         if path.partial_index_paths.is_empty() && path.ranges.is_empty() {
-            if tidb_expr::expr_util::maybe_over_optimized_4_plan_cache(ctx.use_plan_cache, &path.access_conds) {
-                if let Some(marker) = ctx.plan_cache_marker {
-                    marker.set_skip_plan_cache("get a TableDual plan");
-                }
+            if tidb_expr::expr_util::maybe_over_optimized_4_plan_cache(tidb_exprctx::Columns::use_plan_cache(ctx.sctx), &path.access_conds) {
+                PlanCacheMarker::set_skip_plan_cache(ctx.sctx, "get a TableDual plan");
             }
             best = empty_range_dual_task(ds, ctx);
             break;
@@ -2243,8 +1650,8 @@ fn find_best_task_4_logical_data_source_without_enforcer(
             best = task;
         }
     }
-    if let (Some(info), Some(sink)) = (pruning_info.filter(|_| !best.invalid()), ctx.mpp_warning_sink) {
-        sink.append_planner_note(info);
+    if let Some(info) = pruning_info.filter(|_| !best.invalid()) {
+        MppWarningSink::append_planner_note(ctx.sctx, info);
     }
     Ok(best)
 }
@@ -2264,7 +1671,7 @@ fn convert_to_scan(
     let is_tiflash = path.store_type == StoreType::TiFlash;
     let refused_by_hint = ds.prefer_store_type & PREFER_TIKV != 0 && is_tiflash;
     if !path.partial_index_paths.is_empty() {
-        if refused_by_hint || (prefers_tiflash && (path.store_type == StoreType::TiKv || ctx.mpp_allowed)) {
+        if refused_by_hint || (prefers_tiflash && (path.store_type == StoreType::TiKv || ctx.session.mpp_allowed)) {
             return Ok(Task::invalid_task());
         }
         return super::convert_index_merge::convert_to_index_merge_scan(
@@ -2340,15 +1747,16 @@ pub(super) fn adjust_row_count_for_table_scan_by_limit(
             // estimate counts.
             row_count = tidb_mathutil::float_max(uniform_est, corr_est);
         } else if correlation.abs() < 1.0 {
-            let correlation_factor = (1.0 - correlation.abs()).powf(ctx.correlation_options.exponent as f64);
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_EXP_FACTOR);
+            let correlation_factor = (1.0 - correlation.abs()).powf(ctx.session.correlation_options.exponent as f64);
             row_count = tidb_mathutil::float_min(count_after_access, uniform_est / correlation_factor);
         }
     }
     if is_match_prop && count_after_access > row_count {
         // The first row may only be found after scanning more of the range.
         crate::plan_cost_ver2::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO);
-        if ctx.ordering_index_selectivity_ratio > 0.0 {
-            row_count += (count_after_access - row_count) * ctx.ordering_index_selectivity_ratio;
+        if ctx.sctx.opt_ordering_idx_sel_ratio() > 0.0 {
+            row_count += (count_after_access - row_count) * ctx.sctx.opt_ordering_idx_sel_ratio();
         }
     }
     row_count
@@ -2366,12 +1774,17 @@ fn cross_estimate_table_row_count(
     desc: bool,
     ctx: &DispatchContext<'_>,
 ) -> (f64, bool, f64) {
-    let options = ctx.correlation_options;
+    let options = ctx.session.correlation_options;
     let Some(table_stats) = ds.table_stats.as_deref().filter(|stats| {
-        options.enabled && !path.table_filters.is_empty() && !stats.hist_coll().is_some_and(|hist| hist.pseudo)
+        !path.table_filters.is_empty() && !stats.hist_coll().is_some_and(|hist| hist.pseudo)
     }) else {
         return (0.0, false, 0.0);
     };
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_CORRELATION_ADJUSTMENT);
+    if !options.enabled {
+        return (0.0, false, 0.0);
+    }
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_CORRELATION_THRESHOLD);
     let (column_count, column, correlation) =
         filter_column_correlation(table_stats, &path.table_filters, options.threshold);
     // The histogram reflects the value distribution of the whole table.
@@ -2391,9 +1804,9 @@ fn cross_estimate_table_row_count(
         expected_cnt,
         count_after_access,
         desc,
-        ctx.range_max_size,
+        ctx.sctx.range_max_size(),
         ctx.expression_evaluator,
-        ctx.estimator_options.clone(),
+        ctx.session.estimator_options.clone(),
     )
 }
 
@@ -2507,9 +1920,44 @@ fn iterate_child_plan_4_logical_sequence(
     Ok(Some(child_tasks))
 }
 
-/// Go `enumeratePhysicalPlans4Task` + helper (`find_best_task.go:112,156`):
-/// preserve preference slices, hint priority, and the normal cop preference
-/// for pushed TopN/Limit candidates while comparing peers by cost.
+/// Go `iteratePhysicalPlan4BaseLogical` over the operator's children, or
+/// `iteratePhysicalPlan4GroupExpression` over a memo expression's input
+/// groups. `None` skips this physical candidate.
+fn iterate_physical_plan_4_base_logical(
+    plan: &LogicalPlan,
+    pp: &PhysicalPlan,
+    child_len: usize,
+    ctx: &mut DispatchContext<'_>,
+    ge: Option<GroupExpressionRef<'_>>,
+) -> Result<Option<Vec<Task>>, PlanError> {
+    let mut child_tasks = Vec::with_capacity(child_len);
+    for j in 0..child_len {
+        let Some(child_prop) = pp.base().child_req_prop(j).cloned() else {
+            return Ok(None);
+        };
+        let Some(child_task) = find_child_task(plan, j, &child_prop, ctx, ge)? else {
+            return Ok(None);
+        };
+        // If the task type is not satisfied, we should skip this plan.
+        if !task_type_satisfied(&child_prop, &child_task) || child_task.invalid() {
+            return Ok(None);
+        }
+        child_tasks.push(child_task);
+    }
+    Ok(Some(child_tasks))
+}
+
+/// Keeps the cheaper of `cur` and `best` in `best`; the first task is kept
+/// unpriced.
+fn keep_better_task(ctx: &DispatchContext<'_>, cur: Task, best: &mut Task) -> Result<(), PlanError> {
+    if best.invalid() || compare_task_cost(ctx.coster, &cur, best)? {
+        *best = cur;
+    }
+    Ok(())
+}
+
+/// Go `enumeratePhysicalPlans4Task`: the best task over the candidate slices
+/// and whether a hint chose it.
 fn enumerate_physical_plans_4_task(
     plan: &LogicalPlan,
     physical_plans_slice: Vec<Vec<PhysicalPlan>>,
@@ -2518,181 +1966,117 @@ fn enumerate_physical_plans_4_task(
     ctx: &mut DispatchContext<'_>,
     ge: Option<GroupExpressionRef<'_>>,
 ) -> Result<(Task, bool), PlanError> {
-    if physical_plans_slice.is_empty() {
-        return Ok((Task::invalid_task(), false));
-    }
-    let mut outer_normal_task = Task::invalid_task();
-    let mut outer_hint_task = Task::invalid_task();
+    let mut normal_task = Task::invalid_task();
+    let mut hint_task = Task::invalid_task();
     for ops in physical_plans_slice {
-        let mut normal_iter_task = Task::invalid_task();
-        let mut normal_prefer_task = Task::invalid_task();
-        let mut hint_task = Task::invalid_task();
-        let mut state = EnumerateState::default();
-        let fd = (add_enforcer
-            && !ops.is_empty()
-            && matches!(plan, LogicalPlan::Join(_) | LogicalPlan::Aggregation(_)))
-        .then(|| ctx.extract_fd(plan));
-        for pp in ops {
-            let child_len = ge.map_or(plan.children().len(), |ge| ge.memo.ge(ge.ge).inputs_len());
-            let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
-                // Go `iterateChildPlan4LogicalSequence` /
-                // `iterateChildPlan4LogicalSequenceGE`.
-                match iterate_child_plan_4_logical_sequence(plan, &pp, prop, child_len, ctx, ge)? {
-                    Some(child_tasks) => child_tasks,
-                    None => continue,
-                }
-            } else {
-                // Go `iteratePhysicalPlan4BaseLogical` over the operator's
-                // children, or `iteratePhysicalPlan4GroupExpression` over a
-                // memo expression's input groups.
-                let mut child_tasks = Vec::with_capacity(child_len);
-                for i in 0..child_len {
-                    let Some(child_prop) = pp.base().child_req_prop(i) else {
-                        break;
-                    };
-                    let child_prop = child_prop.clone();
-                    let child_task = match ge {
-                        None => find_best_task(&plan.children()[i], &child_prop, ctx)?,
-                        Some(ge) => {
-                            let child_group = ge.memo.ge(ge.ge).inputs[i];
-                            match crate::cascades::impl_and_cost::implement_group_and_cost(
-                                ge.memo,
-                                child_group,
-                                &child_prop,
-                                f64::MAX,
-                                ctx,
-                            )? {
-                                Some(task) => task,
-                                None => break,
-                            }
-                        }
-                    };
-                    if child_task.invalid() || !task_type_satisfied(&child_prop, &child_task) {
-                        break;
-                    }
-                    child_tasks.push(child_task);
-                }
-                // "This check makes sure that there is no invalid child task."
-                if child_tasks.len() != child_len {
-                    continue;
-                }
-                child_tasks
-            };
-            let child_is_cop = matches!(child_tasks.first(), Some(Task::Cop(_)));
-            let child_is_root = matches!(child_tasks.first(), Some(Task::Root(_)));
-            let child_is_mpp = matches!(child_tasks.first(), Some(Task::Mpp(_)));
-            // Merge hints have already restricted the datasource candidates.
-            // Promoting only root readers here would discard a hinted merge's
-            // cop task before its parent can push LIMIT into the partials.
-            let hint_applicable =
-                logical_hint_applies(
-                    ctx,
-                    plan,
-                    &pp,
-                    child_is_cop,
-                    child_is_root,
-                    child_is_mpp,
-                    ctx.allow_distinct_agg_push_down,
-                );
-            let normally_preferred = normal_preference_applies(
-                plan,
-                &pp,
-                child_is_cop,
-                child_is_root,
-                child_is_mpp,
-                ctx.limit_push_down_threshold,
-                &mut state,
-            );
-            // The candidate itself becomes the task's operator (Go attaches
-            // `pp`); it is fresh from `exhaustPhysicalPlans`, so no other
-            // handle shares it, and it takes its children from the tasks.
-            let is_nominal_sort = matches!(pp, PhysicalPlan::NominalSort(_));
-            let mut pp = pp;
-            drop(pp.base_mut().take_children());
-            let mut cur_task = crate::task::attach2_task(&ctx.attach_context(), pp, child_tasks)?;
-            if cur_task.invalid() {
-                continue;
-            }
-            if !matches!(cur_task, Task::Root(_)) && prop.task_tp == TaskType::Root {
-                cur_task = cur_task.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator)?;
-            }
-            // Go `applySkipScanHint`.
-            let hint_applicable =
-                hint_applicable || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
-            if add_enforcer {
-                cur_task = enforce_property_in(
-                    prop,
-                    cur_task,
-                    ctx.allocator,
-                    ctx.expression_evaluator,
-                    ctx.mpp_warning_sink,
-                    &crate::task::CoreTaskAttacher,
-                    fd.as_ref(),
-                )?;
-            }
-            // A column-only NominalSort returns its ordered child task directly.
-            // Rewriting that child here would invalidate the ORDER BY contract
-            // whose enforcement the nominal node has just discharged.
-            if !is_nominal_sort
-                && !matches!(cur_task, Task::Mpp(_))
-                && prop.is_sort_item_empty()
-            {
-                cur_task = crate::shuffle_optimize::optimize_by_shuffle_in(
-                    cur_task,
-                    ctx.shuffle_options,
-                    ctx.allocator,
-                    ctx.expression_evaluator,
-                )?;
-            }
-            if hint_applicable {
-                if hint_task.invalid() || compare_task_cost(ctx.coster, &cur_task, &hint_task)? {
-                    hint_task = cur_task;
-                }
-            } else if hint_task.invalid() && normally_preferred {
-                if normal_prefer_task.invalid()
-                    || compare_task_cost(ctx.coster, &cur_task, &normal_prefer_task)?
-                {
-                    normal_prefer_task = cur_task;
-                }
-            } else if hint_task.invalid() && normal_prefer_task.invalid() {
-                if normal_iter_task.invalid()
-                    || compare_task_cost(ctx.coster, &cur_task, &normal_iter_task)?
-                {
-                    normal_iter_task = cur_task;
-                }
-            }
+        if ops.is_empty() {
+            continue;
         }
-        let (mut slice_task, slice_is_hint) = if !hint_task.invalid() {
-            (hint_task, true)
-        } else if !normal_prefer_task.invalid() {
-            (normal_prefer_task, false)
-        } else {
-            (normal_iter_task, false)
-        };
-        // "It means there is no hint or hint is not applicable. So record
-        // hint warning if necessary."
-        if !slice_is_hint && !slice_task.invalid() {
-            if let Some(warning) = record_warnings(plan, prop, add_enforcer, ctx) {
-                slice_task.append_warning(warning);
-            }
-        }
-        if slice_is_hint {
-            if outer_hint_task.invalid()
-                || compare_task_cost(ctx.coster, &slice_task, &outer_hint_task)?
-            {
-                outer_hint_task = slice_task;
-            }
-        } else if outer_normal_task.invalid()
-            || compare_task_cost(ctx.coster, &slice_task, &outer_normal_task)?
-        {
-            outer_normal_task = slice_task;
-        }
+        let (cur_task, hint_can_work) =
+            enumerate_physical_plans_4_task_helper(plan, ops, prop, add_enforcer, ctx, ge)?;
+        let best = if hint_can_work { &mut hint_task } else { &mut normal_task };
+        keep_better_task(ctx, cur_task, best)?;
     }
-    if outer_hint_task.invalid() {
-        Ok((outer_normal_task, false))
+    if hint_task.invalid() {
+        Ok((normal_task, false))
     } else {
-        Ok((outer_hint_task, true))
+        Ok((hint_task, true))
     }
+}
+
+/// Go `enumeratePhysicalPlans4TaskHelper`: the best task of one slice. One
+/// that a hint asks for wins, then a preferred TopN or Limit, then the
+/// cheapest.
+fn enumerate_physical_plans_4_task_helper(
+    plan: &LogicalPlan,
+    physical_plans: Vec<PhysicalPlan>,
+    prop: &PhysicalProperty,
+    add_enforcer: bool,
+    ctx: &mut DispatchContext<'_>,
+    ge: Option<GroupExpressionRef<'_>>,
+) -> Result<(Task, bool), PlanError> {
+    let mut normal_iter_task = Task::invalid_task();
+    let mut normal_prefer_task = Task::invalid_task();
+    let mut hint_task = Task::invalid_task();
+    let mut state = EnumerateState::default();
+    let child_len = ge.map_or(plan.children().len(), |ge| ge.memo.ge(ge.ge).inputs_len());
+    let fd = (add_enforcer && matches!(plan, LogicalPlan::Join(_) | LogicalPlan::Aggregation(_)))
+        .then(|| ctx.extract_fd(plan));
+    for mut pp in physical_plans {
+        let child_tasks = if matches!(plan, LogicalPlan::Sequence(_)) {
+            iterate_child_plan_4_logical_sequence(plan, &pp, prop, child_len, ctx, ge)?
+        } else {
+            iterate_physical_plan_4_base_logical(plan, &pp, child_len, ctx, ge)?
+        };
+        let Some(child_tasks) = child_tasks else {
+            continue;
+        };
+        // Attaching moves the candidate and its child tasks into the task, so
+        // what they say of the hints is asked first.
+        let hinted = apply_logical_hint_var_eigen(ctx, plan, &pp, &child_tasks);
+        let is_nominal_sort = matches!(pp, PhysicalPlan::NominalSort(_));
+        let prefer = NormalPreference::of(plan, &pp, &child_tasks, ctx.sctx.limit_push_down_threshold());
+
+        // Combine the best child tasks with parent physical plan.
+        drop(pp.base_mut().take_children());
+        let mut cur_task = crate::task::attach2_task(&ctx.attach_context(), pp, child_tasks)?;
+        if cur_task.invalid() {
+            continue;
+        }
+        // An optimal task could not satisfy the property, so it should be
+        // converted here.
+        if !matches!(cur_task, Task::Root(_)) && prop.task_tp == TaskType::Root {
+            cur_task = cur_task.convert_to_root_task_in(ctx.allocator, ctx.expression_evaluator, Some(ctx.sctx))?;
+        }
+        // The hint is checked before the property is enforced: after it the
+        // plan is a Sort or an Exchanger. The second half is Go
+        // `applySkipScanHint`.
+        let hint_applicable = hinted || cur_task.plan().is_some_and(super::skip_scan::has_hinted_skip_scan);
+        if add_enforcer {
+            cur_task = enforce_property_in(
+                prop,
+                cur_task,
+                ctx.allocator,
+                ctx.expression_evaluator,
+                Some(ctx.sctx),
+                &ctx.attach_context(),
+                fd.as_ref(),
+            )?;
+        }
+        // Optimize by shuffle executor to running in parallel manner. A
+        // removed nominal sort still requires its child's order, even when
+        // its own parent has no ordering requirement.
+        if !is_nominal_sort && !matches!(cur_task, Task::Mpp(_)) && prop.is_sort_item_empty() {
+            cur_task = crate::shuffle_optimize::optimize_by_shuffle(
+                cur_task,
+                ctx.session.shuffle_options,
+                ctx.allocator,
+                ctx.expression_evaluator,
+                Some(ctx.sctx),
+            )?;
+        }
+        if hint_applicable {
+            keep_better_task(ctx, cur_task, &mut hint_task)?;
+        } else if hint_task.invalid() {
+            if prefer.has_normal_prefer_task(&mut state) {
+                keep_better_task(ctx, cur_task, &mut normal_prefer_task)?;
+            } else if normal_prefer_task.invalid() {
+                keep_better_task(ctx, cur_task, &mut normal_iter_task)?;
+            }
+        }
+    }
+    if !hint_task.invalid() {
+        return Ok((hint_task, true));
+    }
+    let mut returned_task = if normal_prefer_task.invalid() { normal_iter_task } else { normal_prefer_task };
+    // "It means there is no hint or hint is not applicable. So record hint
+    // warning if necessary."
+    if !returned_task.invalid() {
+        if let Some(warning) = record_warnings(plan, prop, add_enforcer, ctx) {
+            returned_task.append_warning(warning);
+        }
+    }
+    Ok((returned_task, false))
 }
 
 /// Go `recordWarnings` (`exhaust_physical_plans.go:1332`): the warning an
@@ -2796,18 +2180,18 @@ fn task_type_satisfied(required: &PhysicalProperty, task: &Task) -> bool {
     }
 }
 
-fn logical_hint_applies(
+/// Go `applyLogicalHintVarEigen` but for `applySkipScanHint`, which reads the
+/// attached task.
+fn apply_logical_hint_var_eigen(
     ctx: &DispatchContext<'_>,
     plan: &LogicalPlan,
-    physical: &PhysicalPlan,
-    child_is_cop: bool,
-    child_is_root: bool,
-    child_is_mpp: bool,
-    allow_distinct_agg_push_down: bool,
+    pp: &PhysicalPlan,
+    child_tasks: &[Task],
 ) -> bool {
-    if logical_join_hint_applies(ctx, plan, physical) {
+    if apply_logical_join_hint(ctx, plan, pp) {
         return true;
     }
+    let child_is_cop = matches!(child_tasks.first(), Some(Task::Cop(_)));
     match plan {
         LogicalPlan::TopN(topn) => topn.prefer_limit_to_cop && child_is_cop,
         LogicalPlan::Limit(limit) => limit.prefer_limit_to_cop && child_is_cop,
@@ -2816,10 +2200,11 @@ fn logical_hint_applies(
         // DISTINCT aggregate prefers the candidate over a root or MPP child
         // task, "the same behavior as before like types := {RootTask} only".
         LogicalPlan::Aggregation(aggregation) if aggregation.has_distinct() => {
-            if allow_distinct_agg_push_down {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_DISTINCT_AGG_PUSH_DOWN);
+            if ctx.sctx.allow_distinct_agg_push_down() {
                 child_is_cop
             } else {
-                child_is_root || child_is_mpp
+                matches!(child_tasks.first(), Some(Task::Root(_) | Task::Mpp(_)))
             }
         }
         LogicalPlan::Aggregation(aggregation) => aggregation.prefer_agg_to_cop && child_is_cop,
@@ -2827,46 +2212,60 @@ fn logical_hint_applies(
     }
 }
 
-fn normal_preference_applies(
-    plan: &LogicalPlan,
-    physical: &PhysicalPlan,
+/// Go `exploreEnforcedPlan`: whether to explore enforced plans for a data
+/// source that already found an unenforced one (issue #46177).
+fn explore_enforced_plan(ctx: &DispatchContext<'_>) -> bool {
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_46177, "ON");
+    ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_46177, true)
+}
+
+/// What Go `hasNormalPreferTask` reads of a candidate and its first child
+/// task.
+struct NormalPreference {
+    meet_threshold: bool,
+    is_topn: bool,
     child_is_cop: bool,
     child_is_root: bool,
-    child_is_mpp: bool,
-    limit_push_down_threshold: u64,
-    state: &mut EnumerateState,
-) -> bool {
-    let meets_threshold = match plan {
-        LogicalPlan::Limit(_) => true,
-        LogicalPlan::TopN(topn) => {
-            matches!(physical, PhysicalPlan::Limit(_))
-                || topn.count.saturating_add(topn.offset) <= limit_push_down_threshold
+}
+
+impl NormalPreference {
+    fn of(plan: &LogicalPlan, pp: &PhysicalPlan, child_tasks: &[Task], limit_push_down_threshold: u64) -> Self {
+        // Go `pushLimitOrTopNForcibly`.
+        let meet_threshold = match plan {
+            LogicalPlan::Limit(_) => true,
+            LogicalPlan::TopN(_) if matches!(pp, PhysicalPlan::Limit(_)) => true,
+            LogicalPlan::TopN(topn) => {
+                tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_LIMIT_PUSH_DOWN_THRESHOLD);
+                topn.count.saturating_add(topn.offset) <= limit_push_down_threshold
+            }
+            _ => false,
+        };
+        Self {
+            meet_threshold,
+            is_topn: matches!(pp, PhysicalPlan::TopN(_)),
+            child_is_cop: matches!(child_tasks.first(), Some(Task::Cop(_))),
+            child_is_root: matches!(child_tasks.first(), Some(Task::Root(_))),
         }
-        _ => false,
-    };
-    if !meets_threshold {
-        return false;
     }
-    let cop_exists = if matches!(physical, PhysicalPlan::TopN(_)) {
-        &mut state.topn_cop_exists
-    } else {
-        &mut state.limit_cop_exists
-    };
-    if *cop_exists {
-        return child_is_cop || child_is_mpp;
+
+    /// Go `hasNormalPreferTask`: once a candidate over a cop task exists, one
+    /// over a root task is no longer preferred; cop and MPP ones always are.
+    fn has_normal_prefer_task(&self, state: &mut EnumerateState) -> bool {
+        if !self.meet_threshold {
+            return false;
+        }
+        let cop_exists =
+            if self.is_topn { &mut state.topn_cop_exists } else { &mut state.limit_cop_exists };
+        *cop_exists |= self.child_is_cop;
+        !(self.child_is_root && *cop_exists)
     }
-    if child_is_cop {
-        *cop_exists = true;
-        return true;
-    }
-    child_is_root || child_is_mpp
 }
 
 /// Go `applyLogicalJoinHint`: a hint becomes applicable only after the
 /// candidate and both child tasks have been built successfully.  A valid
 /// hinted task outranks ordinary candidates regardless of cost; multiple
 /// valid hinted tasks still compare by cost.
-fn logical_join_hint_applies(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physical: &PhysicalPlan) -> bool {
+fn apply_logical_join_hint(ctx: &DispatchContext<'_>, plan: &LogicalPlan, physical: &PhysicalPlan) -> bool {
     use tidb_hint::join_hint_flags as hint;
     let LogicalPlan::Join(join) = plan else {
         return false;
@@ -2930,7 +2329,6 @@ mod tests {
     };
     use tidb_planner_property::SortItem;
     use tidb_planner_property::stats_info::StatsInfo;
-    use std::cell::RefCell;
     use tidb_datatype::{
         FieldName, FieldNameMetadata, FieldType, FieldTypeCode, IdentifierMetadata,
     };
@@ -2947,48 +2345,15 @@ mod tests {
         }
     }
 
-    struct RecordingMppWarningSink(RefCell<Vec<String>>);
-
-    impl tidb_planner_core_operator_logicalop::plan_context::PushDownWarningSink for RecordingMppWarningSink {
-        fn append_push_down_warning(&self, message: &str) {
-            self.0.borrow_mut().push(message.to_owned());
-        }
+    /// An EXPLAIN that enforces MPP, which collects the refusal warnings.
+    fn enforced_mpp_explain() -> StmtContext {
+        let mut env = crate::find_best_task::coster::CostEnv::default();
+        env.session.mpp_enforced = true;
+        StmtContext::for_query().with_optimizer_cost_env(env).with_in_explain_stmt(true)
     }
 
-    impl tidb_planner_core_operator_physicalop::enforce::MppWarningSink for RecordingMppWarningSink {
-        fn get_expr_ctx(&self) -> &dyn tidb_exprctx::Columns {
-            &tidb_exprctx::NoColumns
-        }
-
-        fn raise_mpp_warning(&self, message: std::fmt::Arguments<'_>) {
-            self.0.borrow_mut().push(message.to_string());
-        }
-
-        fn set_hint_warning(&self, message: &str) {
-            self.0.borrow_mut().push(message.to_owned());
-        }
-
-        fn has_warning(&self, message: &str) -> bool {
-            self.0.borrow().iter().any(|warning| warning == message)
-        }
-
-        fn append_warning(&self, message: &str) {
-            self.0.borrow_mut().push(message.to_owned());
-        }
-
-        fn append_planner_note(&self, _message: String) {}
-
-        fn new_collation_enabled(&self) -> bool {
-            true
-        }
-
-        fn hash_exchange_with_new_collation(&self) -> bool {
-            true
-        }
-
-        fn mpp_exchange_compression_mode(&self) -> tidb_vardef::modes::ExchangeCompressionMode {
-            tidb_vardef::modes::ExchangeCompressionMode::NONE
-        }
+    fn take_warnings(sctx: &StmtContext) -> Vec<String> {
+        sctx.take_warnings().iter().map(|warning| warning.parts().2).collect()
     }
 
     #[test]
@@ -2998,7 +2363,8 @@ mod tests {
         // each parent candidate draws a new plan id for the same property.
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut dual_base = BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 0);
         dual_base.base.set_stats(Some(StatsInfo::new(0.0, [])));
         let logical = LogicalPlan::TableDual(Box::new(LogicalTableDual::new(dual_base, 0)));
@@ -3020,8 +2386,8 @@ mod tests {
         use tidb_planner_core_operator_logicalop::{LogicalLock, SelectLockType};
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let sink = RecordingMppWarningSink(RefCell::new(Vec::new()));
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_mpp_warning_sink(&sink);
+        let sctx = enforced_mpp_explain();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalLock::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(1.0, [])));
         let logical = LogicalPlan::Lock(Box::new(LogicalLock::new(base, tidb_planner_core_operator_logicalop::lock::SelectLockInfo { lock_type: SelectLockType::ForUpdate, ..Default::default() })));
@@ -3031,7 +2397,7 @@ mod tests {
         };
         assert!(find_best_task(&logical, &mpp, &mut ctx).expect("a search result").invalid());
         assert_eq!(
-            sink.0.borrow().as_slice(),
+            take_warnings(&sctx),
             ["MPP mode may be blocked because operator `SelectLock` is not supported now."]
         );
     }
@@ -3040,8 +2406,8 @@ mod tests {
     fn max_one_row_refusal_raises_the_source_warning_once_per_refusal() {
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let sink = RecordingMppWarningSink(RefCell::new(Vec::new()));
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_mpp_warning_sink(&sink);
+        let sctx = enforced_mpp_explain();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalMaxOneRow::TYPE, 0);
         let mut dual_base = BaseLogicalPlan::new(&allocator, LogicalTableDual::TYPE, 0);
         dual_base.base.set_stats(Some(StatsInfo::new(1.0, [])));
@@ -3057,7 +2423,7 @@ mod tests {
                 .invalid()
         );
         assert_eq!(
-            sink.0.borrow().as_slice(),
+            take_warnings(&sctx),
             ["MPP mode may be blocked because operator `MaxOneRow` is not supported now."]
         );
 
@@ -3070,7 +2436,7 @@ mod tests {
                 .expect("MPP refusal is a valid search result")
                 .invalid()
         );
-        assert_eq!(sink.0.borrow().len(), 2);
+        assert_eq!(take_warnings(&sctx).len(), 1);
 
         let cop = PhysicalProperty {
             task_tp: TaskType::CopSingleRead,
@@ -3081,12 +2447,12 @@ mod tests {
                 .expect("cop refusal is a valid search result")
                 .invalid()
         );
-        assert_eq!(sink.0.borrow().len(), 3);
+        assert_eq!(take_warnings(&sctx).len(), 1);
 
         let root = find_best_task(&logical, &PhysicalProperty::default(), &mut ctx)
             .expect("root MaxOneRow remains supported");
         assert!(!root.invalid());
-        assert_eq!(sink.0.borrow().len(), 3);
+        assert!(take_warnings(&sctx).is_empty());
     }
 
     fn dual(allocator: &PlanIdAllocator, rows: f64) -> LogicalPlan {
@@ -3102,7 +2468,8 @@ mod tests {
         // wildcard query expose synthetic `Column#N` headers.
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalMemTable::TYPE, 0);
         let names = ["GRANTEE", "TABLE_SCHEMA"]
             .into_iter()
@@ -3152,7 +2519,8 @@ mod tests {
         // attach, and answer a root task.
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
         base.set_children(vec![dual(&allocator, 10.0)]);
@@ -3177,7 +2545,8 @@ mod tests {
         // is the answer even with `CanAddEnforcer` set.
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(10.0, [])));
         base.set_children(vec![dual(&allocator, 1.0)]);
@@ -3205,7 +2574,8 @@ mod tests {
         use tidb_planner_core_operator_logicalop::LogicalCTETable;
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let cte = {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalCTETable::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(4.0, [])));
@@ -3253,7 +2623,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
@@ -3294,9 +2665,11 @@ mod tests {
     ) -> tidb_planner_core_operator_physicalop::PhysicalApply {
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let ctx = DispatchContext::new(&allocator, &coster, 1.0)
-            .with_apply_cache_capacity(1024)
-            .with_ordering_index_selectivity_ratio(0.5);
+        let sctx = StmtContext::for_query().with_vars(|vars| {
+            vars.apply_cache_capacity = 1024;
+            vars.ordering_index_selectivity_ratio = 0.5;
+        });
+        let ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let column = tidb_expr::column::Column::new(
             1, tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong),
         );
@@ -3344,7 +2717,10 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_hash_join_concurrency(13);
+        let mut env = crate::find_best_task::coster::CostEnv::default();
+        env.session.hash_join_concurrency = 13.0;
+        let sctx = StmtContext::for_query().with_optimizer_cost_env(env);
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, LogicalJoin::TYPE, 0);
         base.base.set_stats(Some(StatsInfo::new(5.0, [])));
         base.set_children(vec![dual(&allocator, 10.0), dual(&allocator, 20.0)]);
@@ -3372,7 +2748,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let left = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
         let right = Column::new(2, FieldType::new(FieldTypeCode::LongLong));
         for outer_rows in [0.8, 0.0] {
@@ -3437,7 +2814,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
@@ -3480,7 +2858,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let source = |ctx_alloc: &PlanIdAllocator| {
             let mut base = BaseLogicalPlan::new(ctx_alloc, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(50.0, [])));
@@ -3522,7 +2901,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
         base.base.set_stats(Some(StatsInfo::new(50.0, [])));
         let mut ds = DataSource {
@@ -3595,7 +2975,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let pk = Column::new(11, {
             let mut ft = FieldType::new(FieldTypeCode::LongLong);
             ft.set_flag(ft.flags() | tidb_datatype::FieldTypeFlags::PRI_KEY);
@@ -3745,8 +3126,9 @@ mod tests {
             let parameters = Parameters(Datum::Int(value));
             let evaluate =
                 |expression: &Expression| tidb_expr::eval_expression_once(expression, &parameters);
+            let sctx = StmtContext::for_query();
             let mut context =
-                DispatchContext::new(&allocator, &coster, 1.0).with_expression_evaluator(&evaluate);
+                DispatchContext::new(&sctx, &allocator, &coster).with_expression_evaluator(&evaluate);
             let source = build(
                 vec![parameter_predicate.clone()],
                 vec![AccessPath::table_path(tidb_kv::store_type::StoreType::TiKv, false, None).into()],
@@ -3861,7 +3243,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
         base.base.set_stats(Some(StatsInfo::new(
             100.0,
@@ -4186,7 +3569,8 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
         let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_column_ids(&column_ids);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let build = |index_columns: Vec<tidb_model::IndexColumn>| {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             let idx_cols = index_columns
@@ -4381,9 +3765,8 @@ mod tests {
             ..PhysicalProperty::default()
         };
         let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0)
-            .with_column_ids(&column_ids)
-            .with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let task =
             find_best_task_4_logical_data_source_without_enforcer(&source, &partial, &mut ctx)
                 .expect("partial-order index path plans");
@@ -4450,9 +3833,8 @@ mod tests {
                     .col
                     .unique_id = 99;
             }
-            let mut ctx = DispatchContext::new(&allocator, &coster, 1.0)
-                .with_column_ids(&column_ids)
-                .with_partial_ordered_index_for_topn(true);
+            let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
+            let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
             let _ =
                 find_best_task_4_logical_data_source_without_enforcer(&source, &partial, &mut ctx)
                     .unwrap();
@@ -4475,9 +3857,8 @@ mod tests {
         source.all_possible_access_paths[0].forced = true;
         source.all_possible_access_paths[0].force_no_keep_order = false;
         let other = source.clone();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0)
-            .with_column_ids(&column_ids)
-            .with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let _ = find_best_task_4_logical_data_source_without_enforcer(&source, &partial, &mut ctx)
             .unwrap();
         let ordinary = PhysicalProperty {
@@ -4498,9 +3879,8 @@ mod tests {
         covering.common_handle_cols = covering.base.base.schema().unwrap().columns.clone();
         covering.common_handle_lens = vec![-1];
         let covering = derive_paths(covering);
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0)
-            .with_column_ids(&column_ids)
-            .with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         assert!(
             find_best_task_4_logical_data_source_without_enforcer(&covering, &partial, &mut ctx)
                 .unwrap()
@@ -4542,9 +3922,8 @@ mod tests {
         unmatched.partial_order_info.as_mut().unwrap().sort_items[0]
             .col
             .unique_id = 99;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0)
-            .with_column_ids(&column_ids)
-            .with_partial_ordered_index_for_topn(true);
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.partial_ordered_index_for_topn = true);
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let empty =
             find_best_task_4_logical_data_source_without_enforcer(&source, &unmatched, &mut ctx)
                 .unwrap();
@@ -4686,7 +4065,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
@@ -4749,7 +4129,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
@@ -4816,7 +4197,8 @@ mod tests {
 
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
@@ -4874,7 +4256,8 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
         let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_column_ids(&column_ids);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(100.0, [])));
@@ -4950,7 +4333,8 @@ mod tests {
         let allocator = PlanIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
         let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_column_ids(&column_ids);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         let source = {
             let mut base = BaseLogicalPlan::new(&allocator, "DataSource", 0);
             base.base.set_stats(Some(StatsInfo::new(250.0, [])));
@@ -5003,7 +4387,8 @@ mod tests {
         // to TiKV."
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let selection = {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
             base.set_children(vec![dual(&allocator, 1.0)]);
@@ -5025,7 +4410,8 @@ mod tests {
         // never calls `StoreTask`.
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let selection = {
             let mut base = BaseLogicalPlan::new(&allocator, LogicalSelection::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(10.0, [])));
@@ -5052,7 +4438,8 @@ mod tests {
         // each plan object, so equal IDs must not alias one Rust memo entry.
         let allocator = PlanIdAllocator::new();
         let coster = CountCoster;
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0);
+        let sctx = StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster);
         let make_dual = |rows: usize| {
             let mut base = BaseLogicalPlan::with_id(77, LogicalTableDual::TYPE, 0);
             base.base.set_stats(Some(StatsInfo::new(rows as f64, [])));

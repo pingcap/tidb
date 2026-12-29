@@ -901,7 +901,7 @@ fn point_partition_id(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<Option<i64>, DriverError> {
-    let (is_table_dual, partition_idx) = point_prune_partitions(point, catalog, ctx)?;
+    let (is_table_dual, partition_idx) = prune_partitions(point, catalog, ctx)?;
     if is_table_dual {
         return Ok(None);
     }
@@ -922,7 +922,7 @@ fn point_partition_id(
 }
 
 /// Go `PointGetPlan.PrunePartitions`: `(isTableDual, PartitionIdx)`.
-pub(crate) fn point_prune_partitions(
+pub(crate) fn prune_partitions(
     point: &PointGetPlan,
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
@@ -955,137 +955,39 @@ pub(crate) fn point_prune_partitions(
         }
         return Ok((false, None));
     }
-    // A GLOBAL index entry names its row's partition, which the source checks
-    // against the PARTITION clause; a LOCAL unique index is routed by its key
-    // values, as Go's `PointGetPlan.PrunePartitions` does.
-    let local_index = match point.index_id {
-        Some(index_id) => {
-            let index = table
+    let index = match point.index_id {
+        Some(index_id) => Some(
+            table
                 .plan_indexes()
                 .find(|index| index.read().id == index_id)
-                .ok_or_else(|| DriverError::unsupported("point partition index is absent"))?;
-            if index.read().global {
-                return Ok((false, None));
-            }
-            Some(index.column_offsets.clone())
-        }
+                .ok_or_else(|| DriverError::unsupported("point partition index is absent"))?,
+        ),
         None => None,
     };
-    // Go `PointGetPlan.PrunePartitions` (`physical_batch_point_get.go:397-412`):
-    // only rebuild non-sort-key values when at least one key column uses a
-    // non-binary string collation; binary-collated values are already SQL
-    // inputs. Flatten top-level CNF items (`AND(...)` from a single surviving
-    // DNF arm) before calling `detach_cond_and_build_range_for_partition_in`.
-    let needs_partition_rebuild = |columns: &[tidb_expr::column::Column]| {
-        columns.iter().any(|column| {
-            column.ret_type.as_deref().is_some_and(|ft| {
-                ft.eval_type() == tidb_datatype::EvalType::String
-                    && !tidb_datatype::is_bin_collation(ft.collation_name())
-            })
-        })
-    };
-    let flatten_access_conditions = |conditions: &[tidb_expr::expression::Expression]| {
-        conditions
-            .iter()
-            .flat_map(tidb_expr::expr_util::normal_form::split_cnf_items)
-            .collect::<Vec<_>>()
-    };
-    let route = if let Some(offsets) = local_index {
-        let values = match &point.range_rebuild {
-            // Original values, not collation sort keys, are the partition
-            // expression's inputs.
-            Some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Index(rebuild))
-                if needs_partition_rebuild(&rebuild.index_columns) =>
-            {
-                let access_conditions = flatten_access_conditions(&rebuild.access_conditions);
-                let result =
-                    tidb_ranger::detacher::detach_cond_and_build_range_for_partition_in(
-                        &access_conditions,
-                        &rebuild.index_columns,
-                        &rebuild.index_column_lengths,
-                        0,
-                        &tidb_ranger::points::StatementRangerEvaluator(ctx),
-                        ctx.ranger_options(),
-                    )
-                    .map_err(|error| {
-                        DriverError::unsupported(format!("point partition range: {error:?}"))
-                    })?;
-                let [range] = result.ranges.as_slice() else {
-                    return Err(DriverError::unsupported(
-                        "partition point must rebuild one key",
-                    ));
-                };
-                point_range_values(range)?.to_vec()
-            }
-            _ => {
-                let [range] = point.ranges.as_slice() else {
-                    return Err(DriverError::unsupported(
-                        "partition point must retain one key",
-                    ));
-                };
-                point_range_values(range)?.to_vec()
-            }
+    if index.is_some_and(|index| index.read().global) {
+        // A global index entry names its row's partition, which the source
+        // checks against the PARTITION clause.
+        return Ok((false, None));
+    }
+    let offsets = index.map_or(table.common_handle_offsets(), |index| index.column_offsets.as_slice());
+    let route = if offsets.is_empty() {
+        let handles = point_handles(&table, &point.ranges, ctx)?;
+        let [_] = handles.as_slice() else {
+            return Err(DriverError::unsupported("partition point must retain one handle"));
         };
+        table.handle_partition_routes(&handles, &ctx.session_zone(), ctx).map_err(tidb_driver_error::ExecError::from)?[0]
+    } else {
+        let rebuilt = ranges_for_partition(point, ctx)?;
+        let [range] = rebuilt.as_ref().unwrap_or(&point.ranges).as_slice() else {
+            return Err(DriverError::unsupported("internal error, build ranger for PointGet failed"));
+        };
+        let values = point_range_values(range)?;
         if values.len() != offsets.len() {
-            return Err(DriverError::unsupported(
-                "partition point key width is invalid",
-            ));
+            return Err(DriverError::unsupported("partition point key width is invalid"));
         }
         let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
         for (&offset, value) in offsets.iter().zip(values) {
-            row[offset] = value;
-        }
-        table.row_partition_route(&row, ctx).map_err(tidb_driver_error::ExecError::from)?
-    } else if table.common_handle_offsets().is_empty() {
-        let handles = point_handles(&table, &point.ranges, ctx)?;
-        if handles.len() != 1 {
-            return Err(DriverError::unsupported(
-                "partition point must retain one handle",
-            ));
-        }
-        table.handle_partition_routes(&handles, &ctx.session_zone(), ctx).map_err(tidb_driver_error::ExecError::from)?[0]
-    } else {
-        // Go PointGetPlan.PrunePartitions rebuilds original values only when a
-        // key column uses a non-binary collation (whose range values are sort
-        // keys rather than SQL partition expression inputs).
-        let values = match &point.range_rebuild {
-            Some(tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild::Table(rebuild))
-                if needs_partition_rebuild(&rebuild.common_handle_columns) =>
-            {
-                let access_conditions = flatten_access_conditions(&rebuild.access_conditions);
-                let result = tidb_ranger::detacher::detach_cond_and_build_range_for_partition_in(
-                    &access_conditions,
-                    &rebuild.common_handle_columns,
-                    &rebuild.common_handle_lengths,
-                    0,
-                    &tidb_ranger::points::StatementRangerEvaluator(ctx),
-                    ctx.ranger_options(),
-                )
-                .map_err(|error| DriverError::unsupported(format!("point partition range: {error:?}")))?;
-                let [range] = result.ranges.as_slice() else {
-                    return Err(DriverError::unsupported(
-                        "partition point must rebuild one key",
-                    ));
-                };
-                point_range_values(range)?.to_vec()
-            }
-            _ => {
-                let [range] = point.ranges.as_slice() else {
-                    return Err(DriverError::unsupported(
-                        "partition point must retain one key",
-                    ));
-                };
-                point_range_values(range)?.to_vec()
-            }
-        };
-        if values.len() != table.common_handle_offsets().len() {
-            return Err(DriverError::unsupported(
-                "partition point key width is invalid",
-            ));
-        }
-        let mut row = vec![tidb_datatype::Datum::Null; table.columns().len()];
-        for (&offset, value) in table.common_handle_offsets().iter().zip(values) {
-            row[offset] = value;
+            row[offset] = value.clone();
         }
         table.row_partition_route(&row, ctx).map_err(tidb_driver_error::ExecError::from)?
     };
@@ -1111,6 +1013,52 @@ pub(crate) fn point_prune_partitions(
         Some(ordinal) => (false, isize::try_from(ordinal).ok()),
         None => (true, Some(-1)),
     })
+}
+
+/// The key of a point get as SQL values, when its ranges hold collation sort
+/// keys instead: a key column has a non-binary collation. A partition
+/// expression reads the values.
+fn ranges_for_partition(
+    point: &PointGetPlan,
+    ctx: &crate::StmtContext,
+) -> Result<Option<tidb_ranger::types::Ranges>, DriverError> {
+    use tidb_planner_core_operator_physicalop::range_rebuild::PointRangeRebuild;
+    let (access_conditions, idx_cols, idx_col_lens) = match &point.range_rebuild {
+        Some(PointRangeRebuild::Index(rebuild)) => {
+            (&rebuild.access_conditions, &rebuild.index_columns, &rebuild.index_column_lengths)
+        }
+        Some(PointRangeRebuild::Table(rebuild)) => (
+            &rebuild.access_conditions,
+            &rebuild.common_handle_columns,
+            &rebuild.common_handle_lengths,
+        ),
+        // The fast path does not convert the values to sort keys.
+        _ => return Ok(None),
+    };
+    let is_sort_key = |column: &tidb_expr::column::Column| {
+        column.ret_type.as_deref().is_some_and(|ft| {
+            ft.eval_type() == tidb_datatype::EvalType::String
+                && !tidb_datatype::is_bin_collation(ft.collation_name())
+        })
+    };
+    if !idx_cols.iter().any(is_sort_key) {
+        return Ok(None);
+    }
+    // One surviving arm of an OR is an AND: its items are the conditions.
+    let access_conditions = access_conditions
+        .iter()
+        .flat_map(tidb_expr::expr_util::normal_form::split_cnf_items)
+        .collect::<Vec<_>>();
+    let result = tidb_ranger::detacher::detach_cond_and_build_range_for_partition_in(
+        &access_conditions,
+        idx_cols,
+        idx_col_lens,
+        0,
+        &tidb_ranger::points::StatementRangerEvaluator(ctx),
+        ctx.ranger_options(),
+    )
+    .map_err(|error| DriverError::unsupported(format!("point partition range: {error:?}")))?;
+    Ok(Some(result.ranges))
 }
 
 /// Go's `PointGetExecutor` / `BatchPointGetExec` with `lock` set: a locking

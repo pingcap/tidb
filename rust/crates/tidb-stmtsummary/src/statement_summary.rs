@@ -377,19 +377,22 @@ pub struct StmtExecFastUpdate<'a> {
 }
 
 /// Go `StmtRUSummary`: the request-units summary for each type of statements.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StmtRuSummary {
     /// Go `StmtRUSummary.SumRRU`.
     pub sum_rru: f64,
     /// Go `StmtRUSummary.SumWRU`.
     pub sum_wru: f64,
     /// Go `StmtRUSummary.SumRUWaitDuration`.
+    #[serde(with = "crate::v2::record::nanos")]
     pub sum_ru_wait_duration: Duration,
     /// Go `StmtRUSummary.MaxRRU`.
     pub max_rru: f64,
     /// Go `StmtRUSummary.MaxWRU`.
     pub max_wru: f64,
     /// Go `StmtRUSummary.MaxRUWaitDuration`.
+    #[serde(with = "crate::v2::record::nanos")]
     pub max_ru_wait_duration: Duration,
 }
 
@@ -435,21 +438,26 @@ impl StmtRuSummary {
 
 /// Go `StmtNetworkTrafficSummary`: the network traffic summary for each type of
 /// statements.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct StmtNetworkTrafficSummary {
     /// Go `UnpackedBytesSentTiKVTotal`.
+    #[serde(rename = "unpacked_bytes_send_tikv_total")]
     pub unpacked_bytes_sent_tikv_total: i64,
     /// Go `UnpackedBytesReceivedTiKVTotal`.
     pub unpacked_bytes_received_tikv_total: i64,
     /// Go `UnpackedBytesSentTiKVCrossZone`.
+    #[serde(rename = "unpacked_bytes_send_tikv_cross_zone")]
     pub unpacked_bytes_sent_tikv_cross_zone: i64,
     /// Go `UnpackedBytesReceivedTiKVCrossZone`.
     pub unpacked_bytes_received_tikv_cross_zone: i64,
     /// Go `UnpackedBytesSentTiFlashTotal`.
+    #[serde(rename = "unpacked_bytes_send_tiflash_total")]
     pub unpacked_bytes_sent_tiflash_total: i64,
     /// Go `UnpackedBytesReceivedTiFlashTotal`.
     pub unpacked_bytes_received_tiflash_total: i64,
     /// Go `UnpackedBytesSentTiFlashCrossZone`.
+    #[serde(rename = "unpacked_bytes_send_tiflash_cross_zone")]
     pub unpacked_bytes_sent_tiflash_cross_zone: i64,
     /// Go `UnpackedBytesReceivedTiFlashCrossZone`.
     pub unpacked_bytes_received_tiflash_cross_zone: i64,
@@ -950,7 +958,7 @@ impl StmtSummaryStats {
         });
     }
 
-    /// Updates accumulated statistics from a borrowed fast-path payload.
+    /// Go `stmtSummaryStats.add`, from a borrowed payload.
     #[allow(clippy::too_many_lines)]
     pub fn add_fast(&mut self, sei: &StmtExecFastUpdate<'_>) {
         // add user to auth users set without hashing or cloning on repeat user hit

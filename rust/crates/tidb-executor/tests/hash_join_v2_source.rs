@@ -31,7 +31,7 @@ use tidb_executor_join::base_semi_join::{
     AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, LeftOuterSemiJoinProbe, SemiJoinProbe,
 };
 use tidb_executor_join::hash_join_v2::{
-    new_join_build_worker_v_2, BuildInput, BuildTask, HashJoinCtxV2, HashJoinV2Build, HashTableContext,
+    get_partition_memory_usage, new_join_build_worker_v_2, BuildInput, BuildTask, HashJoinCtxV2, HashJoinV2Build, HashTableContext,
     LABEL_FOR_HASH_TABLE_IN_HASH_JOIN_V2,
 };
 use tidb_executor_join::inner_join_probe::InnerJoinProbe;
@@ -218,7 +218,7 @@ impl Executor for BuildSource {
 #[test]
 fn native_build_partition_spill_source() {
     use std::sync::Arc;
-    use tidb_executor_join::hash_join_spill_helper::HashJoinSpill;
+    use tidb_executor_join::hash_join_spill_helper::HashJoinSpillHelper;
     use tidb_memory::ActionOnExceed;
     use tidb_spill_storage::{SpillEncryptionMethod, SpillStorage, SpillStorageSpec};
     for concurrency in [1, 2, 4, 5] {
@@ -283,7 +283,7 @@ fn native_build_partition_spill_source() {
                     .sql_killer()
                     .send_kill_signal(tidb_sqlkiller::KillSignal::QueryInterrupted);
             }
-            let mut spill = HashJoinSpill::new(
+            let mut spill = HashJoinSpillHelper::new(
                 concurrency,
                 exec.ctx.partition_number,
                 source.ret_field_types(),
@@ -323,8 +323,8 @@ fn native_build_partition_spill_source() {
             } else {
                 result.unwrap();
                 assert!(spill.spilled_partitions().iter().any(|&spilled| spilled));
-                assert!(spill.build_spill_bytes() > 0);
-                assert_eq!(spill.probe_spill_bytes(), 0);
+                assert!(spill.get_build_spill_bytes() > 0);
+                assert_eq!(spill.get_probe_spill_bytes(), 0);
                 assert_eq!(source.allocations.get(), concurrency + 2);
                 let mut actual = Vec::new();
                 let collect = |exec: &HashJoinV2Build| {
@@ -370,7 +370,7 @@ fn native_build_partition_spill_source() {
                                 chunk.append_uint64(0, (id as u64) << shift);
                                 chunk.append_bytes(1, &(worker as u64).to_ne_bytes());
                                 chunk.append_int64(2, worker as i64);
-                                spill.spill_probe_chunk(worker, id, &chunk).unwrap();
+                                spill.spill_probe_chk(worker, id, &chunk).unwrap();
                             }
                         }));
                     }
@@ -378,7 +378,7 @@ fn native_build_partition_spill_source() {
                         worker.join().unwrap();
                     }
                 });
-                assert!(spill.probe_spill_bytes() > 0);
+                assert!(spill.get_probe_spill_bytes() > 0);
                 spill.prepare_for_restoring(0, 3).unwrap();
                 assert!(spill.spilled_partitions().iter().all(|&spilled| !spilled));
                 let mut valid_rows = 0;
@@ -740,13 +740,13 @@ fn a_spilled_join_registers_what_each_round_spilled() {
 /// empty bucket tables for the spilled partitions.
 #[test]
 fn native_hash_bucket_allocation_spill_source() {
-    use tidb_executor_join::hash_join_spill_helper::HashJoinSpill;
+    use tidb_executor_join::hash_join_spill_helper::HashJoinSpillHelper;
     use tidb_memory::ActionOnExceed;
     let memory = StatementMemory::new(-1, OomAction::Cancel, 1);
     let mut exec = HashJoinV2Build::new(HashJoinCtxV2::new(4, JoinType::Inner, true), &[0], &[true]);
     let tracker = exec.hash_table_context.memory_tracker.clone();
     tracker.attach_to(memory.stmt_tracker());
-    let mut spill = HashJoinSpill::new(
+    let mut spill = HashJoinSpillHelper::new(
         4,
         4,
         &[FieldType::new(FieldTypeCode::LongLong)],
@@ -755,7 +755,7 @@ fn native_hash_bucket_allocation_spill_source() {
         9,
     );
     spill.register();
-    spill.action.set_can_spill(true);
+    spill.action.set_can_spill_flag(true);
     let layout = one_int_key_layout();
     let keys = key_columns(FieldTypeCode::LongLong);
     let mut context = BuildContext::new(&layout, PartitionInfo::new(4), &keys);
@@ -1264,10 +1264,7 @@ fn appending_a_row_segment_skips_empty_segments_and_creates_the_row_table_lazily
     segment.finalize();
     context.append_row_segment(1, 1, segment);
     assert_eq!(context.get_segments_in_row_table(1, 1).len(), 1);
-    assert!(context.get_all_segments_memory_usage_in_row_table() > 0);
-
-    context.clear_segments_in_row_table(1, 1);
-    assert!(context.get_segments_in_row_table(1, 1).is_empty());
+    assert!(get_partition_memory_usage(&context.row_tables, 1) > 0);
 }
 
 #[test]
@@ -1283,11 +1280,7 @@ fn merging_row_tables_concatenates_every_worker_share_and_consumes_memory() {
 
     // Every per-worker row table is drained by the merge, which is Go's
     // clearAllSegmentsInRowTable.
-    assert_eq!(
-        exec.hash_table_context
-            .get_all_segments_memory_usage_in_row_table(),
-        0
-    );
+    assert!((0..exec.ctx.partition_number).all(|part| get_partition_memory_usage(&exec.hash_table_context.row_tables, part) == 0));
     // Segments land in the sub tables instead.
     let in_sub_tables: usize = (0..exec.ctx.partition_number)
         .map(|part| {
@@ -1319,32 +1312,14 @@ fn merging_row_tables_concatenates_every_worker_share_and_consumes_memory() {
     // bucket total is a lower bound on it, and an exact match against what
     // the sub tables now report.
     assert!(exec.hash_table_context.memory_tracker.bytes_consumed() > expected);
-    assert!(exec.hash_table_context.get_all_memory_usage_in_hash_table() >= expected);
+    let in_hash_table: i64 = (0..exec.ctx.partition_number)
+        .map(|part| exec.hash_table_context.hash_table.get_partition_memory_usage(part))
+        .sum();
+    assert!(in_hash_table >= expected);
     assert!(expected > 0);
     assert_eq!(
         exec.hash_table_context.memory_tracker.label(),
         LABEL_FOR_HASH_TABLE_IN_HASH_JOIN_V2
-    );
-}
-
-#[test]
-fn resetting_the_hash_table_context_for_restore_gives_back_the_bucket_memory() {
-    let layout = one_int_key_layout();
-    let (mut exec, _) = built_exec(1, JoinType::Inner, &layout, &[vec![build_chunk(&[1, 2])]]);
-    let before = exec.hash_table_context.memory_tracker.bytes_consumed();
-    assert!(before > 0);
-    let in_hash_table = exec.hash_table_context.get_all_memory_usage_in_hash_table();
-    assert!(in_hash_table > 0);
-    HashJoinCtxV2::reset_hash_table_context_for_restore(&mut exec.hash_table_context);
-    // Go gives back exactly what the sub tables hold, not the whole tracker:
-    // the row-table charge was already released by clearAllSegmentsInRowTable.
-    assert_eq!(
-        exec.hash_table_context.memory_tracker.bytes_consumed(),
-        before - in_hash_table
-    );
-    assert_eq!(
-        exec.hash_table_context.get_all_memory_usage_in_hash_table(),
-        0
     );
 }
 
@@ -3351,8 +3326,8 @@ use tidb_charset::Collation;
     cases.push((
         FieldType::new(FieldTypeCode::NewDecimal),
         ColumnType::Decimal,
-        Datum::new_decimal(Decimal::from_signed_literal("1.20")),
-        Datum::new_decimal(Decimal::from_signed_literal("2.50")),
+        Datum::new_decimal(Decimal::from_literal("1.20")),
+        Datum::new_decimal(Decimal::from_literal("2.50")),
     ));
     cases.push((
         FieldType::new(FieldTypeCode::Timestamp),

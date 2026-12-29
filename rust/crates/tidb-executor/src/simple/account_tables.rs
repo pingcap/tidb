@@ -229,7 +229,7 @@ fn get_valid_time(password_reuse: &PasswordReuseInfo) -> String {
 fn check_passwords_match(rows: &[Vec<Datum>], old_pwd: &str, auth_plugin: &str) -> Result<bool, DriverError> {
     for row in rows.iter().filter(|row| !row[0].is_null()) {
         let pwd = datum_text(&row[0]);
-        let auth_ok = tidb_parser::auth::check_hashing_password(pwd.as_bytes(), old_pwd, auth_plugin).map_err(|error| {
+        let auth_ok = tidb_parser::auth::check_hashing_password(pwd.as_bytes(), old_pwd.as_bytes(), auth_plugin).map_err(|error| {
             let error = error.to_string();
             tidb_logutil::bg_logger().error("Failed to check caching_sha2_password", &[tidb_logutil::zap_error(&error)]);
             DriverError::Mysql(crate::MysqlError::unknown(error))

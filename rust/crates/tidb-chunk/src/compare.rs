@@ -44,7 +44,7 @@ use crate::column_slot::ColumnSlot;
 use crate::row::Row;
 use std::cmp::Ordering;
 use tidb_datatype::{
-    compare_binary_json, get_collator, BinaryJSON, BinaryLiteral, Collator, Datum, Decimal, FieldType,
+    compare_binary_json, get_collator, BinaryJSON, BinaryLiteral, Collator, Datum, FieldType,
     FieldTypeCode, MYDECIMAL_STRUCT_SIZE, MyDecimal, VectorFloat32Ref,
 };
 
@@ -731,16 +731,6 @@ pub fn vector_view(bytes: &[u8]) -> VectorFloat32Ref<'_> {
         .unwrap_or_else(|error| panic!("invalid VectorFloat32 chunk cell: {error}"))
 }
 
-fn decimal_for_comparison(value: &Decimal) -> MyDecimal {
-    if value.storage_scale() == value.scale() {
-        if let Ok(decimal) = value.to_my_decimal() {
-            return decimal;
-        }
-    }
-    // Preserve the display-scale and overflow behavior of the text path.
-    MyDecimal::from_string(value.to_string().as_bytes()).0
-}
-
 pub(crate) fn search_column_datum<const UPPER: bool>(
     column: &Column,
     rows: usize,
@@ -750,10 +740,9 @@ pub(crate) fn search_column_datum<const UPPER: bool>(
     let physical_row = |row| selection.map_or(row, |selection| selection[row]);
     match target {
         Datum::Decimal(value) => {
-            let target = decimal_for_comparison(value);
             column.with_my_decimal_data(|data| {
                 search_bound::<UPPER>(rows, |row| {
-                    target.compare_with_packed(decimal_cell(data, physical_row(row)))
+                    value.compare_with_packed(decimal_cell(data, physical_row(row)))
                         .expect("chunk decimal cell holds a valid MyDecimal")
                         .reverse()
                 })
@@ -908,7 +897,7 @@ fn compare_column_datum(column: &Column, row: usize, ad: &Datum) -> Ordering {
             compare_cell_bytes(column, row, value.as_bytes())
         }
         Datum::Decimal(value) => column.with_my_decimal_data(|data| {
-            value.compare_chunk_decimal(decimal_cell(data, row))
+            value.compare_with_packed(decimal_cell(data, row))
                 .expect("chunk decimal cell holds a valid MyDecimal")
                 .reverse()
         }),
@@ -955,7 +944,7 @@ mod tests {
     use super::*;
     use crate::chunk::Chunk;
     use tidb_datatype::{
-        time_from_days, BinaryJSON, BinaryJSONValue, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet,
+        time_from_days, BinaryJSON, BinaryJSONValue, Decimal, MyDecimal, MySqlDuration, MysqlEnum, MysqlSet,
     };
 
     #[test]
@@ -1435,22 +1424,24 @@ mod tests {
         check(&source);
     }
 
+    /// Go `MyDecimal.Compare`: `8 / 7 = 1.1429` is false.
     #[test]
-    fn compare_decimal_keeps_the_displayed_value_for_hidden_fraction_words() {
+    fn compare_decimal_reads_the_fraction_words_a_quotient_does_not_show() {
         let field = FieldType::new(FieldTypeCode::NewDecimal);
         let mut chunk = Chunk::new_chunk_with_capacity(&[field], 1);
         let decimal = Decimal::from_literal("8")
-            .true_div(&Decimal::from_literal("7"), 7)
-            .unwrap();
+            .decimal_div(&Decimal::from_literal("7"), 7)
+            .unwrap()
+            .0;
         assert!(decimal.storage_scale() > decimal.scale());
         let (visible, _) = MyDecimal::from_string(decimal.to_string().as_bytes());
         chunk.append_my_decimal(0, &visible);
         let target = Datum::Decimal(decimal);
         assert_eq!(
             compare(chunk.get_row(0), 0, &target),
-            Ordering::Equal
+            Ordering::Less
         );
-        assert_eq!(chunk.lower_bound(0, &target), (0, true));
+        assert_eq!(chunk.lower_bound(0, &target), (1, false));
         assert_eq!(chunk.upper_bound(0, &target), 1);
     }
 

@@ -315,6 +315,9 @@ pub(crate) struct DispatchEnv<Req: KvRequest> {
     /// physical region/batch request. Unlike `request_preparer`, this is not
     /// repeated for transport retries of the same physical request.
     pub(crate) request_shard_decorator: Option<Arc<dyn Fn(&mut Req) + Send + Sync + 'static>>,
+    /// The request's own resource group and the statement's overrides of it,
+    /// asked for every physical batch.
+    pub(crate) resource_context: Option<(String, crate::resource_control::ResourceControlContextProvider)>,
     /// Optional logical-request hook run immediately before every physical
     /// dispatch, including region and lock-resolution retries.
     pub(crate) request_preparer:
@@ -366,6 +369,7 @@ impl<Req: KvRequest> Clone for DispatchEnv<Req> {
     fn clone(&self) -> Self {
         Self {
             request_shard_decorator: self.request_shard_decorator.clone(),
+            resource_context: self.resource_context.clone(),
             request_preparer: self.request_preparer.clone(),
             request_timeout: self.request_timeout.clone(),
             round_timeouts: self.round_timeouts,
@@ -391,6 +395,7 @@ impl<Req: KvRequest> Default for DispatchEnv<Req> {
     fn default() -> Self {
         Self {
             request_shard_decorator: Default::default(),
+            resource_context: Default::default(),
             request_preparer: Default::default(),
             request_timeout: Default::default(),
             round_timeouts: Default::default(),
@@ -412,7 +417,21 @@ impl<Req: KvRequest> Default for DispatchEnv<Req> {
     }
 }
 
+impl<Req: KvRequest> DispatchEnv<Req> {
+    /// What client-go sets when it makes the request of one batch.
+    pub(crate) fn apply_resource_context(&self, request: &mut Req) {
+        if let Some((group, provider)) = &self.resource_context {
+            request.set_resource_control_context(provider.context(group));
+        }
+    }
+}
+
 impl<Req: KvRequest> Dispatch<Req> {
+    /// See [`DispatchEnv::apply_resource_context`].
+    pub(crate) fn apply_resource_context(&mut self) {
+        self.env.apply_resource_context(&mut self.request);
+    }
+
     /// The plan-wide handles to change (copied first when a shard shares
     /// them).
     pub(crate) fn env_mut(&mut self) -> &mut DispatchEnv<Req> {

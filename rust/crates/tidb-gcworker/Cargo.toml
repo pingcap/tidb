@@ -31,7 +31,6 @@ tidb-go-time-layout = { path = "../tidb-go-time-layout" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-logutil = { path = "../tidb-logutil" }
 tidb-monotime = { path = "../tidb-monotime" }
-tidb-sem = { path = "../tidb-sem" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-terror = { path = "../tidb-terror" }

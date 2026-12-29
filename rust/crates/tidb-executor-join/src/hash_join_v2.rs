@@ -52,7 +52,7 @@ use crate::hash_join_base::{
     added, run_with_recover, BuildSideRows, HashJoinCtxBase, HashJoinRun, ProbeChkResource,
     ProbeSideTupleFetcherBase, ProbeWorkerChannels, ProbeWorkerOutput,
 };
-use crate::hash_join_spill_helper::{HashJoinSpill, RestorePartition, SPILL_CHUNK_SIZE};
+use crate::hash_join_spill_helper::{HashJoinSpillHelper, RestorePartition, SPILL_CHUNK_SIZE};
 use crate::hash_join_stats::{HashJoinRuntimeStatsV2, SharedHashJoinRuntimeStatsV2};
 use crate::hash_table_v2::{
     get_hash_table_length_by_row_len, get_hash_table_length_by_row_table, get_hash_table_memory_usage, HashTableV2,
@@ -84,6 +84,16 @@ pub struct BuildTask {
 // ---------------------------------------------------------------------------
 // hashTableContext (`hash_join_v2.go:70`)
 // ---------------------------------------------------------------------------
+
+/// Go `getPartitionMemoryUsage`: one partition's bytes, summed over every
+/// worker's row tables.
+pub fn get_partition_memory_usage<T: AsRef<[Option<RowTable>]>>(row_tables: &[T], part_id: usize) -> i64 {
+    row_tables
+        .iter()
+        .filter_map(|tables| tables.as_ref().get(part_id).and_then(Option::as_ref))
+        .map(RowTable::get_total_memory_usage)
+        .sum()
+}
 
 /// Go `hashTableContext`: the per-worker row tables during the split stage,
 /// and the merged hash table afterwards.
@@ -141,32 +151,6 @@ impl HashTableContext {
         self.memory_tracker.detach();
     }
 
-    /// Go `getAllMemoryUsageInHashTable`.
-    #[must_use]
-    pub fn get_all_memory_usage_in_hash_table(&self) -> i64 {
-        (0..self.hash_table.tables.len())
-            .map(|part_id| self.hash_table.get_partition_memory_usage(part_id))
-            .sum()
-    }
-
-    /// Go `clearHashTable`.
-    pub fn clear_hash_table(&mut self) {
-        for part_id in 0..self.hash_table.tables.len() {
-            self.hash_table.clear_partition_segments(part_id);
-        }
-    }
-
-    /// Go `getPartitionMemoryUsage`: one partition's bytes, summed over every
-    /// worker's row table.
-    #[must_use]
-    pub fn get_partition_memory_usage(&self, part_id: usize) -> i64 {
-        self.row_tables
-            .iter()
-            .filter_map(|tables| tables.get(part_id).and_then(Option::as_ref))
-            .map(RowTable::get_total_memory_usage)
-            .sum()
-    }
-
     /// Go `getSegmentsInRowTable`; the empty slice stands in for Go's `nil`.
     #[must_use]
     pub fn get_segments_in_row_table(
@@ -177,31 +161,6 @@ impl HashTableContext {
         self.row_tables[worker_id][partition_id]
             .as_ref()
             .map_or(&[], RowTable::get_segments)
-    }
-
-    /// Go `getAllSegmentsMemoryUsageInRowTable`.
-    #[must_use]
-    pub fn get_all_segments_memory_usage_in_row_table(&self) -> i64 {
-        self.row_tables
-            .iter()
-            .flatten()
-            .flatten()
-            .map(RowTable::get_total_memory_usage)
-            .sum()
-    }
-
-    /// Go `clearAllSegmentsInRowTable`.
-    pub fn clear_all_segments_in_row_table(&mut self) {
-        for table in self.row_tables.iter_mut().flatten().flatten() {
-            table.clear_segments();
-        }
-    }
-
-    /// Go `clearSegmentsInRowTable`.
-    pub fn clear_segments_in_row_table(&mut self, worker_id: usize, partition_id: usize) {
-        if let Some(table) = self.row_tables[worker_id][partition_id].as_mut() {
-            table.clear_segments();
-        }
     }
 
     /// Go `build`: link one task's segment range into its partition.
@@ -280,7 +239,7 @@ impl HashTableContext {
     pub fn merge_row_tables_with_spill(
         &mut self,
         partition_number: usize,
-        spill: &mut HashJoinSpill,
+        spill: &mut HashJoinSpillHelper,
     ) -> Result<usize, ExecError> {
         let hash_bytes: Vec<_> = (0..partition_number)
             .map(|id| {
@@ -298,7 +257,7 @@ impl HashTableContext {
         self.memory_tracker.consume(hash_bytes.iter().sum())?;
         if spill.action.is_spill_needed() {
             let mut tables: Vec<_> = self.row_tables.iter_mut().map(Vec::as_mut_slice).collect();
-            spill.spill_rows(&mut tables, Some(&hash_bytes), false)?;
+            spill.spill_row_table_impl(&mut tables, Some(&hash_bytes), false)?;
             let empty_buckets =
                 get_hash_table_memory_usage(MINIMAL_HASH_TABLE_LEN);
             self.memory_tracker.consume(
@@ -310,7 +269,7 @@ impl HashTableContext {
                         .count() as i64,
             )?;
         }
-        spill.action.set_can_spill(false);
+        spill.action.set_can_spill_flag(false);
         Ok(self.merge_row_tables_alloc(partition_number, false))
     }
 
@@ -430,26 +389,6 @@ impl HashJoinCtxV2 {
     #[must_use]
     pub fn init_hash_table_context(&self) -> HashTableContext {
         HashTableContext::new(self.concurrency, self.partition_number)
-    }
-
-    /// Go `resetHashTableContextForRestore`.
-    ///
-    /// Go's `intest.InTest` panic ("All rowTables in hashTableContext should
-    /// be cleared") is kept as a debug assertion: it states an invariant of
-    /// the merge, not a test-only behavior.
-    ///
-    /// # Panics
-    ///
-    /// In debug builds, when any per-worker row table still holds segments.
-    pub fn reset_hash_table_context_for_restore(context: &mut HashTableContext) {
-        debug_assert_eq!(
-            context.get_all_segments_memory_usage_in_row_table(),
-            0,
-            "All rowTables in hashTableContext should be cleared"
-        );
-        let memory_usage = context.get_all_memory_usage_in_hash_table();
-        context.clear_hash_table();
-        let _ = context.memory_tracker.consume(-memory_usage);
     }
 
     /// Go `initMaxSpillRound`: how many re-partition rounds it takes for the
@@ -795,12 +734,6 @@ impl HashJoinV2Build {
         total_segment_cnt
     }
 
-    /// Go `resetProbeStatus`.
-    pub fn reset_probe_status(probes: &mut [&mut dyn ProbeV2]) {
-        for probe in probes {
-            probe.reset_probe();
-        }
-    }
 }
 
 /// Where a build round's rows come from: Go `HashJoinV2Exec.inRestore`.
@@ -820,14 +753,15 @@ pub enum BuildInput<'a> {
 /// time; the fetcher takes it only while no chunk is admitted.
 type WorkerState = Arc<Mutex<(BuildWorkerV2, Vec<Option<RowTable>>)>>;
 
-/// Locks every worker's tables, which no worker uses while the fetcher spills.
-fn spill_rows(states: &[WorkerState], spill: &mut HashJoinSpill, remaining_only: bool) -> Result<(), ExecError> {
+/// Go `spillRowTable`, and `spillRemainingRows` under `remaining_only`. Locks
+/// every worker's tables, which no worker uses while the fetcher spills.
+fn spill_row_table(states: &[WorkerState], spill: &mut HashJoinSpillHelper, remaining_only: bool) -> Result<(), ExecError> {
     let mut locked: Vec<_> = states
         .iter()
         .map(|state| state.lock().unwrap_or_else(PoisonError::into_inner))
         .collect();
     let mut tables: Vec<_> = locked.iter_mut().map(|state| state.1.as_mut_slice()).collect();
-    spill.spill_rows(&mut tables, None, remaining_only)
+    spill.spill_row_table_impl(&mut tables, None, remaining_only)
 }
 
 fn build_error(error: RowTableBuildError) -> ExecError {
@@ -990,7 +924,7 @@ impl From<ExecError> for FetchStop {
 /// and `controlWorkersForRestore`.
 struct BuildSideFetcher<'a> {
     memory: &'a StatementMemory,
-    spill: Option<&'a mut HashJoinSpill>,
+    spill: Option<&'a mut HashJoinSpillHelper>,
     states: &'a [WorkerState],
     /// Go `srcChkCh`.
     input: Sender<Chunk>,
@@ -1041,7 +975,7 @@ impl BuildSideFetcher<'_> {
         self.wait()?;
         if let Some(spill) = self.spill.as_deref_mut() {
             if spill.spilled_partitions().iter().any(|&spilled| spilled) {
-                spill_rows(self.states, spill, true)?;
+                spill_row_table(self.states, spill, true)?;
             }
         }
         Ok(())
@@ -1099,7 +1033,7 @@ impl BuildSideRows for BuildSideFetcher<'_> {
             // Wait for the stop of all workers.
             self.wait()?;
             if let Some(spill) = self.spill.as_deref_mut() {
-                spill_rows(self.states, spill, false)?;
+                spill_row_table(self.states, spill, false)?;
             }
         }
         Ok(())
@@ -1133,14 +1067,14 @@ impl HashJoinV2Build {
         source: BuildInput<'_>,
         context: &BuildContext<'_>,
         memory: &StatementMemory,
-        mut spill: Option<&mut HashJoinSpill>,
+        mut spill: Option<&mut HashJoinSpillHelper>,
     ) -> Result<usize, ExecError> {
         self.release_build_memory();
         self.hash_table_context
             .memory_tracker
             .attach_to(self.memory_tracker.as_ref().unwrap_or(memory.stmt_tracker()));
         if let Some(spill) = spill.as_deref_mut() {
-            spill.action.set_can_spill(true);
+            spill.action.set_can_spill_flag(true);
         }
         let build_started = Instant::now();
         let result =
@@ -1155,7 +1089,7 @@ impl HashJoinV2Build {
         }
         if result.is_err() {
             if let Some(spill) = spill {
-                spill.action.set_can_spill(false);
+                spill.action.set_can_spill_flag(false);
             }
             self.release_build_memory();
         }
@@ -1167,7 +1101,7 @@ impl HashJoinV2Build {
         source: BuildInput<'_>,
         context: &BuildContext<'_>,
         memory: &StatementMemory,
-        mut spill: Option<&mut HashJoinSpill>,
+        mut spill: Option<&mut HashJoinSpillHelper>,
     ) -> Result<usize, ExecError> {
         self.begin_build(context.meta.null_map_length);
         self.split_and_append_to_row_table(source, context, memory, spill.as_deref_mut())?;
@@ -1188,8 +1122,9 @@ impl HashJoinV2Build {
         Ok(total_segment_cnt)
     }
 
-    /// Release all build buffers and their accounting together, after workers
-    /// have joined. The tracker remains attached until the owning executor closes.
+    /// Go `resetHashTableContextForRestore` (`clearHashTable`,
+    /// `clearSegmentsInRowTable`, `getAllMemoryUsageInHashTable`): release all
+    /// build buffers and their accounting together, after workers have joined. The tracker remains attached until the owning executor closes.
     pub fn release_build_memory(&mut self) {
         for worker in &mut self.build_workers {
             worker.builder = None;
@@ -1212,7 +1147,7 @@ impl HashJoinV2Build {
         source: BuildInput<'_>,
         context: &BuildContext<'_>,
         memory: &StatementMemory,
-        spill: Option<&mut HashJoinSpill>,
+        spill: Option<&mut HashJoinSpillHelper>,
     ) -> Result<(), ExecError> {
         let states: Vec<WorkerState> = std::mem::take(&mut self.build_workers)
             .into_iter()
@@ -1240,7 +1175,7 @@ impl HashJoinV2Build {
         source: BuildInput<'_>,
         context: &BuildContext<'_>,
         memory: &StatementMemory,
-        spill: Option<&mut HashJoinSpill>,
+        spill: Option<&mut HashJoinSpillHelper>,
     ) -> Result<(), ExecError> {
         let concurrency = states.len();
         let (input_tx, input_rx) = bounded(1);
@@ -1555,7 +1490,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Shared<C> {
 /// memory and the spilled files.
 struct BuildState {
     build: HashJoinV2Build,
-    spill: HashJoinSpill,
+    spill: HashJoinSpillHelper,
 }
 
 impl Drop for BuildState {
@@ -1593,14 +1528,15 @@ impl BuildState {
         }
         stats.lock().unwrap_or_else(PoisonError::into_inner).collect_spill_stats(
             round,
-            self.spill.build_spill_bytes(),
+            self.spill.get_build_spill_bytes(),
             get_hash_table_memory_usage(get_hash_table_length_by_row_len(self.spill.valid_spilled_rows())),
-            self.spill.probe_spill_bytes(),
+            self.spill.get_probe_spill_bytes(),
             self.spill.spilled_partitions().iter().filter(|&&spilled| spilled).count(),
         );
     }
 
-    /// Go `reset`.
+    /// Go `reset`. The probe workers of a round end with it, so there is no
+    /// `resetProbeStatus`.
     fn reset(&mut self) {
         self.build.release_build_memory();
         if let Some(stats) = &self.build.ctx.stats {
@@ -1800,7 +1736,7 @@ impl<C: Columns + Clone + Send + Sync + 'static> HashJoinV2Exec<C> {
         let mut build = HashJoinV2Build::new(ctx.clone(), &plan.build_key_indices, &not_null);
         build.hash_table_context.memory_tracker.attach_to(&mem_tracker);
         build.memory_tracker = Some(mem_tracker);
-        let spill = HashJoinSpill::new(
+        let spill = HashJoinSpillHelper::new(
             plan.concurrency,
             ctx.partition_number,
             self.child_types(false)?,

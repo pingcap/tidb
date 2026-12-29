@@ -14,7 +14,7 @@ use serde_json::Value;
 use tidb_gocontext::Context;
 use tidb_lightning_mydump::{Compression, SourceFileMeta, SourceType};
 
-use super::{ASTArgs, LoadDataController, Plan};
+use super::{ASTArgs, LoadDataController};
 
 #[test]
 fn sampled_kv_sizes_match_go() {
@@ -26,7 +26,7 @@ fn sampled_kv_sizes_match_go() {
             tidb_table::table_from_meta::table_from_meta(&meta, &tidb_table::table_from_meta::AutoIdSource::Unavailable).unwrap();
         let tidb_ast::Stmt::Dml(dml) = tidb_parser::parse(rec["import"].as_str().unwrap()).unwrap() else { panic!() };
         let tidb_ast::DmlStmt::ImportInto(stmt) = dml.as_ref() else { panic!() };
-        let mut plan = Plan::new_import_plan(stmt, 6, "").unwrap();
+        let mut plan = crate::import::tests::import_plan(stmt, 6, "").unwrap();
         plan.format = rec["format"].as_str().unwrap().to_owned();
         plan.ignore_lines = rec["ignore_lines"].as_u64().unwrap();
         plan.sql_mode = tidb_mysql::get_sql_mode("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION").unwrap().0;

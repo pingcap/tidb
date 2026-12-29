@@ -418,12 +418,7 @@ impl DropTableStmt {
         if self.if_exists {
             out.push_str("IF EXISTS ");
         }
-        for (i, name) in self.names.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            crate::select::restore_table_name(name, out, context);
-        }
+        crate::select::restore_table_names(&self.names, out, context);
     }
 }
 
@@ -961,6 +956,7 @@ impl AlterTableAction {
         }
     }
 
+    /// Go `AlterTableSpec.Restore`.
     pub(crate) fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self {
             AlterTableAction::Partition(action) => {

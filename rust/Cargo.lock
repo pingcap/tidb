@@ -4609,6 +4609,8 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "rand",
+ "serde",
+ "serde_json",
  "tidb-ast",
  "tidb-breakpoint",
  "tidb-build-tags",
@@ -4949,7 +4951,6 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-checksum",
- "tidb-codec",
  "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-datatype",
@@ -5514,6 +5515,7 @@ dependencies = [
  "tidb-sqlexec",
  "tidb-sqlkiller",
  "tidb-stats",
+ "tidb-stmtctx",
  "tidb-store-driver-txn",
  "tidb-store-helper",
  "tidb-structure",
@@ -5607,6 +5609,7 @@ dependencies = [
  "tidb-expression-aggregation",
  "tidb-exprstatic",
  "tidb-failpoint",
+ "tidb-geosrs",
  "tidb-go-regexp",
  "tidb-go-strconv",
  "tidb-gocontext",
@@ -5838,6 +5841,7 @@ dependencies = [
  "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
 ]
 
 [[package]]
@@ -6159,11 +6163,13 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-ddl-logutil",
  "tidb-dev-unify",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-logutil",
  "tidb-metrics",
+ "tidb-pd-client",
  "tidb-tracing",
 ]
 
@@ -6693,6 +6699,7 @@ dependencies = [
  "tidb-execdetails",
  "tidb-exeerrors",
  "tidb-failpoint",
+ "tidb-go-strconv",
  "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
@@ -6815,6 +6822,7 @@ name = "tidb-domain-affinity"
 version = "0.0.0"
 dependencies = [
  "serde",
+ "serde_json",
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-go-strconv",
@@ -6891,6 +6899,7 @@ dependencies = [
  "tidb-memory",
  "tidb-memoryusagealarm",
  "tidb-meta",
+ "tidb-metadef",
  "tidb-metering-sdk",
  "tidb-metrics",
  "tidb-model",
@@ -6973,10 +6982,13 @@ dependencies = [
  "tidb-cgroup",
  "tidb-config-kerneltype",
  "tidb-copr",
+ "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
+ "tidb-domain",
  "tidb-domain-sqlsvrapi",
  "tidb-encrypt",
+ "tidb-expression-aggregation",
  "tidb-failpoint",
  "tidb-gocontext",
  "tidb-goruntime",
@@ -6989,6 +7001,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-model",
+ "tidb-pd-client",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",
@@ -6998,11 +7011,16 @@ dependencies = [
  "tidb-sessionctx",
  "tidb-sessionstates",
  "tidb-spill-storage",
+ "tidb-sqlescape",
+ "tidb-sqlexec",
  "tidb-sqlkiller",
+ "tidb-store-driver-txn",
  "tidb-syssession",
  "tidb-table",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
+ "tidb-variable",
 ]
 
 [[package]]
@@ -7262,6 +7280,79 @@ dependencies = [
 ]
 
 [[package]]
+name = "tidb-dxf-autoanalyze"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tidb-breakpoint",
+ "tidb-build-tags",
+ "tidb-cgroup",
+ "tidb-config-kerneltype",
+ "tidb-copr",
+ "tidb-cpu",
+ "tidb-ddl",
+ "tidb-ddl-serverstate",
+ "tidb-dev-unify",
+ "tidb-disk",
+ "tidb-domain-core",
+ "tidb-domain-sqlsvrapi",
+ "tidb-dxf",
+ "tidb-dxf-dxfutil",
+ "tidb-dxf-execute",
+ "tidb-dxf-handle",
+ "tidb-dxf-scheduler",
+ "tidb-dxf-storage",
+ "tidb-dxf-taskexecutor",
+ "tidb-encrypt",
+ "tidb-expression-aggregation",
+ "tidb-failpoint",
+ "tidb-gocontext",
+ "tidb-goruntime",
+ "tidb-infoschema",
+ "tidb-infoschema-issyncer",
+ "tidb-intest",
+ "tidb-jemalloc",
+ "tidb-kv",
+ "tidb-log",
+ "tidb-logutil",
+ "tidb-mathutil",
+ "tidb-memory",
+ "tidb-memoryusagealarm",
+ "tidb-model",
+ "tidb-plancodec",
+ "tidb-printer",
+ "tidb-redact",
+ "tidb-selection",
+ "tidb-sem",
+ "tidb-sem-compat",
+ "tidb-sem-v2",
+ "tidb-servermemorylimit",
+ "tidb-sessionctx",
+ "tidb-sessionstates",
+ "tidb-sessmgr",
+ "tidb-set",
+ "tidb-sli",
+ "tidb-spill-storage",
+ "tidb-sqlescape",
+ "tidb-sqlexec",
+ "tidb-sqlkiller",
+ "tidb-stats-handle-autoanalyze",
+ "tidb-stats-handle-autoanalyze-exec",
+ "tidb-stats-handle-logutil",
+ "tidb-stats-handle-types",
+ "tidb-stats-handle-util",
+ "tidb-store-driver-txn",
+ "tidb-syssession",
+ "tidb-systimemon",
+ "tidb-table",
+ "tidb-traceevent",
+ "tidb-tracing",
+ "tidb-unistore",
+ "uuid",
+]
+
+[[package]]
 name = "tidb-dxf-dxfmetric"
 version = "0.0.0"
 dependencies = [
@@ -7406,6 +7497,7 @@ dependencies = [
  "tidb-disk",
  "tidb-domain-serverinfo",
  "tidb-dxf",
+ "tidb-dxf-execute",
  "tidb-dxf-metering",
  "tidb-dxf-storage",
  "tidb-encrypt",
@@ -8245,7 +8337,6 @@ dependencies = [
  "sha2",
  "signal-hook",
  "smallvec",
- "snap",
  "tempfile",
  "tidb-allocator-stats",
  "tidb-ast",
@@ -8291,6 +8382,7 @@ dependencies = [
  "tidb-dxf",
  "tidb-dxf-handle",
  "tidb-dxf-importinto",
+ "tidb-dxf-operator",
  "tidb-dxf-scheduler",
  "tidb-dxf-storage",
  "tidb-dxf-taskexecutor",
@@ -8393,6 +8485,8 @@ dependencies = [
  "tidb-resolve",
  "tidb-resourcegroup-ruv2",
  "tidb-resourcegrouptag",
+ "tidb-resourcemanager-pool-workerpool",
+ "tidb-resourcemanager-util",
  "tidb-rowcodec",
  "tidb-selection",
  "tidb-sem",
@@ -8446,6 +8540,7 @@ dependencies = [
  "tidb-terror",
  "tidb-tiflash",
  "tidb-tiflashcompute",
+ "tidb-timeutil",
  "tidb-tls",
  "tidb-topsql",
  "tidb-topsql-state",
@@ -8465,7 +8560,6 @@ dependencies = [
  "tonic",
  "tracing",
  "uuid",
- "zstd",
 ]
 
 [[package]]
@@ -9006,6 +9100,7 @@ dependencies = [
  "tidb-table",
  "tidb-traceevent",
  "tidb-tracing",
+ "tidb-vardef",
 ]
 
 [[package]]
@@ -9299,6 +9394,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
+ "tidb-errctx",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-intest",
@@ -9769,6 +9865,14 @@ version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
  "tidb-goruntime",
+ "tidb-jemalloc",
+]
+
+[[package]]
+name = "tidb-geosrs"
+version = "0.0.0"
+dependencies = [
+ "tidb-dev-unify",
  "tidb-jemalloc",
 ]
 
@@ -10299,6 +10403,7 @@ name = "tidb-ingestor-errdef"
 version = "0.0.0"
 dependencies = [
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-terror",
 ]
@@ -11923,8 +12028,8 @@ dependencies = [
  "futures",
  "rustls",
  "tidb-config-kerneltype",
- "tidb-ddl-util",
  "tidb-dev-unify",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-grpc-transport",
  "tidb-intest",
@@ -12151,6 +12256,7 @@ dependencies = [
  "tidb-stats",
  "tidb-stats-asyncload",
  "tidb-stats-handle",
+ "tidb-stats-handle-logutil",
  "tidb-stats-handle-util",
  "tidb-stmtctx",
  "tidb-store-driver-txn",
@@ -12438,6 +12544,7 @@ dependencies = [
  "tidb-exprctx",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-fixcontrol",
  "tidb-funcdep",
  "tidb-goruntime",
  "tidb-hack",
@@ -12654,6 +12761,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-vardef",
+ "tidb-variable",
 ]
 
 [[package]]
@@ -12995,6 +13103,7 @@ dependencies = [
  "tidb-chunk",
  "tidb-codec",
  "tidb-config-kerneltype",
+ "tidb-copr",
  "tidb-datatype",
  "tidb-dev-unify",
  "tidb-disk",
@@ -13002,10 +13111,12 @@ dependencies = [
  "tidb-expr",
  "tidb-exprctx",
  "tidb-failpoint",
+ "tidb-funcdep",
  "tidb-goruntime",
  "tidb-hack",
  "tidb-hint",
  "tidb-intest",
+ "tidb-intset",
  "tidb-jemalloc",
  "tidb-kv",
  "tidb-logutil",
@@ -13015,12 +13126,14 @@ dependencies = [
  "tidb-mysql",
  "tidb-plancodec",
  "tidb-planner-cascades-base",
+ "tidb-planner-core-base",
  "tidb-printer",
  "tidb-ranger",
  "tidb-redact",
  "tidb-sem",
  "tidb-sem-compat",
  "tidb-sem-v2",
+ "tidb-sessionctx",
  "tidb-sessionstates",
  "tidb-spill-storage",
  "tidb-sqlkiller",
@@ -13166,6 +13279,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-metadef",
  "tidb-metrics",
  "tidb-mysql",
  "tidb-parser",
@@ -13221,6 +13335,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-go-net",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-log",
@@ -13839,8 +13954,6 @@ dependencies = [
 name = "tidb-sem"
 version = "0.0.0"
 dependencies = [
- "fs4",
- "rustix",
  "tidb-cgroup",
  "tidb-config-kerneltype",
  "tidb-dev-unify",
@@ -13865,7 +13978,6 @@ dependencies = [
  "tidb-tracing",
  "tidb-vardef",
  "tidb-variable",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -14348,6 +14460,7 @@ dependencies = [
  "tidb-domainutil",
  "tidb-driver-error",
  "tidb-dxf",
+ "tidb-dxf-autoanalyze",
  "tidb-dxf-dxfutil",
  "tidb-dxf-example",
  "tidb-dxf-execute",
@@ -14476,6 +14589,7 @@ dependencies = [
  "tidb-stats-handle-metrics",
  "tidb-stats-handle-storage",
  "tidb-stats-handle-syncload",
+ "tidb-stats-handle-types",
  "tidb-stats-handle-usage",
  "tidb-stats-handle-usage-indexusage",
  "tidb-stats-handle-usage-predicatecolumn",
@@ -14976,8 +15090,8 @@ name = "tidb-stacktrace"
 version = "0.0.0"
 dependencies = [
  "backtrace",
- "libc",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
 ]
 
@@ -15229,6 +15343,7 @@ dependencies = [
  "tidb-encrypt",
  "tidb-failpoint",
  "tidb-go-time-layout",
+ "tidb-gocontext",
  "tidb-goruntime",
  "tidb-intest",
  "tidb-jemalloc",
@@ -15283,6 +15398,7 @@ dependencies = [
  "tidb-config-kerneltype",
  "tidb-copr",
  "tidb-cpu",
+ "tidb-ddl-notifier",
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
@@ -15291,11 +15407,11 @@ dependencies = [
  "tidb-intest",
  "tidb-jemalloc",
  "tidb-kv",
+ "tidb-log",
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
- "tidb-metadef",
  "tidb-model",
  "tidb-plancodec",
  "tidb-printer",
@@ -15313,6 +15429,7 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-stats",
+ "tidb-stats-handle-logutil",
  "tidb-stats-handle-util",
  "tidb-stringutil",
  "tidb-systimemon",
@@ -15320,6 +15437,7 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-util",
+ "tidb-vardef",
  "tikv-client",
 ]
 
@@ -15347,6 +15465,7 @@ dependencies = [
  "tidb-mathutil",
  "tidb-memory",
  "tidb-memoryusagealarm",
+ "tidb-model",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",
@@ -15362,6 +15481,7 @@ dependencies = [
  "tidb-sli",
  "tidb-spill-storage",
  "tidb-sqlkiller",
+ "tidb-stats",
  "tidb-stats-handle-autoanalyze-exec",
  "tidb-stats-handle-autoanalyze-priorityqueue",
  "tidb-stats-handle-logutil",
@@ -15869,7 +15989,9 @@ dependencies = [
  "tidb-encrypt",
  "tidb-expression-aggregation",
  "tidb-failpoint",
+ "tidb-filter",
  "tidb-goruntime",
+ "tidb-hack",
  "tidb-infoschema-issyncer",
  "tidb-intest",
  "tidb-jemalloc",
@@ -15932,6 +16054,7 @@ dependencies = [
  "tidb-logutil",
  "tidb-mathutil",
  "tidb-memory",
+ "tidb-model",
  "tidb-plancodec",
  "tidb-printer",
  "tidb-redact",
@@ -16134,6 +16257,7 @@ dependencies = [
  "tidb-tracing",
  "tidb-util",
  "tidb-vardef",
+ "tidb-variable",
  "tikv-client",
 ]
 
@@ -16177,12 +16301,22 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "tidb-ast",
+ "tidb-cgroup",
+ "tidb-config-kerneltype",
+ "tidb-datatype",
  "tidb-dev-unify",
+ "tidb-errctx",
  "tidb-errno",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-hack",
+ "tidb-intest",
  "tidb-jemalloc",
+ "tidb-logutil",
+ "tidb-memory",
+ "tidb-model",
+ "tidb-sqlkiller",
+ "tidb-tracing",
 ]
 
 [[package]]
@@ -16560,6 +16694,7 @@ dependencies = [
  "tidb-systimemon",
  "tidb-table",
  "tidb-tablecodec",
+ "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
@@ -16926,6 +17061,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "tidb-dev-unify",
+ "tidb-goruntime",
  "tidb-jemalloc",
  "tidb-mysql",
  "tidb-stacktrace",
@@ -17683,6 +17819,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
+ "tidb-errctx",
  "tidb-expr",
  "tidb-exprctx",
  "tidb-expression-aggregation",
@@ -17711,6 +17848,7 @@ dependencies = [
  "tidb-spill-storage",
  "tidb-sqlkiller",
  "tidb-stats",
+ "tidb-stmtctx",
  "tidb-tablecodec",
  "tidb-terror",
  "tidb-traceevent",

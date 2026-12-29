@@ -27,7 +27,7 @@ use crate::agg_func::{
     deserialize_partial_result_common, partial, AggFunc, AggFuncUpdateContext, BaseAggFunc,
     PartialResult, SlidingWindowAggFunc,
 };
-use crate::func_sum::{decimal_add, decimal_sub, eval_decimal, eval_real, my_decimal};
+use crate::func_sum::{decimal_add, decimal_sub, eval_decimal, eval_real, round_half_up};
 use crate::spill_serialize_helper::SerializeHelper;
 
 /// Go `DefPartialResult4AvgDecimalSize`.
@@ -87,16 +87,16 @@ fn eval_count(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, row: Row<'_>) -> 
 fn append_decimal_average(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, sum: &Decimal, count: i64, chk: &mut Chunk) -> Result<(), ExecError> {
     // Go returns `DecimalDiv`'s error, its `ErrTruncated` included.
     let (final_result, error) = sum
-        .div_mysql_with_warning(&Decimal::from_int(count), sctx.div_precision_increment())
+        .decimal_div(&Decimal::from_int(count), sctx.div_precision_increment())
         .ok_or_else(|| ExecError::internal("AVG divided by a zero count"))?;
     if let Some(error) = error {
-        return Err(crate::aggfuncs::decimal_error(error));
+        return Err(error.into());
     }
     let mut frac = base.ret_tp.decimal();
     if frac == -1 {
         frac = MaxDecimalScale;
     }
-    let final_result = final_result.round_with_error(frac as i32, true).map_err(crate::aggfuncs::decimal_error)?;
+    let final_result = round_half_up(&final_result, frac)?;
     chk.append_datum(base.ordinal, &Datum::Decimal(final_result));
     Ok(())
 }
@@ -128,7 +128,7 @@ impl BaseAvgDecimal {
 
     fn serialize(&self, partial_result: &mut PartialResult, chk: &mut Chunk, spill_helper: &mut SerializeHelper) {
         let pr = partial::<PartialResult4AvgDecimal>(partial_result).clone();
-        let sum = my_decimal(&pr.sum).expect("an averaged decimal has Go's MyDecimal form");
+        let sum = pr.sum.to_my_decimal();
         let res_buf = spill_helper.serialize_partial_result_4_avg_decimal(&sum, pr.count);
         chk.append_bytes(self.base.ordinal, res_buf);
     }
@@ -184,7 +184,7 @@ impl AggFunc for AvgOriginal4Decimal {
             let Some(input) = eval_decimal(&self.0.base, sctx, *row)? else {
                 continue;
             };
-            p.sum = decimal_add(&p.sum, &input);
+            p.sum = decimal_add(&p.sum, &input)?;
             p.count += 1;
         }
         Ok(0)
@@ -202,14 +202,14 @@ impl SlidingWindowAggFunc for AvgOriginal4Decimal {
             let Some(input) = eval_decimal(&self.0.base, sctx, get_row(last_end.wrapping_add(i))?)? else {
                 continue;
             };
-            p.sum = decimal_add(&p.sum, &input);
+            p.sum = decimal_add(&p.sum, &input)?;
             p.count += 1;
         }
         for i in 0..shift_start {
             let Some(input) = eval_decimal(&self.0.base, sctx, get_row(last_start.wrapping_add(i))?)? else {
                 continue;
             };
-            p.sum = decimal_sub(&p.sum, &input);
+            p.sum = decimal_sub(&p.sum, &input)?;
             p.count -= 1;
         }
         Ok(())
@@ -230,7 +230,7 @@ impl AggFunc for AvgPartial4Decimal {
             let Some(input_count) = eval_count(&self.0.base, sctx, *row)? else {
                 continue;
             };
-            p.sum = decimal_add(&p.sum, &input_sum);
+            p.sum = decimal_add(&p.sum, &input_sum)?;
             p.count += input_count;
         }
         Ok(0)
@@ -242,7 +242,7 @@ impl AggFunc for AvgPartial4Decimal {
             return Ok(0);
         }
         let p2 = partial::<PartialResult4AvgDecimal>(dst);
-        p2.sum = decimal_add(&p1.sum, &p2.sum);
+        p2.sum = decimal_add(&p1.sum, &p2.sum)?;
         p2.count += p1.count;
         Ok(0)
     }
@@ -268,15 +268,14 @@ impl BaseAvgDistinct4Decimal {
             let Some(input) = eval_decimal(&self.base, sctx, *row)? else {
                 continue;
             };
-            let (hash, _) = input
-                .to_hash_key()
-                .map_err(crate::aggfuncs::bad_number)?;
-            let key_str = GoString::from(hash);
+            let hash = input
+                .to_hash_key()?;
+            let key_str = GoString::from(hash.into_vec());
             if p.val_set.get(&key_str).is_some() {
                 continue;
             }
             let key_len = key_str.len() as i64;
-            mem_delta += p.val_set.insert(key_str, Box::new(my_decimal(&input)?))
+            mem_delta += p.val_set.insert(key_str, Box::new(input.to_my_decimal()))
                 + key_len
                 + MYDECIMAL_STRUCT_SIZE as i64;
         }
@@ -292,7 +291,7 @@ impl BaseAvgDistinct4Decimal {
         }
         let mut sum = Decimal::from_int(0);
         for (_, val) in p.val_set.iter() {
-            sum = decimal_add(&sum, &Decimal::from_my_decimal(val));
+            sum = decimal_add(&sum, &Decimal::from_my_decimal(val))?;
         }
         append_decimal_average(&self.base, sctx, &sum, count, chk)
     }

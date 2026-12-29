@@ -15,6 +15,28 @@
 //! What the planner admits for TiKV against what `ExprToPB` expresses.
 
 mod tests {
+    use tidb_expr::column_resolver::ContextResolver;
+    use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions};
+
+    /// Builds an expression over these columns.
+    fn over_columns(columns: &[(&str, tidb_datatype::FieldType)]) -> BuildOptions<'static> {
+        let schema = columns.iter().enumerate().map(|(i, (_, ty))| {
+            let mut column = tidb_expr::column::Column::new(i as i64 + 1, ty.clone());
+            column.id = i as i64 + 1;
+            column.index = i as i64;
+            column
+        });
+        let names = columns.iter().map(|(name, _)| tidb_datatype::FieldName {
+            names: tidb_datatype::FieldNameMetadata {
+                column: tidb_datatype::IdentifierMetadata::from_parts(name, name),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        BuildOptions::new()
+            .with_input_schema_and_names(tidb_expr::schema::Schema::new(schema.collect()), names.collect())
+    }
+
     /// Whether TiKV evaluates `condition` and `ExprToPB` expresses it.
     fn converts(condition: &tidb_expr::expression::Expression, context: &crate::StmtContext) -> bool {
         tidb_expr::infer_pushdown::can_exprs_push_down_tikv(std::slice::from_ref(condition))
@@ -34,32 +56,22 @@ mod tests {
         let int = FieldType::new(FieldTypeCode::LongLong);
         let text = FieldType::new(FieldTypeCode::Varchar).with_flen(10);
         let columns = vec![
-            ("a".to_owned(), int.clone()),
-            ("b".to_owned(), int.clone()),
-            ("c".to_owned(), int.clone()),
-            ("s".to_owned(), text),
+            ("a", int.clone()),
+            ("b", int.clone()),
+            ("c", int.clone()),
+            ("s", text),
             (
-                "u".to_owned(),
+                "u",
                 FieldType::new(FieldTypeCode::LongLong)
                     .with_flags(tidb_datatype::FieldTypeFlags::UNSIGNED),
             ),
             (
-                "d".to_owned(),
+                "d",
                 FieldType::new(FieldTypeCode::Datetime).with_decimal(0),
             ),
         ];
         let context = crate::StmtContext::for_query();
-        let resolver = crate::driver::TableResolver {
-            database: Some("test"),
-            table_name: "t",
-            columns: &columns,
-            constant_context: context.clone(),
-            zone: context.session_zone(),
-            no_unsigned_subtraction: false,
-            div_precision_increment: 4,
-            clause_message: "expression",
-            subquery_constants: &[],
-        };
+        let options = over_columns(&columns);
         const PREDICATES: &[&str] = &[
             "a > 5",
             "5 < a",
@@ -104,18 +116,7 @@ mod tests {
         ];
         let mut refused = Vec::new();
         for sql in PREDICATES {
-            let select = tidb_parser::parse(&format!("SELECT {sql}")).expect("parses");
-            let tidb_ast::Stmt::Query(query) = select else {
-                panic!("not a query");
-            };
-            let tidb_ast::QueryStmt::Select(select) = &*query else {
-                panic!("not a select");
-            };
-            let Some(tidb_ast::SelectField::Expr { expr, .. }) = select.fields.fields().first()
-            else {
-                panic!("no field");
-            };
-            let Ok(mut condition) = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver)
+            let Ok(mut condition) = parse_simple_expr(&ContextResolver(&context), sql, &options)
             else {
                 continue;
             };
@@ -146,33 +147,12 @@ mod tests {
     #[test]
     fn the_request_carries_only_what_tikv_evaluates() {
         use tidb_datatype::{FieldType, FieldTypeCode};
-        let columns = vec![("a".to_owned(), FieldType::new(FieldTypeCode::LongLong))];
+        let columns = vec![("a", FieldType::new(FieldTypeCode::LongLong))];
         let context = crate::StmtContext::for_query();
-        let resolver = crate::driver::TableResolver {
-            database: Some("test"),
-            table_name: "t",
-            columns: &columns,
-            constant_context: context.clone(),
-            zone: context.session_zone(),
-            no_unsigned_subtraction: false,
-            div_precision_increment: 4,
-            clause_message: "expression",
-            subquery_constants: &[],
-        };
+        let options = over_columns(&columns);
         for (sql, travels) in [("ROUND(a) = 1", true), ("ROUND(a, 1) = 1", false)] {
-            let select = tidb_parser::parse(&format!("SELECT {sql}")).expect("parses");
-            let tidb_ast::Stmt::Query(query) = select else {
-                panic!("not a query");
-            };
-            let tidb_ast::QueryStmt::Select(select) = &*query else {
-                panic!("not a select");
-            };
-            let Some(tidb_ast::SelectField::Expr { expr, .. }) = select.fields.fields().first()
-            else {
-                panic!("no field");
-            };
             let mut condition =
-                tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).expect("rewrites");
+                parse_simple_expr(&ContextResolver(&context), sql, &options).expect("rewrites");
             tidb_expr::scalar_function::into_coprocessor_form(&mut condition);
             let zone = tidb_datatype::SessionTimeZone::utc();
             assert!(

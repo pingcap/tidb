@@ -112,16 +112,6 @@ pub trait MVServiceStatsHandle: tidb_stats_handle_util::AutoAnalyzeProcIdGenerat
 /// Go `statsHandleGetter`.
 pub type StatsHandleGetter = Arc<dyn Fn() -> Option<Arc<dyn MVServiceStatsHandle>> + Send + Sync>;
 
-/// Go `sysproctrack.Tracker`: `Track` / `UnTrack` of the system process an
-/// `ANALYZE` runs as.
-#[derive(Clone)]
-pub struct SysProcTracker {
-    /// Go `Track`.
-    pub track: tidb_sqlexec::TrackSysProc,
-    /// Go `UnTrack`.
-    pub untrack: tidb_sqlexec::UnTrackSysProc,
-}
-
 /// Go `serviceHelper`: the local and cluster server views (Go reads them
 /// from `infosync`), the statistics seams of the MV log analysis and the
 /// metrics sink.
@@ -133,7 +123,7 @@ pub struct ServiceHelper {
     /// Go `statsHandleGetter`.
     pub stats_handle_getter: Option<StatsHandleGetter>,
     /// Go `sysProcTracker`.
-    pub sys_proc_tracker: Option<SysProcTracker>,
+    pub sys_proc_tracker: Option<Arc<dyn tidb_sqlexec::Tracker>>,
     /// Go `isAutoAnalyzeStopped`.
     pub is_auto_analyze_stopped: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     /// Go `reportMetrics` and its observers.
@@ -1205,8 +1195,7 @@ impl MVTaskHandler for ServiceHelper {
             tidb_stats_handle_autoanalyze_exec::run_analyze_stmt(
                 stats_sctx,
                 &*stats_handle,
-                Arc::clone(&sys_proc_tracker.track),
-                Arc::clone(&sys_proc_tracker.untrack),
+                sys_proc_tracker,
                 i32::try_from(table_stats_ver).unwrap_or(i32::MAX),
                 need_version_rewrite_warn,
                 ANALYZE_MLOG_SQL,
@@ -1373,7 +1362,7 @@ pub fn register_mv_service(
     se: Arc<dyn SessionPool>,
     servers: ServerViews,
     stats_handle_getter: Option<StatsHandleGetter>,
-    sys_proc_tracker: Option<SysProcTracker>,
+    sys_proc_tracker: Option<Arc<dyn tidb_sqlexec::Tracker>>,
     is_auto_analyze_stopped: Arc<dyn Fn() -> bool + Send + Sync>,
     on_ddl_handled: Arc<dyn Fn() + Send + Sync>,
     vardef: Arc<tidb_vardef::VardefSnapshot>,
@@ -1416,7 +1405,7 @@ pub fn register_mv_service(
 pub fn should_handle_mv_create_event(event: &tidb_ddl_notifier::SchemaChangeEvent) -> bool {
     use tidb_model::ActionType;
     let has_mv_related_table_info = |table: &TableInfo| table.materialized_view.is_some() || table.materialized_view_log.is_some();
-    match event.action_type() {
+    match event.get_type() {
         ActionType::ACTION_CREATE_TABLE => has_mv_related_table_info(event.get_create_table_info()),
         ActionType::ACTION_DROP_TABLE => has_mv_related_table_info(event.get_drop_table_info()),
         ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH

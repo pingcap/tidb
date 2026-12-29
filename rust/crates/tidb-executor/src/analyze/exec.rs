@@ -29,12 +29,13 @@ use crate::analyze::AnalyzeStatement;
 use crate::real_tikv_analyze::AnalyzeExecReport;
 use crate::DriverError;
 
-use tidb_hack::go_to_lower;
-
 /// Go `AnalyzeExec` for the tables this session's catalog holds.
 pub trait AnalyzeExec: crate::show::exec::ShowExec {
     /// Go `broadcast` over the session's `kv.TiDB` client.
     fn broadcast(&mut self, sql: &str) -> Result<(), DriverError>;
+    /// Go `GetPlanCtx().IsCrossKS()`: the session runs on another keyspace
+    /// than its node's.
+    fn is_cross_ks(&self) -> bool;
     /// Go `pdhelper.GlobalPDHelper`.
     fn approximate_table_counts(
         &self,
@@ -158,20 +159,48 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         column_task_tables: &[(String, String)],
         service: &dyn AnalyzeService,
     ) -> Result<(), DriverError> {
+        if self.is_cross_ks() {
+            // On next-gen, a DXF service node runs ANALYZE for tables of other keyspaces. It cannot
+            // broadcast to the TiDB servers that hold their deltas, so the flush must happen before
+            // ANALYZE starts.
+            return Ok(());
+        }
         let flush_objects = collect_stats_delta_flush_objects_for_analyze(
             column_task_tables
                 .iter()
                 .map(|(db_name, table_name)| (db_name.as_str(), table_name.as_str())),
         );
+        self.flush_stats_delta(flush_objects, service)
+    }
+
+    /// Go `FlushTableStatsDeltaForAnalyze`: makes the TiDB nodes flush their
+    /// pending stats deltas of the table.
+    fn flush_table_stats_delta_for_analyze(
+        &mut self,
+        db_name: &str,
+        table_name: &str,
+        service: &dyn AnalyzeService,
+    ) -> Result<(), DriverError> {
+        let object = tidb_ast::StatsObject::Table {
+            database: Some(db_name.to_owned()),
+            table: table_name.to_owned(),
+        };
+        self.flush_stats_delta(vec![object], service)
+    }
+
+    /// Go `flushStatsDelta`.
+    fn flush_stats_delta(
+        &mut self,
+        flush_objects: Vec<tidb_ast::StatsObject>,
+        service: &dyn AnalyzeService,
+    ) -> Result<(), DriverError> {
         if flush_objects.is_empty() {
             return Ok(());
         }
         // HACK: test binaries have no real RPC peer to broadcast to; dump
         // locally instead.
-        if tidb_intest::in_test()
-            && self.flush_analyze_stats_delta_for_test(column_task_tables, service)?
-        {
-            return Ok(());
+        if tidb_intest::in_test() && !self.can_broadcast_analyze_stats_delta_for_test() {
+            return self.flush_stats_delta_on_current_instance(&flush_objects, &|ids| service.flush_stats_delta(ids));
         }
         let stmt = tidb_ast::Stmt::Admin(tidb_ast::NodeBox::new(tidb_ast::AdminStmt::Flush(
             Box::new(tidb_ast::FlushStmt {
@@ -205,26 +234,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         Ok(())
     }
 
-    /// Go `flushAnalyzeStatsDeltaForTest`: when every registered TiDB has a
-    /// reachable RPC endpoint the normal broadcast path runs, so RPC-backed
-    /// tests still exercise the production behavior; otherwise this
-    /// instance dumps the tables' deltas itself.
-    fn flush_analyze_stats_delta_for_test(
-        &mut self,
-        column_task_tables: &[(String, String)],
-        service: &dyn AnalyzeService,
-    ) -> Result<bool, DriverError> {
-        if self.can_broadcast_analyze_stats_delta_for_test() {
-            return Ok(false);
-        }
-        let target_ids = self.analyze_stats_delta_target_ids(column_task_tables);
-        if target_ids.is_empty() {
-            return Ok(false);
-        }
-        service.flush_stats_delta(&target_ids)?;
-        Ok(true)
-    }
-
     /// Go `canBroadcastAnalyzeStatsDeltaForTest`: every listed TiDB but a
     /// placeholder must answer a TCP dial at its status address.
     fn can_broadcast_analyze_stats_delta_for_test(&self) -> bool {
@@ -255,22 +264,88 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         can_broadcast_to_tidb_rpc_for_test(&rpc_addrs)
     }
 
-    /// Go `collectAnalyzeStatsDeltaTargetIDsForTest`.
-    fn analyze_stats_delta_target_ids(&self, tables: &[(String, String)]) -> Vec<i64> {
-        let catalog = self.catalog_ignoring_poison();
-        let mut seen = BTreeSet::new();
-        let mut ids = Vec::new();
-        for (db_name, table_name) in tables {
-            if !seen.insert((go_to_lower(db_name), go_to_lower(table_name))) {
-                continue;
-            }
-            let Some(crate::TableEntry::Kv(table)) = catalog.table_in(db_name, table_name)
-            else {
-                continue;
-            };
-            ids.extend(table.read_meta().physical_table_ids());
+    /// The tables the planned (qualified, deduplicated) `objects` of a
+    /// `FLUSH STATS_DELTA` or `REFRESH STATS` name: a missing database warns
+    /// 1049 and a missing table 1146, each skipped. `None` is `*.*`.
+    fn stats_object_tables(
+        &mut self,
+        objects: &[tidb_ast::StatsObject],
+        logs: &crate::stats_exec::StatsObjectLogs,
+    ) -> Result<Option<Vec<tidb_model::GoShared<tidb_model::TableInfo>>>, DriverError> {
+        use tidb_infoschema::infoschema_errors::{ERR_DATABASE_NOT_EXISTS, ERR_TABLE_NOT_EXISTS};
+        use tidb_log::Field;
+        if matches!(objects, [tidb_ast::StatsObject::Global]) {
+            return Ok(None);
         }
-        ids
+        let logger = tidb_stats_handle_logutil::stats_logger();
+        let current_database = self.session_vars().current_db.clone();
+        let mut found = Vec::new();
+        for object in objects {
+            let missing = match object {
+                tidb_ast::StatsObject::Database(database) => {
+                    let tables = {
+                        let is = self.catalog_ignoring_poison();
+                        is.schema_exists(database).then(|| is.schema_table_infos(database))
+                    };
+                    let db = [Field::string("db", database)];
+                    match tables {
+                        Some(tables) => {
+                            let tables = tables.map_err(|error| DriverError::unsupported(error.to_string()))?;
+                            if tables.is_empty() {
+                                logger.info(logs.no_table, &db);
+                            }
+                            found.extend(tables);
+                            continue;
+                        }
+                        None => {
+                            logger.warn(logs.missing_database, &db);
+                            ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[database.as_str().into()])
+                        }
+                    }
+                }
+                tidb_ast::StatsObject::Table { database, table } => {
+                    let database = database.as_deref().unwrap_or(&current_database);
+                    let info = self.catalog_ignoring_poison().table_info_by_name(database, table);
+                    if let Some((_, info)) = info {
+                        found.push(info);
+                        continue;
+                    }
+                    logger.warn(
+                        logs.missing_table,
+                        &[Field::string("db", database), Field::string("table", table)],
+                    );
+                    ERR_TABLE_NOT_EXISTS.gen_with_stack_by_args(&[database.into(), table.into()])
+                }
+                // Go: "No other scopes should be here".
+                tidb_ast::StatsObject::Global => continue,
+            };
+            let missing = tidb_terror::MysqlError::from_terror(&missing);
+            self.append_routed_warning(missing.code, missing.message);
+        }
+        Ok(Some(found))
+    }
+
+    /// Go `flushStatsDeltaOnCurrentInstance`, after publishing this session's
+    /// own pending deltas: each table and its partitions.
+    /// `dump_stats_delta_to_kv` is the statistics handle's
+    /// `DumpStatsDeltaToKV`, whose empty list means every table.
+    fn flush_stats_delta_on_current_instance(
+        &mut self,
+        objects: &[tidb_ast::StatsObject],
+        dump_stats_delta_to_kv: &dyn Fn(&[i64]) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
+        let mut target_ids = Vec::new();
+        if let Some(tables) = self.stats_object_tables(objects, &crate::stats_exec::FLUSHING_STATS_DELTA)? {
+            for table in tables {
+                target_ids.extend(table.read().physical_table_ids());
+            }
+            if target_ids.is_empty() {
+                tidb_stats_handle_logutil::stats_logger().info("No valid database or table to flush stats delta", &[]);
+                return Ok(());
+            }
+        }
+        self.publish_table_delta();
+        dump_stats_delta_to_kv(&target_ids)
     }
 
     /// The statement with the options Go reads from session variables when
@@ -287,9 +362,6 @@ pub trait AnalyzeExec: crate::show::exec::ShowExec {
         };
         // Go `buildAnalyze`: "auto " when the session is `InRestrictedSQL`.
         statement.auto_analyze = self.session_vars().restricted_sql;
-        // Go `vardef.PersistAnalyzeOptions`.
-        statement.persist_options =
-            self.session_vars().vardef().persist_analyze_options().load(std::sync::atomic::Ordering::SeqCst);
         statement.dynamic_partition_prune = self.session_vars().is_dynamic_partition_prune_enabled();
         statement.skip_missing_partition_stats =
             on(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);

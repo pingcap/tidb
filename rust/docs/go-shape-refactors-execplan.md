@@ -24,13 +24,13 @@ Go concept has one Rust port, callers hold client-go's types (`Backoffer`,
 ### Order of work (user, 2026-12-26: "a plan to fix the structural divergence and remove duplicated implementations")
 
 This section orders the lettered items below; their details stay there.
-Measured on 2026-12-27 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
+Measured on 2026-12-29 (`docs/parity/go-shape.tsv`, `go-copy.tsv`):
 
-- Copies: 1,629 known: 274 idle ports, and 1,355 others, including the helper names
-  and messages that several crates repeat, and look-alikes not yet judged.
-- Shape: 238 known: oversized functions, functions that merge several Go functions,
-  and Go functions ported twice (the last judged: what is left are the layers of one
-  port that name the same Go function).
+- Copies: 1,495 known: 253 idle ports, and 1,242 others, including the helper names
+  and messages that several crates repeat, and look-alikes.
+- Shape: 56 known. 20 functions over twice Go's length: arms of one `match` over the
+  expression nodes, wiring, generated code in Go, or code P3 rewrites. 36 Go functions
+  that two Rust functions name, all layers of one port. No merged function.
 - Layers: a transaction has four layers (Go two); statement state is copied
   through `StmtContext`'s 240 setters and three snapshot types; cancellation has
   `CancelHandle`, the client's `Cancellation` and `TraceContext` beside Go's one
@@ -75,22 +75,16 @@ Steps:
   a. the 280 idle ports, those with a live twin first;
   b. statement semantics written twice between planner, executor and DDL;
   c. standard-library behaviour still written in place: quoting, times, varints;
-  d. autoid, statistics, import and task-framework helpers, with B4 (the second
-     region scan of the ingestor, which retries at a fixed second where Go backs off
-     from 10 ms);
+  d. autoid, statistics, import and task-framework helpers;
   e. messages and records declared twice; the missing log messages, one Go file at a
      time, with the product `eprintln!` lines that bypass the logger.
-  Found, open: Go's one `ddl/util.Watcher` is written in `tidb-schemaver` and in
-  `tidb-ddl-serverstate`, over two etcd interfaces.
   Merged so far: the etcd session and its keepalive (8 copies), autoid's
   `RunInNewTxn` loops, the statement count of a transaction, the plan decoding of
   the statement summary, panic texts, log-field constructors, request-source
-  options, the etcd watch error, partition definitions, region-split keys, strconv,
+  options, the etcd watch and its error, partition definitions, region-split keys, strconv,
   URL forms, hex, base64, the JSON null rules, the timer's JSON decoder.
   Done: every entry between crates is merged or has its reason.
-- [ ] P1b Before any split: port the newer Go commits and move the pin (H3), so
-  that P2 splits against today's Go; then finish the audit's open packets and
-  the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
+- [ ] P1b Finish the audit's open packets and the areas the search for duplicates did not reach (ranges, cost and selectivity, partition pruning, chunk, spill and sort, BR and
   ingest, object stores, PD access, status routes, collation, histogram blobs).
   A wrong answer there matters more than the shape of a function.
   Unported and found by the metric and idle checks: the global memory arbitrator,
@@ -98,32 +92,15 @@ Steps:
   reconciler, the instance plan cache's eviction and metrics.
   About 40 product sites drop the stop that `tracker.consume` returns, where Go's
   `Consume` panics at once; Rust stops only at the next check.
-- [ ] P2 The merged and oversized functions, with their files (F6, G5).
-  The copies inside one crate go with the function that holds them; what is
-  left is merged at the end of the step. In this order:
-  a. (done) INSERT, REPLACE and LOAD DATA: `insert_common.rs`, `insert.rs`,
-     `replace.rs`, `batch_checker.rs`;
-  b. (done) DDL: the submitter is `Executor` with one method per Go executor method.
-     The owner's worker is `job_worker.rs`, with one `run_one_job_step` for jobs and
-     sub-jobs, and its steps are Go's functions in Go's files, over one
-     `update_schema_version`. CREATE TABLE is built by `create_table.rs`, partitions
-     are built and checked by `partition.rs`, in Go's order;
-  c. (done) plan search: attaching to tasks is `tidb-planner/src/task.rs`, enumerating
-     candidates `find_best_task/exhaust_physical_plans.rs` and the operators' files in
-     `tidb-planner-core-operator-physicalop`, the cost model `plan_cost_ver1.rs` and
-     `plan_cost_ver2.rs` over the state in `find_best_task/coster.rs`;
-  d. (done) the connection is `clientConn` in `conn.rs`, `conn_stmt.rs` and
-     `conn_stmt_retry.rs`; `show/exec.rs` is `ShowExec.fetchAll` over one function
-     per SHOW; the columns of fixed results are in `tidb-planner/src/show_schema.rs`;
-  e. (done) executor building: `ExecutorBuilder` in `tidb-executor/src/builder.rs` has
-     one method per Go `executorBuilder` method, and each reader's own code is in Go's
-     file (`point_get.rs`, `mem_reader.rs`, `index_merge_reader.rs`, ...). UPDATE and
-     DELETE are `update.rs` and `delete.rs`, the joins `merge_join.rs`,
-     `hash_join_v1.rs`, `hash_join_v2.rs` and the index joins' files;
-  f. the rest by size.
+- [ ] P2 The merged and oversized functions, with their files (F6, G5): done but for
+  the 20 long functions above, each split when its code is next changed, and the
+  copies inside one crate that are still in the ledger.
   Not here: functions P3 removes or rewrites (`execute_general`,
   `plan_and_execute_parsed_statement`).
-  Done: no merged function; no function over twice Go's length without a reason.
+  An INSERT's row holds the visible columns only until its hidden generated ones are
+  computed (`InsertTarget`), where Go's holds every column of `TableInfo2SchemaAndNames`.
+  So `ON DUPLICATE KEY UPDATE b = VALUES(hidden)` is refused, and a hidden column in an
+  INSERT's expression is reported unknown in lower case.
 - [ ] P3 Statement state (E2-E5): one `StmtCtx` per statement, session variables
   read instead of copied, one `ExecuteStmt` and one `Compile`.
   Two halves that touch different files: the statement context and the session
@@ -184,16 +161,6 @@ of this plan.
   drop `TikvStore` from them before the sync-over-async glue has a home.
   B2.3 therefore rides with R3-5 (one client context, whose calls the
   blocking callers wait on).
-- [ ] B4 (found 2026-12-11) The ingestor scans regions through its own
-  `localhelper::SplitClient` and a per-key `ImportClient::get_region`, retried
-  a fixed second at a time up to 20 times (`region_job.rs`
-  `generate_region_jobs`). Go `generateJobForRange` (ingestctrl/local.go)
-  calls br's `split.PaginateScanRegionWithCodecAware` over `split.SplitClient`
-  (10 ms -> 2 s backoff, 1800 attempts), both already ported in
-  `tidb-br::restore::split`. Port: the ingestor holds `tidb_br`'s
-  `SplitClient`, `generateJobForRange` + `newRegionJobs` as Go writes them,
-  and the local trait goes. Visible cost today: `region_job::tests::
-  test_do_import` waits 40 s on the fixed retries.
 
 ### C. Commit error path (R2 continued, after B)
 
@@ -266,7 +233,6 @@ of this plan.
   nothing uses. `buildOneRowTableScan` (`reorg.go`) belongs to it.
 - [ ] G6 The copies `go-copy-audit.py --list` reports between crates, each moved
   to the lowest crate its callers share, a wrong copy replaced by the right one.
-- [ ] H3 Port Go master's commits after the pinned one, then move the pin.
 - [ ] H4 Read again what the fixes changed; repeat until a pass finds nothing.
 
 ### D. Continuous
@@ -317,8 +283,7 @@ through `StatementVarSnapshot` (~130 fields), `StmtSessionVars`,
 (`dispatch.rs` and the cluster node's `run_statement`), three compile
 functions and about 20 entry points.
 Deferred: stable AST node ids. The marker scheme covers Go's pointer-keyed
-maps, and the one painful identity match (the precompiled walk found by deep
-AST equality) disappears with E3.
+maps.
 
 - [ ] E2 One StmtCtx per statement:
   - E2.0 Classify every `StmtContextData` and `Session` field as a Go
@@ -334,12 +299,14 @@ AST equality) disappears with E3.
   - Then typed sysvars behind one copy-on-write `Arc`, one family per slice,
     with a sysbench ladder before and after.
 - [ ] E3 One `ExecuteStmt`/`Compile`:
-  - A `CompiledStmt` (Go `ExecStmt`) carries the walked statement and the
-    preprocess answers; `precompiled`/`take_precompiled_preprocess` go.
-  - One `execute_stmt` in `executeStmtImpl` order; the node's `run_statement`
-    keeps connection-level work only.
-  - The four inlined `GetPlanFromPlanCache` step-3 sites become one call.
-- [ ] E4 One `planner.Optimize` entry. Today: `optimize_query`, `optimize_dml`, and one each for INSERT, SHOW, the other statements, IMPORT's query and ADMIN SHOW DDL JOBS, all over one `PlanState`.
+  - Go's one `ExecStmt` stays two types: `identity::CompiledStmt` (a statement
+    that is no query or DML) and `dispatch::ExecStmt` (a query or write). They
+    share no field but the plan, and no function takes both.
+  - The node's `run_statement` follows `executeStmtImpl`'s order; the client's
+    file request and the body of a text EXECUTE are still decided in it.
+  - Done: a text EXECUTE and `COM_STMT_EXECUTE` are one `PreparedExecution`
+    (`execute_prepared.rs`) inside the statement lifecycle of every statement.
+- [ ] E4 One `planner.Optimize` entry. Done: a query (`optimize_query_stmt`), a write (`optimize_dml`, `optimize_insert`) and any other statement (`optimize_stmt`) are planned by one function each. Each checks privileges, table locks and table modes between the build and `DoOptimize`. Left: one entry over them.
 - [ ] E5 Statement `context.Context` (with R3): the StmtCtx owns a cancel
   context; `Executor::open/next` take it; port Go's `ctx.Err()` sites and
   cancel-mid-statement tests.

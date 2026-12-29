@@ -67,6 +67,14 @@ impl QuerySessionFactory for Domain {
     fn keyspace_context(&self) -> Option<Arc<tidb_keyspace::KeyspaceContext>> {
         Domain::keyspace_context(self).cloned()
     }
+
+    fn stop_auto_analyze(&self) {
+        Domain::stop_auto_analyze(self);
+    }
+
+    fn kill_sys_processes(&self) {
+        self.processes().kill_sys_processes();
+    }
 }
 
 /// Go `TiDBContext`: the connection's session, as the protocol layer drives it.
@@ -103,8 +111,19 @@ impl QuerySession for Session {
     fn session_alias(&self) -> &str {
         self.vars().session_alias()
     }
-    fn auth_without_verification(&mut self) {
-        Session::auth_without_verification(self);
+    fn reset_connection(&mut self, db_name: &str, in_sandbox_mode: bool) -> Result<(), MysqlError> {
+        // USE can rebind a dropped group. Bind only after USE.
+        let resource_group = self.take_resource_group();
+        if !db_name.is_empty() {
+            crate::driver::use_db(self, db_name).1?;
+        }
+        // The saved database is restored before the sandbox, which blocks
+        // the client's USE.
+        if in_sandbox_mode {
+            self.enable_sandbox_mode();
+        }
+        self.bind_resource_group(resource_group);
+        Ok(())
     }
 
     fn migration_session(&mut self) -> Option<&mut Session> {
@@ -125,6 +144,14 @@ impl QuerySession for Session {
 
     fn set_retrying(&mut self, retrying: bool) {
         Session::set_retrying(self, retrying);
+    }
+
+    fn with_write_retry_usage(&mut self, same_ctx: bool) {
+        Session::with_write_retry_usage(self, same_ctx);
+    }
+
+    fn clear_write_retry_usage(&mut self) {
+        Session::clear_write_retry_usage(self);
     }
 
     fn tiflash_fallback_allowed(&self, code: u16) -> bool {

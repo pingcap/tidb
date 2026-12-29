@@ -2636,6 +2636,14 @@ impl tidb_domain_affinity::PdAffinityClient for GcAffinityMockPdClient {
         let ids: Vec<String> = self.groups.lock().unwrap().keys().filter(|id| id.starts_with(prefix)).cloned().collect();
         Ok(self.states(ids.into_iter()))
     }
+    /// Go's embedded nil `pdhttp.Client`: never called.
+    fn get_region_label_rules_by_ids(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+        unreachable!("GetRegionLabelRulesByIDs")
+    }
+
     fn update_affinity_group_policies(&self, ids: &[String], _: &str) -> Result<tidb_domain_affinity::AffinityGroupStates, tidb_domain_affinity::PdHttpError> {
         Ok(self.states(ids.iter().cloned()))
     }

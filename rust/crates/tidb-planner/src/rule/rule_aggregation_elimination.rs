@@ -41,9 +41,7 @@ use tidb_planner_core_operator_logicalop::{BaseLogicalPlan, LogicalAggregation, 
 
 fn covers_key(columns: &[Column], key: &[Column]) -> bool {
     key.iter().all(|key_column| {
-        columns
-            .iter()
-            .any(|column| column.unique_id == key_column.unique_id)
+        key_column.in_column_array(&columns)
     })
 }
 

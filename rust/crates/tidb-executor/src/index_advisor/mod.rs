@@ -200,6 +200,7 @@ impl<S: RecommendIndexExec> SessionOptimizer<'_, S> {
             .session
             .statement_context(false)
             .with_in_explain_stmt(true)
+            .with_optimizer_fix_on(tidb_fixcontrol::FIX_43817)
             .with_skip_cte_consumer_counts(true)
             .with_column_stats_usage(None);
         // Go builds the query with `PlanBuilder.Build` and `CheckPrivilege`

@@ -18,6 +18,7 @@
 use tidb_ddl_build::ddl_executor::general_unsupported_ddl as unsupported;
 use super::table::job_args;
 use super::*;
+use crate::worker::executor_mview::general_unsupported;
 use tidb_ast::AlterTableAction;
 use tidb_sqlescape::SqlArg;
 
@@ -188,25 +189,50 @@ fn is_column_comment_only_change(old: &tidb_model::ColumnInfo, new: &tidb_model:
     serde_json::to_value(old).ok() == serde_json::to_value(&new).ok()
 }
 
+/// Go `InferMaterializedViewSchema`: derives SELECT output types against a
+/// private candidate base-table definition. The session layer wires the
+/// planner implementation without a dependency from DDL to the planner. The
+/// context carries the view's definition settings.
+pub type InferMaterializedViewSchema = fn(
+    &tidb_sessionctx::StmtContext,
+    &SessionExtendedInfoSchema,
+    &tidb_ast::SelectStmt,
+    &TableInfo,
+) -> Result<Vec<tidb_datatype::FieldType>, tidb_terror::MysqlError>;
+
+static INFER_MATERIALIZED_VIEW_SCHEMA: std::sync::OnceLock<InferMaterializedViewSchema> = std::sync::OnceLock::new();
+
+/// Sets Go's `ddl.InferMaterializedViewSchema`; the first setting stays.
+pub fn set_infer_materialized_view_schema(infer: InferMaterializedViewSchema) {
+    let _ = INFER_MATERIALIZED_VIEW_SCHEMA.set(infer);
+}
+
+/// Go `mviewColumnKeyFlags`.
+const MVIEW_COLUMN_KEY_FLAGS: u32 =
+    FieldTypeFlags::PRI_KEY | FieldTypeFlags::UNIQUE_KEY | FieldTypeFlags::MULTIPLE_KEY;
+/// Go `mviewSourceColumnFlags`.
+const MVIEW_SOURCE_COLUMN_FLAGS: u32 = MVIEW_COLUMN_KEY_FLAGS
+    | FieldTypeFlags::AUTO_INCREMENT
+    | FieldTypeFlags::ON_UPDATE_NOW
+    | FieldTypeFlags::PREVENT_NULL_INSERT
+    | FieldTypeFlags::GENERATED_COLUMN;
+
+/// Go `materializedViewOutputColumnDef`'s type: a view's outputs have their
+/// own constraints and defaults, independent of the source columns.
+pub(crate) fn materialized_view_output_field_type(mut result: tidb_datatype::FieldType) -> tidb_datatype::FieldType {
+    result.del_flag(MVIEW_SOURCE_COLUMN_FLAGS | FieldTypeFlags::NO_DEFAULT_VALUE);
+    result
+}
+
 /// Go master `fieldTypeForMVRelatedColumn`: the base column's new type with
 /// the related column's own key flags.
 fn field_type_for_mv_related_column(
     old_related: &tidb_model::ColumnInfo,
     base_new: &tidb_model::ColumnInfo,
 ) -> tidb_datatype::FieldType {
-    let key_flags = old_related.field_type.flags()
-        & (FieldTypeFlags::PRI_KEY | FieldTypeFlags::UNIQUE_KEY | FieldTypeFlags::MULTIPLE_KEY);
     let mut field_type = base_new.field_type.clone();
-    field_type.del_flag(
-        FieldTypeFlags::PRI_KEY
-            | FieldTypeFlags::UNIQUE_KEY
-            | FieldTypeFlags::MULTIPLE_KEY
-            | FieldTypeFlags::AUTO_INCREMENT
-            | FieldTypeFlags::ON_UPDATE_NOW
-            | FieldTypeFlags::PREVENT_NULL_INSERT
-            | FieldTypeFlags::GENERATED_COLUMN,
-    );
-    field_type.add_flags(key_flags);
+    field_type.del_flag(MVIEW_SOURCE_COLUMN_FLAGS);
+    field_type.add_flags(old_related.field_type.flags() & MVIEW_COLUMN_KEY_FLAGS);
     field_type
 }
 
@@ -380,14 +406,36 @@ fn validate_materialized_view_log_column_type_for_modify_column(
     Ok(field_type)
 }
 
+/// Go `mvColumnChange`: one column of a base table (or of a view other views
+/// read) before and after.
+struct MvColumnChange {
+    old: tidb_model::ColumnInfo,
+    new: tidb_model::ColumnInfo,
+}
+
+impl MvColumnChange {
+    /// Go `sameTypeIgnoring`.
+    fn same_type_ignoring(&self, flags: u32) -> bool {
+        let (mut old, mut new) = (self.old.field_type.clone(), self.new.field_type.clone());
+        old.del_flag(flags);
+        new.del_flag(flags);
+        old == new
+    }
+
+    /// Go `nullabilityChanged`.
+    fn nullability_changed(&self) -> bool {
+        self.old.field_type.has_flag(FieldTypeFlags::NOT_NULL) != self.new.field_type.has_flag(FieldTypeFlags::NOT_NULL)
+    }
+}
+
 /// Go master `buildMaterializedViewRelatedTableInfoForModifyColumn`: the
 /// tables a base column's change rewrites, each loaded once by `load` (its
 /// schema id and a copy of its info): the log, when it tracks the column,
-/// and each dependent materialized view's direct output columns, retyped
-/// from the column's new type, followed through the view's own log and
-/// dependents.
+/// and each dependent materialized view whose output types change, followed
+/// through the view's own log and dependents.
 pub(crate) fn build_materialized_view_related_table_info_for_modify_column(
     load: &mut dyn FnMut(i64, &str) -> Result<(i64, TableInfo), tidb_terror::MysqlError>,
+    catalog: &SessionExtendedInfoSchema,
     op: &str,
     base: &TableInfo,
     old: &tidb_model::ColumnInfo,
@@ -398,14 +446,21 @@ pub(crate) fn build_materialized_view_related_table_info_for_modify_column(
     }
     // "Keep one pending TableInfo per table so all column changes are
     // persisted together."
-    let mut related = RelatedTables { load, infos: Vec::new(), indexes: std::collections::HashMap::new() };
-    visit_materialized_view_related_tables(&mut related, op, base, old, new)?;
+    let mut related =
+        RelatedTables { load, catalog, op, infos: Vec::new(), indexes: std::collections::HashMap::new() };
+    let candidate = base.clone_like_go();
+    if let Some(column) = candidate.columns.iter_deref().find(|column| column.read().id == old.id) {
+        column.write().field_type = new.field_type.clone();
+    }
+    related.visit(&candidate, &[MvColumnChange { old: old.clone(), new: new.clone() }])?;
     Ok(related.infos)
 }
 
 /// The pending tables of [`build_materialized_view_related_table_info_for_modify_column`].
 struct RelatedTables<'a> {
     load: &'a mut dyn FnMut(i64, &str) -> Result<(i64, TableInfo), tidb_terror::MysqlError>,
+    catalog: &'a SessionExtendedInfoSchema,
+    op: &'a str,
     infos: Vec<(i64, TableInfo)>,
     indexes: std::collections::HashMap<i64, usize>,
 }
@@ -430,79 +485,84 @@ impl RelatedTables<'_> {
             }
         }
     }
-}
 
-/// Go master `buildMaterializedViewRelatedTableInfoForModifyColumn`'s `visit`.
-fn visit_materialized_view_related_tables(
-    related: &mut RelatedTables<'_>,
-    op: &str,
-    base: &TableInfo,
-    old: &tidb_model::ColumnInfo,
-    new: &tidb_model::ColumnInfo,
-) -> Result<(), tidb_terror::MysqlError> {
-    let Some(base_info) = &base.materialized_view_base else {
-        return Ok(());
-    };
-    let (mlog_id, mview_ids) = {
-        let base_info = base_info.read();
-        (base_info.mlog_id, base_info.mview_ids.iter().copied().collect::<Vec<i64>>())
-    };
-    if mlog_id != 0 {
-        let (schema_id, mlog) = related.load(mlog_id, "materialized view log")?;
-        validate_materialized_view_log_info_for_modify_column(base, &mlog)?;
-        if let Some(mlog_column) = tracked_materialized_view_log_column_for_modify_column(&mlog, old.name.lowercase())? {
-            if tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new) {
-                return Err(unsupported(format!(
-                    "{op} on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL"
-                )));
+    /// Go master `buildMaterializedViewRelatedTableInfoForModifyColumn`'s
+    /// `visit`.
+    fn visit(&mut self, base: &TableInfo, changes: &[MvColumnChange]) -> Result<(), tidb_terror::MysqlError> {
+        let Some(base_info) = &base.materialized_view_base else {
+            return Ok(());
+        };
+        let (mlog_id, mview_ids) = {
+            let base_info = base_info.read();
+            (base_info.mlog_id, base_info.mview_ids.iter().copied().collect::<Vec<i64>>())
+        };
+        let mut mlog_columns: Vec<String> = Vec::new();
+        if mlog_id != 0 {
+            let mlog = self.load(mlog_id, "materialized view log")?;
+            validate_materialized_view_log_info_for_modify_column(base, &mlog.1)?;
+            if let Some(log) = &mlog.1.materialized_view_log {
+                mlog_columns = log.read().columns.iter().map(|column| column.original().to_owned()).collect();
             }
-            let field_type =
-                validate_materialized_view_log_column_type_for_modify_column(op, &mlog, &mlog_column.read(), new)?;
-            if mlog_column.read().field_type != field_type {
-                mlog_column.write().field_type = field_type;
-                related.add_changed((schema_id, mlog));
+            for MvColumnChange { old, new } in changes {
+                let Some(mlog_column) = tracked_materialized_view_log_column_for_modify_column(&mlog.1, old.name.lowercase())?
+                else {
+                    continue;
+                };
+                let op = self.op;
+                tidb_ddl_build::materialized_view::check_materialized_view_log_column_supported_for_op(
+                    &format!("{op} on base table with materialized view log"),
+                    new,
+                )?;
+                if tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new) {
+                    return Err(general_unsupported(format!(
+                        "{op} on base table with materialized view log does not support changing tracked columns from NULL to NOT NULL"
+                    )));
+                }
+                let field_type = validate_materialized_view_log_column_type_for_modify_column(
+                    op,
+                    &mlog.1,
+                    &mlog_column.read(),
+                    new,
+                )?;
+                if mlog_column.read().field_type != field_type {
+                    mlog_column.write().field_type = field_type;
+                    self.add_changed(mlog.clone());
+                }
             }
+        } else if !mview_ids.is_empty() {
+            return Err(invalid_ddl_job("modify column: base table has no materialized view log"));
         }
-    }
-    for mview_id in mview_ids {
-        let (schema_id, mview) = related.load(mview_id, "dependent materialized view")?;
-        let usage = validate_dependent_materialized_view_modify_column(op, base, &mview, old, new)?;
-        for offset in usage.direct_output_offsets {
-            let Some(slot) = mview.columns.get(offset) else {
-                return Err(invalid_ddl_job("modify column: materialized view output schema mismatch"));
-            };
-            let mview_old = slot.read().clone();
-            let mut mview_new = mview_old.clone();
-            mview_new.field_type = field_type_for_mv_related_column(&mview_old, new);
-            if mview_old.field_type == mview_new.field_type {
+        for mview_id in mview_ids {
+            let mview = self.load(mview_id, "dependent materialized view")?;
+            let output_changes = update_dependent_materialized_view_columns(
+                self.catalog,
+                self.op,
+                base,
+                &mlog_columns,
+                &mview.1,
+                changes,
+            )?;
+            if output_changes.is_empty() {
                 continue;
             }
-            *slot.write() = mview_new.clone();
-            related.add_changed((schema_id, mview.clone()));
-            // "Follow the MV's actual output column name, which may differ
-            // from the base column."
-            visit_materialized_view_related_tables(related, op, &mview, &mview_old, &mview_new)?;
+            self.add_changed(mview.clone());
+            self.visit(&mview.1, &output_changes)?;
         }
+        Ok(())
     }
-    Ok(())
 }
 
-/// Go master `mvColumnUsage`.
-#[derive(Default)]
-struct MvColumnUsage {
-    direct_output_offsets: Vec<usize>,
-    is_group_key: bool,
-    unsupported_reason: &'static str,
-}
-
-/// Go master `validateDependentMaterializedViewModifyColumn`.
-fn validate_dependent_materialized_view_modify_column(
+/// Go master `updateDependentMaterializedViewColumns`: gives `mview`'s columns
+/// the types its definition has over the changed `base`, and answers the
+/// columns that changed.
+fn update_dependent_materialized_view_columns(
+    catalog: &SessionExtendedInfoSchema,
     op: &str,
     base: &TableInfo,
+    mlog_columns: &[String],
     mview: &TableInfo,
-    old: &tidb_model::ColumnInfo,
-    new: &tidb_model::ColumnInfo,
-) -> Result<MvColumnUsage, tidb_terror::MysqlError> {
+    changes: &[MvColumnChange],
+) -> Result<Vec<MvColumnChange>, tidb_terror::MysqlError> {
     let Some(info) = mview.materialized_view.as_ref().map(|info| info.read().clone()).filter(|info| !info.sql_content.is_empty())
     else {
         return Err(invalid_ddl_job("modify column: invalid materialized view metadata"));
@@ -510,52 +570,106 @@ fn validate_dependent_materialized_view_modify_column(
     if info.base_table_ids.len() != 1 || info.base_table_ids.iter().next() != Some(&base.id) {
         return Err(invalid_ddl_job("modify column: dependent materialized view base table mismatch"));
     }
-    let select = parse_select_from_sql(&info.sql_content)?;
-    let usage = analyze_mv_column_usage(&select, old.name.lowercase());
-    if !usage.unsupported_reason.is_empty() {
-        return Err(unsupported(format!(
-            "{op} on base table with materialized view dependencies does not support modifying columns used in {}",
-            usage.unsupported_reason
-        )));
+    let select = parse_select_from_sql(&info.sql_content, info.definition_sql_mode)?;
+    let mut checker =
+        MvExprChangeChecker { changes, op, view_name: mview.name.original(), affected: false, where_columns: Vec::new() };
+    checker.check_select(&select)?;
+    if !checker.affected {
+        return Ok(Vec::new());
     }
-    if usage.direct_output_offsets.is_empty() {
-        if usage.is_group_key {
-            return Err(unsupported(format!(
-                "{op} on base table with materialized view dependencies does not support modifying columns used only as group keys"
-            )));
-        }
-        return Ok(usage);
-    }
-    if mview.columns.len() != select.fields.fields().len() {
+    let base_schema = catalog
+        .schema_name_by_table_id(base.id)
+        .and_then(|schema| catalog.schema_by_name(&schema))
+        .map(|schema| schema.read().name.clone())
+        .ok_or_else(|| invalid_ddl_job("modify column: base table schema not found"))?;
+    let ctx = init_mview_definition_session(&info, base_schema.lowercase())?;
+    let build_ctx = tidb_ddl_build::metabuild::new_metabuild_context_with_sctx(&ctx);
+    checker.check_predicate(&build_ctx, base_schema.original(), base, &select)?;
+    crate::worker::executor_mview::validate_create_materialized_view_query(
+        &build_ctx,
+        base_schema.original(),
+        base.name.original(),
+        base,
+        mlog_columns,
+        &tidb_ast::QueryStmt::Select(Box::new(select.clone())),
+    )
+    .map_err(|error| error.annotate(&format!("{op} makes materialized view {} invalid", mview.name.original())))?;
+    let infer = INFER_MATERIALIZED_VIEW_SCHEMA
+        .get()
+        .ok_or_else(|| tidb_terror::MysqlError::unknown("materialized view schema inference is not initialized"))?;
+    let result_types = infer(&ctx, catalog, &select, base)?;
+    if result_types.len() != mview.columns.len() {
         return Err(invalid_ddl_job("modify column: materialized view output schema mismatch"));
     }
-    let not_null = |column: &tidb_model::ColumnInfo| column.field_type.has_flag(FieldTypeFlags::NOT_NULL);
-    if usage.is_group_key
-        && (old.field_type.charset() != new.field_type.charset()
-            || old.field_type.collation_name() != new.field_type.collation_name()
-            || not_null(old) != not_null(new))
-    {
-        return Err(unsupported(format!(
-            "{op} on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys"
-        )));
+    let mut output_changes = Vec::new();
+    for (offset, (field_type, slot)) in result_types.into_iter().zip(mview.columns.iter_deref()).enumerate() {
+        let old = slot.read().clone();
+        // Apply the same column rules as CREATE MATERIALIZED VIEW, including
+        // TEXT length adjustment and defaults, but keep the view's current
+        // indexes.
+        let (column, _) = tidb_ddl_build::table_info_build::build_column_and_constraint(
+            &build_ctx,
+            offset,
+            &tidb_ddl_build::materialized_view::built_type_column_def(old.name.original()),
+            Some(&materialized_view_output_field_type(field_type)),
+            None,
+            &mview.charset,
+            &mview.collate,
+            false,
+        )
+        .map_err(|error| error.to_mysql_error())?;
+        let mut new_type = column.field_type;
+        new_type.add_flags(old.field_type.flags() & MVIEW_COLUMN_KEY_FLAGS);
+        if old.field_type == new_type {
+            continue;
+        }
+        let new = tidb_model::ColumnInfo { field_type: new_type, ..old.clone() };
+        *slot.write() = new.clone();
+        output_changes.push(MvColumnChange { old, new });
     }
-    for &offset in &usage.direct_output_offsets {
-        let mview_old = mview.columns.get(offset).expect("checked the output count").read().clone();
-        let mut mview_new = mview_old.clone();
-        mview_new.field_type = field_type_for_mv_related_column(&mview_old, new);
-        if !tidb_ddl_build::modify_column_change::is_meta_only_change(mview, &mview_old, &mview_new) {
-            return Err(unsupported(format!(
-                "{op} on base table with materialized view dependencies only supports no-reorg compatible type changes for direct output columns"
+    for MvColumnChange { old, new } in &output_changes {
+        if !tidb_ddl_build::modify_column_change::is_meta_only_change(mview, old, new)
+            || tidb_ddl_build::modify_column_change::is_null_to_not_null_change(old, new)
+        {
+            return Err(general_unsupported(format!(
+                "{op} on base table with materialized view dependencies only supports no-reorg compatible type changes for materialized view result columns"
             )));
         }
+        super::modify_column::check_column_with_index_constraint(mview, old, new)
+            .map_err(|error| tidb_terror::MysqlError::from_sql_error(error.to_sql_error()))?;
     }
-    Ok(usage)
+    Ok(output_changes)
 }
 
-/// Go master `ddl.parseSelectFromSQL`: `parser.New().ParseSQL(sql)`, one
+/// Go master `initMViewDefinitionSession`: the context a view's definition is
+/// read under -- its own SQL mode, division scale and time zone, in the base
+/// table's database, with a reorganization's type flags and error levels. Go
+/// lends these to the caller's session and restores it; nothing else of that
+/// session reaches the view's types, so this one is made for the call.
+fn init_mview_definition_session(
+    info: &tidb_model::table::MaterializedViewInfo,
+    db_name: &str,
+) -> Result<tidb_sessionctx::StmtContext, tidb_terror::MysqlError> {
+    info.definition_time_zone.get_location().map_err(|error| {
+        tidb_terror::MysqlError::unknown(error).annotate("modify column: invalid materialized view definition timezone")
+    })?;
+    let time_zone = tidb_ddl_build::session_pool::session_time_zone(&info.definition_time_zone)
+        .unwrap_or_else(tidb_datatype::SessionTimeZone::utc);
+    let div_precision_increment = u32::try_from(info.definition_div_precision_increment).unwrap_or_default();
+    Ok(tidb_ddl_build::table_info_build::default_ddl_statement_context()
+        .with_ddl_sql_mode(info.definition_sql_mode)
+        .with_lazy_clock(None, time_zone)
+        .with_vars(|vars| vars.div_precision_increment = div_precision_increment)
+        .with_current_db(Some(db_name.into()))
+        .for_reorg())
+}
+
+/// Go master `ddl.parseSelectFromSQL`: `sql` parsed under `sql_mode`, one
 /// SELECT.
-fn parse_select_from_sql(sql: &str) -> Result<tidb_ast::SelectStmt, tidb_terror::MysqlError> {
-    let statements = tidb_parser::parse_multi(sql).map_err(|error| tidb_terror::MysqlError::unknown(error.compatibility_message(sql)))?;
+fn parse_select_from_sql(sql: &str, sql_mode: i64) -> Result<tidb_ast::SelectStmt, tidb_terror::MysqlError> {
+    let sql_mode = tidb_sessionctx::scanner_sql_mode(tidb_mysql::SqlMode(sql_mode));
+    let statements = tidb_parser::parse_multi_with_sql_mode_and_config(sql, sql_mode, tidb_parser::ParserConfig::default())
+        .map_err(|error| tidb_terror::MysqlError::unknown(error.compatibility_message(sql)))?;
     let [statement] = statements.as_slice() else {
         return Err(invalid_ddl_job("modify column: invalid materialized view select sql"));
     };
@@ -568,108 +682,158 @@ fn parse_select_from_sql(sql: &str) -> Result<tidb_ast::SelectStmt, tidb_terror:
     }
 }
 
-/// A column reference's name (Go `ColumnNameExpr.Name.Name.L`).
-fn column_ref_name(expr: &tidb_ast::Expr) -> Option<String> {
-    match expr {
-        tidb_ast::Expr::Column(path) => path.last().map(|name| name.go_to_lower()),
-        _ => None,
-    }
+/// Go `mvExprChangeChecker`: records dependencies before expression rewriting
+/// can fold them away. Only affected WHERE clauses need scalar compatibility
+/// checks.
+struct MvExprChangeChecker<'a> {
+    changes: &'a [MvColumnChange],
+    op: &'a str,
+    view_name: &'a str,
+    affected: bool,
+    where_columns: Vec<String>,
 }
 
-/// Go master `analyzeMVColumnUsage`.
-fn analyze_mv_column_usage(select: &tidb_ast::SelectStmt, column: &str) -> MvColumnUsage {
-    let mut usage = MvColumnUsage::default();
-    let mut direct_output = std::collections::HashSet::new();
-    let mut alias_to_offset: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-    for (i, field) in select.fields.fields().iter().enumerate() {
-        let expr = match field {
-            tidb_ast::SelectField::Wildcard(_) => {
-                usage.unsupported_reason = "SELECT *";
-                return usage;
-            }
-            tidb_ast::SelectField::Expr { expr, alias } => {
-                if let Some(alias) = alias.as_deref().filter(|alias| !alias.is_empty()) {
-                    alias_to_offset.entry(alias.go_to_lower()).or_insert(i);
+impl<'a> MvExprChangeChecker<'a> {
+    /// Go `checkSelect`.
+    fn check_select(&mut self, select: &tidb_ast::SelectStmt) -> Result<(), tidb_terror::MysqlError> {
+        // Direct SELECT columns are group keys even when GROUP BY uses an
+        // alias or ordinal.
+        for field in select.fields.fields() {
+            match field {
+                tidb_ast::SelectField::Wildcard(_) => {}
+                tidb_ast::SelectField::Expr {
+                    expr: tidb_ast::Expr::Aggregate { args, .. } | tidb_ast::Expr::GroupConcat { args, .. },
+                    ..
+                } => {
+                    for arg in args {
+                        self.check_value(arg, false)?;
+                    }
                 }
-                expr
+                tidb_ast::SelectField::Expr { expr, .. } => self.check_value(expr, true)?,
             }
+        }
+        for item in &select.group_by {
+            self.check_value(&item.expr, true)?;
+        }
+        if let Some(condition) = &select.where_clause {
+            for path in crate::worker::executor_mview::collect_column_names_in_expr(condition) {
+                if let Some(change) = self.check_column(&path, false)? {
+                    let name = change.old.name.original();
+                    if !self.where_columns.iter().any(|seen| seen == name) {
+                        self.where_columns.push(name.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Go `checkValue`: CREATE permits only direct group keys and column or
+    /// constant aggregate inputs. Fail closed if a more complex input depends
+    /// on a changed column.
+    fn check_value(&mut self, expr: &tidb_ast::Expr, group_key: bool) -> Result<(), tidb_terror::MysqlError> {
+        if let tidb_ast::Expr::Column(path) = tidb_ddl_build::partition::unwrap_parentheses(expr) {
+            return self.check_column(path, group_key).map(|_| ());
+        }
+        for path in crate::worker::executor_mview::collect_column_names_in_expr(expr) {
+            if let Some(change) = self.check_column(&path, false)? {
+                return Err(self.unsupported_change(change.old.name.original()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Go `checkColumn`: records the dependency and returns a change only if
+    /// scalar expressions using the column need to be checked.
+    fn check_column(
+        &mut self,
+        path: &[tidb_ast::Name],
+        group_key: bool,
+    ) -> Result<Option<&'a MvColumnChange>, tidb_terror::MysqlError> {
+        let name = path.last().map(|name| name.go_to_lower()).unwrap_or_default();
+        let changes = self.changes;
+        let Some(change) = changes.iter().find(|change| change.old.name.lowercase() == name) else {
+            return Ok(None);
         };
-        if column_ref_name(expr).as_deref() == Some(column) {
-            usage.direct_output_offsets.push(i);
-            direct_output.insert(i);
-            continue;
+        self.affected = true;
+        let (old, new) = (&change.old, &change.new);
+        let comparison_changed = old.field_type.charset_name() != new.field_type.charset_name()
+            || old.field_type.collation_name() != new.field_type.collation_name();
+        if group_key && (comparison_changed || change.nullability_changed()) {
+            return Err(general_unsupported(format!(
+                "{} on base table with materialized view dependencies does not support changing charset/collation/nullability of group keys",
+                self.op
+            )));
         }
-        if expr_contains_column_ref(expr, column) {
-            usage.unsupported_reason = "non-direct SELECT expressions";
-            return usage;
+        if comparison_changed {
+            return Err(general_unsupported(format!(
+                "{} on base table with materialized view dependencies does not support changing charset/collation of referenced columns",
+                self.op
+            )));
         }
+        // Definitions cannot reference DEFAULT(column), so changing a default
+        // does not affect expressions evaluated on existing rows.
+        let same_type = change.same_type_ignoring(FieldTypeFlags::NO_DEFAULT_VALUE);
+        // A virtual column is recomputed on read. Even with the same
+        // expression, widening its type can expose values that were truncated
+        // in the view.
+        if (old.is_virtual_generated() || new.is_virtual_generated())
+            && (!same_type || old.generated_expr_string != new.generated_expr_string)
+        {
+            return Err(self.unsupported_change(old.name.original()));
+        }
+        Ok((!same_type).then_some(change))
     }
-    if select.where_clause.as_ref().is_some_and(|expr| expr_contains_column_ref(expr, column)) {
-        usage.unsupported_reason = "WHERE clause";
-        return usage;
-    }
-    if select.having.as_ref().is_some_and(|expr| expr_contains_column_ref(expr, column)) {
-        usage.unsupported_reason = "HAVING clause";
-        return usage;
-    }
-    if select.order_by.iter().any(|item| expr_contains_column_ref(&item.expr, column)) {
-        usage.unsupported_reason = "ORDER BY clause";
-        return usage;
-    }
-    for item in &select.group_by {
-        // Go `*ast.PositionExpr` with `N > 0`.
-        if let tidb_ast::Expr::Int(digits) = &item.expr {
-            if let Ok(position) = digits.parse::<usize>() {
-                if position > 0 && direct_output.contains(&(position - 1)) {
-                    usage.is_group_key = true;
-                    continue;
-                }
-            }
-        }
-        if column_ref_name(&item.expr).as_deref() == Some(column) {
-            usage.is_group_key = true;
-            continue;
-        }
-        if let tidb_ast::Expr::Column(path) = &item.expr {
-            if let [name] = path.as_slice() {
-                if alias_to_offset.get(&name.go_to_lower()).is_some_and(|offset| direct_output.contains(offset)) {
-                    usage.is_group_key = true;
-                    continue;
-                }
-            }
-        }
-        if expr_contains_column_ref(&item.expr, column) {
-            usage.unsupported_reason = "GROUP BY expressions";
-            return usage;
-        }
-    }
-    usage
-}
 
-/// Go master `exprContainsColumnRef` (`columnNameExprFinder`).
-fn expr_contains_column_ref(expr: &tidb_ast::Expr, column: &str) -> bool {
-    struct Finder<'a> {
-        column: &'a str,
-        found: bool,
-    }
-    impl tidb_ast::Visitor for Finder<'_> {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if self.found {
-                return true;
+    /// Go `checkPredicate`.
+    fn check_predicate(
+        &self,
+        build_ctx: &tidb_metabuild::Context,
+        base_schema: &str,
+        base: &TableInfo,
+        select: &tidb_ast::SelectStmt,
+    ) -> Result<(), tidb_terror::MysqlError> {
+        let Some(condition) = select.where_clause.as_ref().filter(|_| !self.where_columns.is_empty()) else {
+            return Ok(());
+        };
+        let (_, alias) = crate::worker::executor_mview::extract_single_table_name_and_alias_from_select(select)?;
+        // The candidate may itself be a modified parent view. Restore all old
+        // column types together rather than looking up a published table.
+        let before = base.clone_like_go();
+        for column in before.columns.iter_deref() {
+            let mut column = column.write();
+            if let Some(change) = self.changes.iter().find(|change| change.old.name.lowercase() == column.name.lowercase()) {
+                column.field_type = change.old.field_type.clone();
             }
-            if node.downcast_ref::<tidb_ast::Expr>().and_then(column_ref_name).as_deref() == Some(self.column) {
-                self.found = true;
-                return true;
-            }
-            false
         }
-        fn leave(&mut self, _: &mut dyn std::any::Any) -> bool {
-            !self.found
+        // Preserve dependencies such as IS NULL on a previously NOT NULL
+        // column.
+        let build = |table: &TableInfo| {
+            crate::worker::executor_mview::build_mview_single_table_expr(
+                build_ctx,
+                base_schema,
+                base.name.original(),
+                alias.as_deref(),
+                table,
+                condition,
+                true,
+            )
+            .map_err(|error| error.to_mysql_error())
+        };
+        let (old, new) = (build(&before)?, build(base)?);
+        if !tidb_expr::predicate_compatibility::is_predicate_compatible(&old, &new) {
+            return Err(self.unsupported_change(&self.where_columns.join(", ")));
         }
+        Ok(())
     }
-    let mut finder = Finder { column, found: false };
-    tidb_ast::Visitable::accept(&mut expr.clone(), &mut finder);
-    finder.found
+
+    /// Go `unsupportedChange`.
+    fn unsupported_change(&self, column: &str) -> tidb_terror::MysqlError {
+        general_unsupported(format!(
+            "{} on column {column} may change the result of a materialized view expression in {}",
+            self.op, self.view_name
+        ))
+    }
 }
 
 /// The `loadTable` of [`build_materialized_view_related_table_info_for_modify_column`]
@@ -748,6 +912,7 @@ pub(crate) fn validate_materialized_view_base_modify_column(
     }
     build_materialized_view_related_table_info_for_modify_column(
         &mut load_related_table_from_catalog(catalog),
+        catalog,
         op,
         base,
         old,
@@ -879,30 +1044,34 @@ fn is_alter_table_only_exchange_partition(actions: &[AlterTableAction]) -> bool 
     matches!(actions, [AlterTableAction::Partition(tidb_ast::AlterPartitionAction::Exchange { .. })])
 }
 
-/// Go master `isAlterTableOnlyAddColumnsAtEnd` over resolved specs
-/// (`resolve_alter_table_spec` splits a parenthesized ADD COLUMN).
-fn is_alter_table_only_add_columns_at_end(actions: &[AlterTableAction]) -> bool {
+/// Go master `isAlterTableOnlyAddColumnsAtEndOrIndexOperations` over resolved
+/// specs (`resolve_alter_table_spec` splits a parenthesized ADD COLUMN).
+fn is_alter_table_only_add_columns_at_end_or_index_operations(actions: &[AlterTableAction]) -> bool {
     !actions.is_empty()
         && actions.iter().all(|action| {
-            matches!(action, AlterTableAction::AddColumn { position: tidb_ast::ColumnPosition::Default, .. })
+            is_alter_table_index_operation(action)
+                || matches!(action, AlterTableAction::AddColumn { position: tidb_ast::ColumnPosition::Default, .. })
         })
 }
 
 /// Go master `isAlterTableOnlyIndexOperations`.
 fn is_alter_table_only_index_operations(actions: &[AlterTableAction]) -> bool {
+    !actions.is_empty() && actions.iter().all(is_alter_table_index_operation)
+}
+
+/// Go master `isAlterTableIndexOperation`.
+fn is_alter_table_index_operation(action: &AlterTableAction) -> bool {
     use tidb_ast::IndexConstraintKind as Kind;
-    !actions.is_empty()
-        && actions.iter().all(|action| match action {
-            AlterTableAction::DropIndex { .. }
-            | AlterTableAction::DropPrimaryKey(_)
-            | AlterTableAction::RenameIndex(_)
-            | AlterTableAction::AlterIndexVisibility(_) => true,
-            AlterTableAction::AddIndexConstraint(constraint) => matches!(
-                constraint.kind,
-                Kind::Key | Kind::Index | Kind::Unique | Kind::UniqueKey | Kind::UniqueIndex
-            ),
-            _ => false,
-        })
+    match action {
+        AlterTableAction::DropIndex { .. }
+        | AlterTableAction::DropPrimaryKey(_)
+        | AlterTableAction::RenameIndex(_)
+        | AlterTableAction::AlterIndexVisibility(_) => true,
+        AlterTableAction::AddIndexConstraint(constraint) => {
+            matches!(constraint.kind, Kind::Key | Kind::Index | Kind::Unique | Kind::UniqueKey | Kind::UniqueIndex)
+        }
+        _ => false,
+    }
 }
 
 /// Go master `hasAlterTableAddUniqueIndexOperation`.
@@ -1021,10 +1190,7 @@ pub(crate) fn check_alter_table_materialized_view_constraints(
     }
     check_protected_materialized_view_shadow_constraint(table, op)?;
     if table.materialized_view_base.as_ref().is_some_and(|base| !base.read().mview_ids.is_empty()) {
-        if is_alter_tiflash_replica(actions)
-            || is_alter_table_only_index_operations(actions)
-            || is_alter_table_only_add_columns_at_end(actions)
-        {
+        if is_alter_tiflash_replica(actions) || is_alter_table_only_add_columns_at_end_or_index_operations(actions) {
             return Ok(());
         }
         check_alter_table_only_non_renaming_modify_or_change_columns(actions, op)?;
@@ -1287,7 +1453,7 @@ pub(super) fn on_create_materialized_view_log(
     }
     let mut write = update_schema_version(txn, active, &[(schema_id, base.id)])?;
     *table_handle.write() = mlog.clone();
-    async_notify_event(txn, SchemaChangeEvent::create_table(mlog.clone_like_go()), &active.job, NO_SUB_JOB)?;
+    async_notify_event(txn, SchemaChangeEvent::new_create_table_event(mlog.clone_like_go()), &active.job, NO_SUB_JOB)?;
     active.job.finish_multiple_table_job(
         JobState::DONE,
         SchemaState::PUBLIC,
@@ -1438,7 +1604,7 @@ pub(super) fn on_alter_materialized_view_log_purge(
             }
             Some(())
         },
-        SchemaChangeEvent::alter_materialized_view_log_purge,
+        SchemaChangeEvent::new_alter_materialized_view_log_purge_event,
     )
 }
 
@@ -1911,6 +2077,10 @@ pub fn init_m_view_session(
     current_db: &str,
     resource_group: &str,
 ) -> Result<MViewSessionRestore, tidb_terror::MysqlError> {
+    let max_increment = tidb_variable::sysvar::get_sys_var("div_precision_increment").map_or(0, |var| var.max_value);
+    if !u64::try_from(mview_info.definition_div_precision_increment).is_ok_and(|value| value <= max_increment) {
+        return Err(tidb_terror::MysqlError::unknown("materialized view: invalid maintenance numeric metadata"));
+    }
     mview_info
         .definition_time_zone
         .get_location()
@@ -2756,7 +2926,7 @@ pub(super) fn on_create_materialized_view(
             let infos: Vec<(i64, i64)> = extra.iter().map(|(schema, table)| (*schema, table.id)).collect();
             let mut write = update_schema_version(txn, active, &infos)?;
             *table_handle.write() = mview.clone();
-            async_notify_event(txn, SchemaChangeEvent::create_table(mview.clone_like_go()), &active.job, NO_SUB_JOB)?;
+            async_notify_event(txn, SchemaChangeEvent::new_create_table_event(mview.clone_like_go()), &active.job, NO_SUB_JOB)?;
             if let Err(error) = prewrite_create_materialized_view_refresh_info(sessions, mview.id) {
                 active.job.state = JobState::ROLLINGBACK;
                 return Err(error);
@@ -3151,7 +3321,7 @@ pub(super) fn on_alter_materialized_view_refresh(
             }
             Some(())
         },
-        SchemaChangeEvent::alter_materialized_view_refresh,
+        SchemaChangeEvent::new_alter_materialized_view_refresh_event,
     )
 }
 
@@ -3175,7 +3345,7 @@ pub(super) fn on_alter_materialized_view_attributes(
             info.alert_refresh_failed = args.alert_refresh_failed;
             Some(())
         },
-        SchemaChangeEvent::alter_materialized_view_attributes,
+        SchemaChangeEvent::new_alter_materialized_view_attributes_event,
     )
 }
 
@@ -3613,7 +3783,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
     let mut write = update_schema_version(txn, active, &info_ids)?;
     async_notify_event(
         txn,
-        SchemaChangeEvent::mview_refresh_out_of_place_cutover(
+        SchemaChangeEvent::new_mview_refresh_out_of_place_cutover_event(
             new_mview.clone_like_go(),
             old.clone_like_go(),
             new_mlog.as_ref().map(TableInfo::clone_like_go),
@@ -3831,32 +4001,101 @@ mod mview_worker_tests {
     use super::FieldTypeFlags;
     use tidb_datatype::{FieldType, FieldTypeCode};
 
-    fn usage(sql: &str, column: &str) -> super::MvColumnUsage {
-        super::analyze_mv_column_usage(&super::parse_select_from_sql(sql).unwrap(), column)
+    fn change(old: tidb_model::ColumnInfo, new: tidb_model::ColumnInfo) -> super::MvColumnChange {
+        super::MvColumnChange { old, new }
     }
 
+    /// Go master `TestAnalyzeMVColumnUsageGroupKeys`.
     #[test]
-    fn test_analyze_mv_column_usage_group_by_alias() {
-        let usage = usage("select a as k, count(1) from t group by k", "a");
-        assert_eq!(usage.unsupported_reason, "");
-        assert_eq!(usage.direct_output_offsets, vec![0]);
-        assert!(usage.is_group_key);
+    fn test_analyze_mv_column_usage_group_keys() {
+        let column = |not_null: bool| {
+            let mut field_type = FieldType::new(FieldTypeCode::Long);
+            if not_null {
+                field_type.add_flags(FieldTypeFlags::NOT_NULL);
+            }
+            tidb_model::ColumnInfo { name: "a".into(), field_type, ..Default::default() }
+        };
+        for sql in [
+            "select a as k, count(1) from t group by k",
+            "select a, count(1) from t group by 1",
+            "select a, count(c), count(1) from t where b > 0 and a > 0 group by a",
+        ] {
+            let select = super::parse_select_from_sql(sql, 0).unwrap();
+            let changes = [change(column(true), column(false))];
+            let mut checker =
+                super::MvExprChangeChecker { changes: &changes, op: "", view_name: "", affected: false, where_columns: Vec::new() };
+            let error = checker.check_select(&select).expect_err(sql).message;
+            assert!(error.contains("nullability of group keys"), "{sql}: {error}");
+        }
     }
 
+    /// Go master `TestAnalyzeMVColumnUsageScalarExpressions`.
     #[test]
-    fn test_analyze_mv_column_usage_where_reference_unsupported() {
-        let usage = usage("select a, count(1) from t where b > 0 group by a", "b");
-        assert_eq!(usage.unsupported_reason, "WHERE clause");
-        assert!(usage.direct_output_offsets.is_empty());
-        assert!(!usage.is_group_key);
-    }
-
-    #[test]
-    fn test_analyze_mv_column_usage_group_by_ordinal() {
-        let usage = usage("select a, count(1) from t group by 1", "a");
-        assert_eq!(usage.unsupported_reason, "");
-        assert_eq!(usage.direct_output_offsets, vec![0]);
-        assert!(usage.is_group_key);
+    fn test_analyze_mv_column_usage_scalar_expressions() {
+        const QUERY: &str = "select a, count(c), count(1) from t where b > 0 and a > 0 group by a";
+        // "Exercise expression positions independently of CREATE MV's current
+        // syntax restrictions."
+        const EXPRESSIONS: &str = "select sum(abs(b)), count(1) from t where c > 0 and d > '0' group by length(a)";
+        const COUNT: &str = "select count(1) from t where ";
+        let filter = |condition: &str| format!("{COUNT}{condition} group by k");
+        for (name, sql, columns, affected, reject_col) in [
+            ("unreferenced", QUERY.to_owned(), &["unused"][..], false, ""),
+            ("filter", QUERY.to_owned(), &["b"], true, ""),
+            ("aggregate", QUERY.to_owned(), &["c"], true, ""),
+            ("multiple_columns", QUERY.to_owned(), &["a", "b", "c"], true, ""),
+            ("group_expression", EXPRESSIONS.to_owned(), &["a"], true, "a"),
+            ("aggregate_expression", EXPRESSIONS.to_owned(), &["b"], true, "b"),
+            ("unrelated_expressions", EXPRESSIONS.to_owned(), &["c"], true, ""),
+            ("mixed_comparisons", EXPRESSIONS.to_owned(), &["c", "d"], true, "c, d"),
+            ("null_predicates", filter("(a) is null or b is not null"), &["a", "b"], true, ""),
+            ("null_expression", filter("abs(b) is null"), &["b"], true, "b"),
+            ("signed_literals", filter("b > -1 and +(2) >= b"), &["b"], true, ""),
+            ("integer_limits", filter("-9223372036854775808 <= b and b < +18446744073709551615"), &["b"], true, ""),
+            ("negative_overflow", filter("b > -9223372036854775809"), &["b"], true, "b"),
+            ("signed_decimal", filter("b > -1.5"), &["b"], true, "b"),
+            ("negated_column", filter("-b > 0"), &["b"], true, "b"),
+            ("signed_expression", filter("b > -(1 + 2)"), &["b"], true, ""),
+            ("column_comparison", filter("a > b"), &["b"], true, ""),
+            ("nested_arithmetic", filter("abs(a + b) - (a * b) > 0"), &["a", "b"], true, ""),
+            ("unsupported_child", filter("a + abs(b) > 0"), &["a", "b"], true, "a, b"),
+            ("unrelated_child", filter("a + abs(b) > 0"), &["a"], true, ""),
+            ("bare_predicate", filter("b"), &["b"], true, "b"),
+        ] {
+            let select = super::parse_select_from_sql(&sql, 0).unwrap();
+            let mut base = super::TableInfo { name: tidb_ast::CiString::new("t"), ..Default::default() };
+            let mut changes = Vec::new();
+            let infos = ["a", "b", "c", "d", "k", "unused"].iter().enumerate().map(|(offset, column)| {
+                let old = tidb_model::ColumnInfo {
+                    id: i64::try_from(offset).unwrap() + 1,
+                    offset: i64::try_from(offset).unwrap(),
+                    state: tidb_model::SchemaState::PUBLIC,
+                    name: (*column).into(),
+                    field_type: FieldType::new(FieldTypeCode::Long),
+                    ..Default::default()
+                };
+                let mut info = old.clone();
+                if columns.contains(column) {
+                    info.field_type = FieldType::new(FieldTypeCode::LongLong);
+                    changes.push(change(old, info.clone()));
+                }
+                info
+            });
+            base.columns = infos.collect::<Vec<_>>().into();
+            let mut checker =
+                super::MvExprChangeChecker { changes: &changes, op: "MODIFY COLUMN", view_name: "mv", affected: false, where_columns: Vec::new() };
+            let ctx = tidb_ddl_build::table_info_build::default_ddl_statement_context();
+            let build_ctx = tidb_ddl_build::metabuild::new_metabuild_context_with_sctx(&ctx);
+            let result = checker.check_select(&select).and_then(|()| checker.check_predicate(&build_ctx, "", &base, &select));
+            match result {
+                Ok(()) => assert_eq!(reject_col, "", "{name}"),
+                Err(error) => assert!(
+                    !reject_col.is_empty() && error.message.contains(&format!("on column {reject_col} may change")),
+                    "{name}: {}",
+                    error.message
+                ),
+            }
+            assert_eq!(checker.affected, affected, "{name}");
+        }
     }
 
     #[test]
@@ -4051,6 +4290,26 @@ mod mview_worker_tests {
             assert!(keep, "{name}");
             assert_eq!(expected, value, "{name}");
         }
+
+        let mut definition = tidb_model::table::MaterializedViewInfo {
+            definition_time_zone: tidb_model::TimeZoneLocation::new("UTC", 0),
+            ..Default::default()
+        };
+        let restore = super::init_m_view_session(&mut sess_vars, &definition, "mv_db", "mv_group").unwrap();
+        assert_eq!(tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT, i64::from(sess_vars.div_precision_increment()));
+        let (value, keep) = sess_vars.get_session_states_system_var("div_precision_increment").unwrap();
+        assert!(keep);
+        assert_eq!("0", value);
+        worker_vars.set_system_var("div_precision_increment", value).unwrap();
+        assert_eq!(sess_vars.div_precision_increment(), worker_vars.div_precision_increment());
+        restore.restore(&mut sess_vars);
+        assert_eq!(2, sess_vars.div_precision_increment());
+
+        definition.definition_div_precision_increment =
+            i64::try_from(tidb_variable::sysvar::get_sys_var("div_precision_increment").unwrap().max_value).unwrap() + 1;
+        let error = super::init_m_view_session(&mut sess_vars, &definition, "mv_db", "mv_group").err().unwrap();
+        assert!(error.error_string().contains("invalid maintenance numeric metadata"), "{error}");
+        assert_eq!(2, sess_vars.div_precision_increment());
     }
 
     #[test]
@@ -4062,24 +4321,9 @@ mod mview_worker_tests {
         }
     }
 
-    struct EmptySnapshot;
-
-    impl tidb_infoschema::cluster_catalog::MetaSnapshot for EmptySnapshot {
-        fn get(&mut self, _: &[u8]) -> Result<Option<Vec<u8>>, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(None)
-        }
-
-        fn scan_prefix(
-            &mut self,
-            _: &[u8],
-        ) -> Result<tidb_infoschema::cluster_catalog::MetaPairs, tidb_infoschema::cluster_catalog::ClusterCatalogError> {
-            Ok(Vec::new())
-        }
-    }
-
     /// Go `mockstore.NewMockStore()` + `kv.RunInNewTxn` + `meta.NewMutator`.
     fn run_in_new_txn(f: impl FnOnce(&mut super::JobTxn<'_>)) {
-        let mut store = EmptySnapshot;
+        let mut store = crate::job_txn::EmptySnapshot;
         let mut txn = super::JobTxn::new(&mut store, 1, crate::job_txn::unused_step_session(crate::StartMode::Normal));
         f(&mut txn);
     }

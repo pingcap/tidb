@@ -32,7 +32,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_cast(&mut self) -> PResult<Expr> {
         self.advance(); // CAST
         self.expect_op("(")?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         self.expect_kw(kw::AS)?;
         let cast_type = self.parse_cast_type()?;
         let array = self.parse_array_suffix();
@@ -52,7 +52,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_convert(&mut self) -> PResult<Expr> {
         let name = tidb_ast::Name::new(&*self.bump().text);
         self.expect_op("(")?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         if self.is_kw(kw::USING) {
             self.advance();
             let charset = self.parse_charset_name()?;
@@ -82,7 +82,7 @@ impl<'sql> Parser<'sql> {
     /// `BINARY -\`a\``, wrapping the whole unary-minus expression).
     pub(crate) fn parse_binary_operator(&mut self) -> PResult<Expr> {
         self.advance(); // BINARY
-        let expr = self.parse_expr(prec::UNARY)?;
+        let expr = self.parse_expression(prec::UNARY)?;
         Ok(Expr::Cast(CastExpr {
             expr: Box::new(expr),
             cast_type: CastType::Binary { len: None },
@@ -102,7 +102,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_json_sum_crc32(&mut self) -> PResult<Expr> {
         self.advance(); // JSON_SUM_CRC32
         self.expect_op("(")?;
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         self.expect_kw(kw::AS)?;
         let cast_type = self.parse_cast_type()?;
         if !self.parse_array_suffix() {

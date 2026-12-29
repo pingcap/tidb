@@ -111,6 +111,12 @@ pub trait RegionStore: Send + Sync + std::fmt::Debug {
         None
     }
 
+    /// Go's `store.(regionCacheStore)`: `None` for a store without a region
+    /// cache.
+    fn region_cache_store(&self) -> Option<&dyn crate::driver::tikv_store::RegionCacheStore> {
+        None
+    }
+
     /// client-go `SplitRegions(keys, scatter, tableID)`: the ids of the
     /// regions the split produced -- one per region it created, as client-go
     /// drops each response's last region -- and the error that stopped it

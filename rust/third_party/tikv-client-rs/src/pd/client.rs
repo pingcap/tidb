@@ -147,7 +147,9 @@ pub trait PdClient: Send + Sync + 'static {
                     break;
                 }
             };
-            let mut grouped = vec![key.into()];
+            let expected = if groups.is_empty() { keys.size_hint().0 } else { 0 };
+            let mut grouped = Vec::with_capacity(1 + expected);
+            grouped.push(key.into());
             while let Some(key) = keys.next_if(|key| region.contains(key.as_ref())) {
                 grouped.push(key.into());
             }
@@ -750,6 +752,15 @@ pub trait PdClient: Send + Sync + 'static {
     }
 
     async fn invalidate_region_cache(&self, ver_id: RegionVerId);
+
+    /// The refresh of this client's region cache for `store`; `None` for a
+    /// client without one.
+    fn store_cache_refresher(
+        &self,
+        _store: crate::tikv::RefreshedStore,
+    ) -> Option<Box<dyn crate::tikv::StoreCacheRefresh>> {
+        None
+    }
 
     /// Source `InvalidateCachedRegionWithReason`.
     async fn invalidate_cached_region_with_reason(
@@ -1925,6 +1936,13 @@ where
 
     fn resource_control_slot(&self) -> Option<&crate::resource_control::StoreResourceControl> {
         Some(&self.resource_control)
+    }
+
+    fn store_cache_refresher(
+        &self,
+        store: crate::tikv::RefreshedStore,
+    ) -> Option<Box<dyn crate::tikv::StoreCacheRefresh>> {
+        Some(Box::new(crate::tikv::StoreCacheRefresher::new(self.region_cache(), store)))
     }
 
     async fn split_regions(

@@ -229,7 +229,7 @@ fn reporter(
         Some(tidb_tablecodec::table_key::encode_row_key_with_handle(physical_id, &TableHandle::from(handle).record_handle()))
     };
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
-        let values = idx_row.values[..idx_meta.columns.len().min(idx_row.values.len())].to_vec();
+        let values = &idx_row.values[..idx_meta.columns.len().min(idx_row.values.len())];
         table
             .gen_index_key(index_id, values, Some(&TableHandle::from(&idx_row.handle)), physical_id, zone)
             .ok()

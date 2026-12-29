@@ -24,6 +24,7 @@ The baseline, docs/parity/go-shape.tsv, may only shrink. An entry may grow by
 Code lines leave out blank and comment lines, in both languages.
 """
 import collections
+import itertools
 import os
 import re
 import sys
@@ -35,10 +36,12 @@ MERGED_FLOOR, MERGED_NAMES = 100, 4
 TWICE_FLOOR = 15
 SLACK = 1.05
 
+GENERATED = re.compile(r'// BEGIN GENERATED.*?// END GENERATED', re.S)
 GO_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\'', re.S)
 RUST_TOKEN = re.compile(
     r'//[^\n]*|/\*.*?\*/|b?r(#*)".*?"\1|b?"(?:\\.|[^"\\])*"|b?\'(?:\\(?:x[0-9a-fA-F]{2}|u\{[^}]*\}|.)|[^\'\\\n])\'', re.S)
 RUST_FN = re.compile(r'^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|const\s+|async\s+|unsafe\s+|extern\s+"[^"]*"\s+)*fn\s+(\w+)', re.M)
+GO_MAP = re.compile(r'^var\s+(\w+)\s*=\s*map\[', re.M)
 GO_FN = re.compile(r'^func\s+(?:\([^)]*\)\s*)?(\w+)', re.M)
 CLAIM = re.compile(r"\s*/// Go(?:'s| master's)? `(?:[(*\w)]+\.)*(\w+)(?:\(\))?`(?:[.:]| \()")
 CITE = re.compile(r"Go(?:'s| master)? `((?:[(*\w)]+\.)*)(\w+)(?:\(\))?`")
@@ -77,15 +80,21 @@ def read(path):
 
 
 def go_functions(tree):
-    """Lowercase name -> code sizes of the Go functions so named."""
+    """Lowercase name -> code sizes of the Go functions, and of the package
+    maps that Rust writes as a lookup function, so named."""
     sizes = collections.defaultdict(list)
     roots = [os.path.join(tree, part) for part in ("pkg", "br", "cmd", "lightning", "dumpling")]
-    for path in (p for root in roots for p in files(root, ".go", {"testdata", "tests"})):
+    paths = [p for root in roots for p in files(root, ".go", {"testdata", "tests"})]
+    # The hand-written parser is Go code of this repository only.
+    parser = os.path.join(os.path.dirname(ROOT), "pkg", "parser")
+    paths += [os.path.join(parser, name) for name in sorted(os.listdir(parser))
+              if name.endswith(".go") and not os.path.exists(os.path.join(tree, "pkg", "parser", name))]
+    for path in paths:
         if path.endswith("_test.go"):
             continue
         text = read(path)
         code = blank(text, GO_TOKEN)
-        for m in GO_FN.finditer(code):
+        for m in itertools.chain(GO_FN.finditer(code), GO_MAP.finditer(code)):
             line_end = code.find('\n', m.end())
             end = code.find('\n}', m.end())
             if code[m.start():line_end].rstrip().endswith('}') or end < 0:
@@ -161,6 +170,8 @@ def rust_functions():
     """(path, name, claim, code lines, doc cites, all cites) of product code."""
     out = []
     for path, text, code, start, name, _, end in product_functions(product_sources(os.path.join(ROOT, "crates"))):
+        if any(m.start() < start < m.end() for m in GENERATED.finditer(text)):
+            continue
         doc = doc_start(text, start)
         claim = CLAIM.match(text, doc)
         out.append((

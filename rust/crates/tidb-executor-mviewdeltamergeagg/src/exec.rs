@@ -258,6 +258,8 @@ pub struct Exec<'a> {
     pub min_max_recompute: Option<crate::recompute::MinMaxRecomputeExec>,
     /// Go `WorkerCnt`; `<= 0` takes the session's executor concurrency.
     pub worker_cnt: i64,
+    /// Go `e.Ctx().GetSessionVars().GetDivPrecisionIncrement()`.
+    pub div_precision_increment: u32,
     /// Go `Writer`; when unset, `Open` writes through `target_table`, or
     /// nowhere (Go's `noopWriter`) without one.
     pub writer: Option<Box<dyn ResultWriter + 'a>>,
@@ -318,6 +320,7 @@ impl<'a> Exec<'a> {
             delta_agg_col_count: 0,
             min_max_recompute: None,
             worker_cnt: 0,
+            div_precision_increment: tidb_vardef::defaults::DEF_DIV_PRECISION_INCREMENT as u32,
             writer: None,
             target_table: None,
             target_handle_cols: None,
@@ -482,6 +485,7 @@ impl<'a> Exec<'a> {
             let merger = match agg_name {
                 names::COUNT => self.build_count_merger(mapping, &col_id_to_computed_idx, &child_types)?,
                 names::SUM => self.build_sum_merger(mapping, &col_id_to_computed_idx, &child_types)?,
+                names::AVG => self.build_avg_merger(mapping, &col_id_to_computed_idx, &child_types)?,
                 names::MIN | names::MAX => {
                     if self.min_max_recompute.is_none() {
                         return Err(err(format!("{agg_name} merge requires MinMaxRecompute metadata")));

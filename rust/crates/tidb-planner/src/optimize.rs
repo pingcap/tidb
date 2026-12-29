@@ -92,7 +92,7 @@ pub fn should_try_engine_restricted_rounds(ctx: &StmtContext) -> bool {
     let signals = ctx.alternative_logical_plan_signals();
     signal(&signals.mixed_storage_engines)
         && !signal(&signals.has_store_type_hint)
-        && !crate::optimizer::OptimizeContext::optimizer_cost_env(ctx)
+        && !crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
             .session
             .mpp_enforced
 }
@@ -204,7 +204,7 @@ pub const ALTERNATIVE_ROUNDS: [AlternativeRound; 8] = [
         enabled: |ctx| {
             should_try_engine_restricted_rounds(ctx)
                 && !signal(&ctx.alternative_logical_plan_signals().missing_tiflash_path)
-                && crate::optimizer::OptimizeContext::optimizer_cost_env(ctx)
+                && crate::stmt_ctx::PlannerStmtCtx::optimizer_cost_env(ctx)
                     .session
                     .mpp_allowed
         },
@@ -426,9 +426,6 @@ pub struct BuilderParts<'a> {
     pub registry: &'a ScalarSubqueryRegistry,
     /// The executor's half.
     pub hooks: &'a dyn PlanningHooks,
-    /// Called when an UPDATE/DELETE build allocates its root (see
-    /// [`PlanBuilder::on_delete_root`]).
-    pub on_delete_root: Option<&'a dyn Fn()>,
 }
 
 /// What Go keeps in `SessionVars` while it plans one statement: the plan and
@@ -463,7 +460,6 @@ impl PlanState {
             session_ctx: None,
             registry: &self.registry,
             hooks,
-            on_delete_root: None,
         }
     }
 
@@ -510,7 +506,7 @@ impl BuilderParts<'_> {
             self.column_ids,
             &self.ctx.session_zone(),
         )?;
-        let (physical, cost) = crate::optimizer::physical_optimize(
+        let (physical, cost) = crate::optimizer::do_optimize_physical(
             &logical,
             self.plan_ids,
             self.column_ids,
@@ -580,7 +576,6 @@ impl BuilderParts<'_> {
             ctx.static_partition_prune(),
         );
         builder.set_dynamic_prune_fallback(&prune_fallback);
-        builder.on_delete_root = self.on_delete_root;
         // Go `PlanBuilder.Build`: `b.optFlag |= FlagPruneColumns` for every
         // statement, which each evaluated subquery's `DoOptimize` reads.
         builder.add_opt_flag(tidb_planner_core_rule::flags::PRUNE_COLUMNS);
@@ -615,6 +610,11 @@ pub fn dynamic_prune_fallback(
 ) -> bool {
     let global_stats_ready = crate::stats::stats_table::table_statistics(ctx, catalog, table_id)
         .is_some_and(|statistics| statistics.last_analyze_version > 0);
+    tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44262, if ctx.skip_missing_partition_stats() { "ON" } else { "OFF" });
+    if ctx.optimizer_fix_control().get_str(tidb_fixcontrol::FIX_44262).is_none() {
+        // The variable supplies the value while the fix control is unset.
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS);
+    }
     let allow_dynamic_without_stats = ctx.optimizer_fix_control().get_bool_with_default(
         tidb_fixcontrol::FIX_44262,
         ctx.skip_missing_partition_stats(),
@@ -689,22 +689,7 @@ fn evaluate_subquery(
             eval_ctx: register(physical),
         });
     }
-    // Go executor.EvalSubqueryFirstRow prevents evaluated constants from
-    // surviving into a later EXECUTE with a different snapshot.
-    if parts.use_plan_cache {
-        ctx.set_skip_plan_cache("query has uncorrelated sub-queries is un-cacheable");
-    }
-    // Go `EvalSubqueryFirstRow`'s deferred `PreprocessSubQueries++` and
-    // `DurationPreprocessSubQuery += time.Since(begin)`, error or not.
-    let begin_evaluation = tidb_goruntime::time::Instant::now();
-    // Go `EvalSubqueryFirstRow`'s region: the subquery's executors run
-    // under it.
-    let region = tidb_tracing::start_thread_region_ex("executor.EvalSubQuery");
-    let evaluated = run(&mut physical, catalog, ctx);
-    region.end();
-    ctx.phase_durations()
-        .add_preprocess_sub_query(begin_evaluation.elapsed());
-    let (row, has_row) = evaluated.map_err(driver_error_to_plan)?;
+    let (row, has_row) = run(&mut physical, catalog, ctx).map_err(driver_error_to_plan)?;
     let eval_ctx = register(physical);
     Ok(EvaluatedSubquery {
         column_ids: output_col_ids,
@@ -900,15 +885,15 @@ pub enum BuildVisits<'a> {
     /// (`CheckPrivilege`, `CheckTableLock`) between `buildLogicalPlan` and
     /// `DoOptimize`.
     Check,
-    /// PREPARE's build of a DML, which Go checks at EXECUTE.
+    /// PREPARE's build of a DML: the visit infos are kept for the statement's
+    /// executions.
     Collect(&'a mut Vec<VisitInfo>),
     /// A build that is no statement's: an inspection's, or a foreign-key
     /// cascade's (Go's `buildFKCascadePlan` checks no privileges).
     Discard,
 }
 
-/// The part of Go `buildAndOptimizeLogicalPlanRound` every query build runs,
-/// a DML's read included: `buildLogicalPlan`, the statement's privilege
+/// Go `buildAndOptimizeLogicalPlanRound` of a query: `buildLogicalPlan`, the statement's privilege
 /// check (once: `checked`), and `core.DoOptimize` with the plan's cost.
 ///
 /// # Errors
@@ -923,7 +908,7 @@ pub fn build_and_optimize_logical_plan_round(
 ) -> Result<(LogicalPlan, PhysicalPlan, f64), PlanError> {
     use std::sync::atomic::Ordering;
     let ctx = parts.ctx;
-    let (plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
+    let (mut plan, found_rows_plan, opt_flag, built_visits, table_mode_check_tables) =
         crate::statement_plan::timed_build(ctx, || build_logical_plan(parts, query, None))?;
     // Go `buildAndOptimizeLogicalPlanRound`: `CheckPrivilege` and
     // `CheckTableLock` over `builder.GetVisitInfo()`, once for the statement,
@@ -949,6 +934,11 @@ pub fn build_and_optimize_logical_plan_round(
         }
         *checked = true;
     }
+    // Go `core.RecheckCTE(logic)`: only a query's own plan says which CTEs
+    // it alone reads. A write's read, an evaluated subquery and the
+    // found-rows plan go to `DoOptimize` without it, and no predicate is
+    // pushed into the CTEs only they read.
+    tidb_planner_core_operator_logicalop::cte::recheck_cte(&mut plan);
     // Go `buildAndOptimizeLogicalPlanRound`: the optimization clock starts
     // before the first `DoOptimize` of a logical plan.
     ctx.phase_durations().begin_optimize();
@@ -1061,16 +1051,6 @@ pub fn optimize_query_stmt(
     let (catalog, current_db, ctx) = (parts.catalog, parts.current_database, parts.ctx);
     if let (tidb_ast::QueryStmt::Select(select), true) = (query, ctx.isolation_read_contains_tikv())
     {
-        // Go `TryFastPlan`'s `checkFastPlanPrivilege(..., mysql.SelectPriv)`.
-        let fast_plan_privilege = |database: &str, table: &str| {
-            crate::privilege_check::check_fast_plan_privilege(
-                ctx,
-                catalog,
-                database,
-                table,
-                &[tidb_mysql::SelectPriv],
-            )
-        };
         let fast = match crate::point_get_plan::handed_point_plan(
             ctx,
             crate::point_get_plan::PointPlanKind::Select,
@@ -1079,13 +1059,7 @@ pub fn optimize_query_stmt(
             // prefetch already tried (`PointPlanKey`), not `TryFastPlan`
             // again.
             Some(handed) => handed.plan.clone(),
-            None => crate::point_get_plan::try_fast_plan_checked(
-                select,
-                catalog,
-                current_db,
-                ctx,
-                &fast_plan_privilege,
-            )?,
+            None => crate::point_get_plan::try_fast_plan(select, catalog, current_db, ctx)?,
         };
         // Go `Optimize`: `core.RecordFastPlanMaskingPolicyReads`; a plan it
         // refuses takes the normal planning.
@@ -1515,8 +1489,8 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
     ///
     /// When the catalog is unavailable.
     fn plan_cache_catalog(&self) -> Result<PlanCacheCatalog<'_>, DriverError>;
-    /// A statement context for a non-DML statement.
-    fn non_prepared_statement_context(&self) -> StmtContext;
+    /// The context a non-prepared plan-cache miss plans `statement` under.
+    fn non_prepared_statement_context(&self, statement: &Stmt) -> StmtContext;
     /// The context a prepared EXECUTE's plan-cache miss plans `statement`
     /// under.
     fn prepared_miss_statement_context(&self, statement: &Stmt) -> StmtContext;
@@ -1536,24 +1510,6 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         &self,
         catalog: &'a tidb_infoschema::SessionExtendedInfoSchema,
     ) -> Box<dyn PlanningHooks + 'a>;
-
-    /// Execute-time prepared-cache policy from Go `GetPlanFromPlanCache`.
-    /// The explicit statement hint and `hint_only` strategy are evaluated for
-    /// every EXECUTE because the strategy may change after PREPARE.
-    #[must_use]
-    fn prepared_plan_cache_allowed_for_statement(&self, statement: &Stmt) -> bool {
-        if !self.get_session_vars().enable_prepared_plan_cache() {
-            return false;
-        }
-        let hints = self.parse_statement_hints_without_catalog(
-            statement,
-            self.get_session_vars().current_db.as_str(),
-        );
-        if hints.ignore_plan_cache {
-            return false;
-        }
-        !self.get_session_vars().plan_cache_strategy_is_hint_only() || hints.use_plan_cache
-    }
 
     /// Why Go's prepared plan cache refuses this EXECUTE, as its warning
     /// names it: the `hint_only` strategy without `use_plan_cache()`
@@ -1629,7 +1585,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         // not change the schema version. Recheck the resolved targets on
         // every execution, including cache misses."
         let lookup_start = tidb_goruntime::time::Instant::now();
-        {
+        let cached = {
             let Ok(mut catalog) = self.plan_cache_catalog() else {
                 return Ok(None);
             };
@@ -1645,7 +1601,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                 catalog = reopened;
             }
             let hooks = self.planning_hooks(&catalog);
-            if let Some(cached) = plan.bind_cached_for_statement(
+            plan.bind_cached_for_statement(
                 &*hooks,
                 self.plan_cache_rebuild(),
                 values,
@@ -1654,22 +1610,32 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                 &crate::plan_cache_utils::plan_cache_dirty_tables(self),
                 &environment,
                 statement,
-            ) {
-                // Go `GetPlanFromPlanCache`'s hit arm (prepared label).
-                // `lookupPlanCache`'s defer observes the lookup duration on
-                // hits only, for the prepared and non-prepared paths alike.
-                tidb_planner_core_metrics::inc_plan_cache_hit(false);
-                tidb_planner_core_metrics::get_plan_cache_lookup_duration(
-                    self.plan_cache_rebuild().uses_instance(),
-                )
-                .observe(lookup_start.elapsed().as_secs_f64());
-                return Ok(Some(cached));
-            }
+            )
+        };
+        let execution = match cached {
+            Some(cached) => Ok(Some(cached)),
+            None => self.generate_new_plan(plan, values, &environment, statement, binding, None),
+        };
+        self.count_plan_cache_lookup(execution.as_ref().ok().and_then(Option::as_ref), false, lookup_start);
+        execution
+    }
+
+    /// Go `adjustCachedPlan`'s hit counter, or `generateNewPlan`'s miss
+    /// counter when no entry served the execution. `lookupPlanCache`'s defer
+    /// observes the lookup duration on hits only.
+    fn count_plan_cache_lookup(
+        &mut self,
+        execution: Option<&crate::plan_cache::PlanCacheExecution>,
+        non_prepared: bool,
+        lookup_start: tidb_goruntime::time::Instant,
+    ) {
+        if !execution.is_some_and(crate::plan_cache::PlanCacheExecution::cache_hit) {
+            tidb_planner_core_metrics::plan_cache_miss_counter(non_prepared).inc();
+            return;
         }
-        // Go's miss arm: the replan is recorded on the miss counter
-        // (plan_cache.go:366).
-        tidb_planner_core_metrics::plan_cache_miss_counter(false).inc();
-        self.generate_new_plan(plan, values, &environment, statement, binding, None)
+        tidb_planner_core_metrics::inc_plan_cache_hit(non_prepared);
+        tidb_planner_core_metrics::get_plan_cache_lookup_duration(self.plan_cache_rebuild().uses_instance())
+            .observe(lookup_start.elapsed().as_secs_f64());
     }
 
     /// Go `generateNewPlan`: a new plan over `statement`, the one a matched
@@ -1745,7 +1711,7 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
         // as the PREPARE path does, then reacquire the catalog.
         let planner_context = match non_prepared {
             Some(always_warn) => {
-                let ctx = self.non_prepared_statement_context().with_non_prepared_plan_cache();
+                let ctx = self.non_prepared_statement_context(statement).with_non_prepared_plan_cache();
                 if always_warn { ctx.with_always_warn_skip_plan_cache() } else { ctx }
             }
             None => self.prepared_miss_statement_context(statement),
@@ -1913,22 +1879,11 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
             )
         };
         let execution = match cached {
-            Some(execution) => {
-                // Go `GetPlanFromPlanCache`'s hit arm; `lookupPlanCache`'s
-                // defer observes the lookup duration on hits only.
-                tidb_planner_core_metrics::inc_plan_cache_hit(true);
-                tidb_planner_core_metrics::get_plan_cache_lookup_duration(
-                    self.plan_cache_rebuild().uses_instance(),
-                )
-                .observe(lookup_start.elapsed().as_secs_f64());
-                Some(execution)
-            }
-            None => {
-                // Go's miss arm re-plans; its miss counter records the replan.
-                tidb_planner_core_metrics::plan_cache_miss_counter(true).inc();
-                // A statement the cache cannot plan reports why on the
-                // ordinary path.
-                self.generate_new_plan(
+            Some(execution) => Some(execution),
+            // A statement the cache cannot plan reports why on the ordinary
+            // path.
+            None => self
+                .generate_new_plan(
                     &plan,
                     &parameterized.values,
                     &environment,
@@ -1937,9 +1892,9 @@ pub trait PlanCacheContext: crate::plan_cache_utils::PlanCacheSessionContext + c
                     Some(always_warn),
                 )
                 .ok()
-                .flatten()
-            }
+                .flatten(),
         };
+        self.count_plan_cache_lookup(execution.as_ref(), true, lookup_start);
         Ok(execution.map(|execution| (execution, requests)))
     }
 

@@ -481,12 +481,7 @@ fn restore_lock(out: &mut String, lock: &Option<SelectLock>, context: &RestoreCo
     }));
     if !lock.of.is_empty() {
         out.push_str(&keyword(" OF "));
-        for (i, path) in lock.of.iter().enumerate() {
-            if i > 0 {
-                out.push_str(", ");
-            }
-            restore_table_name(path, out, context);
-        }
+        crate::select::restore_table_names(&lock.of, out, context);
     }
     match lock.wait {
         LockWait::Default => {}
@@ -632,7 +627,7 @@ pub(crate) fn restore_by_item_expr_with_context(
 }
 
 /// Restores an `ORDER BY` clause (nothing if empty).
-fn restore_order_by(out: &mut String, items: &[OrderItem], context: &RestoreContext) {
+pub(crate) fn restore_order_by(out: &mut String, items: &[OrderItem], context: &RestoreContext) {
     if items.is_empty() {
         return;
     }

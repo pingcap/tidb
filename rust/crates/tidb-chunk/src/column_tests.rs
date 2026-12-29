@@ -672,9 +672,8 @@ fn var_len_append_get_string_bytes_null() {
 }
 
 /// The append side must produce the exact cell bytes Go's
-/// `Column.AppendEnum`/`AppendSet` produce, because the chunk-codec
-/// decoder (`tidb-codec`'s `decode_column_datums`) reads that layout: an
-/// 8-byte native-endian value followed by the element name.
+/// `Column.AppendEnum`/`AppendSet` produce, because the chunk codec
+/// sends the cells as they are: an 8-byte native-endian value followed by the element name.
 ///
 /// Captured from a real TiDB via a throwaway
 /// `TestZZDumpTablesPriv` (`go test -tags=intest ./pkg/executor/`), which
@@ -1688,9 +1687,9 @@ fn go_test_my_decimal() {
             let (d, error) = MyDecimal::from_float64(i as f64 * 1.1);
             assert!(error.is_none());
             let (sum, warning) =
-                Decimal::from_my_decimal(cell).add_mysql(&Decimal::from_my_decimal(&d));
+                Decimal::from_my_decimal(cell).decimal_add(&Decimal::from_my_decimal(&d));
             assert!(warning.is_none());
-            *cell = sum.to_chunk_my_decimal().expect("doubled decimal fits");
+            *cell = sum.to_my_decimal();
         }
     });
 

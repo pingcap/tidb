@@ -54,6 +54,12 @@ pub struct StatementCtxDetails {
     pub exec_details: std::sync::Arc<tikv_client::util::ExecDetails>,
     /// Go `ctx.Value(util.RUDetailsCtxKey)`.
     pub ru_details: std::sync::Arc<tikv_client::RuDetails>,
+    /// The RU v2 metrics of Go `ctx.Value(StmtExecDetailKey)`, where the
+    /// next attempt at a statement counts into the last one's.
+    pub ruv2_metrics: Option<std::sync::Arc<tidb_execdetails::ruv2_metrics::RUV2Metrics>>,
+    /// Go `ctx.Value(writeRetryKey{})`: the work of the attempt at the
+    /// statement that failed before this one.
+    pub(crate) write_retry_usage: Option<tidb_sessionctx::WriteRetryUsage>,
 }
 
 /// The system session of the account statement that is running.

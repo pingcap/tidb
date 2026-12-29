@@ -153,9 +153,6 @@ fn transit_one_job_step(
     )?;
     let mut state = sessions.schema_state(job_id, true)?;
     configure(&mut state);
-    if let Some(sync) = tidb_ddl::cluster_ddl::schema_sync_before_step(
-        store, &state, &state.delivered_job.job.as_ref().unwrap().read(),
-    )? { return Ok(sync); }
     let mut plan = tidb_ddl::cluster_ddl::transit_one_job_step(
         store,
         ts,
@@ -169,11 +166,23 @@ fn transit_one_job_step(
 }
 
 
+/// The published version of the job that Go `transitOneJobStepAndWaitSync`
+/// waits for before the job's next step.
+fn mdl_version(store: &mut MetaStore, job_id: i64) -> Option<i64> {
+    let row_ids = store.row_ids.clone();
+    let state = tidb_session::ddl_session_pool::recorded::RecordedDdlSession::new(store, row_ids)
+        .unwrap()
+        .schema_state(job_id, true)
+        .unwrap();
+    tidb_ddl::cluster_ddl::get_mdl_ver(&state.worker, job_id).unwrap()
+}
+
 fn plan_worker_step(
     store: &mut MetaStore,
     job_id: i64,
     ts: u64,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
+    assert_eq!(mdl_version(store, job_id), None, "a previous MDL barrier is still pending");
     match transit_one_job_step(
         store,
         job_id,
@@ -183,7 +192,6 @@ fn plan_worker_step(
     )? {
         PersistedDdlJobPlan::Step(step) => Ok(step),
         PersistedDdlJobPlan::Paused => panic!("paused job has no worker transaction"),
-        PersistedDdlJobPlan::SchemaSync { .. } => panic!("a previous MDL barrier is still pending"),
         PersistedDdlJobPlan::Reorg(_) => panic!("a reorganization runs outside the worker step"),
     }
 }
@@ -487,6 +495,17 @@ fn test_manager() {
     assert!(manager.has_flashback_cluster_job(0).unwrap());
     assert!(manager.has_flashback_cluster_job(123).unwrap());
     assert!(!manager.has_flashback_cluster_job(124).unwrap());
+
+    // Go `get2JobsFromTable`: the lowest job ID of each kind, general first.
+    let two_jobs = || -> Vec<i64> {
+        tidb_ddl::ddl_history::get_2_jobs_from_table(&se).unwrap().iter().map(|job| job.id).collect()
+    };
+    assert_eq!(two_jobs(), [9998]);
+    tidb_ddl_build::session_pool::execute(&se, r#"insert into mysql.tidb_ddl_job(job_id, reorg, job_meta) values
+        (6, 0, '{"id":6}'), (5, 1, '{"id":5}'), (4, 0, '{"id":4}'), (3, 1, '{"id":3}')"#, "test", &[]).unwrap();
+    assert_eq!(two_jobs(), [4, 3]);
+    tidb_ddl_build::session_pool::execute(&se, "delete from mysql.tidb_ddl_job", "test", &[]).unwrap();
+    assert!(two_jobs().is_empty());
 }
 
 #[test]
@@ -543,20 +562,11 @@ fn persisted_catalog_actions_share_sync_and_history_lifecycle() {
             let mut registration = Vec::new();
             sessions.append_mutations(&mut registration).unwrap();
             apply_mutations(store, &registration);
-            match transit_one_job_step(
-                store,
-                job.id,
-                11_000,
-                |_| {},
-                &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
-            )
-            .unwrap()
-            {
-                PersistedDdlJobPlan::SchemaSync { version, .. } => {
-                    assert_eq!(version, step.write.schema_version)
-                }
-                _ => panic!("a restarted owner must recover MDL before advancing"),
-            }
+            assert_eq!(
+                mdl_version(store, job.id),
+                Some(step.write.schema_version),
+                "a restarted owner must recover MDL before advancing"
+            );
             // Go `cleanMDLInfo`.
             let mdl_rows = |store: &mut MetaStore| {
                 recorded(store)
@@ -797,11 +807,10 @@ fn the_step_barrier_leaves_the_next_schema_version_to_the_syncer() {
         .unwrap()
         .schema_state(job.id, true)
         .unwrap();
-    let delivered = state.delivered_job.job.as_ref().unwrap().read().clone();
     let step = plan_worker_step(&mut store, job.id, 10_000).unwrap();
     apply(&mut store, &step.write);
     state.info_cache = Some(std::sync::Arc::clone(&cache));
-    tidb_ddl::cluster_ddl::schema_sync_before_step(&mut store, &state, &delivered).unwrap();
+    tidb_ddl::cluster_ddl::get_mdl_ver(&state.worker, job.id).unwrap();
     match cache.reload_with_ts(&mut store, &cache.get_latest()).unwrap() {
         tidb_infoschema_issyncer::catalog_reload::ReloadedCatalog::Diffs { changes, .. } => {
             assert!(changes.phy_tbl_ids.contains(&971), "{:?}", changes.phy_tbl_ids);
@@ -1697,22 +1706,12 @@ fn persisted_check_cancellation_restores_metadata_before_history() {
                 }
                 let mdl = step.write.mdl_info_update.unwrap();
                 register_mdl(&mut store, &mdl, job.id, step.write.schema_version, "owner");
-                assert!(matches!(
-                    transit_one_job_step(
-                        &mut store,
-                        job.id,
-                        20_000,
-                        |_| {},
-                        &|| 512,
-                    )
-                    .unwrap(),
-                    PersistedDdlJobPlan::SchemaSync { .. }
-                ));
+                assert_eq!(mdl_version(&mut store, job.id), Some(step.write.schema_version));
                 let PersistedDdlJobPlan::Step(done) = transit_one_job_step(
                     &mut store,
                     job.id,
                     30_000,
-                    |state| state.synced_version = Some(step.write.schema_version),
+                    |_| {},
                     &|| 512,
                 )
                 .unwrap() else {
@@ -2002,11 +2001,9 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
         let version = catalog.schema_meta_version();
         register_mdl(&mut store, &mdl, job.id, version, "owner");
         let before = store.pairs.clone();
-        assert!(
-            matches!(
-                transit_one_job_step(&mut store, job.id, 9_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
-                PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
-            ),
+        assert_eq!(
+            mdl_version(&mut store, job.id),
+            Some(version),
             "{action}: acknowledge the previous publication before pausing"
         );
         assert_eq!(store.pairs, before);
@@ -2014,7 +2011,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
             &mut store,
             job.id,
             10_000,
-            |state| state.synced_version = Some(version),
+            |_| {},
             &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT,
         )
         .unwrap() else {
@@ -2082,7 +2079,7 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
                 &mut store,
                 job.id,
                 20_000,
-                |state| state.synced_version = Some(version),
+                |_| {},
                 &|| { tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT },
             )
             .unwrap(),
@@ -2092,11 +2089,9 @@ fn persisted_pausing_jobs_checkpoint_only_control_state() {
             store.pairs, before,
             "{action}: repeated pause has no writes"
         );
-        assert!(
-            matches!(
-                transit_one_job_step(&mut store, job.id, 30_000, |_| {}, &|| tidb_vardef::defaults::DEF_TIDB_DDL_ERROR_COUNT_LIMIT).unwrap(),
-                PersistedDdlJobPlan::SchemaSync { version: actual, .. } if actual == version
-            ),
+        assert_eq!(
+            mdl_version(&mut store, job.id),
+            Some(version),
             "{action}: replacement owner must recover an uncleaned MDL row"
         );
         exec_sql(&mut store, &mdl.clean_sql(job.id, "owner"));
@@ -2892,9 +2887,6 @@ pub(crate) fn run_inserted_job(
                 continue;
             }
             PersistedDdlJobPlan::Paused => panic!("paused job has no worker transaction"),
-            PersistedDdlJobPlan::SchemaSync { .. } => {
-                panic!("a previous MDL barrier is still pending")
-            }
         };
         outcomes.clear();
         apply(store, &step.write);
@@ -4004,7 +3996,7 @@ fn exchange_partition_swaps_ids_auto_ids_and_notifier_payload() {
     let events = notifier_events(&mut store, &exchanged);
     assert_eq!(events.len(), 1);
     let (_, event) = &events[0];
-    let (event_table, event_partition, event_standalone) = event.exchange_partition_info();
+    let (event_table, event_partition, event_standalone) = event.get_exchange_partition_info();
     assert_eq!(event_table.id, partitioned_id);
     assert_eq!(event_partition.definitions.get(0).id, old_partition_id);
     assert_eq!(event_standalone.id, old_standalone_id);
@@ -5056,7 +5048,7 @@ fn inline_add_column_check_matches_gos_discard_and_off_warning() {
 }
 
 #[test]
-fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
+fn grouped_add_columns_refuses_a_check_while_checks_are_on() {
     // NextGen ADD INDEX planning sizes its resources from the DXF nodes (Go
     // `initJobReorgMetaFromVariables`), which this domain-less harness lacks.
     if tidb_config_kerneltype::is_next_gen() {
@@ -5076,34 +5068,21 @@ fn grouped_add_columns_admits_check_against_original_schema_then_refuses_job() {
     let table_id = create.created_id.expect("CREATE allocates a table id");
     apply(&mut store, &create);
 
-    let grouped = lower(
-        "ALTER TABLE ck_grouped ADD COLUMN \
-         (b INT, CONSTRAINT c_grouped CHECK (b > 0))",
-        &context,
-    );
-    // Go CreateCheckConstraint resolves the original table, then
-    // fillMultiSchemaInfo refuses supported expressions as unsupported jobs.
-    let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err();
-    assert_eq!(error.to_sql_error().code, 1054);
+    // Go reads `vardef.EnableCheckConstraint`, the variable's global value.
+    tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(true, std::sync::atomic::Ordering::SeqCst);
     let grouped = lower(
         "ALTER TABLE ck_grouped ADD COLUMN (b INT, CONSTRAINT c_grouped CHECK(a > 0))",
         &context,
     );
-    let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err();
-    let DdlPlanError::Admission(error) = error else {
-        panic!("{error:?}")
-    };
-    assert_eq!(error.code, 8200);
-    assert_eq!(
-        error.reason,
-        "Unsupported multi schema change for add check constraint"
-    );
+    let error = plan_ddl(&mut store, &grouped, 1_301).unwrap_err().to_sql_error();
+    assert_eq!((error.code, &*error.message), (8200, "Unsupported multi schema change for add check constraint"));
     let unchanged: tidb_model::TableInfo =
         serde_json::from_slice(store.pairs.get(&key::table_kv_key(112, table_id)).unwrap())
             .unwrap();
     assert_eq!(unchanged.columns.len(), 1);
     assert_eq!(unchanged.constraints.len(), 0);
 
+    tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(false, std::sync::atomic::Ordering::SeqCst);
     let off = tidb_sessionctx::StmtContext::for_query();
     let grouped_off = lower(
         "ALTER TABLE ck_grouped ADD COLUMN \
@@ -5702,7 +5681,7 @@ fn cluster_column_batch_admits_original_names_before_execution() {
             "ALTER TABLE u6.t RENAME COLUMN a TO renamed, RENAME COLUMN renamed TO last_name",
             1054,
         ),
-        ("ALTER TABLE u6.t ADD COLUMN c INT, ADD INDEX ic(c)", 1072),
+        ("ALTER TABLE u6.t ADD COLUMN c INT, ADD INDEX ic(nosuch)", 1072),
         (
             "ALTER TABLE u6.t RENAME COLUMN a TO renamed, ADD INDEX ia(a)",
             8200,

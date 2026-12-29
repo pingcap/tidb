@@ -52,6 +52,8 @@ use crate::store::{ClientEventListener, EndpointType};
 use crate::Key;
 use crate::Result;
 
+pub(crate) mod region_cache_store_refresh;
+
 const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
 // Compatibility entry points have no caller budget; use the existing PD
 // client region-lookup budget. The explicit API below shares a caller budget.
@@ -1031,6 +1033,23 @@ async fn recover_panic(message: &'static str, round: impl std::future::Future<Ou
 }
 
 
+/// Source `regionStore.accessIndex[mode]`'s peers: region peer order without
+/// unroutable peers and stores of the other endpoint class.
+fn access_peers_in<'a>(
+    stores: &'a FxHashMap<StoreId, CachedStore>,
+    region: &'a RegionWithLeader,
+    endpoint_type: EndpointType,
+) -> impl Iterator<Item = &'a metapb::Peer> {
+    let selected_is_tiflash = endpoint_type.is_tiflash_related();
+    region.region.peers.iter().filter(move |peer| {
+        !is_unroutable_peer(region, peer)
+            && stores
+                .get(&peer.store_id)
+                .is_some_and(|store| store.endpoint_type.is_tiflash_related())
+                == selected_is_tiflash
+    })
+}
+
 /// Source `regionStore.accessIndex[mode]`'s index of `selected_peer`.
 fn access_index_in(
     stores: &FxHashMap<StoreId, CachedStore>,
@@ -1038,24 +1057,9 @@ fn access_index_in(
     selected_peer: &metapb::Peer,
     endpoint_type: EndpointType,
 ) -> usize {
-    let selected_is_tiflash = endpoint_type.is_tiflash_related();
-    let mut access_index = 0;
-    for peer in &region.region.peers {
-        if is_unroutable_peer(region, peer) {
-            continue;
-        }
-        let peer_is_tiflash = stores
-            .get(&peer.store_id)
-            .is_some_and(|store| store.endpoint_type.is_tiflash_related());
-        if peer_is_tiflash != selected_is_tiflash {
-            continue;
-        }
-        if peer.id == selected_peer.id {
-            return access_index;
-        }
-        access_index += 1;
-    }
-    0
+    access_peers_in(stores, region, endpoint_type)
+        .position(|peer| peer.id == selected_peer.id)
+        .unwrap_or(0)
 }
 
 impl CachedStore {
@@ -3862,26 +3866,13 @@ impl<C: RetryClientTrait + Send + Sync> RegionCache<C> {
             .count()
     }
 
-    /// Source `regionStore.accessIndex[mode]`'s peers: region peer order
-    /// without unroutable peers and stores of the other endpoint class.
+    /// Source `regionStore.accessIndex[mode]`'s peers.
     pub(crate) fn access_peers(
         &self,
         region: &RegionWithLeader,
         endpoint_type: EndpointType,
     ) -> Vec<metapb::Peer> {
-        let stores = self.store_cache.read().unwrap();
-        let selected_is_tiflash = endpoint_type.is_tiflash_related();
-        region
-            .region
-            .peers
-            .iter()
-            .filter(|peer| !is_unroutable_peer(region, peer))
-            .filter(|peer| {
-                stores
-                    .get(&peer.store_id)
-                    .is_some_and(|store| store.endpoint_type.is_tiflash_related())
-                    == selected_is_tiflash
-            })
+        access_peers_in(&self.store_cache.read().unwrap(), region, endpoint_type)
             .cloned()
             .collect()
     }
@@ -6615,6 +6606,36 @@ pub(crate) mod test {
         let cached = &regions.ver_id_to_region[&replacement_ver_id];
         assert_eq!(cached.region.buckets_version(), 4);
         assert_eq!(cached.tiflash_cursor.load(SeqCst), 9);
+    }
+
+    /// The regions a store names in `EpochNotMatch` go into the cache beside
+    /// those PD answers, so both carry the keyspace prefix: without it a new
+    /// region of the keyspace would cover `t...`, inside the range of the
+    /// region before the keyspace's, whose load then counted as stale for ever.
+    #[tokio::test]
+    async fn a_keyspace_region_of_an_epoch_error_leaves_its_neighbour_loadable() {
+        let codec = crate::request::ApiV2Codec::new(crate::request::KeyMode::Txn, 7).unwrap();
+        let (start_key, end_key) = codec.encode_region_range(b"t1", b"t2");
+        let mut split = region(1, start_key, end_key);
+        split.region.region_epoch.as_mut().unwrap().version = 3;
+        let mut error = crate::proto::errorpb::Error {
+            epoch_not_match: Some(crate::proto::errorpb::EpochNotMatch { current_regions: vec![split.region.clone()] }),
+            ..Default::default()
+        };
+        codec.decode_region_error(&mut error).unwrap();
+        split.region = error.epoch_not_match.unwrap().current_regions.remove(0);
+
+        let client = Arc::new(MockRetryClient::default());
+        let mut neighbour = region(2, vec![], codec.encode_key(b"t1"));
+        neighbour.region.region_epoch.as_mut().unwrap().version = 2;
+        client.regions.lock().await.insert(2, neighbour);
+        let cache = RegionCache::new(client);
+        assert!(cache.add_region(split).await);
+
+        let meta_key: Key = codec.encode_key(b"m").into();
+        assert_eq!(cache.get_region_by_key(&meta_key).await.unwrap().id(), 2);
+        assert!(cache.get_cached_region_by_key(&meta_key).is_some());
+        assert_eq!(cache.get_region_by_key(&codec.encode_key(b"t1x").into()).await.unwrap().id(), 1);
     }
 
     #[tokio::test]

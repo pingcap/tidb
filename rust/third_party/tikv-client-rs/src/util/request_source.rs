@@ -8,6 +8,8 @@ pub const INTERNAL_TXN_OTHERS: &str = "others";
 pub const INTERNAL_TXN_GC: &str = "gc";
 pub const INTERNAL_TXN_META: &str = INTERNAL_TXN_OTHERS;
 pub const INTERNAL_TXN_STATS: &str = "stats";
+/// The type of region-cache refresh Gets.
+pub const INTERNAL_TXN_STORE_CACHE_REFRESH: &str = "store_cache_refresh";
 
 pub const EXPLICIT_TYPE_EMPTY: &str = "";
 pub const EXPLICIT_TYPE_LIGHTNING: &str = "lightning";

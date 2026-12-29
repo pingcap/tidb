@@ -18,7 +18,6 @@
 use super::{advisory_lock_name, uservar_as_kind, ScalarFunction, MAX_ADVISORY_LOCK_TIMEOUT_SECS};
 use crate::builtin::SigFields;
 use crate::expression::ConstLevel;
-use tidb_ast::BinaryOp;
 use tidb_chunk::row::Row;
 use tidb_datatype::{Datum, EvalType, FieldType};
 use tidb_exprctx::context::{Columns, EvalError};
@@ -290,7 +289,7 @@ pub(crate) fn name_const(values: &[Datum], _: &dyn Columns) -> Result<Datum, Eva
 /// all 64 bits.
 pub(crate) fn bit_count(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
     match function.args[0].eval_arg(ctx, row) {
-        Ok(value) => crate::string_fn::bit_count(&[value], ctx),
+        Ok(value) => crate::string_fn::bit_count(&value),
         Err(error) if is_overflow(&error) => Ok(Datum::Int(64)),
         Err(error) => Err(error),
     }
@@ -303,7 +302,6 @@ pub(super) fn is_overflow(error: &EvalError) -> bool {
         EvalError::DataOutOfRange { .. }
             | EvalError::IntOverflow
             | EvalError::FloatOverflow
-            | EvalError::DecimalOverflow
     ) || matches!(error, EvalError::Conversion(error) if error.code() == tidb_terror::TerrorCode::new(1690))
 }
 
@@ -448,7 +446,7 @@ pub(crate) fn sleep(values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalEr
         crate::expression_errors::handle_sleep_incorrect_argument(ctx)?;
         return Ok(Datum::Int(0));
     }
-    let seconds = crate::ops::to_f64_with_mysql_string(value, ctx)?;
+    let seconds = crate::coerce::to_f64_with_mysql_string(value, ctx)?;
     if seconds < 0.0 {
         crate::expression_errors::handle_sleep_incorrect_argument(ctx)?;
         return Ok(Datum::Int(0));
@@ -644,7 +642,7 @@ pub(crate) fn weight_string(function: &ScalarFunction, ctx: &dyn Columns, row: R
     let arg_collation = function.args[0]
         .static_type()
         .and_then(|tp| tidb_charset::Collation::from_name(tp.collation_name()))
-        .unwrap_or(crate::ops::DERIVATION_FREE_COLLATION);
+        .unwrap_or(crate::collation_derive::DERIVATION_FREE_COLLATION);
     crate::string_packet::weight_string(&value, padding, arg_collation, ctx)
 }
 
@@ -709,27 +707,6 @@ fn cast_ret_type(function: &ScalarFunction) -> Result<&FieldType, EvalError> {
     function
         .get_static_type()
         .ok_or(EvalError::Unsupported("a cast with no result type"))
-}
-
-fn vector_arithmetic(function: &ScalarFunction, op: BinaryOp, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    let left = function.args[0].eval_arg(ctx, row)?;
-    let right = function.args[1].eval_arg(ctx, row)?;
-    function.eval_binary_values(op, left, right, ctx)
-}
-
-/// Go `builtinArithmeticPlusVectorFloat32Sig`.
-pub(crate) fn plus_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    vector_arithmetic(function, BinaryOp::Plus, ctx, row)
-}
-
-/// Go `builtinArithmeticMinusVectorFloat32Sig`.
-pub(crate) fn minus_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    vector_arithmetic(function, BinaryOp::Minus, ctx, row)
-}
-
-/// Go `builtinArithmeticMultiplyVectorFloat32Sig`.
-pub(crate) fn multiply_vector_float32(function: &ScalarFunction, ctx: &dyn Columns, row: Row<'_>) -> Result<Datum, EvalError> {
-    vector_arithmetic(function, BinaryOp::Mul, ctx, row)
 }
 
 /// A signature whose Go implementation is not ported.

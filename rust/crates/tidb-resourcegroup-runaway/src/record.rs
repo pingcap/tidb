@@ -23,7 +23,7 @@ use tidb_datatype::Datum;
 use tidb_proto::resource_manager as rmpb;
 use tidb_sqlescape::SqlArg;
 
-use crate::manager::Manager;
+use crate::manager::{Manager, MAX_RUNAWAY_TEXT_BYTES};
 use crate::syncer::{RUNAWAY_WATCH_DONE_FULL_TABLE_NAME, RUNAWAY_WATCH_FULL_TABLE_NAME, SYSTEM_SCHEMA};
 use crate::{SessionPool, SqlSession};
 
@@ -401,6 +401,9 @@ impl Manager {
     /// # Errors
     /// Whatever the statements report.
     pub fn add_runaway_watch(&self, record: &QuarantineRecord) -> Result<u64, String> {
+        if record.watch_text.len() > MAX_RUNAWAY_TEXT_BYTES {
+            return Err(format!("watch text exceeds the {MAX_RUNAWAY_TEXT_BYTES}-byte limit"));
+        }
         let mut id = 0;
         on_session(self.sys_session_pool.as_ref(), |session| {
             in_transaction(session, |session| {

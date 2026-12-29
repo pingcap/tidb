@@ -1,0 +1,42 @@
+## greatest_of_invalid_dates
+set sql_mode='ALLOW_INVALID_DATES'
+create table gt(id int primary key, d date, e datetime, f datetime(3), ts timestamp null)
+insert into gt values (1,'2020-00-00','2019-01-01 01:02:03','2019-01-01 01:02:03.5','2019-01-01 00:00:00'),(2,'2020-02-31','2019-01-01 01:02:03','2019-01-01 01:02:03.5','2019-01-01 00:00:00'),(3,'0000-00-00','0000-00-00','0000-00-00','2019-01-01 00:00:00'),(4,'2020-03-01','2020-02-31 01:01:01','2020-02-31 01:01:01.25','2020-03-02 00:00:00'),(5,'2019-01-01','2020-02-31 01:01:01','2020-02-31 01:01:01.25',null)
+select id,greatest(d,e),greatest(d,f),least(d,e),greatest(d,d),greatest(d,ts) from gt
+=> ROWS 1|2020-00-00 00:00:00|2020-00-00 00:00:00|2019-01-01 01:02:03|2020-00-00|2020-00-00 00:00:00;2|2020-02-31 00:00:00|2020-02-31 00:00:00|2019-01-01 01:02:03|2020-02-31|2020-02-31 00:00:00;3|0000-00-00 00:00:00|0000-00-00 00:00:00|0000-00-00 00:00:00|0000-00-00|2019-01-01 00:00:00;4|2020-03-01 00:00:00|2020-03-01 00:00:00|2020-02-31 01:01:01|2020-03-01|2020-03-02 00:00:00;5|2020-02-31 01:01:01|2020-02-31 01:01:01.250|2019-01-01 00:00:00|2019-01-01|NULL
+set sql_mode=''
+set tidb_enable_vectorized_expression=0
+select id,greatest(d,e) from gt
+=> ROWS 1|2020-00-00 00:00:00;2|NULL;3|0000-00-00 00:00:00;4|2020-03-01 00:00:00;5|2020-02-31 01:01:01
+select id,greatest(d,f) from gt
+=> ROWS 1|2020-00-00 00:00:00;2|NULL;3|0000-00-00 00:00:00;4|2020-03-01 00:00:00;5|2020-02-31 01:01:01.250
+select id,least(d,e) from gt
+=> ROWS 1|2019-01-01 01:02:03;2|2019-01-01 01:02:03;3|0000-00-00 00:00:00;4|2020-02-31 01:01:01;5|2019-01-01 00:00:00
+select id,greatest(d,ts) from gt
+=> ROWS 1|2020-00-00 00:00:00;2|NULL;3|2019-01-01 00:00:00;4|2020-03-02 00:00:00;5|NULL
+select id,greatest(d,d),greatest(e,e) from gt
+=> ROWS 1|2020-00-00|2019-01-01 01:02:03;2|2020-02-31|2019-01-01 01:02:03;3|0000-00-00|0000-00-00 00:00:00;4|2020-03-01|2020-02-31 01:01:01;5|2019-01-01|2020-02-31 01:01:01
+select id from gt where greatest(d,e) is null
+=> ROWS 2
+set tidb_enable_vectorized_expression=1
+select id,greatest(d,e) from gt
+=> ERR 1292 Incorrect datetime value: '2020-2-31'
+select id,greatest(d,f) from gt
+=> ERR 1292 Incorrect datetime value: '2020-2-31'
+select id,least(d,e) from gt
+=> ROWS 1|2019-01-01 01:02:03;2|2019-01-01 01:02:03;3|0000-00-00 00:00:00;4|2020-02-31 01:01:01;5|2019-01-01 00:00:00
+select id,greatest(d,e) from gt where id<>2
+=> ROWS 1|2020-00-00 00:00:00;3|0000-00-00 00:00:00;4|2020-03-01 00:00:00;5|2020-02-31 01:01:01
+select id,greatest(d,d),greatest(e,e) from gt
+=> ROWS 1|2020-00-00|2019-01-01 01:02:03;2|2020-02-31|2019-01-01 01:02:03;3|0000-00-00|0000-00-00 00:00:00;4|2020-03-01|2020-02-31 01:01:01;5|2019-01-01|2020-02-31 01:01:01
+create table gt2(x datetime)
+set sql_mode='STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE'
+set tidb_enable_vectorized_expression=0
+insert into gt2 select greatest(d,e) from gt where id=2
+=> ERR 1292 Incorrect datetime value: '2020-2-31'
+insert ignore into gt2 select greatest(d,e) from gt
+select * from gt2
+=> ROWS 0000-00-00 00:00:00;NULL;0000-00-00 00:00:00;2020-03-01 00:00:00;2020-02-31 01:01:01
+set tidb_enable_vectorized_expression=1
+insert into gt2 select greatest(d,e) from gt where id=2
+=> ERR 1292 Incorrect datetime value: '2020-2-31'

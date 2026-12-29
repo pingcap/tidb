@@ -47,6 +47,8 @@ pub const FEATURE_ID_AUTO_PRE_SPLIT: &str = "auto_presplit";
 pub const FEATURE_ID_AFFINITY: &str = "affinity";
 /// Affinity-policy syntax (`ALTER TABLE ... AFFINITY_POLICY`).
 pub const FEATURE_ID_AFFINITY_POLICY: &str = "affinity_policy";
+/// Affinity table group syntax.
+pub const FEATURE_ID_AFFINITY_TABLE_GROUP: &str = "affinity_table_group";
 /// Region-split syntax.
 pub const FEATURE_ID_SPLIT_REGION: &str = "region_split";
 
@@ -68,6 +70,7 @@ pub fn can_parse_feature(features: &[&str]) -> bool {
                 | FEATURE_ID_AFFINITY
                 | FEATURE_ID_AFFINITY_POLICY
                 | FEATURE_ID_SPLIT_REGION
+                | FEATURE_ID_AFFINITY_TABLE_GROUP
         )
     })
 }

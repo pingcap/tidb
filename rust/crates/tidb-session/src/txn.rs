@@ -936,7 +936,7 @@ impl Session {
     /// anything else, so a caller can answer with an OK packet carrying the
     /// right status flag without re-parsing.
     pub fn control_transaction(&mut self, sql: &str) -> Result<Option<bool>, DriverError> {
-        self.node_conn().run_transaction_control(sql)
+        self.node_conn().control_transaction(sql).map_err(DriverError::from)
     }
 
     /// Go `sessiontxn.NewTxnInStmt`'s commit (`executor/ddl.go:151`,
@@ -1107,6 +1107,12 @@ impl Session {
         self.snapshot_schema = Some((ts, schema));
     }
 
+    /// Go `SnapshotInfoschema != nil && SnapshotTS == 0`: statements plan with
+    /// a schema that was given to the session, and read the current data.
+    pub(crate) fn binds_schema_alone(&self) -> bool {
+        matches!(self.snapshot_schema, Some((0, _)))
+    }
+
     /// Go `SessionVars.SnapshotInfoschema`: whether a SET-time snapshot is retained.
     pub fn has_snapshot_info_schema(&self) -> bool {
         self.snapshot_schema.is_some()
@@ -1255,7 +1261,10 @@ impl Session {
     /// transaction itself -- the cluster node, whose explicit transaction is
     /// its own and which knows no transaction continues into this statement.
     pub fn reset_transaction_scope(&mut self) {
-        self.staged_writes = std::sync::Arc::default();
+        match std::sync::Arc::get_mut(&mut self.staged_writes) {
+            Some(writes) => writes.clear(),
+            None => self.staged_writes = std::sync::Arc::default(),
+        }
     }
 
     /// Runs one DML statement over the catalog this statement sees.
@@ -1329,27 +1338,14 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         Session::gate_noop_clause(self, clause, global)
     }
 
-    fn calculate_as_of_ts_expr(&mut self, expr: &tidb_ast::Expr) -> Result<u64, DriverError> {
-        Session::calculate_as_of_ts_expr(self, expr)
-    }
-
     fn txn_read_ts_is_set(&self) -> bool {
         self.vars.txn_read_ts() != 0
-    }
-
-    fn refuse_begin_as_of_after_txn_read_ts(&mut self, ts: u64) -> Result<(), DriverError> {
-        if let Some(provider) = &self.snapshot_schema_provider {
-            provider(ts, self.current_resource_group(), false)?;
-        }
-        Err(DriverError::unsupported(
-            "start transaction read only as of is forbidden after set transaction read only as of",
-        ))
     }
 
     fn enter_new_txn_with_begin(
         &mut self,
         begin: &tidb_ast::BeginStmt,
-        as_of: Option<u64>,
+        stale_read_ts: u64,
         txn: &mut (dyn TxnManagerOps + 'a),
     ) -> Result<(), DriverError> {
         // Go's `NewTxn` gives the transaction a fresh `TxnCtx`, so the
@@ -1363,19 +1359,11 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
         // committed under its own.
         self.txn_temporary_tables = std::sync::Arc::default();
         self.txn_cached_tables = std::sync::Arc::default();
-        let stale_ts = match as_of {
-            Some(ts) => Some(ts),
-            None => match self.vars.use_txn_read_ts() {
-                0 => self.external_read_ts()?,
-                read_ts => Some(read_ts),
-            },
-        };
-        match stale_ts {
-            Some(ts) => self.open_stale_transaction(ts, true, true)?,
-            None => {
-                let mode = self.resolve_begin_txn_mode(begin.mode);
-                self.open_txn_ctx(mode, Some(begin.causal_consistency_only));
-            }
+        if stale_read_ts != 0 {
+            self.open_stale_transaction(stale_read_ts, true, true)?;
+        } else {
+            let mode = self.resolve_begin_txn_mode(begin.mode);
+            self.open_txn_ctx(mode, Some(begin.causal_consistency_only));
         }
         // Go sets `InTxn` only once `ActivateTxn` succeeded
         // (`isolation/base.go:108-114`): a failed activation leaves no
@@ -1455,10 +1443,6 @@ impl<'a> tidb_executor::simple::txn_control::TxnControlSession<dyn TxnManagerOps
 
     fn release_savepoint(&mut self, name: &str) -> bool {
         self.txn_ctx.as_mut().is_some_and(|ctx| ctx.savepoints.release(name))
-    }
-
-    fn append_driver_error(&mut self, level: tidb_context::WarningLevel, error: &DriverError) {
-        Session::append_driver_error(self, level, error);
     }
 }
 

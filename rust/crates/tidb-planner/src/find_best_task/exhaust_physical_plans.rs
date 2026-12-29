@@ -45,7 +45,6 @@ use tidb_planner_core_operator_physicalop::{
     PhysicalPlan, PlanBox,
 };
 use tidb_planner_property::stats_info::{HistCollExt, StatsInfo};
-use tidb_planner_property::task_type::TaskType;
 use tidb_planner_property::{IndexJoinRuntimeProp, MppPartitionType, PhysicalPropMatchResult, PhysicalProperty};
 use tidb_planner_util::path::AccessPath;
 use tidb_ranger::types::{Ranges, SharedRanges};
@@ -217,7 +216,7 @@ fn exhaust_physical_plans_4_logical_join(
         let mut index_joins = try_to_enumerate_index_join(p, prop, enable_ratio_prune, ctx);
         let mut only_index_hash_join = false;
         tidb_failpoint::inject("github.com/pingcap/tidb/pkg/planner/core/MockOnlyEnableIndexHashJoinV2", |value| {
-            only_index_hash_join = value.bool() && !ctx.in_restricted_sql;
+            only_index_hash_join = value.bool() && !tidb_exprctx::Columns::in_restricted_sql(ctx.sctx);
         });
         if only_index_hash_join {
             index_joins.retain(|join| matches!(join, PhysicalPlan::IndexHashJoin(_)));
@@ -256,7 +255,7 @@ fn get_hash_joins(p: &LogicalJoin, prop: &PhysicalProperty, ctx: &DispatchContex
     let shapes: &[(usize, bool)] = match p.join_type {
         LogicalJoinType::Semi | LogicalJoinType::AntiSemi => {
             let (left_join_keys, _, is_null_eq, _) = p.get_join_keys();
-            if ctx.use_hash_join_v2 && can_use_hash_join_v2(p.join_type, &left_join_keys, &is_null_eq, p.is_naaj()) {
+            if ctx.session.use_hash_join_v2 && can_use_hash_join_v2(p.join_type, &left_join_keys, &is_null_eq, p.is_naaj()) {
                 &[(1, false), (1, true)]
             } else {
                 if force_left_to_build || force_right_to_build {
@@ -451,9 +450,12 @@ fn enumerate_index_join_by_outer_idx(
     // computed the avgInnerRowCnt
     let build_rows = child_row_count(p, outer_idx);
     let avg_inner_row_count = if build_rows > 0.0 { p.equal_cond_out_cnt / build_rows } else { 0.0 };
+    if enable_ratio_prune {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_INDEX_JOIN_MAX_SCAN_ROWS_RATIO);
+    }
     if enable_ratio_prune
         && should_prune_index_join_by_scan_ratio(
-            ctx.index_join_max_scan_rows_ratio,
+            ctx.sctx.index_join_max_scan_rows_ratio(),
             build_rows,
             avg_inner_row_count,
             outer.stats_info(),
@@ -636,14 +638,14 @@ fn exhaust_physical_plans_4_logical_apply(
     // the Apply itself emits are not that number: a LATERAL join can return several rows per
     // outer row, which would overstate the ratio and enable a cache that cannot hit.
     let outer_stats = outer.and_then(LogicalPlan::stats_info);
-    let can_use_cache = ctx.apply_cache_capacity > 0
+    let can_use_cache = ctx.sctx.apply_cache_capacity() > 0
         && outer_stats.is_some_and(|stats| {
             if stats.row_count() == 0.0 {
                 return false;
             }
             let columns: Vec<i64> = la.cor_cols.iter().map(|column| column.column.unique_id).collect();
             let (ndv, _) =
-                estimate_cols_ndv_with_matched_len_and_skew_ratio(&columns, stats, ctx.group_ndv_skew_ratio);
+                estimate_cols_ndv_with_matched_len_and_skew_ratio(&columns, stats, ctx.session.group_ndv_skew_ratio);
             // for example, if there are 100 outer rows and the number of distinct values of these
             // correlated columns are 70, then we can assume 30 rows can hit the cache so the cache
             // hit ratio is 1 - (70/100) = 0.3
@@ -720,11 +722,7 @@ pub(super) fn get_best_index_join_inner_task_by_prop(
     if !prop.is_sort_item_empty() && !inner_cop_task.keep_order {
         return Ok(Task::invalid_task());
     }
-    let task = Task::Cop(Box::new(inner_cop_task));
-    if prop.task_tp == TaskType::Root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
-    }
-    Ok(task)
+    super::convert_scan::finish_cop_task(prop, inner_cop_task, ctx)
 }
 
 /// Whether the probe reads in the order `prop` asks for, and backward.
@@ -795,7 +793,7 @@ fn build_data_source_2_table_scan_by_index_join_prop(
     }
     let int_pk = get_index_join_int_pk_path_info(ds, runtime)?;
     let (keep_order, desc) = probe_order(ds, table_path, prop);
-    let range_info = index_join_int_pk_range_info(get_expr_ctx(ctx.mpp_warning_sink), &int_pk.outer_join_keys);
+    let range_info = index_join_int_pk_range_info(get_expr_ctx(Some(ctx.sctx)), &int_pk.outer_join_keys);
     let mut cop = construct_ds_2_table_scan_task(
         ds,
         TableProbe {
@@ -926,7 +924,7 @@ fn index_join_probe_access_rows_floor(
     // This adjustment shares the Fix44855 switch with the NDV-based upper
     // bound, but defaults to ON: setting 44855:OFF disables both.
     tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_44855, "ON");
-    if !ctx.index_join_access_rows_floor {
+    if !ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_44855, true) {
         return 0.0;
     }
     table_stats.row_count() / result.eq_used_cols_ndv
@@ -996,7 +994,7 @@ fn construct_ds_2_table_scan_task(
     // default nil.
     let stats = StatsInfo::new(final_row_count, [])
         .with_stats_version(ds.base.base.stats_info().map_or(0, StatsInfo::stats_version));
-    let selection_stats = stats.scale(selectivity, ctx.skew_ratio);
+    let selection_stats = stats.scale(selectivity, ctx.session.scale_ndv_skew_ratio);
     ts.base.base.set_stats(Some(stats));
     let phys_plan_part_info = ctx.phys_plan_part_info(ds);
     ts.plan_part_info = Some(std::sync::Arc::clone(&phys_plan_part_info));
@@ -1093,7 +1091,7 @@ fn construct_ds_2_index_scan_task(
         .chosen_remained
         .iter()
         .cloned()
-        .partition(|condition| index_covers_condition(ds, index, condition, ctx.opt_prefix_index_single_scan));
+        .partition(|condition| index_covers_condition(ds, index, condition, ctx.sctx.opt_prefix_index_single_scan()));
 
     // Because we are estimating an average row count of the inner side
     // corresponding to each row from the outer side, the estimated row count
@@ -1103,7 +1101,7 @@ fn construct_ds_2_index_scan_task(
     let row_count_upper_bound = ds
         .table_stats
         .as_deref()
-        .filter(|_| ctx.index_join_row_count_upper_bound)
+        .filter(|_| ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_44855, false))
         .and_then(|stats| {
             // Only columns that are used to probe as join key, and are not a
             // prefix column in the index.
@@ -1150,7 +1148,7 @@ fn construct_ds_2_index_scan_task(
         count_after_access = access_rows_floor;
         count_after_index = access_rows_floor * scale;
     }
-    let scaled = |count| ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.skew_ratio));
+    let scaled = |count| ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(count, ctx.session.scale_ndv_skew_ratio));
     is.base.base.set_stats_shared(scaled(count_after_access));
 
     // Only apply this gate to residual filters (not range builders) for
@@ -1217,7 +1215,8 @@ mod tests {
     }
 
     fn candidates(join: &LogicalPlan, prop: &PhysicalProperty, allocator: &PlanIdAllocator) -> Vec<PhysicalPlan> {
-        let ctx = DispatchContext::new(allocator, &NoCost, 1.0);
+        let sctx = tidb_sessionctx::StmtContext::for_query();
+        let ctx = DispatchContext::new(&sctx, allocator, &NoCost);
         exhaust_physical_plans(join, prop, &ctx).unwrap().0.into_iter().flatten().collect()
     }
 

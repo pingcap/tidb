@@ -18,11 +18,13 @@
 //! util.FlagWrapTxn)`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tidb_datatype::{parse_time, Time, TimeType, MAX_FSP};
 use tidb_log::{Field, Value};
-use tidb_model::TableItemID;
+use tidb_model::{TableInfo, TableItemID};
+use tidb_stats::Table;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_usage_predicatecolumn::cluster_predicate_column::ColStatsTimeInfo;
 use tidb_stats_handle_usage_predicatecolumn::predicate_column::save_column_stats_usage_for_table;
@@ -33,7 +35,7 @@ use tidb_terror::MysqlError;
 use crate::cluster_stats_load::ClusterStatsItem;
 use crate::gc;
 use crate::save::{self, AnalyzeResults};
-use tidb_stats_handle_types::MetaUpdate;
+use tidb_stats_handle_types::{stats_cache::PhysicalTableStatsGetter, MetaUpdate};
 use crate::update;
 
 /// Go `statsHandler.SPool()` with `util.CallWithSCtx`: `f` runs on one of
@@ -46,6 +48,65 @@ pub trait StatsSessionPool: Send + Sync {
         f: &mut dyn FnMut(&dyn StatsSessionContext) -> Result<(), SqlExecError>,
         flags: &[i32],
     ) -> Result<(), MysqlError>;
+}
+
+/// Go `AnalyzeStorage`: reads the stats of ANALYZE in the storage, for a
+/// session that has no stats cache.
+pub struct AnalyzeStorage<'a> {
+    pool: &'a dyn StatsSessionPool,
+    lease: Duration,
+}
+
+/// Go `NewAnalyzeStorage`: an [`AnalyzeStorage`] that runs its SQL in the
+/// sessions of `pool`.
+#[must_use]
+pub fn new_analyze_storage(pool: &dyn StatsSessionPool, lease: Duration) -> AnalyzeStorage<'_> {
+    AnalyzeStorage { pool, lease }
+}
+
+impl PhysicalTableStatsGetter for AnalyzeStorage<'_> {
+    /// Pseudo stats (`None`) when the storage has none, as with a cache, and
+    /// when the read fails, as the interface has no error.
+    fn get_physical_table_stats(&self, physical_id: i64, table: &TableInfo, _db: &str) -> Option<Arc<Table>> {
+        let mut stats = None;
+        let read = self.pool.call_with_sctx(
+            &mut |sctx| {
+                stats = crate::read::table_stats_from_storage(sctx, 0, table, physical_id, false, self.lease, None)?;
+                Ok(())
+            },
+            &[FLAG_WRAP_TXN],
+        );
+        if let Err(error) = read {
+            tidb_stats_handle_logutil::stats_logger().warn(
+                "failed to read table stats",
+                &[
+                    tidb_log::Field::new("physicalID", tidb_log::Value::I64(physical_id)),
+                    tidb_logutil::zap_error(&error.message),
+                ],
+            );
+        }
+        stats.map(Arc::new)
+    }
+}
+
+impl AnalyzeStorage<'_> {
+    /// Go `AnalyzeVersionMatches`: reads all the versions in two queries. A
+    /// failed read is an error, because a false match can keep stats of
+    /// another version in the partitions or columns that ANALYZE skips.
+    ///
+    /// # Errors
+    /// The versions could not be read.
+    pub fn analyze_version_matches(&self, physical_ids: &[i64], requested_version: i64) -> Result<bool, MysqlError> {
+        let mut versions = HashMap::new();
+        self.pool.call_with_sctx(
+            &mut |sctx| {
+                versions = crate::read::analyzed_stats_versions(sctx, physical_ids)?;
+                Ok(())
+            },
+            &[FLAG_WRAP_TXN],
+        )?;
+        Ok(physical_ids.iter().all(|id| versions.get(id).is_none_or(|version| *version == requested_version)))
+    }
 }
 
 /// One `util.CallWithSCtx(..., util.FlagWrapTxn)` returning `f`'s version.

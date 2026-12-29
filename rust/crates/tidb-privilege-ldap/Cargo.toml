@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
 tidb-go-net = { path = "../tidb-go-net" }
+tidb-hack = { path = "../tidb-hack" }
 tidb-privilege-conn = { path = "../tidb-privilege-conn" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-log = { path = "../tidb-log" }

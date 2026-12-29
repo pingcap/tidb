@@ -354,7 +354,9 @@ pub fn convert_using(
     result_charset: &str,
 ) -> Result<Datum, EvalError> {
     if !tidb_charset::is_supported_encoding(result_charset) {
-        return Err(EvalError::Unsupported("unknown character set"));
+        return Err(EvalError::Conversion(
+            crate::expression_errors::ERR_UNKNOWN_CHARACTER_SET.fast_gen_by_args(&[result_charset.into()]),
+        ));
     }
     let bytes = crate::arg_eval_type::eval_string(value)?.unwrap_or_default();
     let arg_is_binary = arg_type.charset() == Charset::Binary;

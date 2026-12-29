@@ -564,9 +564,9 @@ fn multi_schema_change_index_single_statement_and_noop_admission() {
     let original = table_image(&mut tk, "t");
     tk.must_exec("alter table t alter index I visible");
     assert_unchanged_table(&mut tk, &original, "t");
-    // A case-only rename is still a conflicting multi-schema job.
-    tk.must_get_err_code("alter table t rename index I to i, add column b int", 8200);
-    assert_unchanged_table(&mut tk, &original, "t");
+    tk.must_exec("alter table t rename index I to i, add column b int");
+    assert_eq!(index_names(&tk, "t"), vec!["i"]);
+    assert_eq!(column_order(&tk, "t"), vec!["a", "b"]);
 }
 
 #[test]
@@ -1036,7 +1036,7 @@ fn multi_schema_change_column_admission_precedes_row_rewrite() {
 }
 
 #[test]
-fn multi_schema_change_column_notes_precede_conflict_validation() {
+fn multi_schema_change_conflicts_are_found_before_any_note() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int)");
     tk.must_get_err_code(
@@ -1044,8 +1044,7 @@ fn multi_schema_change_column_notes_precede_conflict_validation() {
         8200,
     );
     let notes = notes(&mut tk);
-    assert_eq!(notes.len(), 1, "{notes:?}");
-    assert_eq!(notes[0].0, 1060);
+    assert!(notes.is_empty(), "{notes:?}");
 }
 
 #[test]
@@ -1123,10 +1122,10 @@ fn multi_schema_change_preparation_publishes_notes_before_execution() {
 #[test]
 fn multi_schema_change_metadata_admission_precedes_backfill() {
     for (tail, code) in [
-        ("rename to occupied", 1050),
+        ("rename to occupied", 8200),
         ("charset=utf8 collate=latin1_bin", 1253),
-        ("ttl = missing + interval 1 day", 1054),
-        ("auto_id_cache=1", 1105),
+        ("ttl = missing + interval 1 day", 8200),
+        ("auto_id_cache=1", 8200),
         ("compression='lz4'", 8200),
     ] {
         let mut tk = TestKit::new();
@@ -1162,7 +1161,7 @@ fn multi_schema_change_metadata_noops_do_not_create_jobs() {
     // Go's ALTER TABLE has no arm for COMPRESSION (its option loop answers
     // `ErrUnsupportedAlterTableOption`), so it is not one of the no-ops.
     tk.must_exec(
-        "alter table t rename to t, engine=innodb, row_format=compact, add column c int",
+        "alter table t engine=innodb, row_format=compact, add column c int",
     );
     assert_eq!(column_order(&tk, "t"), vec!["id", "c"]);
 }
@@ -1189,12 +1188,12 @@ fn multi_schema_change_table_options_run_in_order() {
 }
 
 #[test]
-fn multi_schema_change_metadata_uses_original_columns_and_publishes_notes() {
+fn multi_schema_change_refuses_ttl_and_publishes_notes() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (id int, v int)");
     tk.must_get_err_code(
         "alter table t add column created timestamp, ttl=created + interval 1 day",
-        1054,
+        8200,
     );
     assert_eq!(column_order(&tk, "t"), vec!["id", "v"]);
     tk.must_exec("insert into t values (1,2),(2,2)");
@@ -1295,14 +1294,15 @@ fn multi_schema_change_refuses_a_rename_beside_another_spec() {
 // `HypoTiFlashReplicas` and the other specs run as usual (gorun: the column
 // lands and EXPLAIN reads `mpp[tiflash]` until the replica is reset).
 #[test]
-fn hypo_tiflash_replica_beside_another_spec_is_session_state() {
+fn hypo_tiflash_replica_is_session_state() {
     let mut tk = TestKit::new();
     tk.must_exec("create table t (a int, b int)");
-    tk.must_exec("alter table t set hypo tiflash replica 1, add column c int");
-    tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position")
-        .check(["a", "b", "c"]);
+    let error = tk.must_get_err_code("alter table t set hypo tiflash replica 1, add column c int", 8200);
+    assert_eq!(error.message, "Unsupported multi schema change for set tiflash replica");
+    tk.must_query("explain format='brief' select a from t").check_not_contain("mpp[tiflash]");
+    tk.must_exec("alter table t set hypo tiflash replica 1");
     tk.must_query("explain format='brief' select a from t").check_contain("mpp[tiflash]");
-    tk.must_exec("alter table t set hypo tiflash replica 0, drop column c");
+    tk.must_exec("alter table t set hypo tiflash replica 0");
     tk.must_query("explain format='brief' select a from t").check_not_contain("mpp[tiflash]");
     tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position")
         .check(["a", "b"]);
@@ -1430,15 +1430,15 @@ fn hypothetical_indexes_are_the_ddl_executors_like_go() {
     tk.must_exec("drop hypo index if exists h on t");
     tk.must_get_err_code("drop hypo index if exists h on nosuch", 1146);
     tk.must_get_err_code("create index h on nosuch(b) type hypo", 1146);
-    // The first spec's index is in the session when the second conflicts.
-    let error = tk.must_get_err_code("alter table t add index h(b) type hypo, add index h(a) type hypo", 1105);
-    assert_eq!(error.message, "conflict hypo index name h");
+    let error = tk.must_get_err_code("alter table t add index h(b) type hypo, add index h(a) type hypo", 8200);
+    assert_eq!(error.message, "Unsupported operate same index 'h'");
+    tk.must_exec("create index h on t(b) type hypo");
     tk.must_query("explain format='brief' select b from t where b = 1").check_contain("index:h(b)");
     tk.must_exec("create index ra on t(a)");
     tk.must_get_err_code("create index ra on t(a) type hypo", 1061);
-    tk.must_exec("alter table t add index h2(a) type hypo, add column c int");
-    tk.must_query("select column_name from information_schema.columns where table_schema = 'test' and table_name = 't' order by ordinal_position")
-        .check(["a", "b", "c"]);
+    let error = tk.must_get_err_code("alter table t add index h2(a) type hypo, add column c int", 8200);
+    assert_eq!(error.message, "Unsupported multi schema change for hypothetical index");
+    assert_eq!(column_order(&tk, "t"), vec!["a", "b"]);
     // Only the real index is stored.
     tk.must_query("select index_name from information_schema.statistics where table_schema = 'test' and table_name = 't'")
         .check(["ra"]);

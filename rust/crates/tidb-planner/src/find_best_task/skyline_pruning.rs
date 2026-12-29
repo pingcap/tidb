@@ -13,6 +13,7 @@
 //! the candidate and skyline-pruning half of Go `find_best_task.go`.
 
 use tidb_model::TableInfoHolder;
+use tidb_planner_core_operator_physicalop::enforce::MppWarningSink;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_kv::store_type::StoreType;
@@ -176,7 +177,7 @@ fn partial_order_match(
     prop: &PhysicalProperty,
     ctx: &DispatchContext<'_>,
 ) -> Option<PartialOrderMatchResult> {
-    let info = prop.partial_order_info.as_ref().filter(|_| ctx.partial_ordered_index_for_topn)?;
+    let info = prop.partial_order_info.as_ref().filter(|_| ctx.sctx.is_partial_ordered_index_for_top_n_enabled())?;
     match_partial_order_property(ds, path.index_info()?, info)
 }
 
@@ -316,7 +317,7 @@ fn index_merge_top_level_filter_covered(
     partial_paths: &[SharedAccessPath],
     ctx: &DispatchContext<'_>,
 ) -> bool {
-    !tidb_expr::expr_util::maybe_over_optimized_4_plan_cache(ctx.use_plan_cache, std::slice::from_ref(filter))
+    !tidb_expr::expr_util::maybe_over_optimized_4_plan_cache(tidb_exprctx::Columns::use_plan_cache(ctx.sctx), std::slice::from_ref(filter))
         && partial_paths.iter().all(|path| index_merge_partial_path_covers_filter(ds, path, filter, ctx))
 }
 
@@ -342,7 +343,7 @@ fn index_merge_partial_path_covers_filter(
             ds,
             index,
             filter,
-            ctx.opt_prefix_index_single_scan,
+            ctx.sctx.opt_prefix_index_single_scan(),
         )
 }
 
@@ -405,16 +406,16 @@ pub(super) fn skyline_pruning<'a>(
             skip_scan::warn_skip_scan_before_path_matching(
                 ds,
                 "the query does not meet the Skip Scan requirements",
-                ctx.mpp_warning_sink,
+                Some(ctx.sctx),
             );
             return Vec::new();
         }
-        let ndv = skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.group_ndv_skew_ratio);
+        let ndv = skip_scan::estimate_skip_scan_ndv(ds, &prop.sort_items, ctx.session.group_ndv_skew_ratio);
         if ndv <= 0.0 || ndv.is_nan() {
             skip_scan::warn_skip_scan_before_path_matching(
                 ds,
                 "statistics for the grouping columns are unavailable",
-                ctx.mpp_warning_sink,
+                Some(ctx.sctx),
             );
             return Vec::new();
         }
@@ -440,8 +441,8 @@ pub(super) fn skyline_pruning<'a>(
         if skip_ndv.is_some() {
             let (matched, matches_ignoring_order) = skip_scan::matches_skip_scan(ds, path, prop);
             if !matched {
-                if let Some(sink) = ctx.mpp_warning_sink.filter(|_| path.force_skip_scan && !matches_ignoring_order) {
-                    sink.set_hint_warning(
+                if path.force_skip_scan && !matches_ignoring_order {
+                    MppWarningSink::set_hint_warning(ctx.sctx, 
                         "skip_scan is inapplicable because the index cannot match the skip scan query pattern",
                     );
                 }
@@ -469,7 +470,7 @@ pub(super) fn skyline_pruning<'a>(
             get_table_candidate(ds, path, prop, table_pseudo)
         } else {
             // Check if this path can be used for partial order optimization.
-            let wants_partial_order = ctx.partial_ordered_index_for_topn && prop.partial_order_info.is_some();
+            let wants_partial_order = ctx.sctx.is_partial_ordered_index_for_top_n_enabled() && prop.partial_order_info.is_some();
             if wants_partial_order {
                 if partial_order_match(ds, path, prop, ctx).is_none() {
                     continue;
@@ -508,16 +509,16 @@ pub(super) fn skyline_pruning<'a>(
             |candidate: &CandidatePath<'_>| &candidate.metrics,
             table_pseudo,
             prop.expected_cnt,
-            ctx.index_join_skyline_threshold,
-            ctx.range_max_count,
+            ctx.sctx.optimizer_fix_control().get_int_with_default(tidb_fixcontrol::FIX_45132, 1000) as f64,
+            ctx.sctx.range_max_count(),
             table_rows,
         );
     }
 
     // Go `rule.ShouldPreferIndexMerge`: a forced index merge is kept.
-    let prefer_merge = !ds.index_merge_hints.is_empty() || ctx.prefer_index_merge_by_fix_control;
+    let prefer_merge = !ds.index_merge_hints.is_empty() || ctx.sctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_52869, false);
     let prefer_range =
-        ctx.prefer_range_scan && (prefer_merge || idx_missing_stats || table_pseudo || table_rows < 1.0);
+        ctx.sctx.allow_prefer_range_scan() && (prefer_merge || idx_missing_stats || table_pseudo || table_rows < 1.0);
     if prefer_range && candidates.len() > 1 {
         if candidates.iter().any(|candidate| candidate.path.ranges.len() > 1) {
             tidb_variable::relevant_opt::record_relevant_opt_fix(tidb_fixcontrol::FIX_52869, "OFF");
@@ -770,7 +771,8 @@ pub(super) fn append_pruned_range_candidates(
         // work for no benefit. Above a positive RangeMaxCount, still consider
         // shorter prefixes in case probing many missing keys costs more than
         // scanning a prefix.
-        let threshold = usize::try_from(ctx.range_max_count).unwrap_or(0);
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_RANGE_MAX_COUNT);
+        let threshold = usize::try_from(ctx.sctx.range_max_count()).unwrap_or(0);
         if index.read().unique
             && ranges_cover_all_index_columns(path, index)
             && (threshold == 0 || path.ranges.len() <= threshold)

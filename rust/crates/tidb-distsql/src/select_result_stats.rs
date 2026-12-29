@@ -56,15 +56,6 @@ pub struct SelectResultRuntimeStats {
     pub limiter_wait: LimiterWaitStats,
 }
 
-/// Go `%v` of a `float64` holding a whole number.
-fn float_v(value: f64) -> String {
-    if value.fract() == 0.0 && value.abs() < 1e21 {
-        format!("{value:.0}")
-    } else {
-        format!("{value}")
-    }
-}
-
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
@@ -160,7 +151,7 @@ impl RuntimeStats for SelectResultRuntimeStats {
                 buf.push_str(&format!(
                     "cop_task: {{num: 1, max: {}, proc_keys: {}",
                     float_duration(cop_resp_time.get_percentile(0.0)),
-                    float_v(proc_keys.get_percentile(0.0)),
+                    tidb_go_strconv::format_float(proc_keys.get_percentile(0.0), b'g', -1, 64),
                 ));
             } else {
                 let v_max = cop_resp_time.get_max();
@@ -364,6 +355,22 @@ mod tests {
             text.contains("copr_cache_hit_ratio: 0.00") || text.contains("copr_cache: disabled"),
             "{text}"
         );
+    }
+
+    /// Go prints the one task's `proc_keys` with `%v` of a float64: a million
+    /// is `1e+06`.
+    #[test]
+    fn a_million_processed_keys_print_as_gos_float() {
+        for (keys, want) in [
+            (999_999, "proc_keys: 999999,"),
+            (1_000_000, "proc_keys: 1e+06,"),
+            (1_234_567, "proc_keys: 1.234567e+06,"),
+        ] {
+            let mut stats = SelectResultRuntimeStats::default();
+            stats.merge_cop_runtime_stats(&sample(keys, 41, 69, 749_100));
+            let text = stats.string();
+            assert!(text.contains(want), "{text}");
+        }
     }
 
     /// Go's two-task form carries min/avg/p95 and the processed-key maxima

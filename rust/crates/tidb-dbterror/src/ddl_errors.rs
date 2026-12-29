@@ -327,6 +327,8 @@ ddl_std_errors! {
     ERR_INVALID_ATTRIBUTES_SPEC => errcode::ErrInvalidAttributesSpec,
     /// Source `dbterror.ErrFunctionalIndexOnJSONOrGeometryFunction`.
     ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION => errcode::ErrFunctionalIndexOnJSONOrGeometryFunction,
+    /// Source `dbterror.ErrSpatialFunctionalIndex`.
+    ERR_SPATIAL_FUNCTIONAL_INDEX => errcode::ErrSpatialFunctionalIndex,
     /// Source `dbterror.ErrDependentByFunctionalIndex`.
     ERR_DEPENDENT_BY_FUNCTIONAL_INDEX => errcode::ErrDependentByFunctionalIndex,
     /// Source `dbterror.ErrFunctionalIndexOnBlob`.
@@ -415,6 +417,14 @@ ddl_std_errors! {
     ERR_STORAGE_CLASS_INVALID_SPEC => errcode::ErrStorageClassInvalidSpec,
     /// Source `dbterror.ErrInvalidTableAffinity`.
     ERR_INVALID_TABLE_AFFINITY => errcode::ErrInvalidAffinityOption,
+    /// Source `dbterror.ErrAffinityTableGroupUnavailable`.
+    ERR_AFFINITY_TABLE_GROUP_UNAVAILABLE => errcode::ErrAffinityTableGroupUnavailable,
+    /// Source `dbterror.ErrInvalidAffinityTableGroup`.
+    ERR_INVALID_AFFINITY_TABLE_GROUP => errcode::ErrInvalidAffinityTableGroup,
+    /// Source `dbterror.ErrAffinityTableGroupIDBudget`.
+    ERR_AFFINITY_TABLE_GROUP_ID_BUDGET => errcode::ErrAffinityTableGroupIDBudget,
+    /// Source `dbterror.ErrAffinityTableGroupInconsistent`.
+    ERR_AFFINITY_TABLE_GROUP_INCONSISTENT => errcode::ErrAffinityTableGroupInconsistent,
     /// Source `dbterror.ErrForbiddenDDL`.
     ERR_FORBIDDEN_DDL => errcode::ErrForbiddenDDL,
 }
@@ -736,6 +746,13 @@ pub static ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE: Laz
             "Unsupported `set TiFlash replica` settings for table contains %s charset",
         )
     });
+/// Source `dbterror.ErrUnsupportedTiFlashOperationForGeometryTable`.
+pub static ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_GEOMETRY_TABLE: LazyLock<TerrorError> = LazyLock::new(|| {
+    CLASS_DDL.new_plain_err(
+        errcode::ErrUnsupportedDDLOperation,
+        "Unsupported `set TiFlash replica` settings for table contains geometry column '%s'",
+    )
+});
 /// Source `dbterror.ErrTiFlashColumnarStorageCheckFailed`.
 pub static ERR_TI_FLASH_COLUMNAR_STORAGE_CHECK_FAILED: LazyLock<TerrorError> = LazyLock::new(|| {
     CLASS_DDL.new_plain_err(
@@ -1102,6 +1119,7 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
             "ErrFunctionalIndexOnJSONOrGeometryFunction",
             &*ERR_FUNCTIONAL_INDEX_ON_JSON_OR_GEOMETRY_FUNCTION,
         ),
+        ("ErrSpatialFunctionalIndex", &*ERR_SPATIAL_FUNCTIONAL_INDEX),
         (
             "ErrDependentByFunctionalIndex",
             &*ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
@@ -1225,6 +1243,10 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
         ),
         ("ErrInvalidTableAffinity", &*ERR_INVALID_TABLE_AFFINITY),
         ("ErrInvalidAffinityPolicy", &*ERR_INVALID_AFFINITY_POLICY),
+        ("ErrAffinityTableGroupUnavailable", &*ERR_AFFINITY_TABLE_GROUP_UNAVAILABLE),
+        ("ErrInvalidAffinityTableGroup", &*ERR_INVALID_AFFINITY_TABLE_GROUP),
+        ("ErrAffinityTableGroupIDBudget", &*ERR_AFFINITY_TABLE_GROUP_ID_BUDGET),
+        ("ErrAffinityTableGroupInconsistent", &*ERR_AFFINITY_TABLE_GROUP_INCONSISTENT),
         ("ErrForbiddenDDL", &*ERR_FORBIDDEN_DDL),
         ("ErrRunMultiSchemaChanges", &*ERR_RUN_MULTI_SCHEMA_CHANGES),
         ("ErrOperateSameColumn", &*ERR_OPERATE_SAME_COLUMN),
@@ -1369,6 +1391,10 @@ pub(crate) fn fixture_entries() -> Vec<(&'static str, &'static TerrorError)> {
         (
             "ErrUnsupportedTiFlashOperationForUnsupportedCharsetTable",
             &*ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_UNSUPPORTED_CHARSET_TABLE,
+        ),
+        (
+            "ErrUnsupportedTiFlashOperationForGeometryTable",
+            &*ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_GEOMETRY_TABLE,
         ),
         (
             "ErrTiFlashColumnarStorageCheckFailed",

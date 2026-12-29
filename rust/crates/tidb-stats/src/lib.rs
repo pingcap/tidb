@@ -32,6 +32,7 @@ use tidb_jemalloc as _;
 
 pub mod statistics_errors;
 pub mod analysis_policy;
+pub mod analyze;
 pub mod analyze_jobs;
 pub mod analyze_version_policy;
 pub mod builder;
@@ -46,7 +47,6 @@ pub mod fmsketch;
 pub mod fmsketch_codec;
 pub mod partition_ndv;
 mod protobuf_varint;
-mod go_stable_sort;
 pub mod histogram;
 pub mod histogram_allocation;
 pub mod analyze_index;
@@ -55,7 +55,7 @@ pub mod index_query;
 pub mod memory_usage;
 pub mod overlap_geometry;
 pub mod row_estimate;
-pub mod row_sample_collector;
+pub mod row_sampler;
 pub mod sample_bytes;
 pub mod scalar_enum;
 pub mod scalar_geometry;
@@ -65,7 +65,7 @@ pub mod stats_version;
 pub mod status;
 pub mod table;
 
-pub use analysis_policy::{AUTO_ANALYZE_MIN_CNT, DEFAULT_AUTO_ANALYZE_MIN_COUNT};
+pub use analysis_policy::AUTO_ANALYZE_MIN_CNT;
 pub use analyze_jobs::{
     go_zero_time, AnalyzeJob, AnalyzeProgress, AnalyzeStatusJob, JobType, ANALYZE_FAILED,
     ANALYZE_FINISHED, ANALYZE_PENDING, ANALYZE_RUNNING, DUMP_TIME_INTERVAL, MAX_DELTA,
@@ -74,11 +74,11 @@ pub use analyze_version_policy::analyze_version_matches;
 pub use builder::{
     build_column, build_column_hist, build_hist_and_topn, try_build_column_histogram,
     try_build_column_histogram_in_place, try_build_hist_and_topn, build_hist_and_top_n,
-    try_build_hist_and_topn_tracked, BuildOptions, BuilderMemoryBuffer, ComparedBytesResult,
+    try_build_hist_and_topn_tracked, BuilderMemoryBuffer, ComparedBytesResult,
     HistogramAndTopN, HistogramBuildError, SampleCollector, SampleItem, SequentialRangeChecker,
 };
 pub use cmsketch::{
-    check_empty_topns, cm_sketch_and_top_n_from_proto, cmsketch_and_topn_from_decoded, decode_cmsketch,
+    check_empty_topns, cm_sketch_and_top_n_from_proto, decode_cmsketch,
     decode_cmsketch_and_embedded_topn, decode_cmsketch_and_topn, decode_topn_rows,
     encode_cmsketch_and_topn, encode_cmsketch_without_topn, find_top_n,
     get_merged_topn_from_sorted_slice, merge_topn, merge_topn_and_update_cmsketch,
@@ -88,7 +88,7 @@ pub use cmsketch::{
 };
 pub use cmsketch::{
     query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
-    CmsSketch, CmsSketchProto, CmsSketchProtoRow, CmsSketchProtoTopN, MergeError,
+    CmsSketch, MergeError,
     SharedTopNBytes, TopN, TopNEntry,
 };
 pub use column::{column_is_all_evicted, copy_column, empty_column, Column, ColumnInfo};
@@ -114,9 +114,9 @@ pub use index_query::query_index_bytes;
 pub use memory_usage::{CacheItemMemoryUsage, ColumnMemUsage, IndexMemUsage};
 pub use overlap_geometry::{left_overlap_percent, right_overlap_percent};
 pub use row_estimate::{calculate_skew_ratio_counts, default_row_est, RowEstimate};
-pub use row_sample_collector::{
-    get_adjusted_sample_rate, RowSampleCollector, RowSampleCollectorProto, RowSampleProto,
-    SamplePolicy, SampledRow, ScannedRow, SlotStats, SlotValue, DEF_ROWS_FOR_SAMPLE_RATE,
+pub use row_sampler::{
+    get_adjusted_sample_rate, RowSampleBuilder, RowSampleCollector, RowSampleCollectorProto,
+    RowSampleProto, SamplePolicy, SampledRow, SlotStats, DEF_ROWS_FOR_SAMPLE_RATE,
 };
 pub use sample_bytes::{
     calc_total_size, sample_value_is_usable, MAX_SAMPLE_VALUE_LENGTH,

@@ -66,7 +66,7 @@ impl Context {
             started_at: Some(SystemTime::now()),
             hint_fields: Vec::new(),
         };
-        let host = tidb_sem::operating_system_hostname().unwrap_or_else(|| "unknown".to_owned());
+        let host = tidb_goruntime::go_os::hostname().unwrap_or_else(|_| "unknown".to_owned());
         tidb_log::info(
             "BR operation started",
             &[

@@ -18,14 +18,15 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_exprctx::Columns;
-use tidb_exprctx::ErrorLevel;
-use tidb_model::flags::*;
+use tidb_errctx::{ErrGroup, Level, LevelMap};
+use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, PbInitializedStatement};
 
 #[derive(Debug)]
 pub(super) struct RequestEvalContext {
     pub(super) zone: SessionTimeZone,
     pub(super) division_precision: u32,
-    pub(super) flags: u64,
+    /// Go `sc.InitFromPBFlagAndTz(flags, tz)`.
+    statement: PbInitializedStatement,
     pub(super) column_types: Vec<tidb_datatype::FieldType>,
     /// Go `sc.GetWarnings()`: one statement context per request, shared by
     /// every executor's expressions whatever input schema they decode over.
@@ -41,7 +42,7 @@ impl RequestEvalContext {
         Self {
             zone,
             division_precision,
-            flags,
+            statement: init_from_pb_flags(flags, LevelMap::strict()),
             column_types: Vec::new(),
             warnings: Arc::new(Mutex::new(Vec::new())),
             now: Arc::new(std::sync::OnceLock::new()),
@@ -56,7 +57,7 @@ impl RequestEvalContext {
         Arc::new(Self {
             zone: self.zone.clone(),
             division_precision: self.division_precision,
-            flags: self.flags,
+            statement: self.statement,
             column_types,
             warnings: Arc::clone(&self.warnings),
             now: Arc::clone(&self.now),
@@ -107,28 +108,21 @@ impl Columns for RequestEvalContext {
     fn div_precision_increment(&self) -> u32 {
         self.division_precision
     }
-    fn truncate_level(&self) -> ErrorLevel {
-        if self.flags & FLAG_IGNORE_TRUNCATE != 0 {
-            ErrorLevel::Ignore
-        } else if self.flags & FLAG_TRUNCATE_AS_WARNING != 0 {
-            ErrorLevel::Warn
+    fn truncate_level(&self) -> Level {
+        let flags = self.statement.type_flags;
+        if flags.ignore_truncate_err() {
+            Level::Ignore
+        } else if flags.truncate_as_warning() {
+            Level::Warn
         } else {
-            ErrorLevel::Error
+            Level::Error
         }
     }
-    fn division_by_zero_level(&self) -> ErrorLevel {
-        if self.flags & FLAG_DIVIDED_BY_ZERO_AS_WARNING != 0 {
-            ErrorLevel::Warn
-        } else {
-            ErrorLevel::Error
-        }
+    fn division_by_zero_level(&self) -> Level {
+        self.statement.err_levels[ErrGroup::DividedByZero]
     }
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_ignore_truncate_err(self.flags & FLAG_IGNORE_TRUNCATE != 0)
-            .with_truncate_as_warning(self.flags & FLAG_TRUNCATE_AS_WARNING != 0)
-            .with_ignore_zero_in_date_err(self.flags & FLAG_IGNORE_ZERO_IN_DATE != 0)
-            .with_allow_negative_to_unsigned(self.flags & FLAG_IN_INSERT_STMT == 0)
+        self.statement.type_flags
     }
     fn append_warning(&self, code: u16, message: &str) {
         self.warnings
@@ -147,6 +141,7 @@ pub struct SharedExpression {
 
 #[cfg(test)]
 mod tests {
+    use tidb_model::flags::*;
     use super::super::convert_expr_with_context;
     use super::super::eval_datum;
     use super::super::RegionAggregator;
@@ -501,6 +496,7 @@ mod child_error_tests {
 }
 #[cfg(test)]
 mod next_boundary_audit {
+    use tidb_model::flags::*;
     #[test]
     fn typed_pb_boundary_matches_go() {
         // The immutable Go capture covers results, error states, and warnings.

@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go `session.bootstrap`: publish DDL through pooled sessions, then seed DML.
+//! Go `session.bootstrap` over a store: the system tables, the DDL jobs of
+//! `doDDLWorks`, then `doDMLWorks`.
 //!
 //! Shared by cluster startup and `--store unistore` boot. Go commits the
 //! DDL jobs before `doDMLWorks`, so a bootstrap interrupted between those
@@ -20,13 +21,9 @@
 
 use std::time::Duration;
 
-use crate::mysql_bootstrap::{get_ddl_table_version, BootstrapEnvironment, BootstrapLayout};
+use crate::mysql_bootstrap::BootstrapLayout;
 use tidb_ddl::pre_split::BootstrapSplits;
-use tidb_datatype::current_time::utc_now_timestamp;
-use tidb_infoschema_issyncer::real_tikv_catalog::TransactionMetaSnapshot;
-use tidb_ddl::real_tikv_ddl::{notify_schema_version, SchemaVersionNotifier};
-use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
-use tidb_timeutil::infer_system_tz;
+use tidb_store_driver_txn::transaction::{StoreClient, TikvStorage};
 
 thread_local! {
     static LAYOUT_OVERRIDE: std::cell::Cell<Option<BootstrapLayout>> =
@@ -68,60 +65,56 @@ fn layout_from_test_environment() -> Option<BootstrapLayout> {
     }
 }
 
-/// Go `session.bootstrap`: execute DDL jobs, then commit bootstrap DML.
+/// Go `BootstrapSession`'s bootstrap of a fresh store, on a bootstrap domain
+/// of its own: the system tables and settings that come before the domain,
+/// then `bootstrap(s)`'s `doDDLWorks` and `doDMLWorks`. Returns the region
+/// splits its tables owe ([`tidb_ddl::pre_split::split_bootstrap_tables`]):
+/// the store's opener has no region store for the jobs to split with.
+///
+/// # Errors
+///
+/// A step's error; the next bootstrap of the store resumes.
 pub fn publish_bootstrap<S: StoreClient>(
     opener: &TikvStorage<S>,
     timeout: Duration,
-) -> Result<(u64, i64), String> {
-    publish_bootstrap_with_splits(opener, timeout).map(|(commit_ts, version, _)| (commit_ts, version))
+) -> Result<BootstrapSplits, String> {
+    let mut splits = init_system_tables(opener, timeout)?;
+    crate::mysql_bootstrap::init_tidb_schema_cache_size(opener, timeout)?;
+    let store = crate::bootstrap::TxnUpgradeStore::new(opener, timeout);
+    crate::upgrade_run::init_mdl_for_bootstrap(&store, tidb_ddl::StartMode::Bootstrap)?;
+    let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout)?;
+    let domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
+    do_ddl_works(&domain)?;
+    crate::domain::cluster_session_node::do_dml_works(&domain, &store, &tidb_ddl_serverstate::MemSyncer::new())?;
+    splits.table_ids = created_table_ids(&domain)?;
+    Ok(splits)
 }
 
-/// [`publish_bootstrap`], also naming the region splits the new tables owe
-/// (`tidb_ddl::pre_split::split_bootstrap_tables`), whose ids are the ones
-/// the bootstrap actually gave them.
-pub fn publish_bootstrap_with_splits<S: StoreClient>(
-    opener: &TikvStorage<S>,
-    timeout: Duration,
-) -> Result<(u64, i64, BootstrapSplits), String> {
-    publish_bootstrap_with_effects(opener, timeout)
-        .map(|published| (published.commit_ts, published.schema_version, published.splits))
+/// Go `doDDLWorks` under this build's layout, on `domain`'s DDL
+/// ([`crate::mysql_bootstrap::do_ddl_works`]).
+///
+/// # Errors
+///
+/// A statement's error.
+pub fn do_ddl_works(domain: &tidb_domain_core::domain::Domain) -> Result<(), String> {
+    crate::mysql_bootstrap::do_ddl_works(domain, layout()).map_err(|error| error.to_string())
 }
 
-/// What a published bootstrap left outside its own transaction: the region
-/// splits its tables owe and the resource manager write it made. A
-/// bootstrapped store image (Go testkit's) replays both over a store that
-/// starts from the image's data.
-pub struct PublishedBootstrap {
-    /// The bootstrap transaction's commit timestamp (Go `CommitTS()`).
-    pub commit_ts: u64,
-    /// The schema version the bootstrap published.
-    pub schema_version: i64,
-    /// See [`publish_bootstrap_with_splits`].
-    pub splits: BootstrapSplits,
-    /// The resource manager write made before the commit, if any.
-    pub resource_group_update: Option<tidb_ddl::cluster_ddl::ResourceGroupUpdate>,
-}
-
-/// [`publish_bootstrap_with_splits`], also returning the resource manager
-/// write it made.
-pub fn publish_bootstrap_with_effects<S: StoreClient>(
-    opener: &TikvStorage<S>,
-    timeout: Duration,
-) -> Result<PublishedBootstrap, String> {
-    publish(opener, timeout, None)
-}
-
-/// Go `bootstrap(s)`'s `doDDLWorks` and `doDMLWorks` on the bootstrap
-/// domain: each DDL statement runs through `domain`'s DDL, whose owner
-/// executes the job, over a store whose `InitDDLTables` (and next-gen
-/// `bootstrapSchemas`) already ran
-/// ([`crate::mysql_bootstrap::init_ddl_tables`]).
-pub fn publish_bootstrap_on<S: StoreClient>(
-    domain: &tidb_domain_core::domain::Domain,
-    opener: &TikvStorage<S>,
-    timeout: Duration,
-) -> Result<PublishedBootstrap, String> {
-    publish(opener, timeout, Some(domain))
+/// The `mysql.*` tables `doDDLWorks` created with `CREATE TABLE` jobs, in the
+/// order of those jobs.
+fn created_table_ids(domain: &tidb_domain_core::domain::Domain) -> Result<Vec<i64>, String> {
+    if layout() == BootstrapLayout::NextGen {
+        return Ok(Vec::new());
+    }
+    let catalog = domain.catalog_snapshot();
+    crate::mysql_bootstrap::classic_bootstrap_tables()
+        .map(|table| {
+            catalog
+                .table_info_by_name(tidb_mysql::consts::SystemDB, table.name)
+                .map(|(_, info)| info.read().id)
+                .ok_or_else(|| format!("mysql.{} was not created", table.name))
+        })
+        .collect()
 }
 
 /// Go `bootstrapSessionImpl`'s `bootstrapSchemas` (next-gen) and
@@ -141,77 +134,6 @@ pub fn init_system_tables<S: StoreClient>(
         global_batches,
         table_ids: Vec::new(),
     })
-}
-
-fn publish<S: StoreClient>(
-    opener: &TikvStorage<S>,
-    timeout: Duration,
-    domain: Option<&tidb_domain_core::domain::Domain>,
-) -> Result<PublishedBootstrap, String> {
-    let mut environment = BootstrapEnvironment {
-        system_tz: infer_system_tz(),
-        // Go's `new_collations_enabled_on_first_bootstrap` default, which this
-        // row then freezes for the life of the cluster.
-        new_collation_enabled: true,
-        cluster_id: opener.cluster_id(),
-        current_timestamp: utc_now_timestamp(),
-        ddl_table_version: 0,
-    };
-    let mut transaction = opener.begin().map_err(|error| error.to_string())?;
-    environment.ddl_table_version = get_ddl_table_version(
-        &mut TransactionMetaSnapshot::new(&mut *transaction, timeout),
-    ).map_err(|error| error.to_string())?;
-    let _ = transaction.rollback_statement_and_txn(&tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0);
-    let (write, bootstrap_pool) = crate::mysql_bootstrap::jobs::execute_on(opener, timeout, &environment, layout(), domain)
-        .map_err(|error| error.to_string())?;
-    let mut transaction = opener.begin().map_err(|error| error.to_string())?;
-    let schema_version = write.schema_version;
-    let splits = write.splits.clone();
-    // The DML commit starts after all DDL jobs have completed.
-    let call = tidb_gocontext::Context::with_timeout(&tidb_gocontext::Context::background(), timeout).0;
-    let resource_group_update = write.resource_group_update.clone();
-    // The default group's PD journal record and the keyspace's cutover commit
-    // with the bootstrap's catalog, before the resource manager write that
-    // `resource_group_update` replays (multi-keyspace design §6.2).
-    let mut mutations = write.mutations;
-    mutations.extend(tidb_ddl::real_tikv_ddl::bootstrap_journal(
-        &mut TransactionMetaSnapshot::new(&mut *transaction, timeout),
-        resource_group_update.as_ref().and_then(tidb_ddl::cluster_ddl::ResourceGroupUpdate::desired),
-    )?);
-    // Go `ToSQLError` of the commit's error, as `bootstrap(s)` reports it.
-    transaction.stage_mutations(mutations).map_err(|error| error.to_string())?;
-    let commit_ts = transaction
-        .commit(&call)
-        .map_err(|error| tidb_store_driver_txn::cluster_table_storage::commit_sql_error(&*error).message)?;
-    // Go `bootstrap(s)`'s `doDMLWorks(s)` on the bootstrap domain the DDL ran
-    // on; a caller that brought its own domain runs it on that domain's
-    // session itself.
-    if let Some(pool) = bootstrap_pool {
-        let bootstrap_domain = pool.store_domain().ok_or_else(|| "the bootstrap pool has no domain".to_owned())?;
-        crate::domain::cluster_session_node::do_dml_works(
-            &bootstrap_domain,
-            &crate::bootstrap::TxnUpgradeStore::new(opener, timeout),
-            &tidb_ddl_serverstate::MemSyncer::new(),
-        )?;
-    }
-    Ok(PublishedBootstrap {
-        commit_ts,
-        schema_version,
-        splits,
-        resource_group_update,
-    })
-}
-
-/// Announces the schema version of a bootstrap that committed (a failed
-/// commit already returned its error from the publish). Failing to announce
-/// is a warning: the version is already durable and every node's tick still
-/// finds it.
-pub fn notify_committed_bootstrap(
-    schema_version: i64,
-    notifier: Option<&dyn SchemaVersionNotifier>,
-) -> Result<i64, String> {
-    notify_schema_version(notifier, schema_version);
-    Ok(schema_version)
 }
 
 /// Go `runBootstrapSQLFile`: this process bootstrapped the store, so
@@ -235,8 +157,7 @@ pub fn log_bootstrap_successful(started: std::time::Instant) {
 
 #[cfg(test)]
 mod tests {
-    use super::{notify_committed_bootstrap, BootstrapLayout, SchemaVersionNotifier};
-    use std::cell::Cell;
+    use super::BootstrapLayout;
 
     /// Go `TestBootstrap` (`pkg/session/bootstrap_test.go`) and the
     /// `TestCreateTables` refresh-failure callback: bootstrap runs the same
@@ -286,15 +207,12 @@ mod tests {
         use tidb_ddl_build::session_pool::DdlSessionPool;
         let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
         let timeout = Duration::from_secs(20);
-        let environment = crate::mysql_bootstrap::BootstrapEnvironment {
-            system_tz: tidb_timeutil::infer_system_tz(), new_collation_enabled: true,
-            cluster_id: opener.cluster_id(), current_timestamp: tidb_datatype::current_time::utc_now_timestamp(),
-            ddl_table_version: 0,
-        };
         // Stop after the DDL jobs, as Go's test stops after doDDLWorks.
-        let _ddl_only = crate::mysql_bootstrap::jobs::execute_on(
-            &opener, timeout, &environment, super::layout(), None,
-        ).unwrap();
+        super::init_system_tables(&opener, timeout).unwrap();
+        {
+            let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(opener.clone(), timeout).unwrap();
+            super::do_ddl_works(&pool.store_domain().unwrap()).unwrap();
+        }
         super::publish_bootstrap(&opener, timeout).unwrap();
         let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
             opener, timeout, Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
@@ -307,113 +225,54 @@ mod tests {
         assert_eq!(rows[0][1].go_bytes(), b"root");
     }
 
-    /// The bootstrapped `mysql` schema and seed rows of a store, as text.
-    fn bootstrapped_rows(opener: tidb_ddl::embedded_store::InProcessOpener) -> Vec<String> {
-        use std::{sync::Arc, time::Duration};
-        use tidb_ddl_build::session_pool::DdlSessionPool;
-        let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_store(
-            opener, Duration::from_secs(20), Arc::new(tidb_table::table_from_meta::LocalTableAutoIds::default()),
-            true, Duration::from_millis(500),
-        ).unwrap();
-        let se = pool.open_sql_session().unwrap();
-        let mut rendered = Vec::new();
-        for sql in [
-            "select table_name, tidb_table_id from information_schema.tables where table_schema in ('mysql', 'sys') order by table_name",
-            "select Host, User from mysql.user",
-            "select variable_name, variable_value from mysql.global_variables order by variable_name",
-            "select variable_name from mysql.tidb where variable_name not in ('bootstrapped_time') order by variable_name",
-        ] {
-            for row in tidb_ddl_build::session_pool::execute(&se, sql, "test", &[]).unwrap() {
-                rendered.push(
-                    row.iter()
-                        .map(|datum| match datum {
-                            tidb_datatype::Datum::String(value) => {
-                                String::from_utf8_lossy(value.bytes()).into_owned()
-                            }
-                            other => format!("{other:?}"),
-                        })
-                        .collect::<Vec<_>>()
-                        .join(","),
-                );
-            }
+    /// Go `InitDDLTables` and `bootstrapNextGenSchemas` skip what an earlier
+    /// run made; they cut one batch per version group they create.
+    #[test]
+    fn init_system_tables_runs_once() {
+        for (layout, schema_batches) in [(BootstrapLayout::Classic, 0), (BootstrapLayout::NextGen, 5)] {
+            super::override_layout_on_this_thread(Some(layout));
+            let timeout = std::time::Duration::from_secs(20);
+            let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+            let splits = super::init_system_tables(&opener, timeout).unwrap();
+            assert_eq!(
+                splits.global_batches.len(),
+                schema_batches + tidb_metadef::DDL_TABLE_VERSION_TABLES.len()
+            );
+            assert!(super::init_system_tables(&opener, timeout).unwrap().global_batches.is_empty());
         }
-        rendered
-    }
-
-    /// Go `bootstrapSessionImpl` then `bootstrap(s)` on the bootstrap
-    /// domain: `InitDDLTables` commits on its own first (a second node's run
-    /// creates nothing), then the DDL jobs run through the given domain's
-    /// DDL, and `doDMLWorks`' statements run on its session. The store ends
-    /// with the same `mysql` schema and rows as the one-step publish.
-    #[test]
-    fn bootstrap_on_domain_after_init_ddl_tables_matches_one_step_publish() {
-        bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::Classic, 0);
-    }
-
-    /// [`bootstrap_on_domain_after_init_ddl_tables_matches_one_step_publish`]
-    /// under the next-gen layout, whose `bootstrapSchemas` also runs first
-    /// and cuts one batch per `versionedBootstrapSchemas` group.
-    #[test]
-    fn bootstrap_on_domain_after_bootstrap_schemas_matches_one_step_publish() {
-        bootstrap_on_domain_matches_one_step_publish(BootstrapLayout::NextGen, 5);
-    }
-
-    fn bootstrap_on_domain_matches_one_step_publish(layout: BootstrapLayout, schema_batches: usize) {
-        use std::time::Duration;
-        super::override_layout_on_this_thread(Some(layout));
-        let timeout = Duration::from_secs(20);
-        let (_pd_one_step, one_step) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-        super::publish_bootstrap(&one_step, timeout).unwrap();
-
-        let (_pd_on_domain, on_domain) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
-        let splits = super::init_system_tables(&on_domain, timeout).unwrap();
-        assert_eq!(
-            splits.global_batches.len(),
-            schema_batches + tidb_metadef::DDL_TABLE_VERSION_TABLES.len()
-        );
-        assert!(splits.table_ids.is_empty());
-        assert!(
-            super::init_system_tables(&on_domain, timeout).unwrap().global_batches.is_empty(),
-            "a second InitDDLTables finds every DDL table version"
-        );
-        let pool = crate::ddl_session_pool::NodeDdlSessionPool::for_bootstrap(on_domain.clone(), timeout).unwrap();
-        let domain = pool.store_domain().unwrap();
-        let published = super::publish_bootstrap_on(&domain, &on_domain, timeout).unwrap();
-        assert!(published.commit_ts > 0);
-        assert!(published.splits.global_batches.is_empty(), "InitDDLTables already cut its tables");
-        // Only the classic layout's `mysql.*` tables are `CREATE TABLE` jobs.
-        assert_eq!(published.splits.table_ids.is_empty(), layout == BootstrapLayout::NextGen);
-        // Go `bootstrap(s)`'s `doDMLWorks(s)`, on the bootstrap domain's
-        // session as a server runs it.
-        crate::domain::cluster_session_node::do_dml_works(
-            &domain,
-            &crate::bootstrap::TxnUpgradeStore::new(&on_domain, timeout),
-            &tidb_ddl_serverstate::MemSyncer::new(),
-        )
-        .unwrap();
-        drop(domain);
-        drop(pool);
-
-        let expected = bootstrapped_rows(one_step);
-        assert!(expected.iter().any(|row| row.contains("tidb_ddl_job")), "{expected:?}");
-        assert_eq!(bootstrapped_rows(on_domain), expected);
         super::override_layout_on_this_thread(None);
     }
 
-    struct RecordingNotifier(Cell<usize>);
-
-    impl SchemaVersionNotifier for RecordingNotifier {
-        fn notify(&self, _: i64) -> Result<(), String> {
-            self.0.set(self.0.get() + 1);
-            Ok(())
-        }
-    }
-
+    /// Go `TestSchemaCacheSizeVar` (`pkg/session/tidb_test.go`), and a
+    /// restart takes the stored size.
     #[test]
-    fn a_committed_bootstrap_is_announced() {
-        let notifier = RecordingNotifier(Cell::new(0));
-        assert_eq!(notify_committed_bootstrap(61, Some(&notifier)).unwrap(), 61);
-        assert_eq!(notifier.0.get(), 1);
-    }
+    fn test_schema_cache_size_var() {
+        use std::sync::atomic::Ordering;
+        let timeout = std::time::Duration::from_secs(20);
+        let (_pd, opener) = tidb_ddl::embedded_store::in_process_write_stack().unwrap();
+        let stored = |set: Option<u64>| {
+            let mut storage = tidb_store_driver_txn::meta_txn::MetaTxnStorage::new(&opener, timeout);
+            let mut size = None;
+            tidb_kv::run_in_new_txn(&tidb_kv::RunInNewTxnContext::default(), &mut storage, true, |transaction| {
+                let mutator = tidb_meta::transaction::Mutator::new(&mut *transaction);
+                if let Some(size) = set {
+                    mutator.set_schema_cache_size(size)?;
+                }
+                size = mutator.schema_cache_size()?;
+                Ok(())
+            })
+            .unwrap();
+            size
+        };
+        let default = tidb_vardef::defaults::DEF_TIDB_SCHEMA_CACHE_SIZE as u64;
+        assert_eq!(stored(None), None);
+        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, timeout).unwrap();
+        assert_eq!(stored(None), Some(default));
+        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), default);
 
+        stored(Some(0));
+        crate::mysql_bootstrap::init_tidb_schema_cache_size(&opener, timeout).unwrap();
+        assert_eq!(tidb_vardef::SCHEMA_CACHE_SIZE.load(Ordering::Acquire), 0);
+        tidb_vardef::SCHEMA_CACHE_SIZE.store(default, Ordering::Release);
+    }
 }

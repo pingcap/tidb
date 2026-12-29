@@ -392,11 +392,6 @@ fn write_slow_log_item(buf: &mut String, key: &str, value: &str) {
     buf.push('\n');
 }
 
-/// Go `strconv.FormatFloat(v, 'f', -1, 64)`.
-fn format_float(value: f64) -> String {
-    tidb_go_strconv::format_float(value, b'f', -1, 64)
-}
-
 /// Go `fmt`'s `%v` of a float64.
 fn format_float_v(value: f64) -> String {
     tidb_go_strconv::format_float(value, b'g', -1, 64)
@@ -748,7 +743,7 @@ pub fn slow_log_format(vars: &SlowLogSessionVars, items: &SlowQueryLogItems) -> 
         write_slow_log_item(
             &mut buf,
             SLOW_LOG_MEM_ARBITRATION,
-            &format_float(items.mem_arbitration),
+            &tidb_go_strconv::format_float(items.mem_arbitration, b'f', -1, 64),
         );
     }
     if items.disk_max > 0 {
@@ -827,11 +822,11 @@ pub fn slow_log_format(vars: &SlowLogSessionVars, items: &SlowQueryLogItems) -> 
     let ru_details = items.ru_details.as_deref();
     let rru = ru_details.map_or(0.0, tikv_client::RuDetails::read_ru);
     if rru > 0.0 {
-        write_slow_log_item(&mut buf, SLOW_LOG_RRU, &format_float(rru));
+        write_slow_log_item(&mut buf, SLOW_LOG_RRU, &tidb_go_strconv::format_float(rru, b'f', -1, 64));
     }
     let wru = ru_details.map_or(0.0, tikv_client::RuDetails::write_ru);
     if wru > 0.0 {
-        write_slow_log_item(&mut buf, SLOW_LOG_WRU, &format_float(wru));
+        write_slow_log_item(&mut buf, SLOW_LOG_WRU, &tidb_go_strconv::format_float(wru, b'f', -1, 64));
     }
     let wait_ru = ru_details.map_or(Duration::ZERO, tikv_client::RuDetails::ru_wait_duration);
     if wait_ru > Duration::ZERO {

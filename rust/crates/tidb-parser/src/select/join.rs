@@ -64,7 +64,7 @@ impl<'sql> Parser<'sql> {
         let as_of = if self.is_kw(kw::AS_OF) {
             self.advance();
             self.expect_kw(kw::TIMESTAMP)?;
-            Some(Box::new(self.parse_expr(prec::NONE)?))
+            Some(Box::new(self.parse_expression(prec::NONE)?))
         } else {
             None
         };
@@ -121,7 +121,7 @@ impl<'sql> Parser<'sql> {
         let (expr, unit) = if self.is_op(")") {
             (None, None)
         } else {
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             let unit = if self.is_kw(kw::PERCENT) {
                 self.advance();
                 Some(SampleUnit::Percent)
@@ -137,7 +137,7 @@ impl<'sql> Parser<'sql> {
         let repeatable = if self.is_kw(kw::REPEATABLE) {
             self.advance();
             self.expect_op("(")?;
-            let seed = self.parse_expr(prec::NONE)?;
+            let seed = self.parse_expression(prec::NONE)?;
             self.expect_op(")")?;
             Some(Box::new(seed))
         } else {
@@ -624,7 +624,7 @@ impl<'sql> Parser<'sql> {
     fn parse_join_cond(&mut self) -> PResult<(Option<Expr>, Vec<tidb_ast::NamePath>)> {
         if self.is_kw(kw::ON) {
             self.advance();
-            Ok((Some(self.parse_expr(prec::NONE)?), Vec::new()))
+            Ok((Some(self.parse_expression(prec::NONE)?), Vec::new()))
         } else if self.is_kw(kw::USING) {
             self.advance();
             self.expect_op("(")?;

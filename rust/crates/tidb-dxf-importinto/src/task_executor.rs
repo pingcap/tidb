@@ -359,7 +359,7 @@ impl ImportStepExecutor {
     /// row group needs; `concurrency` for the other formats, and when the
     /// memory cannot be estimated.
     fn estimate_and_set_concurrency(&self, ctx: &Context, ti: &TableImporter, chunks: &[Chunk], concurrency: usize) -> usize {
-        if chunks.first().is_none_or(|chunk| chunk.r#type != tidb_lightning_mydump::SourceType::Parquet as i32) {
+        if chunks.first().is_none_or(|chunk| chunk.r#type != tidb_lightning_mydump::SourceType::Parquet) {
             return concurrency;
         }
         // Go keeps the first of the largest chunks.

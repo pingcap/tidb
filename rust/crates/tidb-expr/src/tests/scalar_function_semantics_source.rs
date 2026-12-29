@@ -380,3 +380,81 @@ fn test_scalar_function_hash64_equals() {
     assert_ne!(source.hash64(), different_ret_type.hash64());
     assert!(!source.equals(&different_ret_type));
 }
+
+/// Go `TestPredicateCompatibility` (`scalar_function_test.go`).
+#[test]
+fn test_predicate_compatibility() {
+    use crate::predicate_compatibility::is_predicate_compatible;
+    let func = |name: &str, args: &[&Expression]| {
+        crate::new_function::new_function_base(
+            &crate::NoColumns,
+            name,
+            FieldType::new(FieldTypeCode::Unspecified),
+            args.iter().map(|arg| (*arg).clone()).collect(),
+        )
+        .unwrap()
+    };
+    let unique_id = std::cell::Cell::new(0);
+    let typed_col = |id: i64, field_type: FieldType| {
+        unique_id.set(unique_id.get() + 1);
+        let mut column = Column::new(unique_id.get(), field_type);
+        column.id = id;
+        Expression::Column(column)
+    };
+    let col = |id: i64, code: FieldTypeCode, flags: u32| {
+        let mut field_type = FieldType::new(code);
+        field_type.add_flags(flags);
+        typed_col(id, field_type)
+    };
+    let longlong = |value: i64| Expression::Constant(Constant::new(Datum::Int(value), longlong_type()));
+
+    let (a, b) = (col(1, FieldTypeCode::Long, 0), col(2, FieldTypeCode::Long, 0));
+    let (wide_a, wide_b) = (col(1, FieldTypeCode::LongLong, 0), col(2, FieldTypeCode::LongLong, 0));
+    let unsigned_a = col(1, FieldTypeCode::LongLong, FieldTypeFlags::UNSIGNED);
+    let not_null_a = col(1, FieldTypeCode::Long, FieldTypeFlags::NOT_NULL | FieldTypeFlags::NO_DEFAULT_VALUE);
+    let one = longlong(1);
+    for op in ["plus", "minus", "mul"] {
+        let (before, after) = (func(op, &[&a, &b]), func(op, &[&wide_a, &wide_b]));
+        assert!(is_predicate_compatible(&func("abs", &[&before]), &func("abs", &[&after])), "{op}");
+        let unsigned_b = col(2, FieldTypeCode::LongLong, FieldTypeFlags::UNSIGNED);
+        assert!(!is_predicate_compatible(&before, &func(op, &[&wide_a, &unsigned_b])), "{op}");
+        assert!(!is_predicate_compatible(&before, &func(op, &[&unsigned_a, &b])), "{op}");
+        assert!(!is_predicate_compatible(&after, &before), "{op}");
+        assert!(!is_predicate_compatible(&func(op, &[&not_null_a, &b]), &after), "{op}");
+    }
+    for op in ["eq", "ne", "nulleq", "lt", "le", "gt", "ge"] {
+        assert!(is_predicate_compatible(&func(op, &[&a, &b]), &func(op, &[&wide_a, &wide_b])), "{op}");
+        assert!(is_predicate_compatible(&func(op, &[&not_null_a, &one]), &func(op, &[&a, &one])), "{op}");
+    }
+    // A comparison can become nullable without changing its truth value on
+    // existing rows, but this does not allow arbitrary bare-column filters.
+    let negated = |c: &Expression| {
+        func("not", &[&func("or", &[&func("gt", &[c, &one]), &func("isnull", &[&b])])])
+    };
+    assert!(is_predicate_compatible(&negated(&not_null_a), &negated(&a)));
+    for (before, after, compatible) in [
+        (func("not", &[&not_null_a]), func("not", &[&a]), false),
+        (func("isnull", &[&a]), func("isnull", &[&wide_a]), true),
+        (func("isnull", &[&not_null_a]), func("isnull", &[&wide_a]), false),
+        (func("abs", &[&a]), func("abs", &[&wide_a]), false),
+        (func("gt", &[&a, &one]), func("gt", &[&wide_b, &one]), false),
+        (func("gt", &[&a, &one]), func("gt", &[&wide_a, &longlong(2)]), false),
+        (func("gt", &[&a, &one]), func("lt", &[&wide_a, &one]), false),
+        (func("gt", &[&a, &one]), func("gt", &[&col(1, FieldTypeCode::Double, 0), &one]), false),
+    ] {
+        assert_eq!(is_predicate_compatible(&before, &after), compatible, "{before:?} -> {after:?}");
+    }
+
+    let varchar = |flen: i64| {
+        let mut field_type = FieldType::new(FieldTypeCode::Varchar);
+        field_type.set_flen(flen);
+        field_type
+    };
+    let (s, longer) = (typed_col(1, varchar(8)), typed_col(1, varchar(16)));
+    let mut literal_type = varchar(3);
+    literal_type.set_code(FieldTypeCode::VarString);
+    let literal = Expression::Constant(Constant::new(Datum::Bytes(b"abc".to_vec()), literal_type));
+    assert!(is_predicate_compatible(&func("eq", &[&s, &literal]), &func("eq", &[&longer, &literal])));
+    assert!(is_predicate_compatible(&func("isnull", &[&s]), &func("isnull", &[&longer])));
+    assert!(!is_predicate_compatible(&func("length", &[&s]), &func("length", &[&longer])));
+}

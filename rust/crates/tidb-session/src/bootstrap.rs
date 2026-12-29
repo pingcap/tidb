@@ -316,6 +316,23 @@ pub fn check_bootstrapped(s: &mut dyn UpgradeSession) -> Result<bool, String> {
     Ok(is_bootstrapped)
 }
 
+/// Go `doDMLWorks`' `mysql.global_variables` seeding: every variable with a
+/// global scope, at `GlobalSystemVariableInitialValue(v.Name, v.Value)` --
+/// which, in a test build (`intest`), seeds `tidb_mem_oom_action = LOG` and
+/// `tidb_enable_auto_analyze = OFF` as Go's testkit stores do.
+pub(crate) fn global_variables() -> Vec<(String, String)> {
+    tidb_variable::sysvar::sys_vars()
+        .iter()
+        .filter(|definition| definition.has_global_scope())
+        .map(|definition| {
+            (
+                definition.name.to_owned(),
+                tidb_variable::vars::global_system_variable_initial_value(definition),
+            )
+        })
+        .collect()
+}
+
 /// Go `doDMLWorks`: the bootstrap's rows, written by statements in one
 /// transaction -- the root account, every GLOBAL variable at its initial
 /// value, the bootstrap flag and version, then `writeSystemTZ`,
@@ -366,7 +383,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
     // into the mysql.global_variables table. This is only run on initial
     // bootstrap, and in some cases we will use a different default value
     // for new installs versus existing installs.
-    let values = crate::mysql_bootstrap::global_variables()
+    let values = global_variables()
         .into_iter()
         .map(|(k, v_val)| {
             // sanitize k and vVal

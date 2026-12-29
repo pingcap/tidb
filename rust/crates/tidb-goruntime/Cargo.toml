@@ -14,7 +14,7 @@ bytes.workspace = true
 async-task = "4.7"
 memchr = "2"
 mio = { version = "1", default-features = false, features = ["os-poll", "os-ext", "net"] }
-rustix = { workspace = true, features = ["time"] }
+rustix = { workspace = true, features = ["system", "time"] }
 corosensei = "0.3.4"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"

@@ -1399,6 +1399,10 @@ pub const TIDB_MAX_AUTO_ANALYZE_TIME: &str = "tidb_max_auto_analyze_time";
 /// TiDBAutoAnalyzeConcurrency is the concurrency of the auto analyze
 /// Go `TiDBAutoAnalyzeConcurrency`.
 pub const TIDB_AUTO_ANALYZE_CONCURRENCY: &str = "tidb_auto_analyze_concurrency";
+/// TiDBEnableDistTaskAutoAnalyze indicates whether the stats owner runs the auto-analyze
+/// statements as DXF tasks.
+/// Go `TiDBEnableDistTaskAutoAnalyze`.
+pub const TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE: &str = "tidb_enable_dist_task_auto_analyze";
 /// TiDBEnableDistTask indicates whether to enable the distributed execute background tasks(For example DDL, Import etc).
 /// Go `TiDBEnableDistTask`.
 pub const TIDB_ENABLE_DIST_TASK: &str = "tidb_enable_dist_task";
@@ -1685,6 +1689,11 @@ pub const TIDB_INDEX_LOOK_UP_PUSH_DOWN_POLICY: &str = "tidb_index_lookup_pushdow
 /// TiDBEnableConnectionEventLog controls whether to log connection events.
 /// Go `TiDBEnableConnectionEventLog`.
 pub const TIDB_ENABLE_CONNECTION_EVENT_LOG: &str = "tidb_enable_connection_event_log";
+/// Go `TiDBEnableAffinityTableGroup`: whether affinity table groups can be created.
+pub const TIDB_ENABLE_AFFINITY_TABLE_GROUP: &str = "tidb_enable_affinity_table_group";
+/// Go `TiDBAffinityTableGroupMaxGlobalID`: the largest global ID that creating
+/// an affinity table group may reserve.
+pub const TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID: &str = "tidb_affinity_table_group_max_global_id";
 /// OptObjectiveDeterminate is a possible value for TiDBOptObjective.
 /// Go `OptObjectiveDeterminate`.
 pub const OPT_OBJECTIVE_DETERMINATE: &str = "determinate";

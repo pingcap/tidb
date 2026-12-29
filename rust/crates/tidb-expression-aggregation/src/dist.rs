@@ -20,7 +20,7 @@ use super::{names, AggFuncDesc, AggFunctionMode, BaseFuncDesc};
 use tidb_exprctx::Columns;
 use tidb_exprctx::EvalError;
 use tidb_chunk::row::Row;
-use tidb_datatype::{ConversionContext, ConversionLocation, Datum, Decimal, DecimalCodecWarning, EvalType, FieldType, FieldTypeCode, SessionTimeZone};
+use tidb_datatype::{ConversionContext, ConversionLocation, Datum, Decimal, EvalType, FieldType, FieldTypeCode, SessionTimeZone};
 use tidb_charset::Collation;
 use tidb_proto::tipb;
 
@@ -405,13 +405,9 @@ fn calculate_sum(
         return Ok(addend);
     }
     if let (Datum::Decimal(left), Datum::Decimal(right)) = (sum, &addend) {
-        let (sum, error) = left.add_mysql(right);
+        let (sum, error) = left.decimal_add(right);
         if let Some(error) = error {
-            return Err(EvalError::Conversion(match error {
-                DecimalCodecWarning::Overflow => tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
-                DecimalCodecWarning::Truncated => tidb_datatype::types_errors::ERR_TRUNCATED.clone(),
-            })
-            .into());
+            return Err(EvalError::Conversion(error.to_error()).into());
         }
         return Ok(Datum::Decimal(sum));
     }

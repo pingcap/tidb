@@ -25,7 +25,7 @@ use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_memory::{ActionOnExceed, ArcAction, BaseOomAction, Tracker, DEF_SPILL_PRIORITY};
 
 use crate::base_join_probe::check_sql_killer;
-use crate::hash_join_v2::trigger_intest;
+use crate::hash_join_v2::{get_partition_memory_usage, trigger_intest};
 use crate::join_row_table::{RowTable, RowTableSegment};
 use tidb_driver_error::panic_recovery::recover_worker_panic;
 use tidb_driver_error::ExecError;
@@ -72,13 +72,13 @@ impl HashJoinSpillAction {
         }
     }
 
-    /// Fetcher admission stops when the quota action requests a barrier.
+    /// Go `isSpillNeeded`: the fetcher's admission stops when the quota action requests a barrier.
     pub fn is_spill_needed(&self) -> bool {
         self.control.lock().unwrap().status == SpillStatus::NeedSpill
     }
 
-    /// Go disables spilling after table merge and reenables it for restore.
-    pub fn set_can_spill(&self, enabled: bool) {
+    /// Go `setCanSpillFlag`: disables spilling after table merge and reenables it for restore.
+    pub fn set_can_spill_flag(&self, enabled: bool) {
         self.control.lock().unwrap().can_spill = enabled;
     }
 
@@ -152,7 +152,7 @@ pub struct RestorePartition {
 }
 
 /// Build spill ownership, reusable worker buffers and pending restore files.
-pub struct HashJoinSpill {
+pub struct HashJoinSpillHelper {
     /// Registered statement-quota action; it never owns row tables or files.
     pub action: Arc<HashJoinSpillAction>,
     memory: StatementMemory,
@@ -167,8 +167,8 @@ pub struct HashJoinSpill {
     valid_rows: u64,
 }
 
-impl HashJoinSpill {
-    /// Prepare metadata and trackers; allocate lanes only when spilling begins.
+impl HashJoinSpillHelper {
+    /// Go `newHashJoinSpillHelper`: prepare metadata and trackers; allocate lanes only when spilling begins.
     pub fn new(
         concurrency: usize,
         partitions: usize,
@@ -225,38 +225,29 @@ impl HashJoinSpill {
     pub fn valid_spilled_rows(&self) -> u64 {
         self.valid_rows
     }
-    /// Bytes held by current-round build stores.
-    pub fn build_spill_bytes(&self) -> i64 {
-        self.lanes
-            .iter()
-            .map(|lane| {
-                lane.lock()
-                    .unwrap()
-                    .files
-                    .iter()
-                    .flatten()
-                    .map(|files| files.build.get_total_bytes_in_disk())
-                    .sum::<i64>()
-            })
-            .sum()
+    /// Go `getBuildSpillBytes`: bytes held by the round's build stores.
+    pub fn get_build_spill_bytes(&self) -> i64 {
+        self.get_spill_bytes_impl(|files| &files.build)
     }
-    /// Bytes held by current-round probe stores.
-    pub fn probe_spill_bytes(&self) -> i64 {
+
+    /// Go `getProbeSpillBytes`: bytes held by the round's probe stores.
+    pub fn get_probe_spill_bytes(&self) -> i64 {
+        self.get_spill_bytes_impl(|files| &files.probe)
+    }
+
+    /// Go `getSpillBytesImpl`.
+    fn get_spill_bytes_impl(&self, disk: impl Fn(&PartitionFiles) -> &DataInDiskByChunks) -> i64 {
         self.lanes
             .iter()
             .map(|lane| {
-                lane.lock()
-                    .unwrap()
-                    .files
-                    .iter()
-                    .flatten()
-                    .map(|files| files.probe.get_total_bytes_in_disk())
-                    .sum::<i64>()
+                let lane = lane.lock().unwrap();
+                lane.files.iter().flatten().map(|files| disk(files).get_total_bytes_in_disk()).sum::<i64>()
             })
             .sum()
     }
 
-    fn choose_partitions(&self, usage: &[i64], remaining_only: bool) -> Vec<usize> {
+    /// Go `choosePartitionsToSpill`.
+    fn choose_partitions_to_spill(&self, usage: &[i64], remaining_only: bool) -> Vec<usize> {
         let mut selected: Vec<_> = self
             .spilled
             .iter()
@@ -289,10 +280,10 @@ impl HashJoinSpill {
         selected
     }
 
-    /// Called only after all admitted chunks return. Each worker's tables and
+    /// Go `spillRowTableImpl`, called only after all admitted chunks return. Each worker's tables and
     /// disk lane are exclusively borrowed during the parallel write barrier.
     /// Bucket bytes, when supplied, were precharged before choosing partitions.
-    pub fn spill_rows(
+    pub fn spill_row_table_impl(
         &mut self,
         tables: &mut [&mut [Option<RowTable>]],
         hash_bytes: Option<&[i64]>,
@@ -323,16 +314,9 @@ impl HashJoinSpill {
                     .collect();
             }
             let usage: Vec<_> = (0..self.spilled.len())
-                .map(|id| {
-                    tables
-                        .iter()
-                        .filter_map(|lane| lane[id].as_ref())
-                        .map(RowTable::get_total_memory_usage)
-                        .sum::<i64>()
-                        + hash_bytes.map_or(0, |bytes| bytes[id])
-                })
+                .map(|id| get_partition_memory_usage(tables, id) + hash_bytes.map_or(0, |bytes| bytes[id]))
                 .collect();
-            let selected = self.choose_partitions(&usage, remaining_only);
+            let selected = self.choose_partitions_to_spill(&usage, remaining_only);
             for &id in &selected {
                 self.spilled[id] = true;
             }
@@ -403,7 +387,7 @@ impl HashJoinSpill {
                                     .find(|(partition, _)| *partition == id)
                                 {
                                     if let Some(table) = table.take() {
-                                        valid += spill_segments(
+                                        valid += spill_segments_to_disk_impl(
                                             &mut files.build,
                                             lane_chunk,
                                             lane_valid_keys,
@@ -450,8 +434,8 @@ impl HashJoinSpill {
         result
     }
 
-    /// Append one worker's probe batch to its already-created partition store.
-    pub fn spill_probe_chunk(
+    /// Go `spillProbeChk`: append one worker's probe batch to its already-created partition store.
+    pub fn spill_probe_chk(
         &self,
         worker: usize,
         partition: usize,
@@ -469,7 +453,7 @@ impl HashJoinSpill {
             .map_err(|error| ExecError::SpillFailed(error.to_string()))
     }
 
-    /// Move each partition's lane files onto Go's stack in ascending partition
+    /// Go `prepareForRestoring`: move each partition's lane files onto Go's stack in ascending partition
     /// order, then reset only current-round state for recursive spilling.
     pub fn prepare_for_restoring(
         &mut self,
@@ -513,7 +497,7 @@ impl HashJoinSpill {
 
     /// Mark the fallback link finished and release/remove every owned spill.
     pub fn close(&mut self) {
-        self.action.set_can_spill(false);
+        self.action.set_can_spill_flag(false);
         self.action.set_finished();
         self.lanes.clear();
         self.stack.clear();
@@ -522,13 +506,14 @@ impl HashJoinSpill {
     }
 }
 
-impl Drop for HashJoinSpill {
+impl Drop for HashJoinSpillHelper {
     fn drop(&mut self) {
         self.close();
     }
 }
 
-fn spill_segments(
+/// Go `spillSegmentsToDiskImpl`.
+fn spill_segments_to_disk_impl(
     disk: &mut DataInDiskByChunks,
     chunk: &mut Chunk,
     valid: &mut Vec<u8>,

@@ -24,7 +24,7 @@ struct LaneActivityState {
 /// An executor's goroutines for work that may block on external I/O: Go's
 /// `for i := 0; i < concurrency; i++ { go worker() }` with the executor's
 /// `sync.WaitGroup`. Each task runs as a goroutine
-/// ([`crate::goroutine::go`], cached threads); at most `concurrency` run at
+/// ([`crate::goroutine::go`]); at most `concurrency` run at
 /// once, as Go's worker count bounds them.
 pub struct LanePool {
     activity: Arc<LaneActivity>,
@@ -39,8 +39,8 @@ impl LanePool {
         Self::with_width(concurrency.max(1))
     }
 
-    /// [`Self::new`]: goroutine threads are shared through the cache either
-    /// way, so no lane set outlives its executor.
+    /// [`Self::new`]: a goroutine ends with its task, so no lane set outlives
+    /// its executor.
     pub fn new_dedicated(name: &'static str, concurrency: usize) -> Self {
         Self::new(name, concurrency)
     }
@@ -59,7 +59,7 @@ impl LanePool {
     }
 
     /// Starts one task as a goroutine once fewer than the width run. An error
-    /// means the pool is closing or no goroutine thread could be had.
+    /// means the pool is closing or no goroutine could be started.
     pub fn submit<F>(&self, task: F) -> Result<(), ()>
     where
         F: FnOnce() + Send + 'static,
@@ -392,8 +392,8 @@ where
     try_spawn_lane_detached_with_keep_alive(name, IDLE_LANE_KEEP_ALIVE, Box::new(task))
 }
 
-/// A lane's stack, on a goroutine or a lane thread.
-const LANE_STACK_BYTES: usize = 32 * 1024 * 1024;
+/// The stack of an executor's goroutine, or of a lane thread.
+pub(crate) const LANE_STACK_BYTES: usize = 32 * 1024 * 1024;
 
 /// How long a lane thread with no lane to run waits for one before it exits.
 /// Go multiplexes goroutines onto threads it keeps; creating and tearing down

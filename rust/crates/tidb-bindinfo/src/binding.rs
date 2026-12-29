@@ -256,11 +256,154 @@ pub struct SessionBindings {
     bindings: BTreeMap<String, Binding>,
 }
 
+/// One binding of `SessionStates.Bindings`: the fields Go's `Binding`
+/// marshals.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct BindingState {
+    #[serde(rename = "OriginalSQL")]
+    original_sql: String,
+    db: String,
+    #[serde(rename = "BindSQL")]
+    bind_sql: String,
+    status: String,
+    create_time: u64,
+    update_time: u64,
+    source: String,
+    charset: String,
+    collation: String,
+    #[serde(rename = "SQLDigest")]
+    sql_digest: String,
+    plan_digest: String,
+}
+
+/// Go `decodeOldStyleSessionStates`' `bindRecord`: several bindings of one
+/// statement, as before v8.0.0.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "PascalCase", default)]
+struct BindRecord {
+    #[serde(rename = "OriginalSQL")]
+    original_sql: String,
+    db: String,
+    bindings: Vec<BindingState>,
+}
+
 impl SessionBindings {
     /// Go `CreateSessionBinding`: replaces any binding for the same
     /// normalized statement.
     pub fn create(&mut self, binding: Binding) {
         self.bindings.insert(binding.sql_digest.clone(), binding);
+    }
+
+    /// Go `sessionBindingHandle.EncodeSessionStates`: the JSON of every
+    /// binding, empty when there is none.
+    ///
+    /// # Errors
+    ///
+    /// The JSON encoder's.
+    pub fn encode_session_states(&self) -> Result<String, serde_json::Error> {
+        if self.is_empty() {
+            return Ok(String::new());
+        }
+        let time = |text: &str| {
+            tidb_datatype::parse_datetime(text, &chrono::Utc, true, true).map_or(0, |parsed| parsed.time.go_raw())
+        };
+        let states: Vec<BindingState> = self
+            .all_sorted()
+            .into_iter()
+            .map(|binding| BindingState {
+                original_sql: binding.original_sql.clone(),
+                db: binding.db.clone(),
+                bind_sql: binding.bind_sql.clone(),
+                status: binding.status.to_owned(),
+                create_time: time(&binding.create_time),
+                update_time: time(&binding.update_time),
+                source: binding.source.to_owned(),
+                charset: binding.charset.clone(),
+                collation: binding.collation.clone(),
+                sql_digest: binding.sql_digest.clone(),
+                plan_digest: binding.plan_digest.clone(),
+            })
+            .collect();
+        serde_json::to_string(&states)
+    }
+
+    /// Go `sessionBindingHandle.DecodeSessionStates`: adds the bindings
+    /// [`Self::encode_session_states`] encoded, each prepared again.
+    ///
+    /// # Errors
+    ///
+    /// The text is not such JSON, or a binding cannot be prepared
+    /// ([`crate::binding_plan_generation::prepare_hints`]).
+    pub fn decode_session_states(
+        &mut self,
+        text: &str,
+        check_binding_validation: &mut dyn FnMut(&str) -> Result<(), DriverError>,
+    ) -> Result<(), DriverError> {
+        let plain = |error: String| DriverError::Mysql(tidb_terror::MysqlError::unknown(error));
+        if text.is_empty() {
+            return Ok(());
+        }
+        tidb_goruntime::go_json_scanner::check_valid(text.as_bytes()).map_err(|error| plain(error.to_string()))?;
+        let values: Option<Vec<serde_json::Value>> = serde_json::from_str(text).map_err(|_| {
+            let kind = serde_json::from_str(text).map_or("null", |value| tidb_goruntime::go_json::value_kind(&value));
+            plain(format!("json: cannot unmarshal {kind} into Go value of type []map[string]interface {{}}"))
+        })?;
+        let mut values = values.unwrap_or_default();
+        // A JSON null leaves Go's field at its zero value.
+        for value in &mut values {
+            if let serde_json::Value::Object(fields) = value {
+                fields.retain(|_, field| !field.is_null());
+            }
+        }
+        // Key "Bindings" only exists in old versions.
+        let old_style = values.first().is_some_and(|value| value.get("Bindings").is_some());
+        let states: Vec<BindingState> = if old_style {
+            serde_json::from_value::<Vec<BindRecord>>(values.into())
+                .map_err(|error| plain(error.to_string()))?
+                .into_iter()
+                .flat_map(|record| {
+                    let BindRecord { original_sql, db, bindings } = record;
+                    bindings.into_iter().map(move |binding| BindingState {
+                        original_sql: original_sql.clone(),
+                        db: db.clone(),
+                        ..binding
+                    })
+                })
+                .collect()
+        } else {
+            serde_json::from_value(values.into()).map_err(|error| plain(error.to_string()))?
+        };
+        for state in states {
+            let time = |raw: u64| {
+                tidb_datatype::Time::from_go_json(&raw.to_string())
+                    .map(|time| time.to_string())
+                    .map_err(|error| plain(error.to_string()))
+            };
+            let mut binding = Binding {
+                status: match state.status.as_str() {
+                    STATUS_ENABLED => STATUS_ENABLED,
+                    STATUS_USING => STATUS_USING,
+                    STATUS_DELETED => STATUS_DELETED,
+                    // Any other status is one that never matches.
+                    _ => STATUS_DISABLED,
+                },
+                create_time: time(state.create_time)?,
+                update_time: time(state.update_time)?,
+                source: crate::binding_utils::binding_source(&state.source),
+                original_sql: state.original_sql,
+                db: state.db,
+                bind_sql: state.bind_sql,
+                charset: state.charset,
+                collation: state.collation,
+                sql_digest: state.sql_digest,
+                plan_digest: state.plan_digest,
+                ..Binding::default()
+            };
+            crate::binding_plan_generation::prepare_hints(&mut binding, check_binding_validation)?;
+            self.bindings.insert(tidb_parser::digest_normalized(&binding.original_sql).to_string(), binding);
+        }
+        Ok(())
     }
 
     /// Go `DropSessionBinding`. Deleting an absent digest is not an error

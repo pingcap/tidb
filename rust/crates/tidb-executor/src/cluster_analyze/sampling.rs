@@ -15,7 +15,8 @@
 //! Schema projection for Go master buildAnalyzeSamplingPushdown.
 use prost::Message;
 use tidb_datatype::CollationCollator;
-use super::{AnalyzeError, AnalyzeOptions, AnalyzePlan};
+use super::{AnalyzeError, AnalyzePlan};
+use tidb_stats::analyze::AnalyzeOptions;
 use tidb_model::table_info::TableInfo;
 use tidb_model::{ColumnInfo, GoShared};
 use tidb_proto::{analyze_input, tipb};
@@ -194,7 +195,7 @@ impl SamplingSchema {
         plan: &AnalyzePlan,
         collector: analyze_input::RowSampleCollector,
     ) -> Result<
-        tidb_stats::row_sample_collector::RowSampleCollectorProto<prost::bytes::Bytes>,
+        tidb_stats::row_sampler::RowSampleCollectorProto<prost::bytes::Bytes>,
         AnalyzeError,
     > {
         let expected = self.columns.len() + plan.indexes().len();
@@ -212,7 +213,7 @@ impl SamplingSchema {
             ));
         }
         let slots = self.statistics_slots(plan);
-        Ok(tidb_stats::row_sample_collector::RowSampleCollectorProto {
+        Ok(tidb_stats::row_sampler::RowSampleCollectorProto {
             ndv_sample_count: collector.ndv_sample_count,
             count: collector.count.unwrap_or_default(),
             null_counts: slots.iter().map(|i| collector.null_counts[*i]).collect(),
@@ -230,7 +231,7 @@ impl SamplingSchema {
             samples: collector
                 .samples
                 .into_iter()
-                .map(|sample| tidb_stats::row_sample_collector::RowSampleProto {
+                .map(|sample| tidb_stats::row_sampler::RowSampleProto {
                     row: sample.row,
                     weight: sample.weight.unwrap_or_default(),
                 })
@@ -242,11 +243,11 @@ impl SamplingSchema {
         &self,
         plan: &AnalyzePlan,
         options: &AnalyzeOptions,
-        rate: f64,
+        sample_rate: f64,
+        ndv_rate: Option<f64>,
         flags: u64,
         ctx: &dyn tidb_exprctx::Columns,
     ) -> Result<EncodedColumnRequest, AnalyzeError> {
-        let sample_rate = if options.num_samples > 0 { 0.0 } else { rate };
         let mut columns_info = tidb_util::misc::columns_to_proto(&self.columns, self.pk_is_handle, false, false);
         tidb_table::tables::scan_from_infos::set_pb_columns_default_value(
             ctx,
@@ -260,11 +261,11 @@ impl SamplingSchema {
             flags: Some(flags),
             time_zone_offset: Some(ctx.time_zone().dag_zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
-                bucket_size: Some(options.num_buckets as i64),
+                bucket_size: Some(options.histogram.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
                 sketch_size: Some(tidb_stats::MAX_SKETCH_SIZE as i64),
                 sample_rate: Some(sample_rate),
-                ndv_rate: options.ndv_rate,
+                ndv_rate,
                 columns_info,
                 primary_column_ids: if self.common_handle {
                     self.primary_ids.clone()
@@ -422,7 +423,6 @@ pub(crate) fn analyze_table<S>(
     table: &TableInfo,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
-    realtime_count: Option<i64>,
     snapshot: u64,
     selected_columns: Option<&std::collections::HashSet<i64>>,
     concurrency: u64,
@@ -443,13 +443,11 @@ where
         super::virtual_samples::VirtualSamples::new(table, &plan, &statement.eval_context)?;
     let schema = SamplingSchema::new(table, &plan)?;
     let options = &statement.options;
-    let rate = options.sample_rate.unwrap_or_else(|| {
-        tidb_stats::row_sample_collector::get_adjusted_sample_rate(realtime_count, None)
-    });
     let request = schema.request(
         &plan,
         options,
-        rate,
+        statement.sample_rate,
+        statement.ndv_rate,
         statement.eval_context.push_down_flags(),
         &*statement.eval_context,
     )?;
@@ -517,7 +515,6 @@ where
         &virtuals,
         physical_id,
         statement,
-        realtime_count,
         snapshot,
         &plan,
         &schema,
@@ -663,20 +660,25 @@ pub(super) fn finish_samples(
     virtuals: &super::virtual_samples::VirtualSamples,
     physical_id: i64,
     statement: &super::AnalyzeStatement,
-    realtime_count: Option<i64>,
     snapshot: u64,
     plan: &AnalyzePlan,
     schema: &SamplingSchema,
-    collector: tidb_stats::row_sample_collector::RowSampleCollector,
+    collector: tidb_stats::row_sampler::RowSampleCollector,
     mem_tracker: Option<&std::sync::Arc<tidb_memory::Tracker>>,
 ) -> Result<super::AnalyzeReport, AnalyzeError> {
-    let run = crate::analyze::AnalyzeRun::start(plan, &statement.options, realtime_count)?;
     let timezone = statement.eval_context.session_zone();
-    let analyzed = run.finish_collector(collector, statement.sampling_stats_concurrency, mem_tracker, |row| {
-        let handle = schema.decode_handle(row, &timezone)?;
-        virtuals.materialize(row, &statement.eval_context)?;
-        Ok(handle)
-    })?;
+    let analyzed = crate::analyze::build_sampling_stats(
+        plan,
+        statement.options.histogram,
+        collector,
+        statement.sampling_stats_concurrency,
+        mem_tracker,
+        |row| {
+            let handle = schema.decode_handle(row, &timezone)?;
+            virtuals.materialize(row, &statement.eval_context)?;
+            Ok(handle)
+        },
+    )?;
     Ok(super::report_from_analyzed(analyzed, physical_id, snapshot))
 }
 
@@ -743,14 +745,14 @@ pub(super) fn collect_regions<S>(
     sampling_stats_concurrency: usize,
     killer: &tidb_sqlkiller::SqlKiller,
     statement: &crate::analyze::AnalyzeStatement,
-) -> Result<tidb_stats::row_sample_collector::RowSampleCollector, AnalyzeError>
+) -> Result<tidb_stats::row_sampler::RowSampleCollector, AnalyzeError>
 where
     S: tidb_store_driver_txn::transaction::StoreClient,
 {
     
-    use tidb_stats::row_sample_collector::SamplePolicy;
+    use tidb_stats::row_sampler::SamplePolicy;
     let error = |e: String| AnalyzeError::unsupported(e);
-    let policy = SamplePolicy::new_row_sample_collector(options.num_samples, request.sample_rate)
+    let policy = SamplePolicy::new_row_sample_collector(options.num_samples as usize, request.sample_rate)
         .ok_or_else(|| error("invalid ANALYZE sample policy".to_owned()))?;
     let transport = native_transport(opener, timeout).map_err(error)?;
     let (read_ts, isolation) = read_policy(snapshot_enabled, snapshot);
@@ -800,13 +802,13 @@ fn build_sampling_collector<R: tidb_distsql::query_runtime::QueryResponse>(
     result: &mut tidb_distsql::query_runtime::QuerySelectResult<R>,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
-    policy: tidb_stats::row_sample_collector::SamplePolicy,
+    policy: tidb_stats::row_sampler::SamplePolicy,
     sampling_stats_concurrency: usize,
     killer: &tidb_sqlkiller::SqlKiller,
     progress: &(dyn Fn(i64) + Sync),
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
-) -> Result<tidb_stats::row_sample_collector::RowSampleCollector, AnalyzeError> {
-    use tidb_stats::row_sample_collector::RowSampleCollector;
+) -> Result<tidb_stats::row_sampler::RowSampleCollector, AnalyzeError> {
+    use tidb_stats::row_sampler::RowSampleCollector;
     let concurrency = sampling_stats_concurrency.max(1);
     let (merge_task_tx, merge_task_rx) = tidb_goruntime::chan::bounded::<Vec<u8>>(1);
     let (merge_result_tx, merge_result_rx) =
@@ -882,6 +884,12 @@ fn read_data_and_send_task<R: tidb_distsql::query_runtime::QueryResponse>(
                 crate::DriverError::Mysql(tidb_terror::MysqlError::from_terror(&error)),
             ))));
         }
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2").is_some() {
+            tidb_goruntime::select! {
+                recv(killer.get_kill_event_chan()) -> _ => continue,
+                recv(tidb_goruntime::chan::after(std::time::Duration::from_secs(1000))) -> _ => {}
+            }
+        }
         if task_canceled.load(std::sync::atomic::Ordering::SeqCst) {
             return Ok(());
         }
@@ -904,13 +912,13 @@ fn sub_merge_worker(
     merge_task_rx: &tidb_goruntime::chan::Receiver<Vec<u8>>,
     schema: &SamplingSchema,
     plan: &AnalyzePlan,
-    policy: tidb_stats::row_sample_collector::SamplePolicy,
+    policy: tidb_stats::row_sampler::SamplePolicy,
     progress: &(dyn Fn(i64) + Sync),
     mem_tracker: &std::sync::Arc<tidb_memory::Tracker>,
     _index: usize,
-) -> Result<tidb_stats::row_sample_collector::RowSampleCollector, AnalyzeError> {
+) -> Result<tidb_stats::row_sampler::RowSampleCollector, AnalyzeError> {
     use prost::Message;
-    use tidb_stats::row_sample_collector::RowSampleCollector;
+    use tidb_stats::row_sampler::RowSampleCollector;
     if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/mockAnalyzeSamplingMergeWorkerPanic").is_some() {
         panic!("failpoint triggered");
     }

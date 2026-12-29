@@ -69,7 +69,7 @@ use tidb_datatype::{
     ConversionFlags, Datum, EvalType, FieldType, FieldTypeCode, SessionTimeZone,
     DEFAULT_STATEMENT_FLAGS,
 };
-use tidb_stats::cmsketch::{cmsketch_and_topn_from_decoded, TopNEntry};
+use tidb_stats::cmsketch::{cm_sketch_and_top_n_from_proto, TopNEntry};
 use tidb_stats::histogram::Histogram;
 use tidb_stats::{ColAndIdxExistenceMap, Column, FmSketch, HistColl, Index, StatsLoadedStatus, Table};
 use tidb_stats_util::{JsonBucket, JsonCmSketch, JsonCmSketchRow, JsonCmSketchTopN, JsonColumn, JsonFmSketch, JsonHistogram, JsonPredicateColumn};
@@ -368,7 +368,7 @@ fn cmsketch_from_json(
             .as_deref()
             .unwrap_or_default()
     });
-    Ok(cmsketch_and_topn_from_decoded(rows, topn.into_iter(), proto.default_value)
+    Ok(cm_sketch_and_top_n_from_proto(rows, topn.into_iter(), proto.default_value)
         .expect("CMSketch protobuf dimensions exceed addressable memory"))
 }
 

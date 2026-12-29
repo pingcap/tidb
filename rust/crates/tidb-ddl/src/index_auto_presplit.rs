@@ -269,11 +269,7 @@ impl AutoPreSplitPlanner<'_> {
             return Ok(value);
         }
         let zone = tidb_exprctx::Columns::time_zone(self.expr_ctx);
-        let context = tidb_datatype::ConversionContext::new(
-            tidb_exprctx::Columns::type_flags(self.expr_ctx),
-            tidb_datatype::ConversionLocation::from_time_zone(&zone),
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
-        );
+        let context = tidb_datatype::ConversionContext::without_warnings(tidb_exprctx::Columns::type_flags(self.expr_ctx), &zone);
         let converted =
             value.convert_to_in_context(&col_info.field_type, &context, &zone).map_err(|error| error.to_string())?;
         match converted.error {

@@ -117,7 +117,7 @@ fn stats_notifier_uses_a_real_internal_transaction_like_go() {
         publisher.as_mut(),
         9_001,
         -1,
-        SchemaChangeEvent::flashback_cluster(),
+        SchemaChangeEvent::new_flashback_cluster_event(),
         &ClusterNotifierTableStore,
     )
     .expect("flashback event publishes");
@@ -244,6 +244,8 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         "CREATE TABLE auto_kill_live (a INT, INDEX idx_a(a))",
     );
     rows(&mut client, "INSERT INTO auto_kill_live VALUES (1),(2),(3)");
+    // The statement runs on this node, in the pooled session the seam watches.
+    rows(&mut client, "SET GLOBAL tidb_enable_dist_task_auto_analyze = OFF");
 
     let process_id = Arc::new(AtomicU64::new(0));
     let pool = factory.advanced_sys_session_pool();
@@ -291,6 +293,8 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         &source,
         2,
         false,
+        // Only a dispatcher reads the table's ID, and the variable is OFF.
+        0,
         "analyze table %n.%n",
         &["test".to_owned(), "auto_kill_live".to_owned()],
     );
@@ -431,8 +435,9 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
 
 #[test]
 fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path() {
-    let (stack, _users) =
+    let (mut stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    start_dist_task_loop(&mut stack);
     let factory = stack.factory;
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
@@ -590,13 +595,45 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
     assert_ne!(locked_id, analyze_id);
 }
 
+/// Go `ProcessDMLChanges` reads the changed tables alone: a refresh without a
+/// change costs the same however many tables the schema has.
+#[test]
+fn a_queue_refresh_does_not_copy_every_table() {
+    let (stack, _users) =
+        cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    let factory = stack.factory;
+    let mut session = factory.open_session(session_context(2208)).expect("session opens");
+    rows(&mut session, "USE test");
+    let queue = factory.auto_analyze_priority_queue(Duration::ZERO);
+    queue.initialize().expect("priority queue initializes");
+    let refresh = || {
+        // The first run fills the caches of the statistics session.
+        let _ = queue.process_dml_changes();
+        let before = tidb_jemalloc::thread_allocations();
+        let _ = queue.process_dml_changes();
+        tidb_jemalloc::thread_allocations() - before
+    };
+    let few = refresh();
+    const TABLES: u64 = 40;
+    for table in 0..TABLES {
+        rows(&mut session, &format!("CREATE TABLE unchanged_{table} (a INT, b INT, KEY (b))"));
+    }
+    let many = refresh();
+    assert!(
+        many < few + TABLES,
+        "a refresh made {few} allocations before {TABLES} tables were created and {many} after"
+    );
+    queue.close();
+}
+
 /// Pinned root `TestAutoAnalyzeSkipColumnTypes`: auto analyze reads the live
 /// GLOBAL skip list, retains index-mandatory columns, and records the same
 /// selected-column job shape as ordinary ANALYZE planning.
 #[test]
 fn auto_analyze_skips_configured_column_types_like_go() {
-    let (stack, _users) =
+    let (mut stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    start_dist_task_loop(&mut stack);
     let factory = stack.factory;
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
@@ -1066,6 +1103,13 @@ fn show_analyze_status_reads_persisted_jobs_like_go() {
 fn corrupted_analyze_job_cleanup_matches_go() {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    if tidb_config_kerneltype::is_next_gen() {
+        // A live DXF service node is not a server of the keyspace. Its job must stay.
+        tidb_dxf_storage::get_dxf_svc_task_mgr()
+            .expect("the service's task manager")
+            .init_meta(&tidb_gocontext::Context::background(), "10.0.0.2:4000", "")
+            .expect("the service node");
+    }
     let mut session = stack
         .factory
         .open_session(session_context(79))
@@ -1112,6 +1156,9 @@ fn corrupted_analyze_job_cleanup_matches_go() {
              (7, {old}, 'test', 't', '', 'job', NULL, NULL, 'pending', '10.0.0.1:4000', 7)"
         ),
     );
+    if tidb_config_kerneltype::is_next_gen() {
+        insert(&mut session, format!("(8, {old}, 'test', 't', '', 'job', NULL, NULL, 'pending', '10.0.0.2:4000', 8)"));
+    }
 
     let processes = stack.factory.processes();
     let _analyze = processes.register(
@@ -1156,7 +1203,8 @@ fn corrupted_analyze_job_cleanup_matches_go() {
             ["5", "finished", "1", "1"],
             ["6", "pending", "0", "1"],
             ["7", "pending", "0", "1"],
-        ]
+            ["8", "pending", "0", "1"],
+        ][..if tidb_config_kerneltype::is_next_gen() { 8 } else { 7 }]
     );
     // `update_time` is `ON UPDATE CURRENT_TIMESTAMP`: the rows the batch
     // UPDATE changed (jobs 1 and 4) move on, the others keep theirs (gorun:
@@ -1188,6 +1236,9 @@ fn corrupted_analyze_job_cleanup_matches_go() {
             tidb_stats_handle_autoanalyze::analyze_jobs::CORRUPTED_ANALYZE_JOB_FAILURE,
         ]]
     );
+    if tidb_config_kerneltype::is_next_gen() {
+        assert_eq!(displayed(rows(&mut session, "SELECT state FROM mysql.analyze_jobs WHERE id = 8")), [["pending"]]);
+    }
 }
 
 #[test]

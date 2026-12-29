@@ -57,6 +57,9 @@ pub trait SessionPlanContext {
     fn resource_control_strict_mode(&self) -> bool {
         tidb_vardef::ENABLE_RESOURCE_CONTROL_STRICT_MODE.load(std::sync::atomic::Ordering::SeqCst)
     }
+    /// Whether `database`.`table` names a local temporary table of the session
+    /// (Go `needCheckTmpTablePriv`'s `TempTableType`).
+    fn has_local_temporary_table(&self, _database: &str, _table: &str) -> bool { false }
 
     /// Go `gcutil.ValidateSnapshotWithGCSafePoint(ts, GetGCSafePoint(sctx))`
     /// and `staleread.GetSessionSnapshotInfoSchema(sctx, ts)`: the schema an
@@ -88,19 +91,24 @@ pub trait SessionPlanContext {
     /// Go `handleutil.GlobalAutoAnalyzeProcessList.Contains(id)`.
     fn is_auto_analyze_process(&self, connection_id: u64) -> bool;
 
-    /// What Go's `buildAnalyze` reads from `SessionVars` and the analyze
-    /// globals.
+    /// Go `SessionVars.GlobalVarsAccessor`; `None` for a context without a
+    /// session, which plans with the registry's defaults.
+    fn global_vars_accessor(&self) -> Option<std::sync::Arc<dyn tidb_variable::GlobalVarAccessor>> {
+        None
+    }
+
+    /// What Go's `buildAnalyze` reads from `SessionVars`.
     fn analyze_plan_vars(&self) -> super::analyze::AnalyzePlanVars {
         super::analyze::AnalyzePlanVars::default()
     }
 
-    /// Go `b.ctx.GetRestrictedSQLExecutor().ExecRestrictedSQL(ctx, nil,
-    /// sql, args...)`.
+    /// Go `ExecRowsWithCtx(ctx, sctx, sql, args...)` in a session of
+    /// `domain.GetAnalyzeStatsHandle(b.ctx).SPool()`.
     ///
     /// # Errors
     ///
     /// The statement's failure.
-    fn exec_restricted_sql(
+    fn exec_rows_in_stats_pool(
         &self,
         _sql: &str,
         _args: &[tidb_sqlescape::SqlArg],
@@ -117,43 +125,20 @@ pub trait SessionPlanContext {
         Ok(Vec::new())
     }
 
-    /// Go `statistics.AnalyzeVersionMatchesForTableStats(
-    /// statsHandle.GetPhysicalTableStats(physicalID, tblInfo), version)`.
-    fn analyze_version_matches(&self, _physical_id: i64, _table: &tidb_model::TableInfo, _version: i64) -> bool {
-        true
-    }
-
-    /// Go `statsHandle.AnalyzeVersionMatchesForTable(tblInfo, version)`.
-    fn analyze_version_matches_for_table(&self, _table: &tidb_model::TableInfo, _version: i64) -> bool {
-        true
-    }
-}
-
-/// Go `appendVisitInfo(vi, priv, db, tbl, "", err)`.
-pub(super) fn visit(privilege: PrivilegeType, database: &str, table: &str, error: VisitAuthError) -> VisitInfo {
-    VisitInfo {
-        privilege,
-        database: database.into(),
-        table: table.into(),
-        column: tidb_ast::Name::default(),
-        error,
-        dynamic_privs: Vec::new(),
-        dynamic_with_grant: false,
-        alter_writable: false,
-    }
-}
-
-/// Go `appendDynamicVisitInfo(vi, privs, withGrant, err)`.
-pub(super) fn dynamic_visit(privs: &[&str], with_grant: bool, error: VisitAuthError) -> VisitInfo {
-    VisitInfo {
-        privilege: tidb_mysql::ExtendedPriv,
-        database: tidb_ast::Name::default(),
-        table: tidb_ast::Name::default(),
-        column: tidb_ast::Name::default(),
-        error,
-        dynamic_privs: privs.iter().map(|privilege| (*privilege).to_owned()).collect(),
-        dynamic_with_grant: with_grant,
-        alter_writable: false,
+    /// Go `domain.GetAnalyzeStatsHandle(b.ctx).AnalyzeVersionMatches(
+    /// physicalIDs, version)`: whether the statistics of each of `table`'s
+    /// physical tables are missing, pseudo or of `version`.
+    ///
+    /// # Errors
+    ///
+    /// The statistics read's failure.
+    fn analyze_version_matches(
+        &self,
+        _physical_ids: &[i64],
+        _table: &tidb_model::TableInfo,
+        _version: i64,
+    ) -> Result<bool, PlanError> {
+        Ok(true)
     }
 }
 
@@ -235,13 +220,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     .gen_with_stack_by_args(&["EXPLAIN EXPLORE REPLAYER".into()]),
             ));
         }
-        self.visit_info.push(visit(tidb_mysql::FilePriv, "", "", specific("FILE")));
+        self.append_visit_info(tidb_mysql::FilePriv, "", "", specific("FILE"));
         // Restoring the archive disables global auto-analyze, so require the
         // same privileges as SET GLOBAL.
-        self.append_dynamic_visit(&["SYSTEM_VARIABLES_ADMIN"], false, specific("SUPER or SYSTEM_VARIABLES_ADMIN"));
+        self.append_dynamic_visit_info(&["SYSTEM_VARIABLES_ADMIN"], false, specific("SUPER or SYSTEM_VARIABLES_ADMIN"));
         let auto_analyze = tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE;
         if tidb_sem_v2::is_invisible_sys_var(auto_analyze) || tidb_sem_v2::is_read_only_variable(auto_analyze) {
-            self.append_dynamic_visit(&["RESTRICTED_VARIABLES_ADMIN"], false, specific("RESTRICTED_VARIABLES_ADMIN"));
+            self.append_dynamic_visit_info(&["RESTRICTED_VARIABLES_ADMIN"], false, specific("RESTRICTED_VARIABLES_ADMIN"));
         }
         Ok(())
     }
@@ -253,7 +238,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             AdminStmt::Show(show) => return self.build_show(show),
             AdminStmt::SetConfig(set_config) => {
                 // Go `buildSetConfig`.
-                self.visit_info.push(visit(tidb_mysql::ConfigPriv, "", "", specific("CONFIG")));
+                self.append_visit_info(tidb_mysql::ConfigPriv, "", "", specific("CONFIG"));
                 if matches!(set_config.value, tidb_ast::Expr::Default(_)) {
                     return Err(PlanError::internal("Unknown DEFAULT for SET CONFIG"));
                 }
@@ -313,7 +298,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     AdminStmt::DropBinding(_) => SqlBindOp::Drop,
                     _ => SqlBindOp::SetBindingStatus,
                 };
-                self.visit_info.push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None));
+                self.append_visit_info(tidb_mysql::SuperPriv, "", "", VisitAuthError::None);
                 Plan::SqlBind(Box::new(SqlBindPlan {
                     op,
                     statement: Some(admin.clone()),
@@ -335,12 +320,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             AdminStmt::CompactTable(compact) => {
                 // Go `buildCompactTable`.
                 let (database, table, _) = self.qualified(&compact.table);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::AlterPriv,
                     &database,
                     &table,
                     table_denied("ALTER", &table),
-                ));
+                );
                 Plan::CompactTable(compact.clone())
             }
             AdminStmt::Grant(_)
@@ -366,6 +351,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             | AdminStmt::AlterInstance(_)
             | AdminStmt::AlterRange(_)
             | AdminStmt::DropProcedure(_)
+            | AdminStmt::RepairAffinityTableGroup(_)
             // Go master: `buildSimple` for `CancelMaterializedViewJobStmt`.
             | AdminStmt::CancelMaterializedViewJob(_) => return self.build_simple(stmt),
             AdminStmt::RefreshMaterializedView(refresh) => return self.build_refresh_materialized_view(refresh),
@@ -396,13 +382,18 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         tidb_ast::dedup_stats_objects(objects);
                         self.require_select_priv_for_stats_objects(objects);
                     }
-                    _ => self.visit_info.push(visit(
+                    _ => self.append_visit_info(
                         tidb_mysql::ReloadPriv,
                         "",
                         "",
                         specific("RELOAD"),
-                    )),
+                    ),
                 },
+                // TODO: replace this case when ADMIN REPAIR AFFINITY TABLE
+                // GROUP is implemented as a synchronous admin command.
+                AdminStmt::RepairAffinityTableGroup(_) => {
+                    return Err(crate::calc_found_rows::not_supported_yet(stmt.sem_command()));
+                }
                 AdminStmt::DropStats(drop) => self.require_insert_and_select_priv(drop.tables.iter()),
                 AdminStmt::Grant(grant) => {
                     self.collect_visit_info_from_grant(
@@ -421,32 +412,32 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 AdminStmt::Brie(brie) => {
                     if brie.kind == tidb_ast::BrieKind::Restore {
-                        self.visit_info.push(dynamic_visit(
+                        self.append_dynamic_visit_info(
                             &["RESTORE_ADMIN"],
                             false,
                             specific("SUPER or RESTORE_ADMIN"),
-                        ));
+                        );
                     } else {
-                        self.visit_info.push(dynamic_visit(
+                        self.append_dynamic_visit_info(
                             &["BACKUP_ADMIN"],
                             false,
                             specific("SUPER or BACKUP_ADMIN"),
-                        ));
+                        );
                     }
                 }
                 AdminStmt::CalibrateResource(_)
                 | AdminStmt::AddQueryWatch(_)
-                | AdminStmt::DropQueryWatch(_) => self.visit_info.push(dynamic_visit(
+                | AdminStmt::DropQueryWatch(_) => self.append_dynamic_visit_info(
                     &["RESOURCE_GROUP_ADMIN"],
                     false,
                     specific("SUPER or RESOURCE_GROUP_ADMIN"),
-                )),
+                ),
                 AdminStmt::GrantRole(grant) => {
-                    self.visit_info.push(dynamic_visit(
+                    self.append_dynamic_visit_info(
                         &["ROLE_ADMIN"],
                         false,
                         specific("SUPER or ROLE_ADMIN"),
-                    ));
+                    );
                     // If any of the roles are RESTRICTED, require
                     // RESTRICTED_ROLE_ADMIN.
                     for role in &grant.roles {
@@ -458,11 +449,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     }
                 }
                 AdminStmt::RevokeRole(revoke) => {
-                    self.visit_info.push(dynamic_visit(
+                    self.append_dynamic_visit_info(
                         &["ROLE_ADMIN"],
                         false,
                         specific("SUPER or ROLE_ADMIN"),
-                    ));
+                    );
                     for user in &revoke.users {
                         self.append_visit_info_is_restricted_user(
                             &user.user,
@@ -493,16 +484,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 AdminStmt::Kill(kill) => self.build_kill_visits(kill),
                 AdminStmt::AlterInstance(_) => {
-                    self.visit_info
-                        .push(visit(tidb_mysql::SuperPriv, "", "", specific("SUPER")));
+                    self.append_visit_info(tidb_mysql::SuperPriv, "", "", specific("SUPER"));
                 }
                 AdminStmt::RenameUser { .. } => {
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::CreateUserPriv,
                         "",
                         "",
                         specific("CREATE USER"),
-                    ));
+                    );
                 }
                 AdminStmt::DropUser { users, .. } => {
                     // The main privilege checks for DROP USER are the
@@ -533,12 +523,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 AdminStmt::ServerControl(control) => {
                     if matches!(control.as_ref(), tidb_ast::ServerControlStmt::Shutdown) {
-                        self.visit_info.push(visit(
+                        self.append_visit_info(
                             tidb_mysql::ShutdownPriv,
                             "",
                             "",
                             VisitAuthError::None,
-                        ));
+                        );
                     }
                 }
                 _ => {}
@@ -566,11 +556,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         |session| session.resource_control_strict_mode(),
                     );
                     if strict_mode {
-                        self.visit_info.push(dynamic_visit(
+                        self.append_dynamic_visit_info(
                             &["RESOURCE_GROUP_ADMIN", "RESOURCE_GROUP_USER"],
                             false,
                             specific("SUPER or RESOURCE_GROUP_ADMIN or RESOURCE_GROUP_USER"),
-                        ));
+                        );
                     }
                 }
                 _ => {}
@@ -596,11 +586,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         };
         if let Some((user, host)) = session.process_info(connection_id) {
             if session.login_user().as_deref() != Some(user.as_str()) {
-                self.visit_info.push(dynamic_visit(
+                self.append_dynamic_visit_info(
                     &["CONNECTION_ADMIN"],
                     false,
                     specific("SUPER or CONNECTION_ADMIN"),
-                ));
+                );
                 self.append_visit_info_is_restricted_user(
                     &user,
                     &host,
@@ -610,11 +600,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         } else if session.is_auto_analyze_process(connection_id) {
             // Only the users with SUPER or CONNECTION_ADMIN privilege can
             // kill auto analyze.
-            self.visit_info.push(dynamic_visit(
+            self.append_dynamic_visit_info(
                 &["CONNECTION_ADMIN"],
                 false,
                 specific("SUPER or CONNECTION_ADMIN"),
-            ));
+            );
         }
     }
 
@@ -628,8 +618,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             session.request_dynamic_verification_with_user("RESTRICTED_USER_ADMIN", false, user, host)
         });
         if restricted {
-            self.visit_info
-                .push(dynamic_visit(&[privilege], false, specific(privilege)));
+            self.append_dynamic_visit_info(&[privilege], false, specific(privilege));
         }
     }
 
@@ -683,11 +672,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             if tidb_sem_v2::is_enabled()
                 && tidb_sem_v2::is_restricted_privilege(&tidb_hack::go_to_upper(&item.name))
             {
-                self.visit_info.push(dynamic_visit(
+                self.append_dynamic_visit_info(
                     &["RESTRICTED_PRIV_ADMIN"],
                     false,
                     specific("RESTRICTED_PRIV_ADMIN"),
-                ));
+                );
             }
             if item.dynamic {
                 let name = tidb_hack::go_to_upper(&item.name);
@@ -696,10 +685,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 } else {
                     VisitAuthError::None
                 };
-                self.visit_info.push(VisitInfo {
-                    dynamic_privs: vec![if is_grant { item.name.clone() } else { name }],
-                    ..dynamic_visit(&[], true, error)
-                });
+                self.append_dynamic_visit_info(&[if is_grant { &item.name } else { &name }], true, error);
                 continue;
             }
             non_dynamic_privilege = true;
@@ -714,12 +700,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 };
                 break;
             }
-            self.visit_info
-                .push(visit(privilege, &db_name, &table_name, auth_err.clone()));
+            self.append_visit_info(privilege, &db_name, &table_name, auth_err.clone());
         }
         for privilege in all_privs {
-            self.visit_info
-                .push(visit(*privilege, &db_name, &table_name, auth_err.clone()));
+            self.append_visit_info(*privilege, &db_name, &table_name, auth_err.clone());
         }
         for (user, host) in revoke_users {
             // For SEM, make sure the users are not restricted.
@@ -728,8 +712,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if non_dynamic_privilege {
             // Dynamic privileges use their own GRANT OPTION; any static one
             // needs the scope's GRANT OPTION.
-            self.visit_info
-                .push(visit(tidb_mysql::GrantPriv, &db_name, &table_name, auth_err));
+            self.append_visit_info(tidb_mysql::GrantPriv, &db_name, &table_name, auth_err);
         }
         Ok(())
     }
@@ -738,18 +721,18 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub(super) fn require_insert_and_select_priv<'p>(&mut self, tables: impl Iterator<Item = &'p tidb_ast::NamePath>) {
         for table in tables {
             let (database, table_l, table_o) = self.qualified(table);
-            self.visit_info.push(visit(
+            self.append_visit_info(
                 tidb_mysql::InsertPriv,
                 &database,
                 &table_l,
                 table_denied("INSERT", &table_o),
-            ));
-            self.visit_info.push(visit(
+            );
+            self.append_visit_info(
                 tidb_mysql::SelectPriv,
                 &database,
                 &table_l,
                 table_denied("SELECT", &table_o),
-            ));
+            );
         }
     }
 
@@ -780,26 +763,26 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         for object in objects {
             match object {
                 tidb_ast::StatsObject::Global => {
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::SelectPriv,
                         "",
                         "",
                         VisitAuthError::PrivilegeCheckFail,
-                    ));
+                    );
                     return;
                 }
-                tidb_ast::StatsObject::Database(database) => self.visit_info.push(visit(
+                tidb_ast::StatsObject::Database(database) => self.append_visit_info(
                     tidb_mysql::SelectPriv,
                     &go_to_lower(database),
                     "",
                     db_denied(database),
-                )),
-                tidb_ast::StatsObject::Table { database, table } => self.visit_info.push(visit(
+                ),
+                tidb_ast::StatsObject::Table { database, table } => self.append_visit_info(
                     tidb_mysql::SelectPriv,
                     &go_to_lower(database.as_deref().unwrap_or_default()),
                     &go_to_lower(table),
                     table_denied("SELECT", table),
-                )),
+                ),
             }
         }
     }
@@ -867,8 +850,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 "SUPER, TRAFFIC_CAPTURE_ADMIN or TRAFFIC_REPLAY_ADMIN",
             ),
         };
-        self.visit_info
-            .push(dynamic_visit(privs, false, specific(message)));
+        self.append_dynamic_visit_info(privs, false, specific(message));
         Plan::Traffic(Box::new(traffic.clone()))
     }
 
@@ -1039,8 +1021,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
         };
         // Admin command can only be executed by administrator.
-        self.visit_info
-            .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None));
+        self.append_visit_info(tidb_mysql::SuperPriv, "", "", VisitAuthError::None);
         Ok(plan)
     }
 
@@ -1094,21 +1075,21 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
                     ));
                 }
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::AlterPriv,
                     &go_to_lower(&database),
                     "",
                     db_denied(&database),
-                ));
+                );
             }
             DdlStmt::AlterTable(alter) => {
                 let (database, table, _) = self.qualified(&alter.name);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::AlterPriv,
                     &database,
                     &table,
                     table_denied("ALTER", &table),
-                ));
+                );
                 for action in &alter.actions {
                     match action {
                         tidb_ast::AlterTableAction::ReadOnly(_) => {
@@ -1122,7 +1103,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         ) => {
                             let (new_db, new_table, _) = self.qualified(other);
                             let mut need = |privilege, command, db: &str, table: &str| {
-                                self.visit_info.push(visit(privilege, db, table, table_denied(command, table)));
+                                self.append_visit_info(privilege, db, table, table_denied(command, table));
                             };
                             need(tidb_mysql::DropPriv, "DROP", &database, &table);
                             need(tidb_mysql::CreatePriv, "CREATE", &new_db, &new_table);
@@ -1142,34 +1123,34 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         ) => {
                             // Go reads `v.Table.Schema.L`, which the
                             // preprocessor filled.
-                            self.visit_info.push(visit(
+                            self.append_visit_info(
                                 tidb_mysql::DropPriv,
                                 &database,
                                 &table,
                                 table_denied("DROP", &table),
-                            ));
+                            );
                         }
                         tidb_ast::AlterTableAction::AddStatistics { .. } => {
-                            self.visit_info.push(visit(
+                            self.append_visit_info(
                                 tidb_mysql::SelectPriv,
                                 &database,
                                 &table,
                                 table_denied("ADD STATS_EXTENDED", &table),
-                            ));
-                            self.visit_info.push(visit(
+                            );
+                            self.append_visit_info(
                                 tidb_mysql::InsertPriv,
                                 "mysql",
                                 "stats_extended",
                                 table_denied("ADD STATS_EXTENDED", "stats_extended"),
-                            ));
+                            );
                         }
                         tidb_ast::AlterTableAction::DropStatistics { .. } => {
-                            self.visit_info.push(visit(
+                            self.append_visit_info(
                                 tidb_mysql::UpdatePriv,
                                 "mysql",
                                 "stats_extended",
                                 table_denied("DROP STATS_EXTENDED", "stats_extended"),
-                            ));
+                            );
                         }
                         tidb_ast::AlterTableAction::AddForeignKey(fk) => {
                             if let Some(refer) = &fk.reference.table {
@@ -1191,7 +1172,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                                     ("DROP MASKING POLICY", "SUPER or DROP MASKING POLICY")
                                 }
                             };
-                            self.visit_info.push(dynamic_visit(&[privilege], false, specific(denied)));
+                            self.append_dynamic_visit_info(&[privilege], false, specific(denied));
                         }
                         _ => {}
                     }
@@ -1199,29 +1180,29 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
             DdlStmt::AlterSequence(alter) => {
                 let (database, table, _) = self.qualified(&alter.name);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::AlterPriv,
                     &database,
                     &table,
                     table_denied("ALTER", &table),
-                ));
+                );
             }
             DdlStmt::CreateDatabase { name, .. } => {
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreatePriv,
                     &go_to_lower(name),
                     "",
                     db_denied(name),
-                ));
+                );
             }
             DdlStmt::CreateIndex(create) => {
                 let (database, table, _) = self.qualified(&create.table);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::IndexPriv,
                     &database,
                     &table,
                     table_denied("INDEX", &table),
-                ));
+                );
             }
             DdlStmt::CreateTable(create) => {
                 let temporary = create.temporary != tidb_ast::CreateTableTemporary::None;
@@ -1248,25 +1229,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         if let Some(refer) = &fk.reference.table {
                             let (refer_db, refer_table) = self.qualified_in(refer, &database);
                             auth_err = table_denied("REFERENCES", &refer_table);
-                            self.visit_info.push(visit(
+                            self.append_visit_info(
                                 tidb_mysql::ReferencesPriv,
                                 &refer_db,
                                 &refer_table,
                                 auth_err.clone(),
-                            ));
+                            );
                         }
                     }
                 }
-                self.visit_info
-                    .push(visit(tidb_mysql::CreatePriv, &database, &table, auth_err));
+                self.append_visit_info(tidb_mysql::CreatePriv, &database, &table, auth_err);
                 if let Some(refer) = &create.like_table {
                     let (refer_db, refer_table, _) = self.qualified(refer);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::SelectPriv,
                         &refer_db,
                         &refer_table,
                         table_denied("CREATE", &refer_table),
-                    ));
+                    );
                 }
             }
             DdlStmt::CreateView(create) => {
@@ -1277,19 +1257,19 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 let (database, table, _) = self.qualified(&create.name);
                 let mut body = (**create).clone();
                 let _ = self.build_create_view(&database, &mut body)?;
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreateViewPriv,
                     &database,
                     &table,
                     table_denied("CREATE VIEW", &table),
-                ));
+                );
                 if create.or_replace {
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::DropPriv,
                         &database,
                         &table,
                         table_denied("DROP", &table),
-                    ));
+                    );
                 }
                 // Go: `CURRENT_USER` becomes the session user, then
                 // `v.Definer.String() != User.String()` needs SUPER.
@@ -1297,8 +1277,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     if let Some((user, host)) = session.user_identity() {
                         let definer = &create.definer;
                         if !definer.current_user && (definer.user != user || definer.host != host) {
-                            self.visit_info
-                                .push(visit(tidb_mysql::SuperPriv, "", "", specific("SUPER")));
+                            self.append_visit_info(tidb_mysql::SuperPriv, "", "", specific("SUPER"));
                         }
                     }
                 }
@@ -1321,129 +1300,127 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 if database.is_empty() {
                     return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
                 }
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreateViewPriv,
                     &database,
                     &table,
                     table_denied("CREATE VIEW", &table),
-                ));
+                );
             }
             DdlStmt::CreateSequence(create) => {
                 let (database, table, _) = self.qualified(&create.name);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreatePriv,
                     &database,
                     &table,
                     table_denied("CREATE", &table),
-                ));
+                );
             }
             DdlStmt::DropDatabase { name, .. } => {
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::DropPriv,
                     &go_to_lower(name),
                     "",
                     db_denied(name),
-                ));
+                );
             }
             DdlStmt::DropIndex(drop) => {
                 let (database, table, _) = self.qualified(&drop.table);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::IndexPriv,
                     &database,
                     &table,
                     table_denied("INDEX", &table),
-                ));
+                );
             }
             DdlStmt::DropTable(drop) => {
                 for name in &drop.names {
                     let (database, table, _) = self.qualified(name);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::DropPriv,
                         &database,
                         &table,
                         table_denied("DROP", &table),
-                    ));
+                    );
                 }
             }
             DdlStmt::DropView { names, .. } => {
                 for name in names {
                     let (database, table, _) = self.qualified(name);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::DropPriv,
                         &database,
                         &table,
                         table_denied("DROP", &table),
-                    ));
+                    );
                 }
             }
             DdlStmt::DropSequence(drop) => {
                 for name in &drop.names {
                     let (database, table, _) = self.qualified(name);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::DropPriv,
                         &database,
                         &table,
                         table_denied("DROP", &table),
-                    ));
+                    );
                 }
             }
             DdlStmt::TruncateTable(name) => {
                 let (database, table, _) = self.qualified(name);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::DropPriv,
                     &database,
                     &table,
                     table_denied("DROP", &table),
-                ));
+                );
             }
             DdlStmt::RenameTable(rename) => {
                 for (old, new) in &rename.pairs {
                     let (old_db, old_table, _) = self.qualified(old);
                     let (new_db, new_table, _) = self.qualified(new);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::AlterPriv,
                         &old_db,
                         &old_table,
                         table_denied("ALTER", &old_table),
-                    ));
-                    self.visit_info.push(visit(
+                    );
+                    self.append_visit_info(
                         tidb_mysql::DropPriv,
                         &old_db,
                         &old_table,
                         table_denied("DROP", &old_table),
-                    ));
-                    self.visit_info.push(visit(
+                    );
+                    self.append_visit_info(
                         tidb_mysql::CreatePriv,
                         &new_db,
                         &new_table,
                         table_denied("CREATE", &new_table),
-                    ));
-                    self.visit_info.push(visit(
+                    );
+                    self.append_visit_info(
                         tidb_mysql::InsertPriv,
                         &new_db,
                         &new_table,
                         table_denied("INSERT", &new_table),
-                    ));
+                    );
                 }
             }
             DdlStmt::RecoverTable(recover) => match &recover.table {
-                None => self
-                    .visit_info
-                    .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None)),
+                None => self.append_visit_info(tidb_mysql::SuperPriv, "", "", VisitAuthError::None),
                 Some(name) => {
                     let (database, table, _) = self.qualified(name);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::CreatePriv,
                         &database,
                         &table,
                         table_denied("CREATE", &table),
-                    ));
-                    self.visit_info.push(visit(
+                    );
+                    self.append_visit_info(
                         tidb_mysql::DropPriv,
                         &database,
                         &table,
                         table_denied("DROP", &table),
-                    ));
+                    );
                 }
             },
             DdlStmt::FlashbackTable(flashback) => {
@@ -1452,86 +1429,90 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     .as_deref()
                     .map(|name| self.qualified(name))
                     .unwrap_or_default();
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreatePriv,
                     &database,
                     &table,
                     table_denied("CREATE", &table),
-                ));
-                self.visit_info.push(visit(
+                );
+                self.append_visit_info(
                     tidb_mysql::DropPriv,
                     &database,
                     &table,
                     table_denied("DROP", &table),
-                ));
+                );
             }
             DdlStmt::FlashbackDatabase(flashback) => {
                 let database = go_to_lower(&flashback.name);
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreatePriv,
                     &database,
                     "",
                     db_denied(&database),
-                ));
-                self.visit_info.push(visit(
+                );
+                self.append_visit_info(
                     tidb_mysql::DropPriv,
                     &database,
                     "",
                     db_denied(&database),
-                ));
+                );
             }
             // Flashback cluster, CLEANUP TABLE LOCK and REPAIR TABLE can only
             // be executed by an administrator.
             DdlStmt::FlashbackToTimestamp(_)
             | DdlStmt::RepairTable(_)
-            | DdlStmt::CleanupTableLock(_) => self
-                .visit_info
-                .push(visit(tidb_mysql::SuperPriv, "", "", VisitAuthError::None)),
+            | DdlStmt::CleanupTableLock(_) => self.append_visit_info(tidb_mysql::SuperPriv, "", "", VisitAuthError::None),
             DdlStmt::LockTables(locks) => {
                 for lock in locks.iter() {
                     let (database, table, _) = self.qualified(&lock.table);
-                    self.visit_info.push(visit(
+                    self.append_visit_info(
                         tidb_mysql::LockTablesPriv,
                         &database,
                         &table,
                         db_denied(&database),
-                    ));
-                    self.visit_info.push(visit(
+                    );
+                    self.append_visit_info(
                         tidb_mysql::SelectPriv,
                         &database,
                         &table,
                         table_denied("SELECT", &table),
-                    ));
+                    );
                 }
             }
             DdlStmt::CreateMaskingPolicy(create) => {
-                self.visit_info.push(dynamic_visit(
+                self.append_dynamic_visit_info(
                     &["CREATE MASKING POLICY"],
                     false,
                     specific("SUPER or CREATE MASKING POLICY"),
-                ));
+                );
                 if create.or_replace {
-                    self.visit_info.push(dynamic_visit(
+                    self.append_dynamic_visit_info(
                         &["ALTER MASKING POLICY"],
                         false,
                         specific("SUPER or ALTER MASKING POLICY"),
-                    ));
+                    );
                 }
             }
             DdlStmt::CreatePlacementPolicy(_)
             | DdlStmt::AlterPlacementPolicy(_)
-            | DdlStmt::DropPlacementPolicy(_) => self.visit_info.push(dynamic_visit(
+            | DdlStmt::DropPlacementPolicy(_) => self.append_dynamic_visit_info(
                 &["PLACEMENT_ADMIN"],
                 false,
                 specific("SUPER or PLACEMENT_ADMIN"),
-            )),
+            ),
+            DdlStmt::CreateAffinityTableGroup(_) | DdlStmt::DropAffinityTableGroup(_) => self
+                .append_dynamic_visit_info(
+                    &["AFFINITY_TABLE_GROUP_ADMIN"],
+                    false,
+                    specific("SUPER or AFFINITY_TABLE_GROUP_ADMIN"),
+                ),
             DdlStmt::CreateResourceGroup(_)
             | DdlStmt::AlterResourceGroup(_)
-            | DdlStmt::DropResourceGroup(_) => self.visit_info.push(dynamic_visit(
+            | DdlStmt::DropResourceGroup(_) => self.append_dynamic_visit_info(
                 &["RESOURCE_GROUP_ADMIN"],
                 false,
                 specific("SUPER or RESOURCE_GROUP_ADMIN"),
-            )),
+            ),
             DdlStmt::OptimizeTable(_) => {
                 return Err(PlanError::from(
                     tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
@@ -1543,24 +1524,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             // (`materializedViewLogNameForBaseTable`) and the base table.
             DdlStmt::CreateMaterializedViewLog(create) => {
                 let (database, table, mlog_name) = self.materialized_view_log_target(&create.table)?;
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::CreateViewPriv,
                     &database,
                     mlog_name.lowercase(),
                     table_denied("CREATE MATERIALIZED VIEW LOG", &table),
-                ));
-                self.visit_info.push(visit(tidb_mysql::SelectPriv, &database, &table, table_denied("SELECT", &table)));
+                );
+                self.append_visit_info(tidb_mysql::SelectPriv, &database, &table, table_denied("SELECT", &table));
             }
             // Go master `buildDDL`: DROP on the log table
             // (`materializedViewLogNameForBaseTable`).
             DdlStmt::DropMaterializedViewLog(drop) => {
                 let (database, table, mlog_name) = self.materialized_view_log_target(&drop.table)?;
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::DropPriv,
                     &database,
                     mlog_name.lowercase(),
                     table_denied("DROP MATERIALIZED VIEW LOG", &table),
-                ));
+                );
             }
             // Go master `buildDDL`: ALTER on the view's name.
             DdlStmt::AlterMaterializedView(alter) => {
@@ -1568,7 +1549,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 if database.is_empty() {
                     return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
                 }
-                self.visit_info.push(visit(tidb_mysql::AlterPriv, &database, &table, table_denied("ALTER", &table)));
+                self.append_visit_info(tidb_mysql::AlterPriv, &database, &table, table_denied("ALTER", &table));
             }
             // Go master `buildDDL`: DROP on the view's name.
             DdlStmt::DropMaterializedView(drop) => {
@@ -1576,24 +1557,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 if database.is_empty() {
                     return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
                 }
-                self.visit_info.push(visit(tidb_mysql::DropPriv, &database, &table, table_denied("DROP", &table)));
+                self.append_visit_info(tidb_mysql::DropPriv, &database, &table, table_denied("DROP", &table));
             }
             // Go master `buildDDL`: ALTER on the log table, and SELECT on the
             // base table when an action adds columns.
             DdlStmt::AlterMaterializedViewLog(alter) => {
                 let (database, table, mlog_name) = self.materialized_view_log_target(&alter.table)?;
-                self.visit_info.push(visit(
+                self.append_visit_info(
                     tidb_mysql::AlterPriv,
                     &database,
                     mlog_name.lowercase(),
                     table_denied("ALTER", mlog_name.lowercase()),
-                ));
+                );
                 if alter
                     .actions
                     .iter()
                     .any(|action| matches!(action, tidb_ast::AlterMaterializedViewLogAction::AddColumn(_)))
                 {
-                    self.visit_info.push(visit(tidb_mysql::SelectPriv, &database, &table, table_denied("SELECT", &table)));
+                    self.append_visit_info(tidb_mysql::SelectPriv, &database, &table, table_denied("SELECT", &table));
                 }
             }
             _ => {}
@@ -1678,24 +1659,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if database.is_empty() {
             return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
         }
-        self.visit_info.push(visit(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table)));
+        self.append_visit_info(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table));
         if let Some(output) = &compare.output_table {
             let (output_database, output_table, _) = self.qualified(output);
             if output_database.is_empty() {
                 return Err(PlanError::from(tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
             }
-            self.visit_info.push(visit(
+            self.append_visit_info(
                 tidb_mysql::CreatePriv,
                 &output_database,
                 &output_table,
                 table_denied("CREATE", &output_table),
-            ));
-            self.visit_info.push(visit(
+            );
+            self.append_visit_info(
                 tidb_mysql::InsertPriv,
                 &output_database,
                 &output_table,
                 table_denied("INSERT", &output_table),
-            ));
+            );
         }
         Ok(Plan::CompareMaterializedView(Box::new(compare.clone())))
     }
@@ -1808,7 +1789,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 tidb_infoschema::err_table_not_exists(&written_db, &original),
             ));
         }
-        self.visit_info.push(visit(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table)));
+        self.append_visit_info(tidb_mysql::OperateViewPriv, &database, &table, table_denied("OPERATE VIEW", &table));
         match refresh.observe_type {
             tidb_ast::RefreshMaterializedViewObserveType::None => Ok(Plan::RefreshMaterializedView(Box::new(refresh.clone()))),
             tidb_ast::RefreshMaterializedViewObserveType::DryRun => {
@@ -1834,7 +1815,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 
     /// Go master `addRefreshObserveVisitInfo`: SHOW VIEW on the view.
     fn add_refresh_observe_visit_info(&mut self, database: &str, table: &str) {
-        self.visit_info.push(visit(tidb_mysql::ShowViewPriv, database, table, table_denied("SHOW VIEW", table)));
+        self.append_visit_info(tidb_mysql::ShowViewPriv, database, table, table_denied("SHOW VIEW", table));
     }
 
     /// A referenced table named relative to `owner_db`, as Go's
@@ -1851,12 +1832,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildDDL`'s REFERENCES visit for a foreign key `ALTER TABLE` adds.
     fn append_references_visit(&mut self, refer: &[tidb_ast::Name], owner_db: &str) {
         let (database, table) = self.qualified_in(refer, owner_db);
-        self.visit_info.push(visit(
+        self.append_visit_info(
             tidb_mysql::ReferencesPriv,
             &database,
             &table,
             table_denied("REFERENCES", &table),
-        ));
+        );
     }
 }
 

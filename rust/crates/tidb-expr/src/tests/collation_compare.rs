@@ -131,17 +131,15 @@ fn compare_string_source_binary() {
 #[test]
 fn compare_string_source_column_pairs_agree_with_scalar() {
     for (left, right) in [("a", "A"), ("À", "A"), ("😜", "😃"), ("a ", "a  ")] {
+        let values = [left, right].map(crate::Datum::new_string_datum);
+        let args = super::datums_to_constants(&values);
         assert_eq!(
-            crate::ops::eval_binary_full(
-                tidb_ast::BinaryOp::Eq,
-                crate::Datum::new_string_datum(left),
-                crate::Datum::new_string_datum(right),
-                4,
+            crate::builtin_compare::CompareFunc::of(
+                tidb_datatype::EvalType::String,
                 tidb_charset::Collation::Utf8GeneralCi,
-                crate::ops::Operands::LITERALS,
-                &tidb_exprctx::context::NoColumns,
-            ),
-            Ok(crate::Datum::Int(1)),
+            )
+            .compare_values(&args[0], &args[1], &values[0], &values[1]),
+            Ok(std::cmp::Ordering::Equal),
             "{left:?} = {right:?} under utf8_general_ci"
         );
     }

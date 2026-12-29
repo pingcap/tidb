@@ -271,7 +271,7 @@ fn user_privileges_does_not_render_grant_option_as_usage() {
 }
 
 #[test]
-fn user_privileges_uses_raw_host_patterns_and_mysql_schema_select() {
+fn user_privileges_shows_the_own_account_or_all_with_mysql_schema_select() {
     let mut admin = session_with_privileges();
     for sql in [
         "CREATE USER 'alice'@'%'",
@@ -282,8 +282,6 @@ fn user_privileges_uses_raw_host_patterns_and_mysql_schema_select() {
     }
     let registry = admin.privileges.clone().unwrap();
     let mut alice = Session::with_catalog(admin.shared_catalog());
-    // The login host is the address the raw USER_PRIVILEGES cache matches;
-    // CURRENT_USER holds the most-specific mysql.user row selected by auth.
     alice.set_user(tidb_parser::auth::UserIdentity::authenticated("alice", "127.0.0.1", "alice", "localhost"));
     alice.attach_privileges(registry.clone());
 
@@ -292,8 +290,8 @@ fn user_privileges_uses_raw_host_patterns_and_mysql_schema_select() {
     );
     assert_eq!(
         own_rows,
-        [["'alice'@'%'"], ["'alice'@'localhost'"]],
-        "the raw cache exposes every matching host-pattern row, not merely the canonical one"
+        [["'alice'@'localhost'"]],
+        "Go `exactMatch`: the account the login matched, not its wildcard sibling"
     );
 
     admin.run("GRANT SELECT ON `my%`.* TO 'alice'@'%'").unwrap();
@@ -306,7 +304,7 @@ fn user_privileges_uses_raw_host_patterns_and_mysql_schema_select() {
     );
     assert!(
         all_rows.iter().any(|row| row[0] == "'root'@'%'"),
-        "a wildcard mysql.db row independently matches alice@% even though mysql.user selected localhost: {all_rows:?}"
+        "Go `dbRecord.match` still takes host patterns, so alice@%'s mysql.db row serves alice@localhost: {all_rows:?}"
     );
 
     admin.run("CREATE ROLE 'reader'@'%'").unwrap();

@@ -148,7 +148,11 @@ pub(crate) fn split_index_filter_conditions(
     conditions: impl IntoIterator<Item = Expression>,
     prefix_single_scan: bool,
 ) -> (Vec<Expression>, Vec<Expression>) {
+    let has_prefix_len = tidb_planner_core_operator_logicalop::data_source::index_has_prefix_column(source, index);
     conditions.into_iter().partition(|condition| {
+        if has_prefix_len {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_PREFIX_INDEX_SINGLE_SCAN);
+        }
         tidb_planner_core_operator_logicalop::data_source::index_covers_condition(
             source,
             index,

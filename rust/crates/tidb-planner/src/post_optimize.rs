@@ -308,7 +308,7 @@ pub(crate) fn eliminate_projection_preserving_shuffle(
 /// Go postOptimize `enableParallelApply`: an Apply whose inner child clones
 /// runs with the executor concurrency (keeping the outer order when its outer
 /// child requires one), else it warns; inner Apply descendants remain serial.
-pub fn enable_parallel_apply<C: crate::optimizer::OptimizeContext>(ctx: &C, plan: &mut PhysicalPlan) {
+pub fn enable_parallel_apply(ctx: &tidb_sessionctx::StmtContext, plan: &mut PhysicalPlan) {
     if let PhysicalPlan::Apply(apply) = plan {
         let outer = 1 - apply.hash_join.inner_child_idx;
         let has_order = apply
@@ -326,7 +326,8 @@ pub fn enable_parallel_apply<C: crate::optimizer::OptimizeContext>(ctx: &C, plan
                     apply.keep_order = true;
                 }
             }
-            Err(error) => ctx.append_task_warning(
+            Err(error) => crate::stmt_ctx::PlannerStmtCtx::append_task_warning(
+                ctx,
                 false,
                 1105,
                 &format!("Some apply operators can not be executed in parallel: {error}"),

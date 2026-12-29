@@ -38,7 +38,7 @@ fn init_build_chunk(num_rows: i64) -> (Chunk, Vec<FieldType>) {
         chunk.append_int64(1, i);
         chunk.append_bytes(2, text.as_bytes());
         chunk.append_bytes(3, text.as_bytes());
-        chunk.append_datum(4, &Datum::Decimal(Decimal::parse_mysql(&text).0));
+        chunk.append_datum(4, &Datum::Decimal(Decimal::from_string(&text).0));
     }
     (chunk, types)
 }

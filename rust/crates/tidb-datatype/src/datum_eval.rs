@@ -17,7 +17,7 @@
 use std::fmt;
 
 use crate::{
-    add_int64, add_integer, add_uint64, Datum, DatumKind, DecimalCodecWarning, OverflowError,
+    add_int64, add_integer, add_uint64, Datum, DatumKind, DecimalError, OverflowError,
 };
 
 /// `ComputePlus` failure.
@@ -68,8 +68,8 @@ pub fn compute_plus(left: &Datum, right: &Datum) -> Result<Datum, DatumArithmeti
             .map_err(Into::into),
         (Datum::Real(left), Datum::Real(right)) => Ok(Datum::Real(left + right)),
         (Datum::Decimal(left), Datum::Decimal(right)) => {
-            let (sum, warning) = left.add_mysql(right);
-            if warning == Some(DecimalCodecWarning::Overflow) {
+            let (sum, warning) = left.decimal_add(right);
+            if warning == Some(DecimalError::Overflow) {
                 Err(DatumArithmeticError::DecimalOverflow)
             } else {
                 Ok(Datum::Decimal(sum))
@@ -96,9 +96,9 @@ mod tests {
             (Datum::UInt(72), Datum::Int(28), Datum::UInt(100)),
             (Datum::Real(72.0), Datum::Real(28.0), Datum::Real(100.0)),
             (
-                Datum::Decimal(Decimal::from_signed_literal("72.5")),
+                Datum::Decimal(Decimal::from_literal("72.5")),
                 Datum::Decimal(Decimal::from_int(3)),
-                Datum::Decimal(Decimal::from_signed_literal("75.5")),
+                Datum::Decimal(Decimal::from_literal("75.5")),
             ),
         ] {
             assert_eq!(compute_plus(&left, &right).unwrap(), expected);

@@ -49,6 +49,24 @@ pub trait DomainSysSession:
     /// `GetSessionVars().SnapshotInfoschema = schema`.
     fn bind_snapshot(&self, ts: u64, schema: &tidb_infoschema::SessionExtendedInfoSchema) -> Result<(), String>;
 
+    /// Go `infoschema.BuildForTables(sctx.GetLatestInfoSchema(),
+    /// schemaVersion, ts, tables...)`: the schema of only `tables`, which the
+    /// session's keyspace has at `ts`.
+    fn build_info_schema_for_tables(
+        &self,
+        schema_version: i64,
+        ts: u64,
+        tables: Vec<tidb_infoschema::cluster_catalog::TableWithDB>,
+    ) -> Result<tidb_infoschema::SessionExtendedInfoSchema, String>;
+
+    /// Go `GetSessionVars().SnapshotInfoschema = schema` while `SnapshotTS`
+    /// is 0: the statements plan with `schema` and read the current data.
+    fn set_snapshot_info_schema(&self, schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>);
+
+    /// Go `BindAnalyzeStatsHandle`: supplies a handle for one ANALYZE
+    /// statement on a session without a domain; `None` ends the binding.
+    fn bind_analyze_stats_handle(&self, handle: Option<AnalyzeHandleWithoutCache>);
+
     /// Go `GetSessionVars().EnableNonPreparedPlanCache = enabled`.
     fn set_enable_non_prepared_plan_cache(&self, enabled: bool);
 
@@ -92,6 +110,49 @@ pub fn exec_sql<S: tidb_syssession::SessionContext + ?Sized>(
     );
     tidb_sqlexec::exec_sql(&context, sctx.sql_executor().as_ref(), sql, arguments)
         .map_err(|error| error.to_string())
+}
+
+/// What Go's `analyze.NewHandleWithoutCache` is made from, and the process
+/// its analyze jobs name: a statistics handle whose session has no domain.
+#[derive(Clone)]
+pub struct AnalyzeHandleWithoutCache {
+    /// Go `Handle.SessionPool`.
+    pub pool: Arc<DomainSysSessionPool>,
+    /// Go `leaseGetter.Lease()`.
+    pub stats_lease: std::time::Duration,
+    /// Go `dispatcherJobRecorder.procID`.
+    pub process_id: u64,
+}
+
+/// Go `vars.SnapshotInfoschema = is` with its deferred `= nil`: the binding
+/// ends when the answer drops.
+#[must_use]
+pub fn with_snapshot_info_schema<'a>(
+    sctx: &'a dyn DomainSysSession,
+    schema: &tidb_infoschema::SessionExtendedInfoSchema,
+) -> impl Drop + 'a {
+    struct Clear<'a>(&'a dyn DomainSysSession);
+    impl Drop for Clear<'_> {
+        fn drop(&mut self) {
+            self.0.set_snapshot_info_schema(None);
+        }
+    }
+    sctx.set_snapshot_info_schema(Some(schema));
+    Clear(sctx)
+}
+
+/// Go `domain.BindAnalyzeStatsHandle(sctx, handle)` with its deferred
+/// `restore()`: the binding ends when the answer drops.
+#[must_use]
+pub fn with_analyze_stats_handle(sctx: &dyn DomainSysSession, handle: AnalyzeHandleWithoutCache) -> impl Drop + '_ {
+    struct Restore<'a>(&'a dyn DomainSysSession);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.bind_analyze_stats_handle(None);
+        }
+    }
+    sctx.bind_analyze_stats_handle(Some(handle));
+    Restore(sctx)
 }
 
 /// Go `Domain.AdvancedSysSessionPool()`.
@@ -144,20 +205,32 @@ pub fn stats_session_error(message: impl Into<String>) -> tidb_sqlexec::SqlExecE
     Box::new(std::io::Error::other(message.into()))
 }
 
-/// Go `Domain.SysProcTracker`'s track and untrack hooks over `processes`.
-pub fn system_process_trackers(
-    processes: tidb_sessmgr::ProcessRegistry,
-) -> (tidb_sqlexec::TrackSysProc, tidb_sqlexec::UnTrackSysProc) {
-    let tracking = processes.clone();
-    let track: tidb_sqlexec::TrackSysProc = Arc::new(move |id, process| {
+/// Go `domain.SysProcesses`: the system processes in the process registry.
+pub struct SysProcesses(pub tidb_sessmgr::ProcessRegistry);
+
+impl tidb_sqlexec::Tracker for SysProcesses {
+    fn track(&self, id: u64, process: Arc<dyn tidb_sqlexec::TrackProc>) -> Result<(), tidb_sqlexec::SqlExecError> {
         let process = (&*process as &dyn std::any::Any)
             .downcast_ref::<tidb_sessmgr::SystemProcess>()
             .ok_or_else(|| stats_session_error("invalid system process owner"))?;
-        tracking
-            .track_system_process(id, process.clone())
-            .map_err(stats_session_error)
-    });
-    let untrack: tidb_sqlexec::UnTrackSysProc =
-        Arc::new(move |id| processes.untrack_system_process(id));
-    (track, untrack)
+        self.0.track_system_process(id, process.clone()).map_err(stats_session_error)
+    }
+
+    fn un_track(&self, id: u64) {
+        self.0.untrack_system_process(id);
+    }
+
+    fn kill_sys_process(&self, id: u64) {
+        self.0.kill_sys_process(id);
+    }
+}
+
+/// Runs `callback` on the pooled session's context.
+pub(crate) fn with_context<T>(
+    session: &tidb_syssession::Session<dyn DomainSysSession>,
+    callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>,
+) -> Result<T, String> {
+    session
+        .with_session_context(|context| callback(context).map_err(tidb_syssession::SysSessionError::new))
+        .map_err(|error| error.to_string())
 }

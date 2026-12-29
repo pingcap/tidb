@@ -18,4 +18,5 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
+mod etcd_watch_source;
 mod tls_handshake_source;

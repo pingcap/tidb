@@ -39,7 +39,10 @@ tidb-objstore = { path = "../tidb-objstore" }
 tidb-br = { path = "../tidb-br" }
 tidb-sem = { path = "../tidb-sem" }
 tidb-table-filter = { path = "../tidb-table-filter" }
+tidb-dxf-operator = { path = "../tidb-dxf-operator" }
 tidb-gocontext = { path = "../tidb-gocontext" }
+tidb-resourcemanager-pool-workerpool = { path = "../tidb-resourcemanager-pool-workerpool" }
+tidb-resourcemanager-util = { path = "../tidb-resourcemanager-util" }
 tidb-failpoint = { path = "../tidb-failpoint" }
 tidb-cpuprofile = { path = "../tidb-cpuprofile" }
 tidb-temptable = { path = "../tidb-temptable" }
@@ -186,8 +189,6 @@ signal-hook = { workspace = true }
 chrono = { workspace = true }
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }
 flate2 = { workspace = true }
-zstd.workspace = true
-snap.workspace = true
 prost = { workspace = true }
 smallvec = { workspace = true }
 serde = { workspace = true }
@@ -225,6 +226,7 @@ tidb-stats-handle-usage = { path = "../tidb-stats-handle-usage" }
 tidb-stats-handle-autoanalyze = { path = "../tidb-stats-handle-autoanalyze" }
 tidb-stats-handle-usage-indexusage = { path = "../tidb-stats-handle-usage-indexusage" }
 tidb-tablecodec = { path = "../tidb-tablecodec" }
+tidb-timeutil = { path = "../tidb-timeutil" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-util = { path = "../tidb-util" }
 tidb-vardef = { path = "../tidb-vardef" }

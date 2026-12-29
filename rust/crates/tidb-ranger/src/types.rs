@@ -354,12 +354,12 @@ impl Range {
             return false;
         }
         for i in 0..self.low_val.len() {
-            if !datum_equals(&self.low_val[i], &other.low_val[i]) {
+            if !self.low_val[i].equals(&other.low_val[i]) {
                 return false;
             }
         }
         for i in 0..self.high_val.len() {
-            if !datum_equals(&self.high_val[i], &other.high_val[i]) {
+            if !self.high_val[i].equals(&other.high_val[i]) {
                 return false;
             }
         }
@@ -936,15 +936,6 @@ fn prefix(
 pub(crate) fn check_collators(ran1: &Range, ran2: &Range, length: usize) -> bool {
     ran1.collators[..length.min(ran1.collators.len())]
         == ran2.collators[..length.min(ran2.collators.len())]
-}
-
-/// Go `Datum.Equals` as `Range.Equal` consumes it: binary equality under
-/// the datum's own kind (no collation slot on this call in Go either).
-fn datum_equals(a: &Datum, b: &Datum) -> bool {
-    a.compare(b, Collation::Binary)
-        .map(|cmp| cmp == std::cmp::Ordering::Equal)
-        .unwrap_or(false)
-        && std::mem::discriminant(a) == std::mem::discriminant(b)
 }
 
 /// Go `strconv.FormatFloat(v, 'g', -1, 64)`, `fmt`'s `%v` for a float64.

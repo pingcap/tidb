@@ -15,14 +15,14 @@
 //! Go `data_window.go`: per-minute sub windows of execution counters,
 //! aggregated into hour windows for the report.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, PoisonError};
 use tidb_goruntime::sync::{Mutex, RwLock};
 use std::time::Duration;
 
 use chrono::{DateTime, Local};
-use serde::{Serialize, Serializer};
+use serde::Serialize;
 pub use tidb_metrics::telemetry::{
     CURRENT_COPR_CACHE_HIT_RATIO_GTE0_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE100_COUNT,
     CURRENT_COPR_CACHE_HIT_RATIO_GTE10_COUNT, CURRENT_COPR_CACHE_HIT_RATIO_GTE1_COUNT,
@@ -65,7 +65,7 @@ pub struct WindowData {
     #[serde(rename = "coprCacheUsage")]
     pub copr_cache_usage: CoprCacheUsageData,
     /// Go `map[string]uint32`, which `encoding/json` writes with sorted keys.
-    #[serde(rename = "builtinFunctionsUsage", serialize_with = "sorted_map")]
+    #[serde(rename = "builtinFunctionsUsage")]
     pub builtin_functions_usage: BuiltinFunctionsUsage,
 }
 
@@ -103,8 +103,8 @@ pub struct TiFlashUsageData {
 
 /// Go `BuiltinFunctionsUsage`: scalar function signature name to usage
 /// count.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BuiltinFunctionsUsage(pub HashMap<&'static str, u32>);
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct BuiltinFunctionsUsage(#[serde(serialize_with = "tidb_goruntime::go_json::sorted_map")] pub HashMap<&'static str, u32>);
 
 impl BuiltinFunctionsUsage {
     /// Go `Inc`.
@@ -212,8 +212,4 @@ pub(crate) fn get_window_data() -> Vec<WindowData> {
         results.push(this_window);
     }
     results
-}
-
-fn sorted_map<S: Serializer>(usage: &BuiltinFunctionsUsage, serializer: S) -> Result<S::Ok, S::Error> {
-    usage.0.iter().collect::<BTreeMap<_, _>>().serialize(serializer)
 }

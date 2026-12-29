@@ -261,7 +261,7 @@ fn ddl_job_history_answers_as_go() {
     }
     assert!(session.run("alter table t add unique index ub(b)").is_err());
     assert!(session
-        .run("alter table t add column c int, add index ic(c)")
+        .run("alter table t add column c int, add index ic(nosuch)")
         .is_err());
     for sql in [
         "alter table t modify column b bigint",

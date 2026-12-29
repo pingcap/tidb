@@ -418,23 +418,28 @@ pub fn activated_node_config(
     )
 }
 
+/// Go `listenStandbyHTTP`: listens on the status address before activation,
+/// with the same TLS settings as the status server uses after activation,
+/// `cluster-verify-cn` included.
+fn listen_standby_http(
+    addr: (&str, u16),
+    security: &tidb_pd_client::ClusterSecurity,
+) -> Result<(std::net::TcpListener, Option<Arc<rustls::ServerConfig>>), String> {
+    let tls = crate::status_transport::server_tls_config(security)
+        .map_err(|error| format!("invalid TLS config: {error}"))?;
+    let listener = std::net::TcpListener::bind(addr).map_err(|error| error.to_string())?;
+    Ok((listener, tls))
+}
+
 /// Go `WaitForActivate`'s temporary HTTP server on the status address.
 fn listen_standby(controller: Arc<LoadKeyspaceController>) -> Box<dyn FnOnce() + Send> {
     let config = tidb_config::config_tree::config::get_global_config();
-    let addr = (config.status.status_host.clone(), config.status.status_port as u16);
-    let listener = match std::net::TcpListener::bind(addr) {
-        Ok(listener) => listener,
+    let addr = (config.status.status_host.as_str(), config.status.status_port as u16);
+    let security = tidb_store_driver_txn::cluster_http::global_cluster_security();
+    let (listener, tls) = match listen_standby_http(addr, &security) {
+        Ok(listening) => listening,
         Err(error) => {
-            tidb_logutil::bg_logger().warn("failed to listen", &[tidb_logutil::zap_error(error.to_string())]);
-            std::process::exit(1);
-        }
-    };
-    // Go: `tls.NewListener(l, tlsConfig)` under the cluster security.
-    let tls = match crate::status_transport::server_tls_config(&tidb_store_driver_txn::cluster_http::global_cluster_security()) {
-        Ok(tls) => tls,
-        Err(error) => {
-            tidb_logutil::bg_logger()
-                .warn("failed to get tls config", &[tidb_logutil::zap_error(error.to_string())]);
+            tidb_logutil::bg_logger().warn("failed to listen", &[tidb_logutil::zap_error(error)]);
             std::process::exit(1);
         }
     };
@@ -654,13 +659,12 @@ impl StandbyServer for NodeServer {
 
 /// Go `svr.StandbyController.Handler(svr)` on the status server: the
 /// `/tidb-pool/` API of an activated node.
-pub(crate) fn serve(path: &str, body: &str, is_auto_id_owner: bool) -> Option<axum::response::Response> {
+pub(crate) fn serve(r: &crate::http_status::Request<'_>, is_auto_id_owner: bool) -> Option<axum::response::Response> {
     let controller = standby_controller()?;
-    let (route, raw_query) = (&*crate::http_status::url_path(path), crate::http_status::raw_query(path));
-    let query = decode_query(raw_query);
+    let query = decode_query(r.query);
     let response = controller.serve(
         Some(&NodeServer(is_auto_id_owner)),
-        &Request { path: route, query: &query, body: body.as_bytes(), client_closed: &|| false },
+        &Request { path: r.path, query: &query, body: r.body.as_bytes(), client_closed: &|| false },
     )?;
     let mut builder = axum::http::Response::builder().status(response.status);
     if let Some(content_type) = response.content_type {
@@ -716,6 +720,52 @@ mod tests {
             install_and_check_kernel_config(&config),
             Err("invalid config: keyspace name or standby mode is required for nextgen TiDB")
         );
+    }
+
+    /// Go `TestStandbyListenerVerifiesClientCN`.
+    #[test]
+    fn test_standby_listener_verifies_client_cn() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../tidb-pd-client/testdata/tls");
+        let path = |name: &str| dir.join(name).display().to_string();
+        // Sends a request to a standby listener: whether it was answered.
+        let request = |verify_cn: &[&str], with_certificate: bool| {
+            let security = tidb_pd_client::ClusterSecurity::new(
+                path("ca.crt"),
+                path("server.crt"),
+                path("server.key"),
+                verify_cn.iter().map(|name| (*name).to_owned()).collect(),
+            );
+            let (listener, tls) = listen_standby_http(("127.0.0.1", 0), &security).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let served = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                let session = rustls::ServerConnection::new(tls.unwrap()).unwrap();
+                let mut stream = rustls::StreamOwned::new(session, stream);
+                let mut request = [0_u8; 3];
+                if stream.read_exact(&mut request).is_ok() {
+                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                }
+            });
+            // A client security without a certificate of its own.
+            let (cert, key) =
+                if with_certificate { (path("client.crt"), path("client.key")) } else { Default::default() };
+            let client = tidb_pd_client::ClusterSecurity::new(path("ca.crt"), cert, key, Vec::new());
+            let config = Arc::new(client.to_tls_config().unwrap().unwrap());
+            let session = rustls::ClientConnection::new(config, "localhost".try_into().unwrap()).unwrap();
+            let mut stream = rustls::StreamOwned::new(session, std::net::TcpStream::connect(addr).unwrap());
+            let mut status = [0_u8; 12];
+            let answer = stream
+                .write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .and_then(|()| stream.read_exact(&mut status));
+            served.join().unwrap();
+            answer.map(|()| assert_eq!(&status, b"HTTP/1.1 200")).is_ok()
+        };
+        assert!(request(&["tidb-test-client"], true));
+        assert!(!request(&["manager"], true));
+        assert!(!request(&["tidb-test-client"], false));
+        // The client certificate is not required if cluster-verify-cn is not
+        // configured.
+        assert!(request(&[], false));
     }
 
     /// Go `TestSetupKeyspaceObservabilityForStarter` and

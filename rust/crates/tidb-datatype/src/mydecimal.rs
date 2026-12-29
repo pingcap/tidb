@@ -20,34 +20,36 @@
 //! `int32` words), written through `unsafe.Pointer` in Go. `#[repr(C)]` with
 //! the same field order reproduces it byte-for-byte on the same endianness,
 //! verified by a size/round-trip test.
-//!
-//! Relationship to [`crate::Decimal`]: `Decimal` is the digit-string value
-//! type the constant evaluator computes with; `MyDecimal` is the
-//! storage/chunk-layout type. They will unify once `MyDecimal` carries the
-//! full arithmetic; until then conversions bridge them as needed.
-//!
-//! SEED SCOPE: the struct + `FromInt`/`FromUint` + `ToString` (with
-//! `removeLeadingZeros`/`digitsToWords`/`countLeadingZeroes`) and the raw
-//! 40-byte round-trip, plus `FromString`/`Round`/`Shift` and their helpers
-//! (`digitBounds`, `doMiniLeftShift`, `doMiniRightShift`, `maxDecimal`,
-//! `fixWordCntError`, `strToInt`), plus `Compare` (the `to == nil` half of
-//! `doSub`) and the conversion family `ToInt`/`ToUint`/`ToFloat64`/
-//! `FromFloat64`. DEFERRED (documented): the arithmetic (add/sub/mul/div,
-//! and therefore the value-producing half of `doSub`), binary
-//! `ToBin`/`FromBin` encoding, and hashing. (`digitsToWords` uses Go's plain formula; Go's `div9`
-//! lookup table is a performance twin with identical results.)
 
 use smallvec::SmallVec;
 
 use tidb_goruntime::go_unicode::trim_space;
 
-use crate::decimal::codec::{self, MyDecimalWords, CODEC_MAX_DECIMAL_SCALE};
-use crate::decimal::{DecimalCodecError, INLINE_DECIMAL_DIGITS};
+use serde::Deserialize;
 
 /// Go `maxWordBufLen`: a `MyDecimal` holds 9 words.
 pub const MAX_WORD_BUF_LEN: usize = 9;
 /// Go `digitsPerWord`: one word holds 9 decimal digits.
 const DIGITS_PER_WORD: i32 = 9;
+/// `mysql.MaxDecimalScale`.
+const MAX_DECIMAL_SCALE: i32 = 30;
+/// Go `notFixedDec`: the most fraction digits `DecimalMul` counts.
+const NOT_FIXED_DEC: i8 = 31;
+
+/// Go `wordBufLen`: the words a value may use. It is a constant outside the
+/// tests; Go's tests lower it.
+#[cfg(not(test))]
+const fn word_buf_len() -> i32 {
+    MAX_WORD_BUF_LEN as i32
+}
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WORD_BUF_LEN: std::cell::Cell<i32> = const { std::cell::Cell::new(MAX_WORD_BUF_LEN as i32) };
+}
+#[cfg(test)]
+fn word_buf_len() -> i32 {
+    WORD_BUF_LEN.get()
+}
 /// Go `wordBase` (`ten9`).
 const WORD_BASE: u64 = 1_000_000_000;
 /// Go `digMask` (`ten8`).
@@ -147,6 +149,25 @@ pub enum DecimalError {
     Overflow,
     /// Go `ErrBadNumber`: the text was not a well-formed number.
     BadNumber,
+    /// Go `ErrDivByZero`.
+    DivByZero,
+}
+
+impl DecimalError {
+    /// Go's error value. `ErrTruncatedWrongVal` has no arguments here.
+    #[cold]
+    #[must_use]
+    pub fn to_error(self) -> tidb_terror::TerrorError {
+        use crate::types_errors::{ERR_BAD_NUMBER, ERR_DIV_BY_ZERO, ERR_OVERFLOW, ERR_TRUNCATED, ERR_TRUNCATED_WRONG_VAL};
+        let error: &tidb_terror::TerrorError = match self {
+            Self::Truncated => &ERR_TRUNCATED,
+            Self::TruncatedWrongValue => &ERR_TRUNCATED_WRONG_VAL,
+            Self::Overflow => &ERR_OVERFLOW,
+            Self::BadNumber => &ERR_BAD_NUMBER,
+            Self::DivByZero => &ERR_DIV_BY_ZERO,
+        };
+        error.clone()
+    }
 }
 
 /// Go's pow10off81 literals preserve the nearest binary64 value of each
@@ -206,7 +227,7 @@ fn count_trailing_zeroes(mut i: i32, word: i32) -> i32 {
 
 /// Go `fixWordCntError`: limits the word counts to `wordBufLen`.
 fn fix_word_cnt_error(words_int: i32, words_frac: i32) -> (i32, i32, Option<DecimalError>) {
-    let buf_len = MAX_WORD_BUF_LEN as i32;
+    let buf_len = word_buf_len();
     if words_int + words_frac > buf_len {
         if words_int > buf_len {
             return (buf_len, 0, Some(DecimalError::Overflow));
@@ -326,125 +347,8 @@ fn str_to_int(str: &[u8]) -> (i64, Option<DecimalError>) {
 }
 
 impl MyDecimal {
-    pub(crate) fn from_bin_words(
-        words: crate::decimal::codec::MyDecimalWords,
-        result_frac: i32,
-    ) -> Self {
-        let mut value = Self {
-            digits_int: words.digits_int as i8,
-            digits_frac: words.digits_frac as i8,
-            result_frac: result_frac as i8,
-            negative: words.negative,
-            word_buf: words.word_buf,
-        };
-        if value.digits_int == 0 && value.digits_frac == 0 {
-            value.negative = false;
-        }
-        value
-    }
-
-    /// The value with every digit of its last fraction word counted, and how
-    /// many of them `digitsFrac` leaves out. Only a product has such digits:
-    /// `DecimalMul` cuts `digitsFrac` to 31 and keeps the whole word, which
-    /// later arithmetic reads.
-    pub(crate) fn with_hidden_digits(mut self) -> (Self, u8) {
-        if self.digits_frac != crate::decimal::MAX_PRODUCT_FRACTION as i8 {
-            return (self, 0);
-        }
-        let words = digits_to_words(self.digits_int.into()) + digits_to_words(self.digits_frac.into());
-        let hidden = digits_to_words(self.digits_frac.into()) * DIGITS_PER_WORD
-            - i32::from(self.digits_frac);
-        if self.word_buf[words as usize - 1] % POWERS10[hidden as usize] == 0 {
-            return (self, 0);
-        }
-        self.digits_frac += hidden as i8;
-        (self, hidden as u8)
-    }
-
-    /// Undoes [`Self::with_hidden_digits`].
-    pub(crate) fn hide_digits(mut self, hidden: u8) -> Self {
-        self.digits_frac -= hidden as i8;
-        self
-    }
-
-    /// Builds the Go `MyDecimal` layout from an already normalized decimal
-    /// coefficient. This is the allocation-free counterpart of parsing the
-    /// canonical text form: `coefficient` is an unsigned digit string whose
-    /// last `storage_scale` digits are fractional, and the word buffer stores
-    /// the integer and fraction groups in Go's base-1e9 order.
-    /// `stored_integer_len` is `digitsInt`, at least the coefficient's own
-    /// integer digits.
-    pub(crate) fn from_decimal_parts(
-        negative: bool,
-        bytes: &[u8],
-        storage_scale: u32,
-        result_frac: u32,
-        stored_integer_len: usize,
-    ) -> Result<MyDecimal, DecimalError> {
-        if bytes.is_empty() || bytes.iter().any(|byte| !byte.is_ascii_digit()) {
-            return Err(DecimalError::BadNumber);
-        }
-        let storage_scale = usize::try_from(storage_scale).map_err(|_| DecimalError::Overflow)?;
-        let result_frac = usize::try_from(result_frac).map_err(|_| DecimalError::Overflow)?;
-        if storage_scale > bytes.len() || result_frac > storage_scale {
-            return Err(DecimalError::BadNumber);
-        }
-
-        let integer_len = bytes.len() - storage_scale;
-        debug_assert!(stored_integer_len >= integer_len);
-        let words_int = digits_to_words(stored_integer_len as i32) as usize;
-        let words_frac = digits_to_words(storage_scale as i32) as usize;
-        if words_int + words_frac > MAX_WORD_BUF_LEN {
-            return Err(DecimalError::Overflow);
-        }
-
-        let mut value = MyDecimal {
-            digits_int: stored_integer_len as i8,
-            digits_frac: storage_scale as i8,
-            result_frac: result_frac as i8,
-            negative: negative && bytes.iter().any(|byte| *byte != b'0'),
-            word_buf: [0; MAX_WORD_BUF_LEN],
-        };
-
-        // Integer words are big-endian and the leading word may contain fewer
-        // than nine digits. This is the same grouping used by FromString.
-        let mut word_idx = words_int - digits_to_words(integer_len as i32) as usize;
-        let first_digits = integer_len % DIGITS_PER_WORD as usize;
-        let mut integer_offset = 0usize;
-        if first_digits > 0 {
-            value.word_buf[word_idx] = parse_decimal_group(&bytes[..first_digits]);
-            word_idx += 1;
-            integer_offset = first_digits;
-        }
-        while integer_offset < integer_len {
-            value.word_buf[word_idx] = parse_decimal_group(
-                &bytes[integer_offset..integer_offset + DIGITS_PER_WORD as usize],
-            );
-            word_idx += 1;
-            integer_offset += DIGITS_PER_WORD as usize;
-        }
-
-        // Fraction words are left-aligned within each base-1e9 group; the
-        // final partial group is padded with zeroes on the right.
-        let mut fraction_offset = integer_len;
-        while fraction_offset < bytes.len() {
-            let remaining = bytes.len() - fraction_offset;
-            let take = remaining.min(DIGITS_PER_WORD as usize);
-            let mut word = parse_decimal_group(&bytes[fraction_offset..fraction_offset + take]);
-            if take < DIGITS_PER_WORD as usize {
-                word *= POWERS10[DIGITS_PER_WORD as usize - take];
-            }
-            value.word_buf[word_idx] = word;
-            word_idx += 1;
-            fraction_offset += take;
-        }
-        Ok(value)
-    }
-
-    /// Builds the same layout as [`Self::from_decimal_parts`] with
-    /// `minimum_integer_digit` from a signed `i128` coefficient whose last
-    /// `storage_scale` digits are fractional, without rendering the digit
-    /// string. `None` when the words do not fit the nine-word buffer or the
+    /// Builds the value of a signed `i128` coefficient whose last
+    /// `storage_scale` digits are fractional, with at least one integer digit. `None` when the words do not fit the nine-word buffer or the
     /// scales are inconsistent.
     #[must_use]
     pub fn from_scaled_i128(
@@ -654,7 +558,7 @@ impl MyDecimal {
         if frac == i32::from(self.digits_frac)
             && frac >= 0
             && digits_int >= 0
-            && digits_to_words(digits_int) + digits_to_words(frac) <= MAX_WORD_BUF_LEN as i32
+            && digits_to_words(digits_int) + digits_to_words(frac) <= word_buf_len()
         {
             self.result_frac = self.digits_frac;
             return None;
@@ -681,7 +585,7 @@ impl MyDecimal {
         round_mode: RoundMode,
         aliased: bool,
     ) -> Option<DecimalError> {
-        let buf_len = MAX_WORD_BUF_LEN as i32;
+        let buf_len = word_buf_len();
         let mut frac = frac;
         let mut err = None;
         // wordsFracTo is the number of fraction words in buffer.
@@ -762,29 +666,13 @@ impl MyDecimal {
             }
         } else {
             let pos = (words_frac_to * DIGITS_PER_WORD - frac - 1) as usize;
-            let word = self.word_buf[to_idx as usize];
-            let scale = POWERS10[pos];
-            let mut shifted_number = word / scale;
+            let mut shifted_number = self.word_buf[to_idx as usize] / POWERS10[pos];
             let dig_after_scale = shifted_number % 10;
-            // The source branch compares only the first discarded digit for
-            // half-up rounding.  Ceiling mode is different: its historical
-            // Go contract rounds a discarded non-zero magnitude away from
-            // zero, so `1.0001` at scale 3 must become `1.001` even though
-            // the first discarded digit is zero.  Inspect the complete
-            // remainder for that mode, while retaining Go's half-up rule for
-            // every other caller.
-            let discarded_nonzero = word % (scale * 10) != 0;
-            let do_inc = match round_mode {
-                RoundMode::Ceiling => discarded_nonzero,
-                RoundMode::HalfUp => {
-                    dig_after_scale > round_digit || (round_digit == 5 && dig_after_scale == 5)
-                }
-                RoundMode::Truncate => false,
-            };
-            if do_inc {
+            // As in Go, a ceiling looks at this one digit only.
+            if dig_after_scale > round_digit || (round_digit == 5 && dig_after_scale == 5) {
                 shifted_number += 10;
             }
-            self.word_buf[to_idx as usize] = scale * (shifted_number - dig_after_scale);
+            self.word_buf[to_idx as usize] = POWERS10[pos] * (shifted_number - dig_after_scale);
         }
         /*
            In case we're rounding e.g. 1.5e9 to 2.0e9, the decimal words inside
@@ -877,7 +765,7 @@ impl MyDecimal {
     /// Go `Shift`: shifts the decimal digits by `shift` places, i.e. multiplies
     /// by `10^shift` (with rounding if needed). Negative shifts move right.
     pub fn shift(&mut self, shift: i32) -> Option<DecimalError> {
-        let buf_len = MAX_WORD_BUF_LEN as i32;
+        let buf_len = word_buf_len();
         let mut err = None;
         if shift == 0 {
             return None;
@@ -1041,7 +929,7 @@ impl MyDecimal {
     }
 
     fn set_from_string(&mut self, str: &[u8]) -> Option<DecimalError> {
-        let buf_len = MAX_WORD_BUF_LEN as i32;
+        let buf_len = word_buf_len();
         let mut str = str;
         for i in 0..str.len() {
             if !is_space(str[i]) {
@@ -1199,7 +1087,7 @@ impl MyDecimal {
         d
     }
 
-    fn set_from_uint(&mut self, val: u64) {
+    pub(crate) fn set_from_uint(&mut self, val: u64) {
         let mut x = val;
         let mut word_idx = 1usize;
         while x >= WORD_BASE {
@@ -1352,16 +1240,13 @@ impl MyDecimal {
 
     /// Go `Compare`: -1/0/1 against `other`.
     ///
-    /// Go delegates to `doSub(d, to, nil)`; only that function's `to == nil`
-    /// path is reachable from here, and it is the whole comparison.
+    /// Go delegates to `doSub(d, to, nil)`, which stops once it knows the
+    /// larger operand.
     #[must_use]
     pub fn compare(&self, other: &MyDecimal) -> std::cmp::Ordering {
         if self.negative == other.negative {
-            return match self.compare_magnitude(other) {
-                0 => std::cmp::Ordering::Equal,
-                order if order < 0 => std::cmp::Ordering::Less,
-                _ => std::cmp::Ordering::Greater,
-            };
+            let order = sub_operands(self, other).order;
+            return if self.negative { order.reverse() } else { order };
         }
         if self.negative {
             std::cmp::Ordering::Less
@@ -1370,71 +1255,6 @@ impl MyDecimal {
         }
     }
 
-    /// The `to == nil` half of Go `doSub`, for two same-sign decimals.
-    fn compare_magnitude(&self, other: &MyDecimal) -> i32 {
-        let from1 = self;
-        let from2 = other;
-        let mut words_int1 = digits_to_words(i32::from(from1.digits_int));
-        let mut words_frac1 = digits_to_words(i32::from(from1.digits_frac));
-        let mut words_int2 = digits_to_words(i32::from(from2.digits_int));
-        let mut words_frac2 = digits_to_words(i32::from(from2.digits_frac));
-
-        let stop1 = words_int1;
-        let mut idx1 = 0;
-        let stop2 = words_int2;
-        let mut idx2 = 0;
-        if from1.word_buf[idx1 as usize] == 0 {
-            while idx1 < stop1 && from1.word_buf[idx1 as usize] == 0 {
-                idx1 += 1;
-            }
-            words_int1 = stop1 - idx1;
-        }
-        if from2.word_buf[idx2 as usize] == 0 {
-            while idx2 < stop2 && from2.word_buf[idx2 as usize] == 0 {
-                idx2 += 1;
-            }
-            words_int2 = stop2 - idx2;
-        }
-
-        let mut carry = 0;
-        if words_int2 > words_int1 {
-            carry = 1;
-        } else if words_int2 == words_int1 {
-            let mut end1 = stop1 + words_frac1 - 1;
-            let mut end2 = stop2 + words_frac2 - 1;
-            while idx1 <= end1 && from1.word_buf[end1 as usize] == 0 {
-                end1 -= 1;
-            }
-            while idx2 <= end2 && from2.word_buf[end2 as usize] == 0 {
-                end2 -= 1;
-            }
-            words_frac1 = end1 - stop1 + 1;
-            words_frac2 = end2 - stop2 + 1;
-            let _ = (words_frac1, words_frac2);
-            while idx1 <= end1
-                && idx2 <= end2
-                && from1.word_buf[idx1 as usize] == from2.word_buf[idx2 as usize]
-            {
-                idx1 += 1;
-                idx2 += 1;
-            }
-            if idx1 <= end1 {
-                carry = i32::from(
-                    idx2 <= end2 && from2.word_buf[idx2 as usize] > from1.word_buf[idx1 as usize],
-                );
-            } else {
-                if idx2 > end2 {
-                    return 0;
-                }
-                carry = 1;
-            }
-        }
-        if (carry > 0) == from1.negative {
-            1
-        } else {
-            -1
-        }
-    }
     /// Go `digitsInt`: the decimal digits stored before the point.
     #[must_use]
     pub fn digits_int(&self) -> i8 {
@@ -1453,30 +1273,10 @@ impl MyDecimal {
         self.remove_leading_zeros().1
     }
 
-    /// The value as `(signed coefficient, fraction scale)` when the whole
-    /// number fits an `i128` -- the shape [`crate::decimal::Decimal`]
-    /// accumulates in. The digits reuse [`Self::to_decimal_parts`]'s buffer;
-    /// only the `DecimalDigits`/`pad_scale` machinery is skipped, which is
-    /// what makes a per-row aggregate fold (SUM over DECIMAL(15,2))
-    /// affordable. Returns `None` when the digit count exceeds i128.
-    #[must_use]
-    pub fn coefficient_i128(&self) -> Option<(i128, u32)> {
-        const I128_MAX_DIGITS: usize = 38;
-        let (negative, digits, storage_scale, _) = self.to_decimal_parts();
-        if digits.is_empty() || digits.len() > I128_MAX_DIGITS {
-            return None;
-        }
-        let mut coefficient: i128 = 0;
-        for &digit in digits.iter() {
-            let value = i128::from(digit.wrapping_sub(b'0'));
-            coefficient = coefficient.checked_mul(10)?.checked_add(value)?;
-        }
-        let value = if negative {
-            coefficient.checked_neg()?
-        } else {
-            coefficient
-        };
-        Some((value, storage_scale))
+    #[cfg(test)]
+    pub(crate) fn with_result_frac(mut self, result_frac: i8) -> Self {
+        self.result_frac = result_frac;
+        self
     }
 
     /// Go `resultFrac`: fractional digits exposed by `String`, which may be
@@ -1484,15 +1284,6 @@ impl MyDecimal {
     #[must_use]
     pub fn result_frac(&self) -> i8 {
         self.result_frac
-    }
-
-    /// Pins `resultFrac` for a boundary-clamped cell: Go producers stamp it
-    /// from the target/visible scale, while `FromString` stamps `digitsFrac`
-    /// itself. Only a product cut to the nine words has a `resultFrac` above
-    /// its `digitsFrac`.
-    pub(crate) fn set_result_frac(&mut self, result_frac: i8) {
-        debug_assert!(result_frac >= 0 && result_frac <= self.digits_frac.max(CODEC_MAX_DECIMAL_SCALE as i8));
-        self.result_frac = result_frac;
     }
 
     /// Go `removeLeadingZeros`.
@@ -1537,55 +1328,19 @@ impl MyDecimal {
         (last_word_idx, digits_frac)
     }
 
-    /// Go `MyDecimal.ToHashKey`: the leading and trailing zeros removed, the
-    /// value encoded with `ToBin` at exactly its significant digits, and the
+    /// Go `ToHashKey`: the leading and trailing zeros removed, the value
+    /// encoded with `ToBin` at exactly its significant digits, and the
     /// significant fraction count appended. Two decimals that `Compare`
     /// equal produce the same key whatever their written scales.
-    ///
-    /// Works on the packed words directly, so a chunk cell hashes without
-    /// the digit-string [`Decimal`] round trip. The key agrees byte for byte
-    /// with [`Decimal::to_hash_key`] on the same value.
-    pub fn to_hash_key(&self) -> Result<SmallVec<[u8; 64]>, DecimalCodecError> {
-        let (_, digits_int) = self.remove_leading_zeros();
-        let (_, digits_frac) = self.remove_trailing_zeros();
-        let mut prec = digits_int + digits_frac;
-        if prec == 0 {
-            // zeroDecimal
-            prec = 1;
-        }
-        let size = codec::checked_bin_size(prec, digits_frac)?;
+    pub fn to_hash_key(&self) -> Result<SmallVec<[u8; 64]>, DecimalError> {
+        let (precision, digits_frac) = self.hash_key_shape();
+        let size = checked_bin_size(precision, digits_frac)?;
         let mut key = SmallVec::from_elem(0u8, size + 1);
-        let words = MyDecimalWords {
-            negative: self.negative,
-            digits_int: i32::from(self.digits_int),
-            digits_frac: i32::from(self.digits_frac),
-            word_buf: self.word_buf,
-        };
         // A shorter `digitsFrac` after trimming raises ErrTruncated, which Go
         // ignores here; the bytes are still the value's exact digits.
-        words.write_bin(prec, digits_frac, &mut key[..size])?;
+        let _ = self.write_bin_to(precision, digits_frac, &mut key[..size]);
         key[size] = digits_frac as u8;
         Ok(key)
-    }
-
-    /// Go `MyDecimal.WriteBin`, using the existing packed words directly.
-    /// Appends the fixed-size payload even on a soft truncation or overflow warning.
-    pub fn write_bin(
-        &self,
-        precision: i32,
-        scale: i32,
-        buffer: &mut Vec<u8>,
-    ) -> Result<Option<codec::DecimalCodecWarning>, DecimalCodecError> {
-        let size = codec::checked_bin_size(precision, scale)?;
-        let start = buffer.len();
-        buffer.resize(start + size, 0);
-        let words = MyDecimalWords {
-            negative: self.negative,
-            digits_int: i32::from(self.digits_int),
-            digits_frac: i32::from(self.digits_frac),
-            word_buf: self.word_buf,
-        };
-        words.write_bin(precision, scale, &mut buffer[start..])
     }
 
     /// Go `ToString`: the decimal's plain text form (no exponent), a
@@ -1705,60 +1460,6 @@ impl MyDecimal {
         let mut rounded = *self;
         let _ = rounded.round_in_place(i32::from(self.result_frac), RoundMode::HalfUp);
         rounded.append_to_string_bytes(output);
-    }
-
-    /// Returns the value-layer pieces without first rendering a temporary
-    /// decimal string. This is the hot `chunk.Row::datum_with_buffer` path:
-    /// Go already has the base-1e9 words, so rebuilding a string only to parse
-    /// it back loses the representation's main advantage.
-    pub(crate) fn to_decimal_parts(self) -> (bool, SmallVec<[u8; INLINE_DECIMAL_DIGITS]>, u32, u32) {
-        let (word_start_idx, digits_int) = self.remove_leading_zeros();
-        let integer_len = digits_int.max(1) as usize;
-        let fraction_len = i32::from(self.digits_frac).max(0) as usize;
-        let mut coefficient = SmallVec::<[u8; INLINE_DECIMAL_DIGITS]>::new();
-        coefficient.resize(integer_len + fraction_len, b'0');
-
-        let mut formatted = itoa::Buffer::new();
-        let mut word_idx = word_start_idx + digits_to_words(digits_int) as usize;
-        if digits_int > 0 {
-            let mut pos = integer_len;
-            let mut remaining = digits_int;
-            while remaining > 0 {
-                word_idx -= 1;
-                let take = remaining.min(DIGITS_PER_WORD) as usize;
-                let digits = formatted.format(self.word_buf[word_idx]).as_bytes();
-                let len = digits.len().min(take);
-                coefficient[pos - len..pos].copy_from_slice(&digits[digits.len() - len..]);
-                pos -= take;
-                remaining -= DIGITS_PER_WORD;
-            }
-        }
-
-        if fraction_len > 0 {
-            let mut offset = integer_len;
-            let mut word_idx = word_start_idx + digits_to_words(digits_int) as usize;
-            let mut remaining = fraction_len;
-            while remaining > 0 {
-                let digits = formatted.format(self.word_buf[word_idx]).as_bytes();
-                let take = remaining.min(DIGITS_PER_WORD as usize);
-                // Fraction words occupy nine places, with leading zeroes
-                // and a possible right-padded final word.
-                let pad = DIGITS_PER_WORD as usize - digits.len();
-                if let Some(count) = take.checked_sub(pad) {
-                    coefficient[offset + pad..offset + take].copy_from_slice(&digits[..count]);
-                }
-                word_idx += 1;
-                offset += take;
-                remaining -= take;
-            }
-        }
-
-        (
-            self.negative,
-            coefficient,
-            fraction_len as u32,
-            i32::from(self.result_frac).max(0) as u32,
-        )
     }
 
     /// Returns the signed base-10 coefficient and fractional scale when the
@@ -2032,23 +1733,1078 @@ impl MyDecimal {
     }
 }
 
-/// Parses one non-empty decimal group with at most nine digits.
-pub(crate) fn parse_decimal_group(group: &[u8]) -> i32 {
-    if let [first, tail @ ..] = group {
-        if let Ok(tail) = <[u8; 8]>::try_from(tail) {
-            // The low nibble of each ASCII digit gives its value. Combine
-            // adjacent digits, pairs, then four-digit groups in parallel.
-            let digits = u64::from_le_bytes(tail) & 0x0f0f_0f0f_0f0f_0f0f;
-            let pairs = (digits * 10 + (digits >> 8)) & 0x00ff_00ff_00ff_00ff;
-            let groups = (pairs * 100 + (pairs >> 16)) & 0x0000_ffff_0000_ffff;
-            return i32::from(first - b'0') * 100_000_000
-                + (groups as i32) * 10_000
-                + (groups >> 32) as i32;
+/// Go `dig2bytes`: the bytes that `k` decimal digits of one partial word need.
+const DIG2BYTES: [usize; 10] = [0, 1, 1, 2, 2, 3, 3, 4, 4, 4];
+/// Go `wordSize`.
+const WORD_SIZE: usize = 4;
+
+/// Go `DecimalBinSize`: the byte length of the fixed-size binary form.
+pub fn decimal_bin_size(precision: i32, frac: i32) -> Result<usize, DecimalError> {
+    let digits_int = precision - frac;
+    let words_int = digits_int / DIGITS_PER_WORD;
+    let words_frac = frac / DIGITS_PER_WORD;
+    let x_int = digits_int - words_int * DIGITS_PER_WORD;
+    let x_frac = frac - words_frac * DIGITS_PER_WORD;
+    if x_int < 0 || x_frac < 0 {
+        return Err(DecimalError::BadNumber);
+    }
+    let size = (words_int + words_frac) * WORD_SIZE as i32
+        + (DIG2BYTES[x_int as usize] + DIG2BYTES[x_frac as usize]) as i32;
+    usize::try_from(size).map_err(|_| DecimalError::BadNumber)
+}
+
+/// [`decimal_bin_size`] of a shape that Go `WriteBin` accepts.
+fn checked_bin_size(precision: i32, frac: i32) -> Result<usize, DecimalError> {
+    if !(0..=DIGITS_PER_WORD * MAX_WORD_BUF_LEN as i32).contains(&precision)
+        || !(0..=MAX_DECIMAL_SCALE).contains(&frac)
+    {
+        return Err(DecimalError::BadNumber);
+    }
+    decimal_bin_size(precision, frac)
+}
+
+/// Go `writeWord`: big-endian store of the low `size` bytes of `word`.
+fn write_word(b: &mut [u8], word: i32, size: usize) {
+    let v = word as u32;
+    match size {
+        1 => b[0] = word as u8,
+        2 => {
+            b[0] = (v >> 8) as u8;
+            b[1] = v as u8;
+        }
+        3 => {
+            b[0] = (v >> 16) as u8;
+            b[1] = (v >> 8) as u8;
+            b[2] = v as u8;
+        }
+        4 => {
+            b[0] = (v >> 24) as u8;
+            b[1] = (v >> 16) as u8;
+            b[2] = (v >> 8) as u8;
+            b[3] = v as u8;
+        }
+        _ => {}
+    }
+}
+
+/// Go `readWord`: sign-extending big-endian load of a `size`-byte word.
+fn read_word(b: &[u8], size: usize) -> i32 {
+    match size {
+        1 => i32::from(b[0] as i8),
+        2 => (i32::from(b[0] as i8) << 8) + i32::from(b[1]),
+        3 => {
+            if b[0] & 128 > 0 {
+                (0xFF00_0000u32
+                    | (u32::from(b[0]) << 16)
+                    | (u32::from(b[1]) << 8)
+                    | u32::from(b[2])) as i32
+            } else {
+                ((u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2])) as i32
+            }
+        }
+        4 => i32::from_be_bytes(*b.first_chunk().expect("four decimal word bytes")),
+        _ => 0,
+    }
+}
+
+fn read_bin_word(bin: &[u8], offset: usize, size: usize, mask: i32) -> i32 {
+    // Restoring the first byte's high bit also changes that word's sign
+    // extension when it occupies fewer than four bytes.
+    let sign_bit = if offset == 0 {
+        i32::MIN >> (32 - size * 8)
+    } else {
+        0
+    };
+    read_word(&bin[offset..], size) ^ mask ^ sign_bit
+}
+
+impl MyDecimal {
+    /// Go `ToBin`: the fixed-length binary form at `{precision, frac}`, whose
+    /// bytes compare as the values do, and Go's truncation or overflow. The
+    /// error is a shape Go refuses.
+    pub fn to_bin(&self, precision: i32, frac: i32) -> Result<(Vec<u8>, Option<DecimalError>), DecimalError> {
+        let mut bin = Vec::new();
+        let warning = self.write_bin(precision, frac, &mut bin)?;
+        Ok((bin, warning))
+    }
+
+    /// Go `WriteBin`: [`Self::to_bin`] appended to `buffer`. The bytes are
+    /// there beside a truncation or an overflow as well.
+    pub fn write_bin(
+        &self,
+        precision: i32,
+        frac: i32,
+        buffer: &mut Vec<u8>,
+    ) -> Result<Option<DecimalError>, DecimalError> {
+        let size = checked_bin_size(precision, frac)?;
+        let start = buffer.len();
+        buffer.resize(start + size, 0);
+        Ok(self.write_bin_to(precision, frac, &mut buffer[start..]))
+    }
+
+    /// The body of Go `WriteBin`, into `bin` of [`checked_bin_size`] bytes.
+    fn write_bin_to(&self, precision: i32, frac: i32, bin: &mut [u8]) -> Option<DecimalError> {
+        let word = |index: i64| self.word_buf[index as usize];
+        let mut warning: Option<DecimalError> = None;
+        let mut mask: i32 = if self.negative { -1 } else { 0 };
+
+        let mut digits_int: i32 = precision - frac;
+        let words_int = (digits_int / DIGITS_PER_WORD) as usize;
+        let leading_digits = (digits_int - words_int as i32 * DIGITS_PER_WORD) as usize;
+        let words_frac = (frac / DIGITS_PER_WORD) as usize;
+        let trailing_digits = (frac - words_frac as i32 * DIGITS_PER_WORD) as usize;
+
+        let digits_frac_from = i32::from(self.digits_frac);
+        let words_frac_from0 = (digits_frac_from / DIGITS_PER_WORD) as usize;
+        let trailing_digits_from0 =
+            (digits_frac_from - words_frac_from0 as i32 * DIGITS_PER_WORD) as usize;
+
+        let mut int_size = words_int * WORD_SIZE + DIG2BYTES[leading_digits];
+        let mut frac_size = words_frac * WORD_SIZE + DIG2BYTES[trailing_digits];
+        let frac_size_from = words_frac_from0 * WORD_SIZE + DIG2BYTES[trailing_digits_from0];
+        let origin_int_size = int_size;
+        let origin_frac_size = frac_size;
+
+        debug_assert_eq!(bin.len(), int_size + frac_size);
+        let mut bin_idx = 0usize;
+
+        let (word_idx_from0, digits_int_from) = self.remove_leading_zeros();
+        let mut word_idx_from: i64 = word_idx_from0 as i64;
+        if digits_int_from + frac_size_from as i32 == 0 {
+            mask = 0;
+            digits_int = 1;
+        }
+
+        let mut words_int_from: i64 = (digits_int_from / DIGITS_PER_WORD) as i64;
+        let mut leading_digits_from =
+            (digits_int_from - words_int_from as i32 * DIGITS_PER_WORD) as usize;
+        let i_size_from =
+            words_int_from as usize * WORD_SIZE + DIG2BYTES[leading_digits_from];
+
+        let mut words_frac_from = words_frac_from0;
+        let mut trailing_digits_from = trailing_digits_from0;
+
+        if digits_int < digits_int_from {
+            word_idx_from += words_int_from - words_int as i64;
+            if leading_digits_from > 0 {
+                word_idx_from += 1;
+            }
+            if leading_digits > 0 {
+                word_idx_from -= 1;
+            }
+            words_int_from = words_int as i64;
+            leading_digits_from = leading_digits;
+            warning = Some(DecimalError::Overflow);
+        } else if int_size > i_size_from {
+            while int_size > i_size_from {
+                int_size -= 1;
+                bin[bin_idx] = mask as u8;
+                bin_idx += 1;
+            }
+        }
+
+        if frac_size < frac_size_from
+            || (frac_size == frac_size_from
+                && (trailing_digits <= trailing_digits_from || words_frac <= words_frac_from))
+        {
+            if frac_size < frac_size_from
+                || (frac_size == frac_size_from && trailing_digits < trailing_digits_from)
+                || (frac_size == frac_size_from && words_frac < words_frac_from)
+            {
+                warning = Some(DecimalError::Truncated);
+            }
+            words_frac_from = words_frac;
+            trailing_digits_from = trailing_digits;
+        } else if frac_size > frac_size_from && trailing_digits_from > 0 {
+            if words_frac == words_frac_from {
+                trailing_digits_from = trailing_digits;
+                frac_size = frac_size_from;
+            } else {
+                words_frac_from += 1;
+                trailing_digits_from = 0;
+            }
+        }
+
+        // xIntFrom part: the leading partial integer word.
+        if leading_digits_from > 0 {
+            let i = DIG2BYTES[leading_digits_from];
+            let x =
+                (word(word_idx_from) % POWERS10[leading_digits_from]) ^ mask;
+            word_idx_from += 1;
+            write_word(&mut bin[bin_idx..], x, i);
+            bin_idx += i;
+        }
+
+        // wordsInt + wordsFrac full words.
+        let stop = word_idx_from + words_int_from + words_frac_from as i64;
+        while word_idx_from < stop {
+            let x = word(word_idx_from) ^ mask;
+            word_idx_from += 1;
+            write_word(&mut bin[bin_idx..], x, WORD_SIZE);
+            bin_idx += WORD_SIZE;
+        }
+
+        // xFracFrom part: the trailing partial fraction word.
+        if trailing_digits_from > 0 {
+            let i = DIG2BYTES[trailing_digits_from];
+            let mut lim = trailing_digits;
+            if words_frac_from < words_frac {
+                lim = DIGITS_PER_WORD as usize;
+            }
+            let mut tdf = trailing_digits_from;
+            while tdf < lim && DIG2BYTES[tdf] == i {
+                tdf += 1;
+            }
+            let x =
+                (word(word_idx_from) / POWERS10[DIGITS_PER_WORD as usize - tdf]) ^ mask;
+            write_word(&mut bin[bin_idx..], x, i);
+            bin_idx += i;
+        }
+
+        if frac_size > frac_size_from {
+            let bin_idx_end = origin_int_size + origin_frac_size;
+            while frac_size > frac_size_from && bin_idx < bin_idx_end {
+                frac_size -= 1;
+                bin[bin_idx] = mask as u8;
+                bin_idx += 1;
+            }
+        }
+        bin[0] ^= 0x80;
+        warning
+    }
+
+    /// Go `HashKeySize`.
+    pub fn hash_key_size(&self) -> Result<usize, DecimalError> {
+        let (precision, digits_frac) = self.hash_key_shape();
+        decimal_bin_size(precision, digits_frac).map(|size| size + 1)
+    }
+
+    /// The precision and the fraction digits without leading and trailing
+    /// zeros.
+    fn hash_key_shape(&self) -> (i32, i32) {
+        let (_, digits_int) = self.remove_leading_zeros();
+        let (_, digits_frac) = self.remove_trailing_zeros();
+        // zeroDecimal
+        ((digits_int + digits_frac).max(1), digits_frac)
+    }
+
+    /// Go `PrecisionAndFrac`: the value's own shape, never a column's.
+    #[must_use]
+    pub fn precision_and_frac(&self) -> (i32, i32) {
+        let frac = i32::from(self.digits_frac);
+        let (_, digits_int) = self.remove_leading_zeros();
+        ((digits_int + frac).max(1), frac)
+    }
+
+    /// Go `IsZero`.
+    #[must_use]
+    #[inline]
+    pub fn is_zero(&self) -> bool {
+        self.word_buf == [0; MAX_WORD_BUF_LEN]
+    }
+
+    /// Go `FromBin`: reads the binary form at `{precision, frac}`. The result
+    /// is what Go leaves in the receiver, the bytes it consumed and its error.
+    /// A corrupt payload of a legal shape gives zero and consumes its size;
+    /// an illegal shape and an empty input consume nothing.
+    #[inline]
+    pub fn from_bin(bin: &[u8], precision: i32, frac: i32) -> (Self, usize, Option<DecimalError>) {
+        const BAD: Option<DecimalError> = Some(DecimalError::BadNumber);
+        let zero = Self::default();
+        if bin.is_empty() {
+            return (zero, 0, BAD);
+        }
+        let digits_int = precision - frac;
+        let words_int = digits_int / DIGITS_PER_WORD;
+        let leading_digits = digits_int - words_int * DIGITS_PER_WORD;
+        let mut words_frac = frac / DIGITS_PER_WORD;
+        let mut trailing_digits = frac - words_frac * DIGITS_PER_WORD;
+        let words_int_to = words_int + i32::from(leading_digits > 0);
+        let words_frac_to = words_frac + i32::from(trailing_digits > 0);
+
+        // Sign lives in the top bit of the first byte (0 => negative).
+        let mask: i32 = if bin[0] & 0x80 > 0 { 0 } else { -1 };
+        let Ok(bin_size) = decimal_bin_size(precision, frac) else {
+            return (zero, 0, BAD);
+        };
+        if bin_size > 40 {
+            return (zero, 0, BAD);
+        }
+
+        // Go copies the payload to restore the sign bit. Only a short payload
+        // needs the copy here, for its zero bytes: `read_bin_word` restores
+        // the bit as it loads the first word.
+        let mut padded = [0_u8; 40];
+        let buf = match bin.get(..bin_size) {
+            Some(payload) => payload,
+            None => {
+                padded[..bin.len()].copy_from_slice(bin);
+                &padded[..bin_size]
+            }
+        };
+
+        let mut bin_idx = 0usize;
+        let old_words_int_to = words_int_to;
+        let (words_int_to, words_frac_to, err) = fix_word_cnt_error(words_int_to, words_frac_to);
+        if err.is_some() {
+            if words_int_to < old_words_int_to {
+                bin_idx += DIG2BYTES[leading_digits as usize] + (words_int - words_int_to) as usize * WORD_SIZE;
+            } else {
+                trailing_digits = 0;
+                words_frac = words_frac_to;
+            }
+        }
+
+        let mut d = MyDecimal {
+            negative: mask != 0,
+            digits_int: (words_int * DIGITS_PER_WORD + leading_digits) as i8,
+            digits_frac: (words_frac * DIGITS_PER_WORD + trailing_digits) as i8,
+            ..zero
+        };
+
+        let mut word_idx = 0usize;
+        if leading_digits > 0 {
+            let i = DIG2BYTES[leading_digits as usize];
+            d.word_buf[0] = read_bin_word(buf, bin_idx, i, mask);
+            bin_idx += i;
+            if d.word_buf[0] as u32 >= POWERS10[leading_digits as usize + 1] as u32 {
+                return (zero, bin_size, BAD);
+            }
+            if d.word_buf[0] != 0 {
+                word_idx += 1;
+            } else {
+                d.digits_int -= leading_digits as i8;
+            }
+        }
+
+        for _ in 0..words_int {
+            d.word_buf[word_idx] = read_bin_word(buf, bin_idx, WORD_SIZE, mask);
+            if d.word_buf[word_idx] as u32 > WORD_MAX as u32 {
+                return (zero, bin_size, BAD);
+            }
+            if word_idx > 0 || d.word_buf[word_idx] != 0 {
+                word_idx += 1;
+            } else {
+                d.digits_int -= DIGITS_PER_WORD as i8;
+            }
+            bin_idx += WORD_SIZE;
+        }
+
+        for _ in 0..words_frac {
+            d.word_buf[word_idx] = read_bin_word(buf, bin_idx, WORD_SIZE, mask);
+            if d.word_buf[word_idx] as u32 > WORD_MAX as u32 {
+                return (zero, bin_size, BAD);
+            }
+            word_idx += 1;
+            bin_idx += WORD_SIZE;
+        }
+
+        if trailing_digits > 0 {
+            let i = DIG2BYTES[trailing_digits as usize];
+            d.word_buf[word_idx] = read_bin_word(buf, bin_idx, i, mask)
+                .wrapping_mul(POWERS10[(DIGITS_PER_WORD - trailing_digits) as usize]);
+            if d.word_buf[word_idx] as u32 > WORD_MAX as u32 {
+                return (zero, bin_size, BAD);
+            }
+        }
+
+        if d.digits_int == 0 && d.digits_frac == 0 {
+            d = zero;
+        }
+        d.result_frac = frac as i8;
+        (d, bin_size, err)
+    }
+
+    /// Go `FromParquetArray`: a signed big-endian two's-complement Parquet
+    /// DECIMAL and its scale. As in Go, `buf` is used up.
+    pub fn from_parquet_array(buf: &mut [u8], scale: i32) -> (Self, Option<DecimalError>) {
+        // wordBuf stores the absolute value, so we need to get it from two's
+        // complement first.
+        let mut d = MyDecimal { negative: buf[0] & 0x80 != 0, ..MyDecimal::default() };
+        if d.negative {
+            for byte in buf.iter_mut() {
+                *byte = !*byte;
+            }
+            for byte in buf.iter_mut().rev() {
+                *byte = byte.wrapping_add(1);
+                if *byte != 0 {
+                    break;
+                }
+            }
+        }
+        let mut start = buf.iter().take_while(|&&byte| byte == 0).count();
+
+        // Apply long-division algorithm to do radix conversion.
+        let mut word_idx = 0;
+        while start < buf.len() {
+            let mut rem = 0u64;
+            for i in start..buf.len() {
+                let v = (rem << 8) | u64::from(buf[i]);
+                let q = v / WORD_BASE;
+                rem = v % WORD_BASE;
+                buf[i] = q as u8;
+                if q == 0 && i == start {
+                    start += 1;
+                }
+            }
+            if word_idx as i32 >= word_buf_len() {
+                return (d, Some(DecimalError::Overflow));
+            }
+            d.word_buf[word_idx] = rem as i32;
+            word_idx += 1;
+        }
+        d.word_buf[..word_idx].reverse();
+        d.digits_int = (word_idx as i32 * DIGITS_PER_WORD) as i8;
+        let err = d.shift(-scale).or_else(|| d.round_in_place(scale, RoundMode::Truncate));
+        (d, err)
+    }
+
+    /// Go `MarshalJSON`'s object.
+    #[must_use]
+    pub fn marshal_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "DigitsInt": self.digits_int,
+            "DigitsFrac": self.digits_frac,
+            "ResultFrac": self.result_frac,
+            "Negative": self.negative,
+            "WordBuf": self.word_buf,
+        })
+    }
+
+    /// Go `UnmarshalJSON`.
+    pub fn unmarshal_json(value: &serde_json::Value) -> Result<Self, String> {
+        #[derive(serde::Deserialize, Default)]
+        #[serde(rename_all = "PascalCase", default)]
+        struct JsonMyDecimal {
+            digits_int: i8,
+            digits_frac: i8,
+            result_frac: i8,
+            negative: bool,
+            word_buf: [i32; MAX_WORD_BUF_LEN],
+        }
+        let r = JsonMyDecimal::deserialize(value).map_err(|error| error.to_string())?;
+        let d = MyDecimal {
+            digits_int: r.digits_int,
+            digits_frac: r.digits_frac,
+            result_frac: r.result_frac,
+            negative: r.negative,
+            word_buf: r.word_buf,
+        };
+        // Go keeps any numbers; later reads of such a value would be out of
+        // the word buffer.
+        Self::validate_packed(&d.to_raw_bytes()).map_err(str::to_owned)?;
+        Ok(d)
+    }
+
+    /// Go `NewMaxOrMinDec`: the largest or the smallest value of
+    /// `DECIMAL(prec, frac)`.
+    #[must_use]
+    pub fn new_max_or_min_dec(negative: bool, prec: i32, frac: i32) -> Self {
+        let mut d = MyDecimal::default();
+        max_decimal(prec, frac, &mut d);
+        MyDecimal { negative, result_frac: frac as i8, ..d }
+    }
+}
+
+/// Go `zeroMyDecimalWithFrac`.
+fn zero_my_decimal_with_frac(frac: i8) -> MyDecimal {
+    MyDecimal { digits_frac: frac, result_frac: frac, ..MyDecimal::default() }
+}
+
+/// Go `add2`: `a + b + carry` in base `wordBase`, where `b + carry` may exceed
+/// one word. Only [`decimal_mul`] needs it.
+fn add_word_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
+    let mut sum = i64::from(a) + i64::from(b) + i64::from(carry);
+    let mut new_carry = 0;
+    while sum >= WORD_BASE as i64 && new_carry < 2 {
+        sum -= WORD_BASE as i64;
+        new_carry += 1;
+    }
+    (sum as i32, new_carry)
+}
+
+/// Go `sub`: `a - b - carry` in base `wordBase`.
+fn sub_word(a: i32, b: i32, carry: i32) -> (i32, i32) {
+    let diff = a - b - carry;
+    if diff < 0 {
+        (diff + WORD_BASE as i32, 1)
+    } else {
+        (diff, 0)
+    }
+}
+
+/// Go `sub2`: [`sub_word`] whose new carry may be 2.
+fn sub_word_2(a: i32, b: i32, carry: i32) -> (i32, i32) {
+    let (diff, carry) = sub_word(a, b, carry);
+    if diff < 0 {
+        (diff + WORD_BASE as i32, carry + 1)
+    } else {
+        (diff, carry)
+    }
+}
+
+/// Go `DecimalNeg`.
+#[must_use]
+pub fn decimal_neg(from: &MyDecimal) -> MyDecimal {
+    MyDecimal { negative: if from.is_zero() { from.negative } else { !from.negative }, ..*from }
+}
+
+/// Go `DecimalAdd`. `to` gets the value Go leaves there beside its error.
+#[inline]
+pub fn decimal_add(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> Option<DecimalError> {
+    *to = MyDecimal { result_frac: from1.result_frac.max(from2.result_frac), ..MyDecimal::default() };
+    if from1.negative == from2.negative {
+        do_add(from1, from2, to)
+    } else {
+        do_sub(from1, from2, to)
+    }
+}
+
+/// Go `DecimalSub`. `to` gets the value Go leaves there beside its error.
+#[inline]
+pub fn decimal_sub(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> Option<DecimalError> {
+    *to = MyDecimal { result_frac: from1.result_frac.max(from2.result_frac), ..MyDecimal::default() };
+    if from1.negative == from2.negative {
+        do_sub(from1, from2, to)
+    } else {
+        do_add(from1, from2, to)
+    }
+}
+
+/// The part of Go `doSub` its two uses share: the words of each operand from
+/// its first non-zero one on, and which magnitude is larger.
+struct SubOperands {
+    /// Go `start1`, `start2`: the first non-zero integer word.
+    start: [i32; 2],
+    /// Go `wordsInt1`, `wordsInt2` from there.
+    words_int: [i32; 2],
+    /// Go `wordsFrac1`, `wordsFrac2`; trailing zero words are left out where
+    /// the integer parts have the same width.
+    words_frac: [i32; 2],
+    order: std::cmp::Ordering,
+}
+
+fn sub_operands(from1: &MyDecimal, from2: &MyDecimal) -> SubOperands {
+    use std::cmp::Ordering;
+    let stop1 = digits_to_words(from1.digits_int.into());
+    let stop2 = digits_to_words(from2.digits_int.into());
+    let mut words_frac1 = digits_to_words(from1.digits_frac.into());
+    let mut words_frac2 = digits_to_words(from2.digits_frac.into());
+    let mut start1 = 0;
+    while start1 < stop1 && from1.word_buf[start1 as usize] == 0 {
+        start1 += 1;
+    }
+    let mut start2 = 0;
+    while start2 < stop2 && from2.word_buf[start2 as usize] == 0 {
+        start2 += 1;
+    }
+    let (words_int1, words_int2) = (stop1 - start1, stop2 - start2);
+    let mut order = words_int1.cmp(&words_int2);
+    if order == Ordering::Equal {
+        let mut end1 = stop1 + words_frac1 - 1;
+        let mut end2 = stop2 + words_frac2 - 1;
+        while start1 <= end1 && from1.word_buf[end1 as usize] == 0 {
+            end1 -= 1;
+        }
+        while start2 <= end2 && from2.word_buf[end2 as usize] == 0 {
+            end2 -= 1;
+        }
+        words_frac1 = end1 - stop1 + 1;
+        words_frac2 = end2 - stop2 + 1;
+        // The words left end in a non-zero one, so the longer of two that
+        // agree up to the shorter's end is the larger.
+        order = from1.word_buf[start1 as usize..(end1 + 1) as usize]
+            .cmp(&from2.word_buf[start2 as usize..(end2 + 1) as usize]);
+    }
+    SubOperands {
+        start: [start1, start2],
+        words_int: [words_int1, words_int2],
+        words_frac: [words_frac1, words_frac2],
+        order,
+    }
+}
+
+/// Go `doSub` with a result: `from1 - from2` of the magnitudes, under
+/// `from1`'s sign.
+fn do_sub(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> Option<DecimalError> {
+    use std::cmp::Ordering;
+    let mut words_frac_to = digits_to_words(from1.digits_frac.into()).max(digits_to_words(from2.digits_frac.into()));
+    let SubOperands { start: [mut start1, mut start2], words_int, words_frac, order } = sub_operands(from1, from2);
+    let [mut words_int1, mut words_int2] = words_int;
+    let [mut words_frac1, mut words_frac2] = words_frac;
+    let (mut from1, mut from2) = (from1, from2);
+    to.negative = from1.negative;
+    match order {
+        Ordering::Equal => {
+            *to = zero_my_decimal_with_frac(to.result_frac);
+            return None;
+        }
+        // ensure that always from1 > from2 (and wordsInt1 >= wordsInt2)
+        Ordering::Less => {
+            std::mem::swap(&mut from1, &mut from2);
+            std::mem::swap(&mut start1, &mut start2);
+            std::mem::swap(&mut words_int1, &mut words_int2);
+            std::mem::swap(&mut words_frac1, &mut words_frac2);
+            to.negative = !to.negative;
+        }
+        Ordering::Greater => {}
+    }
+
+    let err;
+    (words_int1, words_frac_to, err) = fix_word_cnt_error(words_int1, words_frac_to);
+    let mut idx_to = words_int1 + words_frac_to;
+    to.digits_frac = from1.digits_frac.max(from2.digits_frac);
+    to.digits_int = (words_int1 * DIGITS_PER_WORD) as i8;
+    if err.is_some() {
+        to.digits_frac = to.digits_frac.min((words_frac_to * DIGITS_PER_WORD) as i8);
+        words_frac1 = words_frac1.min(words_frac_to);
+        words_frac2 = words_frac2.min(words_frac_to);
+        words_int2 = words_int2.min(words_int1);
+    }
+    let mut carry = 0;
+
+    // part 1 - max(frac) ... min(frac)
+    let mut idx1 = start1 + words_int1 + words_frac1;
+    let mut idx2 = start2 + words_int2 + words_frac2;
+    // The words past both operands' fractions stay zero.
+    idx_to -= words_frac_to - words_frac1.max(words_frac2);
+    if words_frac1 > words_frac2 {
+        let stop1 = start1 + words_int1 + words_frac2;
+        while idx1 > stop1 {
+            idx_to -= 1;
+            idx1 -= 1;
+            to.word_buf[idx_to as usize] = from1.word_buf[idx1 as usize];
+        }
+    } else {
+        let stop2 = start2 + words_int2 + words_frac1;
+        while idx2 > stop2 {
+            idx_to -= 1;
+            idx2 -= 1;
+            (to.word_buf[idx_to as usize], carry) = sub_word(0, from2.word_buf[idx2 as usize], carry);
         }
     }
-    group
-        .iter()
-        .fold(0i32, |value, byte| value * 10 + i32::from(byte - b'0'))
+
+    // part 2 - min(frac) ... wordsInt2
+    while idx2 > start2 {
+        idx_to -= 1;
+        idx1 -= 1;
+        idx2 -= 1;
+        (to.word_buf[idx_to as usize], carry) =
+            sub_word(from1.word_buf[idx1 as usize], from2.word_buf[idx2 as usize], carry);
+    }
+
+    // part 3 - wordsInt2 ... wordsInt1
+    while idx1 > start1 {
+        idx_to -= 1;
+        idx1 -= 1;
+        (to.word_buf[idx_to as usize], carry) = sub_word(from1.word_buf[idx1 as usize], 0, carry);
+    }
+    err
+}
+
+/// Go `doAdd`: the sum of the magnitudes, under `from1`'s sign.
+fn do_add(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> Option<DecimalError> {
+    let mut words_int1 = digits_to_words(from1.digits_int.into());
+    let mut words_frac1 = digits_to_words(from1.digits_frac.into());
+    let mut words_int2 = digits_to_words(from2.digits_int.into());
+    let mut words_frac2 = digits_to_words(from2.digits_frac.into());
+    let words_int_to = words_int1.max(words_int2);
+    let words_frac_to = words_frac1.max(words_frac2);
+
+    let x = match words_int1.cmp(&words_int2) {
+        std::cmp::Ordering::Greater => from1.word_buf[0],
+        std::cmp::Ordering::Less => from2.word_buf[0],
+        std::cmp::Ordering::Equal => from1.word_buf[0] + from2.word_buf[0],
+    };
+    // The leading words may carry into one more.
+    let words_int_to = words_int_to + i32::from(x > WORD_MAX - 1);
+
+    let (words_int_to, words_frac_to, err) = fix_word_cnt_error(words_int_to, words_frac_to);
+    if err == Some(DecimalError::Overflow) {
+        max_decimal(word_buf_len() * DIGITS_PER_WORD, 0, to);
+        return err;
+    }
+    let mut idx_to = words_int_to + words_frac_to;
+    to.negative = from1.negative;
+    to.digits_int = (words_int_to * DIGITS_PER_WORD) as i8;
+    to.digits_frac = from1.digits_frac.max(from2.digits_frac);
+    if err.is_some() {
+        to.digits_frac = to.digits_frac.min((words_frac_to * DIGITS_PER_WORD) as i8);
+        words_frac1 = words_frac1.min(words_frac_to);
+        words_frac2 = words_frac2.min(words_frac_to);
+        words_int1 = words_int1.min(words_int_to);
+        words_int2 = words_int2.min(words_int_to);
+    }
+
+    // part 1 - max(frac) ... min(frac)
+    let (dec1, dec2, int1, int2, frac1, frac2) = if words_frac1 > words_frac2 {
+        (from1, from2, words_int1, words_int2, words_frac1, words_frac2)
+    } else {
+        (from2, from1, words_int2, words_int1, words_frac2, words_frac1)
+    };
+    let mut idx1 = int1 + frac1;
+    let mut idx2 = int2 + frac2;
+    let stop = int1 + frac2;
+    while idx1 > stop {
+        idx_to -= 1;
+        idx1 -= 1;
+        to.word_buf[idx_to as usize] = dec1.word_buf[idx1 as usize];
+    }
+
+    // part 2 - min(frac) ... min(digitsInt)
+    let mut carry = 0;
+    let stop = (int1 - int2).max(0);
+    while idx1 > stop {
+        idx1 -= 1;
+        idx2 -= 1;
+        idx_to -= 1;
+        (to.word_buf[idx_to as usize], carry) =
+            add_word(dec1.word_buf[idx1 as usize], dec2.word_buf[idx2 as usize], carry);
+    }
+
+    // part 3 - min(digitsInt) ... max(digitsInt)
+    let dec1 = if words_int1 > words_int2 { from1 } else { from2 };
+    let mut idx1 = (words_int1 - words_int2).abs();
+    while idx1 > 0 {
+        idx_to -= 1;
+        idx1 -= 1;
+        (to.word_buf[idx_to as usize], carry) = add_word(dec1.word_buf[idx1 as usize], 0, carry);
+    }
+    if carry > 0 {
+        idx_to -= 1;
+        to.word_buf[idx_to as usize] = 1;
+    }
+    err
+}
+
+/// Go `DecimalMul`. `to` gets the value Go leaves there beside its error.
+pub fn decimal_mul(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> Option<DecimalError> {
+    *to = MyDecimal::default();
+    let words_int1 = digits_to_words(from1.digits_int.into());
+    let mut words_frac1 = digits_to_words(from1.digits_frac.into());
+    let words_int2 = digits_to_words(from2.digits_int.into());
+    let mut words_frac2 = digits_to_words(from2.digits_frac.into());
+    let mut tmp1 = digits_to_words(i32::from(from1.digits_int) + i32::from(from2.digits_int));
+    let mut tmp2 = words_frac1 + words_frac2;
+    // Go's `wordsInt2` after the cut: where the second factor's words stop.
+    let mut kept_int2 = words_int2;
+
+    to.result_frac = from1.result_frac.wrapping_add(from2.result_frac).min(MAX_DECIMAL_SCALE as i8);
+    let (words_int_to, words_frac_to, err) = fix_word_cnt_error(tmp1, tmp2);
+    to.negative = from1.negative != from2.negative;
+    to.digits_frac = from1.digits_frac.wrapping_add(from2.digits_frac).min(NOT_FIXED_DEC);
+    to.digits_int = (words_int_to * DIGITS_PER_WORD) as i8;
+    if err == Some(DecimalError::Overflow) {
+        return err;
+    }
+    if err.is_some() {
+        to.digits_frac = to.digits_frac.min((words_frac_to * DIGITS_PER_WORD) as i8);
+        if tmp1 > words_int_to {
+            tmp1 -= words_int_to;
+            tmp2 = tmp1 >> 1;
+            kept_int2 -= tmp1 - tmp2;
+            words_frac1 = 0;
+            words_frac2 = 0;
+        } else {
+            tmp2 -= words_frac_to;
+            tmp1 = tmp2 >> 1;
+            if words_frac1 <= words_frac2 {
+                words_frac1 -= tmp1;
+                words_frac2 -= tmp2 - tmp1;
+            } else {
+                words_frac2 -= tmp1;
+                words_frac1 -= tmp2 - tmp1;
+            }
+        }
+    }
+    let mut start_to = words_int_to + words_frac_to - 1;
+    let start2 = words_int2 + words_frac2 - 1;
+    let stop2 = words_int2 - kept_int2;
+
+    for idx1 in (0..words_int1 + words_frac1).rev() {
+        let mut carry = 0;
+        let mut idx_to = start_to;
+        let mut idx2 = start2;
+        while idx2 >= stop2 {
+            let p = i64::from(from1.word_buf[idx1 as usize]) * i64::from(from2.word_buf[idx2 as usize]);
+            let hi = (p / WORD_BASE as i64) as i32;
+            let lo = (p - i64::from(hi) * WORD_BASE as i64) as i32;
+            (to.word_buf[idx_to as usize], carry) = add_word_2(to.word_buf[idx_to as usize], lo, carry);
+            carry += hi;
+            idx2 -= 1;
+            idx_to -= 1;
+        }
+        if carry > 0 {
+            if idx_to < 0 {
+                return Some(DecimalError::Overflow);
+            }
+            (to.word_buf[idx_to as usize], carry) = add_word_2(to.word_buf[idx_to as usize], 0, carry);
+        }
+        idx_to -= 1;
+        while carry > 0 {
+            if idx_to < 0 {
+                return Some(DecimalError::Overflow);
+            }
+            (to.word_buf[idx_to as usize], carry) = add_word(to.word_buf[idx_to as usize], 0, carry);
+            idx_to -= 1;
+        }
+        start_to -= 1;
+    }
+
+    // Now we have to check for -0.000 case
+    if to.negative && to.word_buf[..(words_int_to + words_frac_to) as usize].iter().all(|&word| word == 0) {
+        *to = zero_my_decimal_with_frac(to.result_frac);
+    }
+
+    let mut idx_to = 0;
+    while to.word_buf[idx_to] == 0 && i32::from(to.digits_int) > DIGITS_PER_WORD {
+        idx_to += 1;
+        to.digits_int -= DIGITS_PER_WORD as i8;
+    }
+    if idx_to > 0 {
+        // Go leaves the words past the moved ones as they were.
+        let end = (words_int_to + digits_to_words(to.digits_frac.into())).max(0) as usize;
+        to.word_buf.copy_within(idx_to..end.max(idx_to), 0);
+    }
+    err
+}
+
+/// Go `DecimalDiv`: the quotient, whose `resultFrac` grows by `frac_incr`.
+/// `to` gets the value Go leaves there beside its error.
+pub fn decimal_div(
+    from1: &MyDecimal,
+    from2: &MyDecimal,
+    to: &mut MyDecimal,
+    frac_incr: i32,
+) -> Option<DecimalError> {
+    *to = MyDecimal {
+        result_frac: from1.result_frac.wrapping_add(frac_incr as i8).min(MAX_DECIMAL_SCALE as i8),
+        ..MyDecimal::default()
+    };
+    do_div_mod(from1, from2, to, false, frac_incr)
+}
+
+/// Go `DecimalMod`: the modulus `R = M - k*N` with `0 <= |R| < |N|` and `M`'s
+/// sign. `to` gets the value Go leaves there beside its error.
+pub fn decimal_mod(from1: &MyDecimal, from2: &MyDecimal, to: &mut MyDecimal) -> Option<DecimalError> {
+    *to = MyDecimal { result_frac: from1.result_frac.max(from2.result_frac), ..MyDecimal::default() };
+    do_div_mod(from1, from2, to, true, 0)
+}
+
+/// Go `doDivMod`. Go passes the quotient or the modulus as `to` or `mod`;
+/// here `modulus` says which one `to` is.
+fn do_div_mod(
+    from1: &MyDecimal,
+    from2: &MyDecimal,
+    to: &mut MyDecimal,
+    modulus: bool,
+    frac_incr: i32,
+) -> Option<DecimalError> {
+    const BASE: i64 = WORD_BASE as i64;
+    let frac1 = digits_to_words(from1.digits_frac.into()) * DIGITS_PER_WORD;
+    let mut prec1 = i32::from(from1.digits_int) + frac1;
+    let frac2 = digits_to_words(from2.digits_frac.into()) * DIGITS_PER_WORD;
+    let mut prec2 = i32::from(from2.digits_int) + frac2;
+
+    // removing all the leading zeros
+    let mut i = ((prec2 - 1) % DIGITS_PER_WORD) + 1;
+    let mut idx2 = 0usize;
+    while prec2 > 0 && from2.word_buf[idx2] == 0 {
+        prec2 -= i;
+        i = DIGITS_PER_WORD;
+        idx2 += 1;
+    }
+    if prec2 <= 0 {
+        // short-circuit everything: from2 == 0
+        return Some(DecimalError::DivByZero);
+    }
+    prec2 -= count_leading_zeroes((prec2 - 1) % DIGITS_PER_WORD, from2.word_buf[idx2]);
+    i = ((prec1 - 1) % DIGITS_PER_WORD) + 1;
+    let mut idx1 = 0usize;
+    while prec1 > 0 && from1.word_buf[idx1] == 0 {
+        prec1 -= i;
+        i = DIGITS_PER_WORD;
+        idx1 += 1;
+    }
+    if prec1 <= 0 {
+        // short-circuit everything: from1 == 0
+        *to = zero_my_decimal_with_frac(to.result_frac);
+        return None;
+    }
+    prec1 -= count_leading_zeroes((prec1 - 1) % DIGITS_PER_WORD, from1.word_buf[idx1]);
+
+    // let's fix fracIncr, taking into account frac1,frac2 increase
+    let frac_incr =
+        (frac_incr - (frac1 - i32::from(from1.digits_frac) + frac2 - i32::from(from2.digits_frac))).max(0);
+
+    let mut digits_int_to = (prec1 - frac1) - (prec2 - frac2);
+    if from1.word_buf[idx1] >= from2.word_buf[idx2] {
+        digits_int_to += 1;
+    }
+    let mut words_int_to = 0;
+    if digits_int_to < 0 {
+        digits_int_to /= DIGITS_PER_WORD;
+    } else {
+        words_int_to = digits_to_words(digits_int_to);
+    }
+    let mut words_frac_to = 0;
+    let mut err = None;
+    let mut idx_to = 0i32;
+    if modulus {
+        // The result will have digitsFrac=max(frac1, frac2), as for
+        // subtraction, and digitsInt=from2.digitsInt.
+        to.negative = from1.negative;
+        to.digits_frac = from1.digits_frac.max(from2.digits_frac);
+    } else {
+        words_frac_to = digits_to_words(frac1 + frac2 + frac_incr);
+        (words_int_to, words_frac_to, err) = fix_word_cnt_error(words_int_to, words_frac_to);
+        to.negative = from1.negative != from2.negative;
+        to.digits_int = (words_int_to * DIGITS_PER_WORD) as i8;
+        to.digits_frac = (words_frac_to * DIGITS_PER_WORD) as i8;
+        // The quotient's leading zero words.
+        if digits_int_to < 0 {
+            idx_to = (-digits_int_to).min(word_buf_len());
+        }
+    }
+    let stop_to = words_int_to + words_frac_to;
+    let words1 = digits_to_words(prec1) as usize;
+    let len1 = (words1 as i32 + digits_to_words(2 * frac2 + frac_incr + 1) + 1).max(3) as usize;
+    // Go allocates it; no operand pair needs more words than this holds,
+    // unless `frac_incr` is far above any scale.
+    let mut tmp1 = SmallVec::<[i32; 40]>::from_elem(0, len1);
+    tmp1[..words1].copy_from_slice(&from1.word_buf[idx1..idx1 + words1]);
+
+    let mut start1 = 0usize;
+    let start2 = idx2;
+    let mut stop2 = idx2 + digits_to_words(prec2) as usize - 1;
+    // removing end zeroes; the divisor's first word is not zero
+    while from2.word_buf[stop2] == 0 {
+        stop2 -= 1;
+    }
+    let len2 = stop2 - start2;
+    let divisor = &from2.word_buf[start2..=stop2];
+
+    // calculating norm2 (normalized divisor[0]) - we need it to be large (at
+    // least > DIG_BASE/2), but unlike Knuth's Alg. D we don't want to
+    // normalize input numbers (as we don't make a copy of the divisor).
+    // Thus we normalize the first word only, and we'll normalize tmp1[start1]
+    // on the fly for the purpose of guesstimation only.
+    let norm_factor = BASE / i64::from(divisor[0] + 1);
+    let mut norm2 = (norm_factor * i64::from(divisor[0])) as i32;
+    if len2 > 0 {
+        norm2 += (norm_factor * i64::from(divisor[1]) / BASE) as i32;
+    }
+    let mut dcarry = 0;
+    if tmp1[start1] < divisor[0] {
+        dcarry = tmp1[start1];
+        start1 += 1;
+    }
+
+    // main loop
+    while idx_to < stop_to {
+        let mut guess = 0i64;
+        // short-circuit, if possible
+        if dcarry != 0 || tmp1[start1] >= divisor[0] {
+            // D3: make a guess
+            let x = i64::from(tmp1[start1]) + i64::from(dcarry) * BASE;
+            let y = i64::from(tmp1[start1 + 1]);
+            guess = ((norm_factor * x + norm_factor * y / BASE) / i64::from(norm2)).min(BASE - 1);
+            if len2 > 0 {
+                // remove normalization
+                for _ in 0..2 {
+                    if i64::from(divisor[1]) * guess > (x - guess * i64::from(divisor[0])) * BASE + y {
+                        guess -= 1;
+                    }
+                }
+            }
+
+            // D4: multiply and subtract
+            let mut carry = 0;
+            for (word, &by) in tmp1[start1..=start1 + len2].iter_mut().zip(divisor).rev() {
+                let x = guess * i64::from(by);
+                let hi = (x / BASE) as i32;
+                let lo = (x - i64::from(hi) * BASE) as i32;
+                (*word, carry) = sub_word_2(*word, lo, carry);
+                carry += hi;
+            }
+
+            // D5: check the remainder
+            if dcarry < carry {
+                // D6: correct the guess
+                guess -= 1;
+                let mut carry = 0;
+                for (word, &by) in tmp1[start1..=start1 + len2].iter_mut().zip(divisor).rev() {
+                    (*word, carry) = add_word(*word, by, carry);
+                }
+            }
+        }
+        if !modulus {
+            to.word_buf[idx_to as usize] = guess as i32;
+        }
+        dcarry = tmp1[start1];
+        start1 += 1;
+        idx_to += 1;
+    }
+    if modulus {
+        // now the result is in tmp1, it has digitsInt=prec1-frac1 and
+        // digitsFrac=max(frac1, frac2)
+        if dcarry != 0 {
+            start1 -= 1;
+            tmp1[start1] = dcarry;
+        }
+        let mut idx_to = 0usize;
+
+        let digits_int_to = prec1 - frac1 - start1 as i32 * DIGITS_PER_WORD;
+        let mut words_int_to = if digits_int_to < 0 {
+            // If leading zeroes in the fractional part were earlier stripped
+            digits_int_to / DIGITS_PER_WORD
+        } else {
+            digits_to_words(digits_int_to)
+        };
+        let mut words_frac_to = digits_to_words(to.digits_frac.into());
+        if words_int_to == 0 && words_frac_to == 0 {
+            *to = MyDecimal::default();
+            return None;
+        }
+        let mut stop1 = start1 as i32 + words_int_to + words_frac_to;
+        if words_int_to <= 0 {
+            if -words_int_to >= word_buf_len() {
+                *to = MyDecimal::default();
+                return Some(DecimalError::Truncated);
+            }
+            words_frac_to += words_int_to;
+            to.digits_int = 0;
+            idx_to = -words_int_to as usize;
+            words_int_to = 0;
+        } else {
+            if words_int_to > word_buf_len() {
+                to.digits_int = (DIGITS_PER_WORD * word_buf_len()) as i8;
+                to.digits_frac = 0;
+                return Some(DecimalError::Overflow);
+            }
+            to.digits_int = (words_int_to * DIGITS_PER_WORD).min(from2.digits_int.into()) as i8;
+        }
+        if words_int_to + words_frac_to > word_buf_len() {
+            stop1 -= words_int_to + words_frac_to - word_buf_len();
+            words_frac_to = word_buf_len() - words_int_to;
+            to.digits_frac = (words_frac_to * DIGITS_PER_WORD) as i8;
+            err = Some(DecimalError::Truncated);
+        }
+        while (start1 as i32) < stop1 {
+            to.word_buf[idx_to] = tmp1[start1];
+            idx_to += 1;
+            start1 += 1;
+        }
+    }
+    let (idx_to, digits_int_to) = to.remove_leading_zeros();
+    to.digits_int = digits_int_to as i8;
+    if idx_to != 0 {
+        to.word_buf.copy_within(idx_to.., 0);
+    }
+    if to.is_zero() {
+        to.negative = false;
+    }
+    err
 }
 
 #[cfg(test)]
@@ -2071,7 +2827,7 @@ mod tests {
             assert!(error.is_none());
             for offset in [-10, 0, 10] {
                 let (expected, warning) = Decimal::from_my_decimal(&value)
-                    .add_mysql(&Decimal::from_int(i64::from(offset)));
+                    .decimal_add(&Decimal::from_int(i64::from(offset)));
                 assert!(warning.is_none());
                 let actual = value.checked_add_integer(offset).expect("exact packed result");
                 assert_eq!(Decimal::from_my_decimal(&actual), expected, "{text} + {offset}");
@@ -2083,7 +2839,7 @@ mod tests {
     }
 
     #[test]
-    fn from_scaled_i128_matches_from_decimal_parts() {
+    fn from_scaled_i128_matches_from_string() {
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = || {
             seed ^= seed << 13;
@@ -2142,14 +2898,10 @@ mod tests {
                 coefficient,
                 width = storage_scale as usize + 1
             );
-            let expected = super::MyDecimal::from_decimal_parts(
-                value < 0,
-                coefficient.as_bytes(),
-                storage_scale,
-                result_frac,
-                coefficient.len() - storage_scale as usize,
-            )
-            .ok();
+            let (integer, fraction) = coefficient.split_at(coefficient.len() - storage_scale as usize);
+            let sign = if value < 0 { "-" } else { "" };
+            let (expected, error) = super::MyDecimal::from_string(format!("{sign}{integer}.{fraction}").as_bytes());
+            let expected = error.is_none().then(|| expected.with_result_frac(result_frac as i8));
             assert_eq!(
                 super::MyDecimal::from_scaled_i128(value, storage_scale, result_frac),
                 expected,
@@ -2160,10 +2912,10 @@ mod tests {
 
     use super::*;
 
-    /// `coefficient_i128` agrees with the Decimal round-trip on common
+    /// `to_i128_scaled` agrees with the Decimal round-trip on common
     /// aggregate shapes, and refuses what i128 cannot hold.
     #[test]
-    fn coefficient_i128_matches_decimal_round_trip() {
+    fn to_i128_scaled_matches_decimal_round_trip() {
         let cases = [
             "0",
             "1",
@@ -2178,7 +2930,7 @@ mod tests {
             let (parsed, error) = MyDecimal::from_string(text.as_bytes());
             assert!(error.is_none(), "{text}");
             let (coefficient, scale) = parsed
-                .coefficient_i128()
+                .to_i128_scaled()
                 .unwrap_or_else(|| panic!("{text} must fit"));
             let rebuilt = crate::decimal::Decimal::from_scaled_i128(coefficient, scale);
             assert_eq!(rebuilt.to_string(), text, "{text}");
@@ -2186,7 +2938,7 @@ mod tests {
         // 39 digits cannot fit.
         let (huge, error) = MyDecimal::from_string(b"999999999999999999999999999999999999999");
         if error.is_none() {
-            assert!(huge.coefficient_i128().is_none());
+            assert!(huge.to_i128_scaled().is_none());
         }
     }
 
@@ -2367,11 +3119,10 @@ mod tests {
         assert_eq!(exponent_error, None);
     }
 
-    /// The word-native hash key is byte-identical to the digit-string
-    /// `Decimal::to_hash_key`, and its Go contract holds: equal values with
-    /// different written scales share a key, different values never do.
+    /// Equal values with different written scales share a hash key, different
+    /// values never do.
     #[test]
-    fn to_hash_key_matches_the_decimal_hash_key() {
+    fn to_hash_key_is_one_per_value() {
         let inputs = [
             "0",
             "-0",
@@ -2416,19 +3167,13 @@ mod tests {
         let mut keys = Vec::new();
         for input in inputs {
             let (value, error) = MyDecimal::from_string(input.as_bytes());
-            // The 80-digit input fills all nine words and truncates; the
-            // clamped value still has to hash like its text.
+            // The 80-digit input fills all nine words and truncates.
             assert!(
                 matches!(error, None | Some(DecimalError::Truncated)),
                 "FromString({input}): {error:?}"
             );
-            let native = value.to_hash_key().expect("legal shape");
-            let text = String::from_utf8(value.to_string_bytes()).expect("ascii");
-            let (reference, _) = crate::Decimal::from_literal(&text)
-                .to_hash_key()
-                .expect("legal shape");
-            assert_eq!(native.as_slice(), reference.as_slice(), "{input} ({text})");
-            keys.push((value, native));
+            let key = value.to_hash_key().expect("legal shape");
+            keys.push((value, key));
         }
         for (left, left_key) in &keys {
             for (right, right_key) in &keys {
@@ -2599,9 +3344,9 @@ mod tests {
 
     #[test]
     fn result_string_rounds_to_go_result_fraction() {
-        let (mut decimal, error) = MyDecimal::from_string(b"1.235");
+        let (decimal, error) = MyDecimal::from_string(b"1.235");
         assert_eq!(error, None);
-        decimal.set_result_frac(2);
+        let decimal = decimal.with_result_frac(2);
         assert_eq!(decimal.to_result_string_bytes(), b"1.24");
     }
 
@@ -2611,9 +3356,9 @@ mod tests {
             (b"123456789.1235".as_slice(), 0x419d_6f34_547a_e148),
             (b"-123456789.1250".as_slice(), 0xc19d_6f34_5485_1eb8),
         ] {
-            let (mut decimal, error) = MyDecimal::from_string(text);
+            let (decimal, error) = MyDecimal::from_string(text);
             assert_eq!(error, None);
-            decimal.set_result_frac(2);
+            let decimal = decimal.with_result_frac(2);
             let (float, error) = decimal.to_float64();
             assert_eq!(error, None);
             assert_eq!(float.to_bits(), bits);
@@ -2671,8 +3416,6 @@ mod tests {
         let error = MyDecimal::from_raw_bytes(cell).unwrap_err();
         assert_eq!(MyDecimal::compare_packed(&left.to_raw_bytes(), &cell), Err(error));
         assert_eq!(left.compare_with_packed(&cell), Err(error));
-        let target = crate::Decimal::from_literal("-2.25");
-        assert_eq!(target.compare_chunk_decimal(&cell), Err(error));
     }
 
     #[test]

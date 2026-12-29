@@ -32,11 +32,11 @@ use tidb_datatype::{FieldName, FieldNameMetadata, FieldType, IdentifierMetadata}
 use tidb_expr::column::Column;
 use tidb_exprctx::SimplePlanColumnIdAllocator;
 use tidb_expr::expression::Expression;
-use tidb_expr::column_resolver::ContextResolver;
+use tidb_expr::column_resolver::{ColumnResolver, ContextResolver};
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{
     column_infos_2_columns_and_names_with_collate, compose_dnf_condition, extract_columns,
-    parse_simple_expr, BuildOptions, ColumnInfoSource, SimpleExprError,
+    parse_simple_expr, BuildOptions, SimpleExprError,
 };
 use tidb_proto::tipb;
 use tidb_table::tables::scan_from_infos::find_primary_index;
@@ -433,16 +433,21 @@ fn new_cop_context_base(
         .collect::<Vec<_>>();
     let views = column_infos
         .iter()
-        .map(|column| ColumnView::from_column(&column.read()))
+        .map(|column| column.read().clone())
         .collect::<Vec<_>>();
+    let context = ContextResolver(&*expr_context.eval);
+    let zone = ColumnResolver::time_zone(&context);
+    let default = tidb_table::table_from_meta::eval_field_default_value(&table, &zone);
     let (expr_column_infos, _) = column_infos_2_columns_and_names_with_collate(
-        &ContextResolver(&*expr_context.eval),
+        &context,
         &expr_context.column_ids,
         &IdentifierMetadata::default(),
         &table.name,
         &views,
+        Some(tidb_expr::simple_expr::SourceTable(&default)),
         expr_context.new_collation_enabled(),
     )?;
+    drop(default);
     let handle_output_offsets = resolve_indices_for_handle(&expr_column_infos, &handle_ids);
     let (virtual_columns_output_offsets, virtual_columns_field_types) =
         collect_virtual_column_offsets_and_types(&expr_column_infos);
@@ -621,57 +626,6 @@ fn collect_virtual_column_offsets_and_types(columns: &[Column]) -> (Vec<usize>, 
     (offsets, field_types)
 }
 
-#[derive(Clone)]
-struct ColumnView {
-    name: CiString,
-    id: i64,
-    offset: i64,
-    field_type: FieldType,
-    hidden: bool,
-    virtual_generated_expression: Option<String>,
-}
-
-impl ColumnView {
-    fn from_column(column: &ColumnInfo) -> Self {
-        Self {
-            name: column.name.clone(),
-            id: column.id,
-            offset: column.offset,
-            field_type: column.field_type.clone(),
-            hidden: column.hidden,
-            virtual_generated_expression: (!column.generated_expr_string.is_empty()
-                && !column.generated_stored)
-                .then(|| column.generated_expr_string.clone()),
-        }
-    }
-}
-
-impl ColumnInfoSource for ColumnView {
-    fn column_name(&self) -> &CiString {
-        &self.name
-    }
-
-    fn column_id(&self) -> i64 {
-        self.id
-    }
-
-    fn column_offset(&self) -> i64 {
-        self.offset
-    }
-
-    fn column_field_type(&self) -> &FieldType {
-        &self.field_type
-    }
-
-    fn column_hidden(&self) -> bool {
-        self.hidden
-    }
-
-    fn virtual_generated_expr(&self) -> Option<&str> {
-        self.virtual_generated_expression.as_deref()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -806,6 +760,41 @@ mod tests {
         .expect("context builds");
         assert!(context.condition().expect("condition builds").is_some());
         assert!(!context.base().expr_context.new_collation_enabled());
+    }
+
+    // Go `TestNewCopContextSingleIndex`'s "SET pass-through blocks JSON
+    // projection".
+    #[test]
+    fn set_pass_through_blocks_json_projection() {
+        let build = |code| {
+            let mut json = ColumnInfo::new(2, "j", FieldType::new(FieldTypeCode::Json));
+            json.offset = 1;
+            let mut generated = ColumnInfo::new(3, "g", FieldType::new(FieldTypeCode::LongLong));
+            generated.offset = 2;
+            generated.generated_expr_string = "json_length(j)".to_owned();
+            generated.dependences.insert("j");
+            let mut columns = vec![ColumnInfo::new(1, "s", FieldType::new(code)), json, generated];
+            for column in &mut columns {
+                column.state = SchemaState::PUBLIC;
+            }
+            let index = IndexInfo {
+                id: 1,
+                name: CiString::new("idx"),
+                columns: vec![index_column("s", 0), index_column("g", 2)].into(),
+                state: SchemaState::PUBLIC,
+                ..IndexInfo::default()
+            };
+            let table = TableInfo {
+                name: CiString::new("t"),
+                columns: columns.into(),
+                indices: vec![index.clone()].into(),
+                ..TableInfo::default()
+            };
+            new_cop_context_single_index(context(), 0, GoShared::new(table), GoShared::new(index), "")
+                .expect("context builds")
+        };
+        assert!(!build(FieldTypeCode::Long).base().projection_pb_exprs.is_empty());
+        assert!(build(FieldTypeCode::Set).base().projection_pb_exprs.is_empty());
     }
 
     // Go `TestResolveIndicesForHandle`.

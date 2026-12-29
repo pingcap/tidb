@@ -174,12 +174,13 @@ impl Session {
         }
     }
 
-    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the hinted
-    /// statement, planned without bindings. Go runs it as an internal
+    /// Go `checkBindingValidation`: `EXPLAIN FORMAT='hint'` of the bind SQL,
+    /// planned without bindings. Go runs it as an internal
     /// statement of its own, so its variables are bound and its warnings are
     /// dropped.
-    pub(crate) fn validate_binding_statement(&mut self, hinted: &Stmt) -> Result<(), DriverError> {
-        let mut hinted = hinted.clone();
+    pub(crate) fn check_binding_validation(&mut self, bind_sql: &str) -> Result<(), DriverError> {
+        let mut hinted = tidb_parser::parse(bind_sql)
+            .map_err(|error| DriverError::Mysql(tidb_terror::MysqlError::unknown(error.compatibility_message(bind_sql))))?;
         let warnings = self.warnings.len();
         let _fold_warnings = tidb_context::fold_warnings::OwnFoldWarnings::new();
         let use_plan_baselines = self.vars.use_plan_baselines();
@@ -276,8 +277,9 @@ impl Session {
         })?;
         let mut loaded = binding::SessionBindings::default();
         for row in rows {
-            if let Some(binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
-                if binding.status != binding::STATUS_DELETED {
+            if let Some(mut binding) = tidb_bindinfo::binding_utils::new_binding_from_storage(&row) {
+                let prepared = tidb_bindinfo::binding_plan_generation::prepare_hints(&mut binding, &mut |_| Ok(()));
+                if prepared.is_ok() && binding.status != binding::STATUS_DELETED {
                     loaded.create(binding);
                 }
             }
@@ -321,14 +323,18 @@ impl Session {
     /// (`bind_info.update_time` is a `TIMESTAMP(6)` column): the binding
     /// operator's Go `time.Now()`.
     pub(crate) fn binding_now_timestamp(&self, offset_micros: i64) -> String {
+        self.binding_clock(offset_micros).format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+    }
+
+    /// The statement clock in the session's zone.
+    pub(crate) fn binding_clock(&self, offset_micros: i64) -> chrono::NaiveDateTime {
         let zone = self.session_time_zone();
         let (clock_seconds, nanos, offset) = self.statement_clock(&zone);
-        let at = chrono::DateTime::from_timestamp(clock_seconds, nanos)
+        chrono::DateTime::from_timestamp(clock_seconds, nanos)
             .unwrap_or_else(chrono::Utc::now)
             .naive_utc()
             + chrono::Duration::seconds(i64::from(offset))
-            + chrono::Duration::microseconds(offset_micros);
-        at.format("%Y-%m-%d %H:%M:%S%.6f").to_string()
+            + chrono::Duration::microseconds(offset_micros)
     }
 }
 

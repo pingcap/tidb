@@ -29,7 +29,8 @@ use tidb_stats_handle_globalstats::global_stats::{
 };
 use tidb_stats_handle_globalstats::GlobalStatsMergeError;
 use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
-use tidb_planner::plan_builder::analyze::{Analyze, AnalyzeOptionType, AnalyzeOpts};
+use tidb_planner::plan_builder::analyze::Analyze;
+use tidb_stats::analyze::HistogramOptions;
 
 use crate::analyze::AnalyzeStatement;
 use crate::real_tikv_analyze::{AnalyzeJobKind, AnalyzeJobLifecycle, AnalyzeJobSpec, ClusterAnalyzeError};
@@ -72,7 +73,8 @@ pub(crate) fn handle_global_stats(
         let global_opts = plan
             .options_map
             .get(&table_id)
-            .map_or(&plan.opts, |options| &options.filled_opts);
+            .map_or(&plan.opts, |options| &options.filled_opts)
+            .histogram;
         let merged = merge_and_write(stats_pool, &table, info, global_opts, vars, stats_lease, killer);
         if let Err(error) = &merged {
             tidb_logutil::bg_logger().warn(
@@ -130,7 +132,7 @@ fn merge_and_write(
     stats_pool: &dyn StatsSessionPool,
     table: &TableInfo,
     info: &GlobalStatsInfo,
-    opts: &AnalyzeOpts,
+    opts: HistogramOptions,
     vars: &AnalyzeStatement,
     stats_lease: Duration,
     killer: &SqlKiller,
@@ -154,7 +156,7 @@ fn merge<TZ: TimeZone + Sync + 'static>(
     stats_pool: &dyn StatsSessionPool,
     table: &TableInfo,
     info: &GlobalStatsInfo,
-    opts: &AnalyzeOpts,
+    opts: HistogramOptions,
     vars: &AnalyzeStatement,
     killer: &SqlKiller,
 ) -> Result<GlobalStats, ClusterAnalyzeError> {
@@ -162,8 +164,7 @@ fn merge<TZ: TimeZone + Sync + 'static>(
         skip_missing_partition_stats: vars.skip_missing_partition_stats,
         timezone,
         killer,
-        num_topn: opts.get(&AnalyzeOptionType::NumTopN).copied().unwrap_or_default() as u32,
-        num_buckets: opts.get(&AnalyzeOptionType::NumBuckets).copied().unwrap_or_default() as usize,
+        opts,
     };
     merge_partition_stats_2_global_stats_by_table_id(&session, stats_pool, table, info.is_index, &info.hist_ids).map_err(
         |error| match error {

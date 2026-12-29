@@ -281,12 +281,10 @@ fn parse_decimal(literal: &str) -> Decimal {
 }
 
 fn natural_precision(decimal: &Decimal) -> usize {
-    let integer_end = decimal.coefficient_digits().len() - decimal.storage_scale() as usize;
-    (decimal.coefficient_digits()[..integer_end]
-        .trim_start_matches('0')
-        .len()
-        + decimal.storage_scale() as usize)
-        .max(1)
+    let text = decimal.storage_string();
+    let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+    let integer_end = digits.len() - decimal.storage_scale() as usize;
+    (digits[..integer_end].trim_start_matches('0').len() + decimal.storage_scale() as usize).max(1)
 }
 
 /// A product that fills the nine words keeps fewer fraction digits than its
@@ -311,7 +309,7 @@ fn a_truncated_product_is_encoded_with_the_digits_it_kept() {
         ),
     ] {
         let (left, right) = (parse_decimal(left), parse_decimal(right));
-        let (product, _) = left.mul_mysql(&right);
+        let (product, _) = left.decimal_mul(&right);
         let mut encoded = Vec::new();
         let result = encode_decimal_fixed(&mut encoded, &product, 0, 0);
         let hex: String = encoded.iter().map(|byte| format!("{byte:02x}")).collect();

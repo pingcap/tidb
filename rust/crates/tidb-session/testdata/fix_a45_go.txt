@@ -1,0 +1,324 @@
+## a_write_refuses_a_target_it_cannot_change
+create table a(id int primary key, x int, k int, g int as (x+1))
+create table b(id int primary key, y int)
+create view v as select * from a
+create sequence s
+insert into a(id,x,k) values (1,6,1),(2,20,2)
+with c as (select 1 id) update c set id = 2
+=> ERR 1288 The target table c of the UPDATE is not updatable
+explain with c as (select 1 id) update c set id = 2
+=> ERR 1288 The target table c of the UPDATE is not updatable
+prepare p from 'with c as (select 1 id) update c set id = 2'
+=> ERR 1288 The target table c of the UPDATE is not updatable
+with c as (select 1 id) update c set nosuch = 2
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+explain with c as (select 1 id) update c set nosuch = 2
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+prepare p from 'with c as (select 1 id) update c set nosuch = 2'
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+with a as (select 1 id) update a set id = 2 where id = 1
+=> ERR 1288 The target table a of the UPDATE is not updatable
+explain with a as (select 1 id) update a set id = 2 where id = 1
+=> ERR 1288 The target table a of the UPDATE is not updatable
+with c as (select 1 id) update c, b set c.id = 2, b.y = 1
+=> ERR 1288 The target table c of the UPDATE is not updatable
+explain with c as (select 1 id) update c, b set b.y = c.id where b.id = c.id
+=> RS     └─TableRangeScan_31|0.80|cop[tikv]|table:b|range: decided by [Column#2], keep order:false, stats:pseudo;  │ └─CTEFullScan_30|1.00|root|CTE:c|data:CTE_0;  └─TableDual_11|1.00|root||rows:1;  └─TableReader_32(Probe)|0.80|root||data:TableRangeScan_31;  ├─Selection_29(Build)|0.80|root||not(isnull(Column#2));CTE_0|1.00|root||Non-Recursive CTE;Update_8|N/A|root||N/A;└─IndexHashJoin_20|1.00|root||inner join, inner:TableReader_32, outer key:Column#2, inner key:test.b.id, equal cond:eq(Column#2, test.b.id);└─Projection_10(Seed Part)|1.00|root||1->Column#1
+with c as (select 1 id) delete from c
+=> ERR 1288 The target table c of the DELETE is not updatable
+explain with c as (select 1 id) delete from c
+=> ERR 1288 The target table c of the DELETE is not updatable
+prepare p from 'with c as (select 1 id) delete from c'
+=> ERR 1288 The target table c of the DELETE is not updatable
+with a as (select 1 id) delete from a where nosuch = 1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete from v where id = 1
+=> ERR 1105 delete view v is not supported now
+explain delete from v where id = 1
+=> ERR 1105 delete view v is not supported now
+delete from v where nosuch = 1
+=> ERR 1054 Unknown column 'nosuch' in 'where clause'
+delete from s
+=> ERR 1105 delete sequence s is not supported now
+explain delete from s
+=> ERR 1105 delete sequence s is not supported now
+delete s from s, a
+=> ERR 1105 delete sequence s is not supported now
+delete v from v join a on v.id = a.id
+=> ERR 1105 delete view v is not supported now
+delete zz from a
+=> ERR 1109 Unknown table 'zz' in MULTI DELETE
+update v set x = 1
+=> ERR 1288 The target table v of the UPDATE is not updatable
+explain update v set x = 1 where id = 1
+=> ERR 1288 The target table v of the UPDATE is not updatable
+update v set nosuch = 1
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+update s set x = 1
+=> ERR 1054 Unknown column 'x' in 'field list'
+update (select * from a) z set x = 1
+=> ERR 1288 The target table z of the UPDATE is not updatable
+explain update a set g = 1 where id = 1
+=> ERR 3105 The value specified for generated column 'g' in table 'a' is not allowed.
+explain update a set nosuch = 1 where id = 1
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+update a set g = default where id = 1
+update a z set a.x = 1 where z.id = 1
+=> ERR 1054 Unknown column 'x' in 'field list'
+update a, a z set a.x = 100 where z.id = 1 and a.id = z.id
+update b set y = (select 1 from (select 1)) where id = 1
+=> ERR 1248 Every derived table must have its own alias
+delete from b where y = (select 1 from (select 1))
+=> ERR 1248 Every derived table must have its own alias
+update information_schema.tables set table_name = 'x'
+=> ERR 8121 privilege check for 'UPDATE' fail
+delete from information_schema.tables
+=> ERR 1142 DELETE command denied to user 'root'@'%' for table 'tables'
+select * from a
+=> RS 1|100|1|101;2|20|2|21
+## a_write_that_misses_the_point_plan_numbers_its_plan_from_the_start
+create table t(id int primary key, x int, k int, unique key(k))
+create table h(a int, b int, unique key(a))
+insert into t values (1,10,1),(2,20,2)
+insert into h values (1,10),(2,20)
+explain update t set x = 1 where id = 1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+explain update t set x = x + 1, k = default where id = 1
+=> RS Update_4|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Update_4|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+explain update t set x = 1 where id in (1, 2)
+=> RS Update_3|N/A|root||N/A;└─Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain update t set x = (select 1) where id = 1
+=> RS     └─TableDual_9|1.00|root||rows:1;  └─Projection_8|1.00|root||1->Column#5;ScalarSubQuery_10|N/A|root||Output: ScalarQueryCol#6;Update_11|N/A|root||N/A;└─MaxOneRow_7|1.00|root||;└─Point_Get_13|1.00|root|table:t|handle:1
+=> NEXTGEN RS     └─TableDual_10|1.00|root||rows:1;  └─Projection_9|1.00|root||1->Column#5;ScalarSubQuery_11|N/A|root||Output: ScalarQueryCol#6;Update_12|N/A|root||N/A;└─MaxOneRow_8|1.00|root||;└─Point_Get_15|1.00|root|table:t|handle:1, lock
+explain update t set x = nosuch where id = 1
+=> ERR 1054 Unknown column 'nosuch' in 'field list'
+explain update h set b = 1 where a = 1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h, index:a(a)|
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h, index:a(a)|lock
+explain update h set b = _tidb_rowid where a = 1
+=> RS Update_4|N/A|root||N/A;└─Point_Get_6|1.00|root|table:h, index:a(a)|
+=> NEXTGEN RS Update_5|N/A|root||N/A;└─Point_Get_8|1.00|root|table:h, index:a(a)|lock
+explain update h set b = _tidb_commit_ts is null where a = 1
+=> RS   └─TableRowIDScan_7(Probe)|1.00|cop[tikv]|table:h|keep order:false, stats:pseudo;  ├─IndexRangeScan_6(Build)|1.00|cop[tikv]|table:h, index:a(a)|range:[1,1], keep order:false, stats:pseudo;Update_4|N/A|root||N/A;└─IndexLookUp_8|1.00|root||
+=> NEXTGEN RS     └─TableRowIDScan_9(Probe)|1.00|cop[tikv]|table:h|keep order:false, stats:pseudo;    ├─IndexRangeScan_8(Build)|1.00|cop[tikv]|table:h, index:a(a)|range:[1,1], keep order:false, stats:pseudo;  └─IndexLookUp_10|1.00|root||;Update_5|N/A|root||N/A;└─SelectLock_7|1.00|root||for update 0
+explain update h set _tidb_rowid = 5 where a = 1
+=> ERR 1105 insert, update and replace statements for _tidb_rowid are not supported
+explain update h set b = 1 where _tidb_rowid = 1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h|handle:1, lock
+explain update h set b = _tidb_rowid + 1 where _tidb_rowid = 1
+=> RS Update_4|N/A|root||N/A;└─Point_Get_6|1.00|root|table:h|handle:1
+=> NEXTGEN RS Update_5|N/A|root||N/A;└─Point_Get_8|1.00|root|table:h|handle:1, lock
+explain update t set x = 1 where id = 1 and id = 2
+=> RS Update_4|N/A|root||N/A;└─TableDual_7|0.00|root||rows:0
+=> NEXTGEN RS   └─TableDual_9|0.00|root||rows:0;Update_5|N/A|root||N/A;└─SelectLock_8|0.00|root||for update 0
+explain update t set x = 1 where id = 1 order by x limit 1
+=> RS   └─Point_Get_18|1.00|root|table:t|handle:1;Update_6|N/A|root||N/A;└─TopN_12|1.00|root||test.t.x, offset:0, count:1
+=> NEXTGEN RS   └─Point_Get_20|1.00|root|table:t|handle:1, lock;Update_7|N/A|root||N/A;└─TopN_14|1.00|root||test.t.x, offset:0, count:1
+explain delete from t where id = 1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+explain delete from t where id in (1, 2)
+=> RS Delete_2|N/A|root||N/A;└─Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Batch_Point_Get_1|2.00|root|table:t|handle:[1 2], keep order:false, desc:false, lock
+explain delete from t where id = 1 and id = 2
+=> RS Delete_3|N/A|root||N/A;└─TableDual_7|0.00|root||rows:0
+=> NEXTGEN RS   └─TableDual_9|0.00|root||rows:0;Delete_4|N/A|root||N/A;└─SelectLock_8|0.00|root||for update 0
+explain delete t from t where id = 1
+=> RS Delete_3|N/A|root||N/A;└─Point_Get_6|1.00|root|table:t|handle:1
+explain delete from h where a = 1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h, index:a(a)|
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h, index:a(a)|lock
+explain delete from h where _tidb_rowid = 1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:h|handle:1, lock
+update h set b = _tidb_rowid + 5 where a = 2
+set tidb_opt_write_row_id = 1
+explain update h set _tidb_rowid = 5 where a = 1
+=> RS Update_4|N/A|root||N/A;└─Point_Get_6|1.00|root|table:h, index:a(a)|
+=> NEXTGEN RS Update_5|N/A|root||N/A;└─Point_Get_8|1.00|root|table:h, index:a(a)|lock
+update h set _tidb_rowid = 5 where a = 1
+select _tidb_rowid, a, b from h
+=> RS 1|1|10;2|2|7
+## a_multi_table_write_locks_the_rows_it_writes
+create table t(id int primary key, x int, key(x))
+create table u(id int primary key, y int)
+insert into t values (1,10),(2,20)
+insert into u values (1,10),(2,20)
+begin pessimistic
+explain delete from t where x > 1
+=> RS     └─IndexRangeScan_8|3333.33|cop[tikv]|table:t, index:x(x)|range:(1,+inf], keep order:false, stats:pseudo;  └─IndexReader_9|3333.33|root||index:IndexRangeScan_8;Delete_4|N/A|root||N/A;└─SelectLock_7|3333.33|root||for update 0
+explain delete t from t where x > 1
+=> RS   └─IndexRangeScan_6|3333.33|cop[tikv]|table:t, index:x(x)|range:(1,+inf], keep order:false, stats:pseudo;Delete_3|N/A|root||N/A;└─IndexReader_7|3333.33|root||index:IndexRangeScan_6
+explain delete t from t
+=> RS   └─IndexFullScan_7|10000.00|cop[tikv]|table:t, index:x(x)|keep order:false, stats:pseudo;Delete_2|N/A|root||N/A;└─IndexReader_8|10000.00|root||index:IndexFullScan_7
+explain delete t from t join u on t.id = u.id
+=> RS     └─TableFullScan_25|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;  │ └─TableFullScan_27|10000.00|cop[tikv]|table:u|keep order:true, stats:pseudo;  └─TableReader_26(Probe)|10000.00|root||data:TableFullScan_25;  ├─TableReader_28(Build)|10000.00|root||data:TableFullScan_27;Delete_5|N/A|root||N/A;└─MergeJoin_12|12500.00|root||inner join, left key:test.t.id, right key:test.u.id
+explain delete from t using t where x = 10
+=> RS   └─IndexRangeScan_6|10.00|cop[tikv]|table:t, index:x(x)|range:[10,10], keep order:false, stats:pseudo;Delete_3|N/A|root||N/A;└─IndexReader_7|10.00|root||index:IndexRangeScan_6
+explain update t set x = x + 1 where x > 1
+=> RS     └─IndexRangeScan_8|3333.33|cop[tikv]|table:t, index:x(x)|range:(1,+inf], keep order:false, stats:pseudo;  └─IndexReader_9|3333.33|root||index:IndexRangeScan_8;Update_5|N/A|root||N/A;└─SelectLock_7|3333.33|root||for update 0
+explain update t join u on t.id = u.id set x = y
+=> RS     └─TableFullScan_25|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;  │ └─TableFullScan_27|10000.00|cop[tikv]|table:u|keep order:true, stats:pseudo;  └─TableReader_26(Probe)|10000.00|root||data:TableFullScan_25;  ├─TableReader_28(Build)|10000.00|root||data:TableFullScan_27;Update_6|N/A|root||N/A;└─MergeJoin_12|12500.00|root||inner join, left key:test.t.id, right key:test.u.id
+explain delete from t where x > 1 order by id limit 1
+=> RS           └─TableFullScan_24|102.97|cop[tikv]|table:t|keep order:true, stats:pseudo;        └─Selection_25|1.00|cop[tikv]||gt(test.t.x, 1);      └─Limit_26|1.00|cop[tikv]||offset:0, count:1;    └─TableReader_27|1.00|root||data:Limit_26;  └─Limit_16|1.00|root||offset:0, count:1;Delete_6|N/A|root||N/A;└─SelectLock_10|1.00|root||for update 0
+explain update t set x = x + 1 where x > 1 order by id limit 1
+=> RS           └─TableFullScan_24|102.97|cop[tikv]|table:t|keep order:true, stats:pseudo;        └─Selection_25|1.00|cop[tikv]||gt(test.t.x, 1);      └─Limit_26|1.00|cop[tikv]||offset:0, count:1;    └─TableReader_27|1.00|root||data:Limit_26;  └─Limit_16|1.00|root||offset:0, count:1;Update_7|N/A|root||N/A;└─SelectLock_10|1.00|root||for update 0
+explain delete from t where id = 1
+=> RS Delete_2|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+explain update t set x = 1 where id = 1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:t|handle:1, lock
+rollback
+begin optimistic
+explain delete from t where x > 1
+=> RS   └─IndexRangeScan_6|3333.33|cop[tikv]|table:t, index:x(x)|range:(1,+inf], keep order:false, stats:pseudo;Delete_3|N/A|root||N/A;└─IndexReader_7|3333.33|root||index:IndexRangeScan_6
+explain delete t from t where x > 1
+=> RS   └─IndexRangeScan_6|3333.33|cop[tikv]|table:t, index:x(x)|range:(1,+inf], keep order:false, stats:pseudo;Delete_3|N/A|root||N/A;└─IndexReader_7|3333.33|root||index:IndexRangeScan_6
+rollback
+## the_foreign_keys_of_a_write_follow_the_tables_it_writes
+create table p(id int primary key, v int, w int, key(v))
+create table c1(id int primary key, pid int, foreign key(pid) references p(id) on delete cascade on update cascade)
+create table c2(id int primary key, pv int, foreign key(pv) references p(v))
+create table o(id int primary key, z int)
+insert into p values (1,1,1),(2,2,2),(3,3,3)
+insert into c1 values (1,1),(2,2)
+insert into c2 values (1,3)
+insert into o values (1,1),(2,2),(3,3)
+explain delete from p where id = 1
+=> RS Delete_2|N/A|root||N/A;└─Foreign_Key_Cascade_3|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_4|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─Point_Get_1|1.00|root|table:p|handle:1
+=> NEXTGEN RS Delete_2|N/A|root||N/A;└─Foreign_Key_Cascade_3|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_4|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─Point_Get_1|1.00|root|table:p|handle:1, lock
+explain delete from p where w = 1
+=> RS Delete_3|N/A|root||N/A;│   └─TableFullScan_8|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;│ └─Selection_9|10.00|cop[tikv]||eq(test.p.w, 1);└─Foreign_Key_Cascade_4|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_5|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─TableReader_10|10.00|root||data:Selection_9
+=> NEXTGEN RS Delete_4|N/A|root||N/A;│     └─TableFullScan_10|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;│   └─Selection_11|10.00|cop[tikv]||eq(test.p.w, 1);│ └─TableReader_12|10.00|root||data:Selection_11;└─Foreign_Key_Cascade_5|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_6|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─SelectLock_9|10.00|root||for update 0
+explain update p set id = 5 where id = 1
+=> RS Update_3|N/A|root||N/A;└─Foreign_Key_Cascade_4|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_update:CASCADE;├─Point_Get_1|1.00|root|table:p|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Foreign_Key_Cascade_4|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_update:CASCADE;├─Point_Get_1|1.00|root|table:p|handle:1, lock
+explain update p set v = 5 where id = 1
+=> RS Update_3|N/A|root||N/A;└─Foreign_Key_Check_4|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─Point_Get_1|1.00|root|table:p|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Foreign_Key_Check_4|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─Point_Get_1|1.00|root|table:p|handle:1, lock
+explain update p set w = 5 where id = 1
+=> RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:p|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Point_Get_1|1.00|root|table:p|handle:1, lock
+explain update p set w = 5, id = 6, v = 7 where w = 1
+=> RS Update_4|N/A|root||N/A;│   └─TableFullScan_6|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;│ └─Selection_7|10.00|cop[tikv]||eq(test.p.w, 1);└─Foreign_Key_Cascade_9|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_update:CASCADE;├─Foreign_Key_Check_10|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─TableReader_8|10.00|root||data:Selection_7
+=> NEXTGEN RS Update_5|N/A|root||N/A;│     └─TableFullScan_8|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;│   └─Selection_9|10.00|cop[tikv]||eq(test.p.w, 1);│ └─TableReader_10|10.00|root||data:Selection_9;└─Foreign_Key_Cascade_11|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_update:CASCADE;├─Foreign_Key_Check_12|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─SelectLock_7|10.00|root||for update 0
+explain update p join o on p.id = o.id set p.v = o.z, o.z = 1
+=> RS Update_6|N/A|root||N/A;│   └─TableFullScan_25|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;│ │ └─TableFullScan_27|10000.00|cop[tikv]|table:o|keep order:true, stats:pseudo;│ └─TableReader_26(Probe)|10000.00|root||data:TableFullScan_25;│ ├─TableReader_28(Build)|10000.00|root||data:TableFullScan_27;└─Foreign_Key_Check_37|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─MergeJoin_12|12500.00|root||inner join, left key:test.p.id, right key:test.o.id
+explain update p x join p y on x.id = y.id set x.v = 1, y.id = 2
+=> ERR 1706 Primary key/partition key update is not allowed since the table is updated both as 'x' and 'y'.
+explain update c1 set pid = 2 where id = 1
+=> RS Update_3|N/A|root||N/A;└─Foreign_Key_Check_4|0.00|root|table:p|foreign_key:fk_1, check_exist;├─Point_Get_1|1.00|root|table:c1|handle:1
+=> NEXTGEN RS Update_3|N/A|root||N/A;└─Foreign_Key_Check_4|0.00|root|table:p|foreign_key:fk_1, check_exist;├─Point_Get_1|1.00|root|table:c1|handle:1, lock
+explain delete p, o from p join o on p.id = o.id
+=> RS Delete_5|N/A|root||N/A;│   └─TableFullScan_27|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;│ │ └─TableFullScan_29|10000.00|cop[tikv]|table:o|keep order:true, stats:pseudo;│ └─TableReader_28(Probe)|10000.00|root||data:TableFullScan_27;│ ├─TableReader_30(Build)|10000.00|root||data:TableFullScan_29;└─Foreign_Key_Cascade_6|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_7|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─MergeJoin_14|12500.00|root||inner join, left key:test.p.id, right key:test.o.id
+explain delete p, c1 from p join c1 on p.id = c1.pid
+=> RS Delete_5|N/A|root||N/A;│     └─IndexFullScan_29|9990.00|cop[tikv]|table:c1, index:fk_1(pid)|keep order:true, stats:pseudo;│   │ └─TableFullScan_31|10000.00|cop[tikv]|table:p|keep order:true, stats:pseudo;│   └─IndexReader_30(Probe)|9990.00|root||index:IndexFullScan_29;│   ├─TableReader_32(Build)|10000.00|root||data:TableFullScan_31;│ └─MergeJoin_16|12487.50|root||inner join, left key:test.c1.pid, right key:test.p.id;└─Foreign_Key_Cascade_6|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_7|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─Projection_13|12487.50|root||test.p.id, test.p.v, test.p.w, test.c1.id, test.c1.pid
+explain delete x from p x join p y on x.id = y.id
+=> RS Delete_5|N/A|root||N/A;│   └─TableFullScan_27|10000.00|cop[tikv]|table:x|keep order:true, stats:pseudo;│ │ └─TableFullScan_29|10000.00|cop[tikv]|table:y|keep order:true, stats:pseudo;│ └─TableReader_28(Probe)|10000.00|root||data:TableFullScan_27;│ ├─TableReader_30(Build)|10000.00|root||data:TableFullScan_29;└─Foreign_Key_Cascade_6|0.00|root|table:c1, index:fk_1|foreign_key:fk_1, on_delete:CASCADE;├─Foreign_Key_Check_7|0.00|root|table:c2, index:fk_1|foreign_key:fk_1, check_not_exist;├─MergeJoin_14|12500.00|root||inner join, left key:test.p.id, right key:test.p.id
+delete from p where id = 3
+=> ERR 1451 Cannot delete or update a parent row: a foreign key constraint fails (`test`.`c2`, CONSTRAINT `fk_1` FOREIGN KEY (`pv`) REFERENCES `p` (`v`))
+delete p, o from p join o on p.id = o.id where p.id = 1
+update p join o on p.id = o.id set p.id = 9, o.z = 90 where p.id = 2
+select * from p
+=> RS 3|3|3;9|2|2
+select * from c1
+=> RS 2|9
+select * from o
+=> RS 2|90;3|3
+set foreign_key_checks = 0
+explain delete from p where w = 1
+=> RS       └─TableFullScan_10|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;    └─Selection_11|10.00|cop[tikv]||eq(test.p.w, 1);  └─Projection_6|10.00|cop[tikv]||test.p.id, test.p.v;Delete_3|N/A|root||N/A;└─TableReader_12|10.00|root||data:Projection_6
+=> NEXTGEN RS         └─TableFullScan_9|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;      └─Selection_10|10.00|cop[tikv]||eq(test.p.w, 1);    └─TableReader_11|10.00|root||data:Selection_10;  └─SelectLock_8|10.00|root||for update 0;Delete_4|N/A|root||N/A;└─Projection_6|10.00|root||test.p.id, test.p.v
+explain update p set v = 5 where w = 1
+=> RS     └─TableFullScan_6|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;  └─Selection_7|10.00|cop[tikv]||eq(test.p.w, 1);Update_4|N/A|root||N/A;└─TableReader_8|10.00|root||data:Selection_7
+=> NEXTGEN RS       └─TableFullScan_8|10000.00|cop[tikv]|table:p|keep order:false, stats:pseudo;    └─Selection_9|10.00|cop[tikv]||eq(test.p.w, 1);  └─TableReader_10|10.00|root||data:Selection_9;Update_5|N/A|root||N/A;└─SelectLock_7|10.00|root||for update 0
+## the_ctes_of_a_write_are_not_inlined
+create table t(id int primary key, x int)
+insert into t values (1,10),(2,20),(3,30)
+explain with c as (select 1 id) update t, c set t.x = 5 where t.id = c.id
+=> RS     └─TableRangeScan_33|0.80|cop[tikv]|table:t|range: decided by [Column#5], keep order:false, stats:pseudo;  │ └─CTEFullScan_32|1.00|root|CTE:c|data:CTE_0;  └─TableDual_11|1.00|root||rows:1;  └─TableReader_34(Probe)|0.80|root||data:TableRangeScan_33;  ├─Selection_31(Build)|0.80|root||not(isnull(Column#5));CTE_0|1.00|root||Non-Recursive CTE;Update_8|N/A|root||N/A;└─IndexHashJoin_22|1.00|root||inner join, inner:TableReader_34, outer key:Column#5, inner key:test.t.id, equal cond:eq(Column#5, test.t.id);└─Projection_10(Seed Part)|1.00|root||1->Column#1
+explain with c as (select /*+ merge() */ 1 id) update t, c set t.x = 5 where t.id = c.id
+=> RS     └─TableRangeScan_32|1.00|cop[tikv]|table:t|range: decided by [Column#6], keep order:false, stats:pseudo;  │ └─TableDual_31|1.00|root||rows:1;  └─TableReader_33(Probe)|1.00|root||data:TableRangeScan_32;  ├─Projection_30(Build)|1.00|root||1->Column#6;Update_10|N/A|root||N/A;└─IndexHashJoin_21|1.25|root||inner join, inner:TableReader_33, outer key:Column#6, inner key:test.t.id, equal cond:eq(Column#6, test.t.id)
+explain with c as (select 1 id) delete t from t, c where t.id = c.id
+=> RS       └─TableRangeScan_33|0.80|cop[tikv]|table:t|range: decided by [Column#5], keep order:false, stats:pseudo;    │ └─CTEFullScan_32|1.00|root|CTE:c|data:CTE_0;    └─TableReader_34(Probe)|0.80|root||data:TableRangeScan_33;    ├─Selection_31(Build)|0.80|root||not(isnull(Column#5));  └─IndexJoin_19|1.00|root||inner join, inner:TableReader_34, outer key:Column#5, inner key:test.t.id, equal cond:eq(Column#5, test.t.id);  └─TableDual_11|1.00|root||rows:1;CTE_0|1.00|root||Non-Recursive CTE;Delete_7|N/A|root||N/A;└─Projection_10(Seed Part)|1.00|root||1->Column#1;└─Projection_16|1.00|root||test.t.id, Column#5
+explain with c as (select 1 id) delete from t where id in (select id from c)
+=> RS     └─TableRangeScan_38|1.00|cop[tikv]|table:t|range: decided by [Column#5], keep order:false, stats:pseudo;  │   └─CTEFullScan_37|1.00|root|CTE:c|data:CTE_0;  │ └─Selection_36|0.80|root||not(isnull(Column#5));  └─TableDual_13|1.00|root||rows:1;  └─TableReader_39(Probe)|1.00|root||data:TableRangeScan_38;  ├─HashAgg_35(Build)|1.00|root||group by:Column#5, funcs:firstrow(Column#5)->Column#5;CTE_0|1.00|root||Non-Recursive CTE;Delete_9|N/A|root||N/A;└─IndexJoin_21|1.25|root||inner join, inner:TableReader_39, outer key:Column#5, inner key:test.t.id, equal cond:eq(Column#5, test.t.id);└─Projection_12(Seed Part)|1.00|root||1->Column#1
+=> NEXTGEN RS       └─TableRangeScan_40|1.00|cop[tikv]|table:t|range: decided by [Column#5], keep order:false, stats:pseudo;    │   └─CTEFullScan_39|1.00|root|CTE:c|data:CTE_0;    │ └─Selection_38|0.80|root||not(isnull(Column#5));    └─TableReader_41(Probe)|1.00|root||data:TableRangeScan_40;    ├─HashAgg_37(Build)|1.00|root||group by:Column#5, funcs:firstrow(Column#5)->Column#5;  └─IndexJoin_23|1.25|root||inner join, inner:TableReader_41, outer key:Column#5, inner key:test.t.id, equal cond:eq(Column#5, test.t.id);  └─TableDual_14|1.00|root||rows:1;CTE_0|1.00|root||Non-Recursive CTE;Delete_10|N/A|root||N/A;└─Projection_13(Seed Part)|1.00|root||1->Column#1;└─SelectLock_19|1.25|root||for update 0
+explain with c as (select id from t where x > 10) update t set x = 0 where id in (select id from c)
+=> RS       └─TableFullScan_18|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    └─Selection_19|3333.33|cop[tikv]||gt(test.t.x, 10);    └─TableFullScan_47|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  │   └─CTEFullScan_44|3333.33|root|CTE:c|data:CTE_0;  │ └─Selection_43|2666.67|root||not(isnull(test.t.id));  └─Projection_14|3333.33|cop[tikv]||test.t.id;  └─TableReader_48(Probe)|10000.00|root||data:TableFullScan_47;  ├─HashAgg_42(Build)|2133.33|root||group by:test.t.id, funcs:firstrow(test.t.id)->test.t.id;CTE_0|3333.33|root||Non-Recursive CTE;Update_11|N/A|root||N/A;└─HashJoin_27|2666.67|root||inner join, equal:[eq(test.t.id, test.t.id)];└─TableReader_20(Seed Part)|3333.33|root||data:Projection_14
+=> NEXTGEN RS       └─TableFullScan_19|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─TableFullScan_49|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    │   └─CTEFullScan_46|3333.33|root|CTE:c|data:CTE_0;    │ └─Selection_45|2666.67|root||not(isnull(test.t.id));    └─Selection_20|3333.33|cop[tikv]||gt(test.t.x, 10);    └─TableReader_50(Probe)|10000.00|root||data:TableFullScan_49;    ├─HashAgg_44(Build)|2133.33|root||group by:test.t.id, funcs:firstrow(test.t.id)->test.t.id;  └─HashJoin_29|2666.67|root||inner join, equal:[eq(test.t.id, test.t.id)];  └─Projection_15|3333.33|cop[tikv]||test.t.id;CTE_0|3333.33|root||Non-Recursive CTE;Update_12|N/A|root||N/A;└─SelectLock_26|2666.67|root||for update 0;└─TableReader_21(Seed Part)|3333.33|root||data:Projection_15
+explain with c as (select id from t), d as (select id from c where id > 1) delete from t where id in (select id from d)
+=> RS     └─TableFullScan_40|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  │   └─CTEFullScan_48|8000.00|root|CTE:d|data:CTE_1;  │ └─Selection_47|6400.00|root||not(isnull(test.t.id));  └─CTEFullScan_20|10000.00|root|CTE:c|data:CTE_0;  └─TableFullScan_16|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_41(Probe)|10000.00|root||data:TableFullScan_40;  ├─HashAgg_46(Build)|5120.00|root||group by:test.t.id, funcs:firstrow(test.t.id)->test.t.id;CTE_0|10000.00|root||Non-Recursive CTE;CTE_1|8000.00|root||Non-Recursive CTE;Delete_12|N/A|root||N/A;└─HashJoin_26|6400.00|root||inner join, equal:[eq(test.t.id, test.t.id)];└─Selection_19(Seed Part)|8000.00|root||gt(test.t.id, 1);└─TableReader_17(Seed Part)|10000.00|root||data:TableFullScan_16
+=> NEXTGEN RS       └─TableFullScan_42|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    │   └─CTEFullScan_50|8000.00|root|CTE:d|data:CTE_1;    │ └─Selection_49|6400.00|root||not(isnull(test.t.id));    └─TableReader_43(Probe)|10000.00|root||data:TableFullScan_42;    ├─HashAgg_48(Build)|5120.00|root||group by:test.t.id, funcs:firstrow(test.t.id)->test.t.id;  └─CTEFullScan_21|10000.00|root|CTE:c|data:CTE_0;  └─HashJoin_28|6400.00|root||inner join, equal:[eq(test.t.id, test.t.id)];  └─TableFullScan_17|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;CTE_0|10000.00|root||Non-Recursive CTE;CTE_1|8000.00|root||Non-Recursive CTE;Delete_13|N/A|root||N/A;└─SelectLock_26|6400.00|root||for update 0;└─Selection_20(Seed Part)|8000.00|root||gt(test.t.id, 1);└─TableReader_18(Seed Part)|10000.00|root||data:TableFullScan_17
+explain update t set x = 1 where id in (with c as (select 1 id) select id from c)
+=> RS     └─TableRangeScan_37|1.00|cop[tikv]|table:t|range: decided by [Column#6], keep order:false, stats:pseudo;  │   └─TableDual_36|1.00|root||rows:1;  │ └─Projection_35|1.00|root||1->Column#6;  └─TableReader_38(Probe)|1.00|root||data:TableRangeScan_37;  ├─HashAgg_34(Build)|1.00|root||group by:Column#6, funcs:firstrow(Column#6)->Column#6;Update_12|N/A|root||N/A;└─IndexHashJoin_23|1.25|root||inner join, inner:TableReader_38, outer key:Column#6, inner key:test.t.id, equal cond:eq(Column#6, test.t.id)
+=> NEXTGEN RS       └─TableRangeScan_39|1.00|cop[tikv]|table:t|range: decided by [Column#6], keep order:false, stats:pseudo;    │   └─TableDual_38|1.00|root||rows:1;    │ └─Projection_37|1.00|root||1->Column#6;    └─TableReader_40(Probe)|1.00|root||data:TableRangeScan_39;    ├─HashAgg_36(Build)|1.00|root||group by:Column#6, funcs:firstrow(Column#6)->Column#6;  └─IndexHashJoin_25|1.25|root||inner join, inner:TableReader_40, outer key:Column#6, inner key:test.t.id, equal cond:eq(Column#6, test.t.id);Update_13|N/A|root||N/A;└─SelectLock_18|1.25|root||for update 0
+explain with c as (select 1 id) select * from c
+=> RS Projection_7|1.00|root||1->Column#3;└─TableDual_8|1.00|root||rows:1
+with c as (select 1 id) update t, c set t.x = 5 where t.id = c.id
+with c as (select id from t where x > 10) delete from t where id in (select id from c where id = 2)
+select * from t
+=> RS 1|5;3|30
+set tidb_opt_force_inline_cte = 1
+explain with c as (select 1 id) update t, c set t.x = 5 where t.id = c.id
+=> RS     └─TableRangeScan_32|1.00|cop[tikv]|table:t|range: decided by [Column#6], keep order:false, stats:pseudo;  │ └─TableDual_31|1.00|root||rows:1;  └─TableReader_33(Probe)|1.00|root||data:TableRangeScan_32;  ├─Projection_30(Build)|1.00|root||1->Column#6;Update_10|N/A|root||N/A;└─IndexHashJoin_21|1.25|root||inner join, inner:TableReader_33, outer key:Column#6, inner key:test.t.id, equal cond:eq(Column#6, test.t.id)
+## only_a_querys_own_plan_pushes_predicates_into_its_ctes
+create table t(id int primary key, x int)
+create table u(id int primary key, x int)
+insert into t values (1,10),(2,20),(3,30)
+explain with c as (select id, x from t) select * from c a join c b on a.id = b.id where a.x > 5 and b.x > 6
+=> RS     └─TableFullScan_13|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─CTEFullScan_34|3333.33|root|CTE:c AS a|data:CTE_0;  └─Selection_14|3333.33|cop[tikv]||or(gt(test.t.x, 5), gt(test.t.x, 6));CTE_0|3333.33|root||Non-Recursive CTE;HashJoin_19|3333.33|root||inner join, equal:[eq(test.t.id, test.t.id)];│ └─CTEFullScan_40|3333.33|root|CTE:c AS b|data:CTE_0;└─Selection_33(Probe)|2666.67|root||gt(test.t.x, 5), not(isnull(test.t.id));└─TableReader_15(Seed Part)|3333.33|root||data:Selection_14;├─Selection_39(Build)|2666.67|root||gt(test.t.x, 6), not(isnull(test.t.id))
+explain insert into u with c as (select id, x from t) select a.id, b.x from c a join c b on a.id = b.id where a.x > 5 and b.x > 6
+=> RS     └─CTEFullScan_34|10000.00|root|CTE:c AS a|data:CTE_0;  │ └─CTEFullScan_40|10000.00|root|CTE:c AS b|data:CTE_0;  └─Selection_33(Probe)|8000.00|root||gt(test.t.x, 5), not(isnull(test.t.id));  └─TableFullScan_14|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─Selection_39(Build)|8000.00|root||gt(test.t.x, 6), not(isnull(test.t.id));CTE_0|10000.00|root||Non-Recursive CTE;Insert_1|N/A|root||N/A;└─HashJoin_19|10000.00|root||inner join, equal:[eq(test.t.id, test.t.id)];└─TableReader_15(Seed Part)|10000.00|root||data:TableFullScan_14
+explain select (with c as (select id, x from t) select max(a.id) from c a join c b on a.id = b.id where a.x > 5 and b.x > 6)
+=> RS           └─CTEFullScan_75|3333.33|root|CTE:c AS a|data:CTE_1;        │ └─CTEFullScan_81|3333.33|root|CTE:c AS b|data:CTE_1;        └─Selection_74(Probe)|2666.67|root||gt(test.t.x, 5), not(isnull(test.t.id));        ├─Selection_80(Build)|2666.67|root||gt(test.t.x, 6), not(isnull(test.t.id));      └─HashJoin_60|3333.33|root||inner join, equal:[eq(test.t.id, test.t.id)];    └─TableFullScan_28|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    └─TopN_91|1.00|root||test.t.id:desc, offset:0, count:1;  └─Selection_29|3333.33|cop[tikv]||or(gt(test.t.x, 5), gt(test.t.x, 6));  └─StreamAgg_52|1.00|root||funcs:max(test.t.id)->Column#15;CTE_1|3333.33|root||Non-Recursive CTE;HashJoin_35|1.00|root||CARTESIAN left outer join, left side:TableDual_96;└─MaxOneRow_47(Probe)|1.00|root||;└─TableReader_30(Seed Part)|3333.33|root||data:Selection_29;├─TableDual_96(Build)|1.00|root||rows:1
+explain with c as (select id, x from t) select * from u where id = (select max(a.id) from c a join c b on a.id = b.id where a.x > 5 and b.x > 6)
+=> RS     └─TableFullScan_24|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Selection_25|3333.33|cop[tikv]||or(gt(test.t.x, 5), gt(test.t.x, 6));  └─TableRangeScan_50|0.80|cop[tikv]|table:u|range: decided by [Column#11], keep order:false, stats:pseudo;CTE_0|3333.33|root||Non-Recursive CTE;IndexHashJoin_43|1.00|root||inner join, inner:TableReader_51, outer key:Column#11, inner key:test.u.id, equal cond:eq(Column#11, test.u.id);│           └─CTEFullScan_81|3333.33|root|CTE:c AS a|data:CTE_0;│         │ └─CTEFullScan_87|3333.33|root|CTE:c AS b|data:CTE_0;│         └─Selection_80(Probe)|2666.67|root||gt(test.t.x, 5), not(isnull(test.t.id));│         ├─Selection_86(Build)|2666.67|root||gt(test.t.x, 6), not(isnull(test.t.id));│       └─HashJoin_66|3333.33|root||inner join, equal:[eq(test.t.id, test.t.id)];│     └─TopN_97|1.00|root||test.t.id:desc, offset:0, count:1;│   └─StreamAgg_58|1.00|root||funcs:max(test.t.id)->Column#11;│ └─MaxOneRow_53|1.00|root||;└─TableReader_26(Seed Part)|3333.33|root||data:Selection_25;└─TableReader_51(Probe)|0.80|root||data:TableRangeScan_50;├─Selection_52(Build)|0.80|root||not(isnull(Column#11))
+explain with c as (select id, x from t) select sql_calc_found_rows * from c a join c b on a.id = b.id where a.x > 5 and b.x > 6 limit 1
+=> RS       └─CTEFullScan_89|10000.00|root|CTE:c AS a|data:CTE_1;    │ └─CTEFullScan_95|10000.00|root|CTE:c AS b|data:CTE_1;    └─Selection_88(Probe)|8000.00|root||gt(test.t.x, 5), not(isnull(test.t.id));    └─TableFullScan_26|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;    ├─Selection_94(Build)|8000.00|root||gt(test.t.x, 6), not(isnull(test.t.id));  └─HashJoin_74|10000.00|root||inner join, equal:[eq(test.t.id, test.t.id)];  └─Selection_27|3333.33|cop[tikv]||or(gt(test.t.x, 5), gt(test.t.x, 6));  └─TableFullScan_64|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;CTE_0|3333.33|root||Non-Recursive CTE;CTE_1|10000.00|root||Non-Recursive CTE;CalcFoundRows_110|1.00|root||;│     └─CTEFullScan_50|3333.33|root|CTE:c AS a|data:CTE_0;│   │ └─CTEFullScan_56|3333.33|root|CTE:c AS b|data:CTE_0;│   └─Selection_49(Probe)|0.80|root||gt(test.t.x, 5), not(isnull(test.t.id));│   ├─Selection_55(Build)|2666.67|root||gt(test.t.x, 6), not(isnull(test.t.id));│ └─HashJoin_35|1.00|root||inner join, equal:[eq(test.t.id, test.t.id)];└─HashAgg_71|1.00|root||funcs:count(1)->Column#15;└─TableReader_28(Seed Part)|3333.33|root||data:Selection_27;└─TableReader_65(Seed Part)|10000.00|root||data:TableFullScan_64;├─Limit_34|1.00|root||offset:0, count:1
+explain update u set x = (with c as (select id, x from t) select max(a.id) from c a join c b on a.id = b.id where a.x > 5 and b.x > 6)
+=> RS     └─TableFullScan_37|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;  │         └─CTEFullScan_68|10000.00|root|CTE:c AS a|data:CTE_0;  │       │ └─CTEFullScan_74|10000.00|root|CTE:c AS b|data:CTE_0;  │       └─Selection_67(Probe)|8000.00|root||gt(test.t.x, 5), not(isnull(test.t.id));  │       ├─Selection_73(Build)|8000.00|root||gt(test.t.x, 6), not(isnull(test.t.id));  │     └─HashJoin_53|10000.00|root||inner join, equal:[eq(test.t.id, test.t.id)];  │   └─TopN_84|1.00|root||test.t.id:desc, offset:0, count:1;  │ └─StreamAgg_45|1.00|root||funcs:max(test.t.id)->Column#11;  └─TableFullScan_23|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_38(Probe)|10000.00|root||data:TableFullScan_37;  ├─MaxOneRow_39(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_15|N/A|root||N/A;└─HashJoin_28|10000.00|root||CARTESIAN left outer join, left side:TableReader_38;└─TableReader_24(Seed Part)|10000.00|root||data:TableFullScan_23
+=> NEXTGEN RS       └─TableFullScan_39|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─TableReader_40|10000.00|root||data:TableFullScan_39;  │         └─CTEFullScan_70|10000.00|root|CTE:c AS a|data:CTE_0;  │       │ └─CTEFullScan_76|10000.00|root|CTE:c AS b|data:CTE_0;  │       └─Selection_69(Probe)|8000.00|root||gt(test.t.x, 5), not(isnull(test.t.id));  │       ├─Selection_75(Build)|8000.00|root||gt(test.t.x, 6), not(isnull(test.t.id));  │     └─HashJoin_55|10000.00|root||inner join, equal:[eq(test.t.id, test.t.id)];  │   └─TopN_86|1.00|root||test.t.id:desc, offset:0, count:1;  │ └─StreamAgg_47|1.00|root||funcs:max(test.t.id)->Column#11;  └─SelectLock_38(Probe)|10000.00|root||for update 0;  └─TableFullScan_24|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─MaxOneRow_41(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_16|N/A|root||N/A;└─HashJoin_29|10000.00|root||CARTESIAN left outer join, left side:SelectLock_38;└─TableReader_25(Seed Part)|10000.00|root||data:TableFullScan_24
+insert into u with c as (select id, x from t) select a.id, b.x from c a join c b on a.id = b.id where a.x > 15 and b.x > 6
+select * from u
+=> RS 2|20;3|30
+explain update u set x = (select max(t.id) from t where t.x = u.x)
+=> RS         └─TableFullScan_29|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─Selection_30|9990.00|cop[tikv]||not(isnull(test.t.x));    │ └─TableFullScan_27|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─TableReader_31(Probe)|9990.00|root||data:Selection_30;    ├─TableReader_28(Build)|10000.00|root||data:TableFullScan_27;  └─HashJoin_19|12487.50|root||left outer join, left side:TableReader_28, equal:[eq(test.u.x, test.t.x)];Update_10|N/A|root||N/A;└─HashAgg_15|8000.00|root||group by:test.u.id, funcs:firstrow(test.u.id)->test.u.id, funcs:firstrow(test.u.x)->test.u.x, funcs:max(test.t.id)->Column#7
+=> NEXTGEN RS         └─TableFullScan_29|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─Selection_30|9990.00|cop[tikv]||not(isnull(test.t.x));    │   └─TableFullScan_27|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    │ └─TableReader_28|10000.00|root||data:TableFullScan_27;    └─TableReader_31(Probe)|9990.00|root||data:Selection_30;    ├─SelectLock_26(Build)|10000.00|root||for update 0;  └─HashJoin_18|12487.50|root||left outer join, left side:SelectLock_26, equal:[eq(test.u.x, test.t.x)];Update_11|N/A|root||N/A;└─HashAgg_16|8000.00|root||group by:test.u.id, funcs:firstrow(test.u.id)->test.u.id, funcs:firstrow(test.u.x)->test.u.x, funcs:max(test.t.id)->Column#7
+explain update u set x = (select max(t.id) from t)
+=> RS           └─TableFullScan_30|100.99|cop[tikv]|table:t|keep order:true, desc, stats:pseudo;        └─Limit_45|1.00|cop[tikv]||offset:0, count:1;      └─TableReader_46|1.00|root||data:Limit_45;    └─Limit_40|1.00|root||offset:0, count:1;  └─StreamAgg_16|1.00|root||funcs:max(test.t.id)->Column#7;  └─TableFullScan_50|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;ScalarSubQuery_47|N/A|root||Output: ScalarQueryCol#8;Update_48|N/A|root||N/A;└─MaxOneRow_10|1.00|root||;└─TableReader_51|10000.00|root||data:TableFullScan_50
+=> NEXTGEN RS           └─TableFullScan_31|100.99|cop[tikv]|table:t|keep order:true, desc, stats:pseudo;        └─Limit_46|1.00|cop[tikv]||offset:0, count:1;      └─TableReader_47|1.00|root||data:Limit_46;    └─Limit_41|1.00|root||offset:0, count:1;    └─TableFullScan_52|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;  └─StreamAgg_17|1.00|root||funcs:max(test.t.id)->Column#7;  └─TableReader_53|10000.00|root||data:TableFullScan_52;ScalarSubQuery_48|N/A|root||Output: ScalarQueryCol#8;Update_49|N/A|root||N/A;└─MaxOneRow_11|1.00|root||;└─SelectLock_51|10000.00|root||for update 0
+explain update u set x = (with c as (select id from t) select max(id) from c)
+=> RS           └─TableFullScan_34|100.99|cop[tikv]|table:t|keep order:true, desc, stats:pseudo;        └─Limit_49|1.00|cop[tikv]||offset:0, count:1;      └─TableReader_50|1.00|root||data:Limit_49;    └─Limit_44|1.00|root||offset:0, count:1;  └─StreamAgg_20|1.00|root||funcs:max(test.t.id)->Column#11;  └─TableFullScan_54|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;ScalarSubQuery_51|N/A|root||Output: ScalarQueryCol#12;Update_52|N/A|root||N/A;└─MaxOneRow_14|1.00|root||;└─TableReader_55|10000.00|root||data:TableFullScan_54
+=> NEXTGEN RS           └─TableFullScan_35|100.99|cop[tikv]|table:t|keep order:true, desc, stats:pseudo;        └─Limit_50|1.00|cop[tikv]||offset:0, count:1;      └─TableReader_51|1.00|root||data:Limit_50;    └─Limit_45|1.00|root||offset:0, count:1;    └─TableFullScan_56|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;  └─StreamAgg_21|1.00|root||funcs:max(test.t.id)->Column#11;  └─TableReader_57|10000.00|root||data:TableFullScan_56;ScalarSubQuery_52|N/A|root||Output: ScalarQueryCol#12;Update_53|N/A|root||N/A;└─MaxOneRow_15|1.00|root||;└─SelectLock_55|10000.00|root||for update 0
+explain update u set x = (with c as (select id from t) select max(a.id) from c a, c b)
+=> RS     └─TableFullScan_37|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;  │       │ └─CTEFullScan_76|10000.00|root|CTE:c AS a|data:CTE_0;  │       └─CTEFullScan_74(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │       ├─Selection_75(Build)|8000.00|root||not(isnull(test.t.id));  │     └─HashJoin_54|80000000.00|root||CARTESIAN inner join;  │   └─TopN_88|1.00|root||test.t.id:desc, offset:0, count:1;  │ └─StreamAgg_45|1.00|root||funcs:max(test.t.id)->Column#9;  └─TableFullScan_20|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_38(Probe)|10000.00|root||data:TableFullScan_37;  ├─MaxOneRow_39(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_13|N/A|root||N/A;└─HashJoin_28|10000.00|root||CARTESIAN left outer join, left side:TableReader_38;└─TableReader_21(Seed Part)|10000.00|root||data:TableFullScan_20
+=> NEXTGEN RS       └─TableFullScan_39|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─TableReader_40|10000.00|root||data:TableFullScan_39;  │       │ └─CTEFullScan_78|10000.00|root|CTE:c AS a|data:CTE_0;  │       └─CTEFullScan_76(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │       ├─Selection_77(Build)|8000.00|root||not(isnull(test.t.id));  │     └─HashJoin_56|80000000.00|root||CARTESIAN inner join;  │   └─TopN_90|1.00|root||test.t.id:desc, offset:0, count:1;  │ └─StreamAgg_47|1.00|root||funcs:max(test.t.id)->Column#9;  └─SelectLock_38(Probe)|10000.00|root||for update 0;  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─MaxOneRow_41(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_14|N/A|root||N/A;└─HashJoin_29|10000.00|root||CARTESIAN left outer join, left side:SelectLock_38;└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+explain update u set x = (with c as (select id from t) select a.id from c a join c b on a.id = b.id limit 1)
+=> RS     └─TableFullScan_34|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;  │       └─CTEFullScan_56|10000.00|root|CTE:c AS a|data:CTE_0;  │     │ └─CTEFullScan_62|10000.00|root|CTE:c AS b|data:CTE_0;  │     └─Selection_55(Probe)|0.80|root||not(isnull(test.t.id));  │     ├─Selection_61(Build)|8000.00|root||not(isnull(test.t.id));  │   └─HashJoin_41|1.00|root||inner join, equal:[eq(test.t.id, test.t.id)];  │ └─Limit_40|1.00|root||offset:0, count:1;  └─TableFullScan_20|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_35(Probe)|10000.00|root||data:TableFullScan_34;  ├─MaxOneRow_36(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_14|N/A|root||N/A;└─HashJoin_25|10000.00|root||CARTESIAN left outer join, left side:TableReader_35;└─TableReader_21(Seed Part)|10000.00|root||data:TableFullScan_20
+=> NEXTGEN RS       └─TableFullScan_36|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─TableReader_37|10000.00|root||data:TableFullScan_36;  │       └─CTEFullScan_58|10000.00|root|CTE:c AS a|data:CTE_0;  │     │ └─CTEFullScan_64|10000.00|root|CTE:c AS b|data:CTE_0;  │     └─Selection_57(Probe)|0.80|root||not(isnull(test.t.id));  │     ├─Selection_63(Build)|8000.00|root||not(isnull(test.t.id));  │   └─HashJoin_43|1.00|root||inner join, equal:[eq(test.t.id, test.t.id)];  │ └─Limit_42|1.00|root||offset:0, count:1;  └─SelectLock_35(Probe)|10000.00|root||for update 0;  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─MaxOneRow_38(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_15|N/A|root||N/A;└─HashJoin_26|10000.00|root||CARTESIAN left outer join, left side:SelectLock_35;└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+explain update u set x = (with c as (select id from t) select max(a.id) from c a, c b) where x > 1
+=> RS       └─TableFullScan_39|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─Selection_40|3333.33|cop[tikv]||gt(test.u.x, 1);  │       │ └─CTEFullScan_79|10000.00|root|CTE:c AS a|data:CTE_0;  │       └─CTEFullScan_77(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │       ├─Selection_78(Build)|8000.00|root||not(isnull(test.t.id));  │     └─HashJoin_57|80000000.00|root||CARTESIAN inner join;  │   └─TopN_91|1.00|root||test.t.id:desc, offset:0, count:1;  │ └─StreamAgg_48|1.00|root||funcs:max(test.t.id)->Column#9;  └─TableFullScan_22|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_41(Probe)|3333.33|root||data:Selection_40;  ├─MaxOneRow_42(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_14|N/A|root||N/A;└─HashJoin_30|3333.33|root||CARTESIAN left outer join, left side:TableReader_41;└─TableReader_23(Seed Part)|10000.00|root||data:TableFullScan_22
+=> NEXTGEN RS         └─TableFullScan_40|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;      └─Selection_41|3333.33|cop[tikv]||gt(test.u.x, 1);    └─TableReader_42|3333.33|root||data:Selection_41;  │       │ └─CTEFullScan_80|10000.00|root|CTE:c AS a|data:CTE_0;  │       └─CTEFullScan_78(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │       ├─Selection_79(Build)|8000.00|root||not(isnull(test.t.id));  │     └─HashJoin_58|80000000.00|root||CARTESIAN inner join;  │   └─TopN_92|1.00|root||test.t.id:desc, offset:0, count:1;  │ └─StreamAgg_49|1.00|root||funcs:max(test.t.id)->Column#9;  └─SelectLock_39(Probe)|3333.33|root||for update 0;  └─TableFullScan_22|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  ├─MaxOneRow_43(Build)|1.00|root||;CTE_0|10000.00|root||Non-Recursive CTE;Update_15|N/A|root||N/A;└─HashJoin_30|3333.33|root||CARTESIAN left outer join, left side:SelectLock_39;└─TableReader_23(Seed Part)|10000.00|root||data:TableFullScan_22
+explain select x, (with c as (select id from t) select max(a.id) from c a, c b) from u
+=> RS   └─TableFullScan_24|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableFullScan_40|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;CTE_1|10000.00|root||Non-Recursive CTE;HashJoin_32|10000.00|root||CARTESIAN left outer join, left side:TableReader_41;│       │ └─CTEFullScan_78|10000.00|root|CTE:c AS a|data:CTE_1;│       └─CTEFullScan_76(Probe)|10000.00|root|CTE:c AS b|data:CTE_1;│       ├─Selection_77(Build)|8000.00|root||not(isnull(test.t.id));│     └─HashJoin_56|80000000.00|root||CARTESIAN inner join;│   └─TopN_90|1.00|root||test.t.id:desc, offset:0, count:1;│ └─StreamAgg_47|1.00|root||funcs:max(test.t.id)->Column#14;└─TableReader_25(Seed Part)|10000.00|root||data:TableFullScan_24;└─TableReader_41(Probe)|10000.00|root||data:TableFullScan_40;├─MaxOneRow_42(Build)|1.00|root||
+explain delete from u where x = (with c as (select id from t) select max(a.id) from c a, c b)
+=> RS       └─TableFullScan_45|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─Selection_46|9990.00|cop[tikv]||not(isnull(test.u.x));  │         │ └─CTEFullScan_87|10000.00|root|CTE:c AS a|data:CTE_0;  │         └─CTEFullScan_85(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │         ├─Selection_86(Build)|8000.00|root||not(isnull(test.t.id));  │       └─HashJoin_65|80000000.00|root||CARTESIAN inner join;  │     └─TopN_99|1.00|root||test.t.id:desc, offset:0, count:1;  │   └─StreamAgg_56|1.00|root||funcs:max(test.t.id)->Column#9;  │ └─MaxOneRow_51|1.00|root||;  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_47(Probe)|9990.00|root||data:Selection_46;  ├─Selection_50(Build)|0.80|root||not(isnull(Column#9));CTE_0|10000.00|root||Non-Recursive CTE;Delete_12|N/A|root||N/A;└─HashJoin_31|1.00|root||inner join, equal:[eq(test.u.x, Column#9)];└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+=> NEXTGEN RS         └─TableFullScan_46|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;      └─Selection_47|9990.00|cop[tikv]||not(isnull(test.u.x));    │           │ └─CTEFullScan_86|10000.00|root|CTE:c AS a|data:CTE_0;    │           └─CTEFullScan_84(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;    │           ├─Selection_85(Build)|8000.00|root||not(isnull(test.t.id));    │         └─HashJoin_64|80000000.00|root||CARTESIAN inner join;    │       └─Sort_61|1.00|root||test.t.id:desc;    │     └─Limit_97|1.00|root||offset:0, count:1;    │   └─StreamAgg_57|1.00|root||funcs:max(test.t.id)->Column#9;    │ └─MaxOneRow_52|1.00|root||;    └─TableReader_48(Probe)|9990.00|root||data:Selection_47;    ├─Selection_51(Build)|0.80|root||not(isnull(Column#9));  └─HashJoin_32|1.00|root||inner join, equal:[eq(test.u.x, Column#9)];  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;CTE_0|10000.00|root||Non-Recursive CTE;Delete_13|N/A|root||N/A;└─SelectLock_31|1.00|root||for update 0;└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+explain update u set x = 1 where x = (with c as (select id from t) select max(a.id) from c a, c b)
+=> RS       └─TableFullScan_45|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─Selection_46|9990.00|cop[tikv]||not(isnull(test.u.x));  │         │ └─CTEFullScan_88|10000.00|root|CTE:c AS a|data:CTE_0;  │         └─CTEFullScan_86(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │         ├─Selection_87(Build)|8000.00|root||not(isnull(test.t.id));  │       └─HashJoin_66|80000000.00|root||CARTESIAN inner join;  │     └─TopN_100|1.00|root||test.t.id:desc, offset:0, count:1;  │   └─StreamAgg_57|1.00|root||funcs:max(test.t.id)->Column#9;  │ └─MaxOneRow_51|1.00|root||;  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_47(Probe)|9990.00|root||data:Selection_46;  ├─Selection_50(Build)|0.80|root||not(isnull(Column#9));CTE_0|10000.00|root||Non-Recursive CTE;Update_13|N/A|root||N/A;└─HashJoin_31|1.00|root||inner join, equal:[eq(test.u.x, Column#9)];└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+=> NEXTGEN RS         └─TableFullScan_46|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;      └─Selection_47|9990.00|cop[tikv]||not(isnull(test.u.x));    │           │ └─CTEFullScan_87|10000.00|root|CTE:c AS a|data:CTE_0;    │           └─CTEFullScan_85(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;    │           ├─Selection_86(Build)|8000.00|root||not(isnull(test.t.id));    │         └─HashJoin_65|80000000.00|root||CARTESIAN inner join;    │       └─Sort_62|1.00|root||test.t.id:desc;    │     └─Limit_98|1.00|root||offset:0, count:1;    │   └─StreamAgg_58|1.00|root||funcs:max(test.t.id)->Column#9;    │ └─MaxOneRow_52|1.00|root||;    └─TableReader_48(Probe)|9990.00|root||data:Selection_47;    ├─Selection_51(Build)|0.80|root||not(isnull(Column#9));  └─HashJoin_32|1.00|root||inner join, equal:[eq(test.u.x, Column#9)];  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;CTE_0|10000.00|root||Non-Recursive CTE;Update_14|N/A|root||N/A;└─SelectLock_31|1.00|root||for update 0;└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+explain select * from u where x = (with c as (select id from t) select max(a.id) from c a, c b) for update
+=> RS       └─TableFullScan_46|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─Selection_47|9990.00|cop[tikv]||not(isnull(test.u.x));  │           │ └─CTEFullScan_86|10000.00|root|CTE:c AS a|data:CTE_0;  │           └─CTEFullScan_84(Probe)|10000.00|root|CTE:c AS b|data:CTE_0;  │           ├─Selection_85(Build)|8000.00|root||not(isnull(test.t.id));  │         └─HashJoin_64|80000000.00|root||CARTESIAN inner join;  │       └─Sort_61|1.00|root||test.t.id:desc;  │     └─Limit_97|1.00|root||offset:0, count:1;  │   └─StreamAgg_57|1.00|root||funcs:max(test.t.id)->Column#9;  │ └─MaxOneRow_52|1.00|root||;  └─TableFullScan_21|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─TableReader_48(Probe)|9990.00|root||data:Selection_47;  ├─Selection_51(Build)|0.80|root||not(isnull(Column#9));CTE_0|10000.00|root||Non-Recursive CTE;SelectLock_31|1.00|root||for update 0;└─HashJoin_32|1.00|root||inner join, equal:[eq(test.u.x, Column#9)];└─TableReader_22(Seed Part)|10000.00|root||data:TableFullScan_21
+explain select * from (select * from u order by x limit 2) d for update
+=> RS       └─TableFullScan_14|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─TableReader_15|10000.00|root||data:TableFullScan_14;  └─Sort_12|2.00|root||test.u.x;SelectLock_8|2.00|root||for update 0;└─Limit_11|2.00|root||offset:0, count:2
+explain select * from u order by x limit 2 for update
+=> RS       └─TableFullScan_17|10000.00|cop[tikv]|table:u|keep order:false, stats:pseudo;    └─TopN_18|2.00|cop[tikv]||test.u.x, offset:0, count:2;  └─TableReader_19|2.00|root||data:TopN_18;SelectLock_8|2.00|root||for update 0;└─TopN_9|2.00|root||test.u.x, offset:0, count:2
+explain update u set x = (select max(t.id) from t where t.x = u.x), id = id + 1 where id = 1
+=> RS         └─TableFullScan_30|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─Selection_31|9990.00|cop[tikv]||not(isnull(test.t.x));    └─TableReader_32(Probe)|9990.00|root||data:Selection_31;    ├─Point_Get_29(Build)|1.00|root|table:u|handle:1;  └─HashJoin_21|1.25|root||left outer join, left side:Point_Get_29, equal:[eq(test.u.x, test.t.x)];Update_11|N/A|root||N/A;└─HashAgg_17|1.00|root||group by:test.u.id, funcs:firstrow(test.u.id)->test.u.id, funcs:firstrow(test.u.x)->test.u.x, funcs:max(test.t.id)->Column#7
+=> NEXTGEN RS         └─TableFullScan_29|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;      └─Selection_30|9990.00|cop[tikv]||not(isnull(test.t.x));    │ └─Point_Get_28|1.00|root|table:u|handle:1;    └─TableReader_31(Probe)|9990.00|root||data:Selection_30;    ├─SelectLock_27(Build)|1.00|root||for update 0;  └─HashJoin_19|1.25|root||left outer join, left side:SelectLock_27, equal:[eq(test.u.x, test.t.x)];Update_12|N/A|root||N/A;└─HashAgg_17|1.00|root||group by:test.u.id, funcs:firstrow(test.u.id)->test.u.id, funcs:firstrow(test.u.x)->test.u.x, funcs:max(test.t.id)->Column#7
+explain update u join t on u.id = t.id set u.x = t.x, t.x = (select count(*) from u b where b.x = u.x)
+=> RS         └─TableFullScan_48|10000.00|cop[tikv]|table:u|keep order:true, stats:pseudo;      │ └─TableFullScan_50|10000.00|cop[tikv]|table:t|keep order:true, stats:pseudo;      └─TableReader_49(Probe)|10000.00|root||data:TableFullScan_48;      ├─TableReader_51(Build)|10000.00|root||data:TableFullScan_50;    │       └─TableFullScan_69|10000.00|cop[tikv]|table:b|keep order:false, stats:pseudo;    │     └─Selection_70|9990.00|cop[tikv]||not(isnull(test.u.x));    │   └─HashAgg_66|7992.00|cop[tikv]||group by:test.u.x, funcs:count(1)->Column#11;    │ └─TableReader_72|7992.00|root||data:HashAgg_66;    └─MergeJoin_35(Probe)|12500.00|root||inner join, left key:test.u.id, right key:test.t.id;    ├─HashAgg_71(Build)|7992.00|root||group by:test.u.x, funcs:count(Column#11)->Column#10, funcs:firstrow(test.u.x)->test.u.x;  └─HashJoin_24|12500.00|root||left outer join, left side:MergeJoin_35, equal:[eq(test.u.x, test.u.x)];Update_13|N/A|root||N/A;└─Projection_22|12500.00|root||test.u.id, test.u.x, test.t.id, test.t.x, ifnull(Column#10, 0)->Column#10

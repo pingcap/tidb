@@ -11,6 +11,7 @@ use tidb_chunk::{
     column::{Column, RawCells},
 };
 use tidb_datatype::{Collator, Datum, EvalType, MYDECIMAL_STRUCT_SIZE, MyDecimal};
+use crate::builtin_compare::{res_of, CompareFunc};
 use tidb_proto::tipb::ScalarFuncSig;
 
 /// Go `builtin{Greatest,Least,Interval}*Sig.vectorized`.
@@ -123,30 +124,21 @@ pub(super) fn extremum(
             if result.is_null(i) {
                 continue;
             }
-            let candidate = vec_eval::value(&buffer, i, domain, None);
-            let current = vec_eval::value(result, i, domain, None);
-            let op = if greatest { BinaryOp::Gt } else { BinaryOp::Lt };
-            let wins = j == 0
-                || crate::ops::eval_binary_full(
-                    op,
-                    candidate.clone(),
-                    current,
-                    ctx.div_precision_increment(),
-                    function.derived_collation(),
-                    crate::ops::Operands::LITERALS,
-                    ctx,
-                )? == Datum::Int(1);
-            if wins {
-                vec_eval::put(result, i, domain, &candidate)?;
+            let candidate = buffer.get_time(i);
+            if j == 0 || candidate.compare(result.get_time(i)) == wanted {
+                vec_eval::put(result, i, domain, &Datum::Time(candidate))?;
             }
         }
     }
-    if matches!(domain, EvalType::Datetime | EvalType::Timestamp) {
+    if allocate {
+        // Go's `vecEvalTime` returns the conversion's error itself, where its
+        // `evalTime` warns and answers NULL.
         for i in 0..input.num_rows() {
-            let value = vec_eval::value(result, i, domain, None);
-            let value =
-                function.extremum_of(greatest, &[value], function.derived_collation(), ctx)?;
-            vec_eval::put(result, i, domain, &value)?;
+            if !result.is_null(i) {
+                let time = crate::builtin_compare::convert_extremum_time(sig, result.get_time(i), ctx)
+                    .map_err(EvalError::TruncatedWrongValue)?;
+                vec_eval::put(result, i, domain, &Datum::Time(time))?;
+            }
         }
     }
     Ok(())
@@ -361,22 +353,15 @@ pub(super) fn compare(
                     }
                 }
                 let order = left_values.compare(right_values, left_row, right_row, collator);
-                let matches = match op {
-                    BinaryOp::Eq | BinaryOp::NullEq => order.is_eq(),
-                    BinaryOp::Ne => order.is_ne(),
-                    BinaryOp::Lt => order.is_lt(),
-                    BinaryOp::Le => order.is_le(),
-                    BinaryOp::Gt => order.is_gt(),
-                    BinaryOp::Ge => order.is_ge(),
-                    _ => unreachable!(),
-                };
-                *cell = i64::from(matches).to_ne_bytes();
+                *cell = i64::from(res_of(op, order)).to_ne_bytes();
             }
         });
         return Ok(());
     }
-    let left = vec_eval::argument(&function.args[0], domain, ctx, input)?;
-    let right = vec_eval::argument(&function.args[1], domain, ctx, input)?;
+    let [lhs, rhs] = [&function.args[0], &function.args[1]];
+    let left = vec_eval::argument(lhs, domain, ctx, input)?;
+    let right = vec_eval::argument(rhs, domain, ctx, input)?;
+    let comparer = CompareFunc::of(domain, function.derived_collation());
     result.resize_int64(input.num_rows(), false);
     if op != BinaryOp::NullEq {
         result.merge_nulls(&[&left, &right]);
@@ -385,10 +370,14 @@ pub(super) fn compare(
         if result.is_null(i) {
             continue;
         }
-        let left = vec_eval::value(&left, i, domain, function.args[0].static_type());
-        let right = vec_eval::value(&right, i, domain, function.args[1].static_type());
-        let value = function.eval_binary_values(op, left, right, ctx)?;
-        vec_eval::put(result, i, EvalType::Int, &value)?;
+        let matches = if left.is_null(i) || right.is_null(i) {
+            left.is_null(i) && right.is_null(i)
+        } else {
+            let left = vec_eval::value(&left, i, domain, None);
+            let right = vec_eval::value(&right, i, domain, None);
+            res_of(op, comparer.compare_values(lhs, rhs, &left, &right)?)
+        };
+        vec_eval::put(result, i, EvalType::Int, &Datum::Int(i64::from(matches)))?;
     }
     Ok(())
 }
@@ -433,7 +422,7 @@ impl<'a> PackedValues<'a> {
                 integer_cmp(integer(a[left], ua), integer(b[right], ub))
             }
             (Self::Real(a), Self::Real(b)) => {
-                compare_real(f64::from_ne_bytes(a[left]), f64::from_ne_bytes(b[right]))
+                tidb_goruntime::go_cmp::compare_float64(f64::from_ne_bytes(a[left]), f64::from_ne_bytes(b[right]))
             }
             (Self::Decimal(a), Self::Decimal(b)) => {
                 decimal_cell(a[left]).compare(&decimal_cell(b[right]))
@@ -460,13 +449,6 @@ impl<'a> PackedValues<'a> {
     }
 }
 
-/// Go cmp.Compare orders NaN before every numeric value, and equates NaNs
-/// with each other and positive zero with negative zero.
-fn compare_real(a: f64, b: f64) -> Ordering {
-    a.partial_cmp(&b)
-        .unwrap_or_else(|| b.is_nan().cmp(&a.is_nan()))
-}
-
 fn decimal_cell(bytes: [u8; MYDECIMAL_STRUCT_SIZE]) -> MyDecimal {
     MyDecimal::from_raw_bytes(bytes).expect("chunk decimal cell holds a valid MyDecimal")
 }
@@ -490,6 +472,7 @@ pub(super) fn in_list(
     let unsigned = crate::wrap_cast::type_of(first).is_unsigned();
     let lhs = native_domain(domain).then(|| PackedValues::new(domain, &left_cells, unsigned));
     let collation = function.derived_collation();
+    let comparer = CompareFunc::of(domain, collation);
     let collator = tidb_datatype::get_collator(collation.name());
     let cache = function.extra.get().and_then(|e| e.in_cache.as_deref());
     let mut has_null = vec![cache.is_some_and(|cache| cache.has_null); input.num_rows()];
@@ -552,15 +535,9 @@ pub(super) fn in_list(
                 let matched = if let (Some(lhs), Some(rhs)) = (lhs, rhs) {
                     lhs.compare(rhs, a, b, collator).is_eq()
                 } else {
-                    crate::ops::eval_binary_full(
-                        BinaryOp::Eq,
-                        vec_eval::value(left, a, domain, first.static_type()),
-                        vec_eval::value(right, b, domain, candidate.static_type()),
-                        ctx.div_precision_increment(),
-                        collation,
-                        crate::ops::Operands::of(first, candidate),
-                        ctx,
-                    )? == Datum::Int(1)
+                    let left = vec_eval::value(left, a, domain, None);
+                    let right = vec_eval::value(right, b, domain, None);
+                    comparer.compare_values(first, candidate, &left, &right)?.is_eq()
                 };
                 if matched {
                     *cell = 1_i64.to_ne_bytes();

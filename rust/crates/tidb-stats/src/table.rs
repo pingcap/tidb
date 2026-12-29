@@ -790,12 +790,14 @@ impl Table {
         self.last_analyze_version > 0
     }
 
-    pub fn meets_auto_analyze_min_count(&self, threshold: i64) -> bool {
-        self.hist_coll.realtime_count >= threshold
+    /// Go `MeetAutoAnalyzeMinCnt`.
+    pub fn meet_auto_analyze_min_cnt(&self) -> bool {
+        self.hist_coll.realtime_count >= crate::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    pub fn is_eligible_for_analysis(&self, threshold: i64) -> bool {
-        self.meets_auto_analyze_min_count(threshold) && !self.hist_coll.pseudo
+    /// Go `IsEligibleForAnalysis`.
+    pub fn is_eligible_for_analysis(&self) -> bool {
+        self.meet_auto_analyze_min_cnt() && !self.hist_coll.pseudo
     }
 
     pub fn stats_healthy(&self) -> (i64, bool) {

@@ -243,11 +243,9 @@ pub(crate) fn eval_into(
             "signature has no vectorized implementation",
         ));
     }
-    if target == EvalType::Int
-        && expression
-            .static_type()
-            .is_some_and(|field| field.is_hybrid())
-    {
+    if target == EvalType::Int && expression.static_type().is_some_and(FieldType::is_hybrid) {
+        // Go `Column.VecEvalInt` appends a hybrid column's rows, so the result
+        // grows to more room than the rows need; a projection charges it.
         result.resize_int64(0, false);
         for row in 0..input.num_rows() {
             let value = super::eval_numeric_row(expression, ctx, input.get_row(row), target)?;
@@ -258,6 +256,17 @@ pub(crate) fn eval_into(
         }
         return Ok(());
     }
+    eval_rows(expression, target, ctx, input, result)
+}
+
+/// The row loop of Go `EvalExpr`: one typed `Eval*` per row, in row order.
+pub(crate) fn eval_rows(
+    expression: &Expression,
+    target: EvalType,
+    ctx: &dyn Columns,
+    input: &Chunk,
+    result: &mut Column,
+) -> Result<(), EvalError> {
     result.allocate_for_eval_type(target, input.num_rows());
     for i in 0..input.num_rows() {
         let value = super::eval_numeric_row(expression, ctx, input.get_row(i), target)?;
@@ -614,13 +623,31 @@ pub(super) fn read_argument<'a>(
 }
 
 /// Read a unary function's input directly for the duration of its kernel.
-/// The consumer performs only cell reads and result writes while the source
-/// is locked. Casts and nested expressions evaluate before the consumer runs.
 pub(super) fn with_argument_column<T>(
     expression: &Expression,
     target: EvalType,
     ctx: &dyn Columns,
     input: &Chunk,
+    consume: impl FnOnce(&Column, Option<&[usize]>) -> T,
+) -> Result<T, EvalError> {
+    with_evaluated_column(
+        expression,
+        target,
+        input,
+        |result| eval_into(expression, target, ctx, input, result),
+        consume,
+    )
+}
+
+/// Hands `consume` the column `expression` stands for: the chunk's own cells
+/// when it is a plain column, else what `evaluate` fills in.
+/// The consumer performs only cell reads and result writes while the source
+/// is locked. Casts and nested expressions evaluate before the consumer runs.
+pub(crate) fn with_evaluated_column<T>(
+    expression: &Expression,
+    target: EvalType,
+    input: &Chunk,
+    evaluate: impl FnOnce(&mut Column) -> Result<(), EvalError>,
     consume: impl FnOnce(&Column, Option<&[usize]>) -> T,
 ) -> Result<T, EvalError> {
     if let Some(source) = direct_argument_column(expression, target, input)? {
@@ -629,7 +656,8 @@ pub(super) fn with_argument_column<T>(
             return Ok(consume(&column, column.copy_reconstruct_selection(input.sel())));
         }
     }
-    let column = argument(expression, target, ctx, input)?;
+    let mut column = Column::default();
+    evaluate(&mut column)?;
     Ok(consume(&column, None))
 }
 
@@ -758,7 +786,7 @@ pub(super) fn put(
             column.set_cell_bytes(index, &value.to_ne_bytes())
         }
         Datum::Decimal(value) => {
-            column.set_cell_bytes(index, &value.to_chunk_my_decimal_lossy().to_raw_bytes())
+            column.set_cell_bytes(index, &value.to_my_decimal().to_raw_bytes())
         }
         Datum::Time(value) => column.set_cell_bytes(index, &value.go_raw().to_ne_bytes()),
         Datum::Duration(value) => column.set_cell_bytes(index, &value.nanoseconds().to_ne_bytes()),

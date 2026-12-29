@@ -31,9 +31,10 @@ use tidb_resolve::ResultFieldRef;
 use tidb_sqlexec::{
     get_analyze_snapshot_option, exec_option_analyze_ver2, exec_option_use_cur_session,
     get_partition_prune_mode_option, exec_option_with_sys_proc_track, OptionFuncAlias, SqlExecError,
-    TrackSysProc, UnTrackSysProc,
+    TrackProc, Tracker,
 };
-use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, STATS_CONTEXT};
+use tidb_gocontext::Context;
+use tidb_stats_handle_util::{AutoAnalyzeProcIdGenerator, AutoAnalyzeTracker, StatsSessionContext, STATS_CONTEXT};
 use tidb_sqlescape::SqlArg;
 
 
@@ -56,219 +57,292 @@ static AUTO_ANALYZE_COUNTER: LazyLock<CounterVec> = LazyLock::new(|| {
 pub trait AutoAnalyzeSessionContext: tidb_syssession::SessionContext {
     /// Go `SessionVars.PartitionPruneMode.Load`.
     fn partition_prune_mode(&self) -> String;
+    /// The dispatch setting of the session's keyspace.
+    fn enable_dist_task_auto_analyze(&self) -> bool {
+        tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.load(std::sync::atomic::Ordering::SeqCst)
+    }
     /// Go `SessionVars.EnableAnalyzeSnapshot`.
     fn enable_analyze_snapshot(&self) -> bool;
-}
-
-struct ProcessIdGuard<'a, G: AutoAnalyzeProcIdGenerator + ?Sized> {
-    generator: &'a G,
-    id: u64,
-}
-
-impl<G: AutoAnalyzeProcIdGenerator + ?Sized> Drop for ProcessIdGuard<'_, G> {
-    fn drop(&mut self) {
-        self.generator.release_auto_analyze_proc_id(self.id);
+    /// This session as a [`Dispatcher`] uses it; `None` for a session that
+    /// cannot dispatch (Go hands the dispatcher the whole
+    /// `sessionctx.Context` and asserts that it is a `waitingProcess`).
+    fn dispatching_session(&self) -> Option<&dyn DispatchingSession> {
+        None
     }
 }
 
-fn exec_options<C: AutoAnalyzeSessionContext + ?Sized>(
-    context: &C,
-    generator: &dyn AutoAnalyzeProcIdGenerator,
-    track: TrackSysProc,
-    untrack: UnTrackSysProc,
+/// What a [`Dispatcher`] asks of the idle session it waits in.
+pub trait DispatchingSession {
+    /// The session's statistics side: its latest table metadata and its
+    /// internal statements.
+    fn stats_session(&self) -> &dyn StatsSessionContext;
+
+    /// Go `GetLatestInfoSchema().SchemaByID(dbID)` and `TableInfoByID(tableID)`:
+    /// the names of the two, when both exist.
+    fn table_names(&self, db_id: i64, table_id: i64) -> Option<(String, String)>;
+
+    /// The session as the system process tracker takes it.
+    ///
+    /// # Errors
+    /// The session has no process entry.
+    fn track_proc(&self) -> Result<Arc<dyn TrackProc>, SqlExecError>;
+
+    /// Go `GetSessionVars().SQLKiller`.
+    fn sql_killer(&self) -> Arc<tidb_sqlkiller::SqlKiller>;
+
+    /// Go `GetStore().GetKeyspace()`.
+    fn store_keyspace(&self) -> String;
+
+    /// Go `executor.FlushTableStatsDeltaForAnalyze`.
+    ///
+    /// # Errors
+    /// A node did not flush its statistics delta.
+    fn flush_table_stats_delta_for_analyze(&self, db: &str, table: &str) -> Result<(), SqlExecError>;
+
+    /// Go `session.ForgetLastStatement`: drops the state of the last statement.
+    fn forget_last_statement(&self);
+
+    /// Go `session.ShowAsRunning`: shows `sql` as the running statement of
+    /// the session until the returned function is called.
+    fn show_as_running(&self, sql: &str) -> Box<dyn FnOnce() + '_>;
+}
+
+/// Go `exec.Dispatcher`: runs an auto-analyze statement on some TiDB node and
+/// waits for the result.
+pub trait Dispatcher: Send + Sync {
+    /// Runs the statement of table `table_id`. `context` is an idle session
+    /// of the statement's keyspace.
+    ///
+    /// # Errors
+    /// The statement failed, or it did not run.
+    fn dispatch(
+        &self,
+        context: &dyn AutoAnalyzeSessionContext,
+        table_id: i64,
+        sql: &str,
+        params: &[SqlArg<'_>],
+    ) -> Result<(), SqlExecError>;
+}
+
+fn warn_analyze_version_rewrite(sql: &str, params: &[SqlArg<'_>]) {
+    let escaped = escape_sql(sql, params);
+    debug_assert!(escaped.is_some(), "sql escaping should not fail");
+    // No need to fail the analyze task if the SQL escaping fails, just log the original SQL.
+    tidb_stats_handle_logutil::stats_logger().warn(
+        "auto analyze rewrites legacy statistics version 1 to version 2",
+        &[Field::new("sql", Value::Str(escaped.unwrap_or_else(|| sql.to_owned())))],
+    );
+}
+
+fn escape_sql(sql: &str, params: &[SqlArg<'_>]) -> Option<String> {
+    tidb_sqlescape::escape_sql(sql, params).ok().and_then(|sql| String::from_utf8(sql).ok())
+}
+
+fn exec_option_for_analyze_version(
     stats_version: i32,
     need_version_rewrite_warn: bool,
     sql: &str,
-    arguments: &[SqlArg<'_>],
-) -> (u64, Vec<OptionFuncAlias>) {
-    let escaped = need_version_rewrite_warn.then(|| {
-        tidb_sqlescape::escape_sql(sql, arguments)
-            .ok()
-            .and_then(|sql| String::from_utf8(sql).ok())
-            .unwrap_or_else(|| sql.to_owned())
-    });
-    record_auto_analyze_version(
-        stats_version,
-        need_version_rewrite_warn,
-        escaped.as_deref().unwrap_or(sql),
-    );
-    let process_id = generator.auto_analyze_proc_id();
-    let tracker = Arc::new(AutoAnalyzeTracker::new(track, untrack));
-    let track = {
-        let tracker = Arc::clone(&tracker);
-        Arc::new(move |id, process| tracker.track(id, process)) as TrackSysProc
-    };
-    let untrack = Arc::new(move |id| tracker.un_track(id)) as UnTrackSysProc;
-    (
-        process_id,
-        vec![
-            Arc::new(exec_option_analyze_ver2),
-            get_analyze_snapshot_option(context.enable_analyze_snapshot()),
-            get_partition_prune_mode_option(context.partition_prune_mode()),
-            Arc::new(exec_option_use_cur_session),
-            exec_option_with_sys_proc_track(process_id, track, untrack),
-        ],
-    )
-}
-
-/// Applies Go `execOptionForAnalyzeVersion` to an already rendered statement.
-pub fn record_auto_analyze_version(
-    stats_version: i32,
-    need_version_rewrite_warn: bool,
-    rendered_sql: &str,
-) {
+    params: &[SqlArg<'_>],
+) -> OptionFuncAlias {
     if need_version_rewrite_warn {
-        tidb_stats_handle_logutil::stats_logger().warn(
-            "auto analyze rewrites legacy statistics version 1 to version 2",
-            &[Field::new("sql", Value::Str(rendered_sql.to_owned()))],
-        );
+        warn_analyze_version_rewrite(sql, params);
     }
     debug_assert_eq!(stats_version, 2, "auto analyze should use stats version 2");
+    Arc::new(exec_option_analyze_ver2)
 }
 
-/// Go `RunAnalyzeStmt`.
-pub fn run_analyze_stmt<C: AutoAnalyzeSessionContext + ?Sized>(
-    context: &C,
-    generator: &dyn AutoAnalyzeProcIdGenerator,
-    track: TrackSysProc,
-    untrack: UnTrackSysProc,
+/// Rows and result fields of an ANALYZE statement.
+pub type AnalyzeResult = Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>), SqlExecError>;
+
+/// Go `RunAnalyzeStmt`: executes the analyze statement.
+///
+/// # Errors
+/// The statement failed. A panic is logged and gives no rows, as Go's
+/// recovery does.
+pub fn run_analyze_stmt(
+    context: &dyn AutoAnalyzeSessionContext,
+    proc_ids: &dyn AutoAnalyzeProcIdGenerator,
+    sys_proc_tracker: &Arc<dyn Tracker>,
     stats_version: i32,
     need_version_rewrite_warn: bool,
     sql: &str,
-    arguments: &[SqlArg<'_>],
-) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>), SqlExecError> {
-    let (process_id, options) = exec_options(
-        context,
-        generator,
-        track,
-        untrack,
-        stats_version,
-        need_version_rewrite_warn,
-        sql,
-        arguments,
-    );
-    let _release = ProcessIdGuard {
-        generator,
-        id: process_id,
-    };
-    match catch_unwind(AssertUnwindSafe(|| {
-        context.restricted_sql_executor().exec_restricted_sql(
-            &*STATS_CONTEXT,
-            &options,
+    params: &[SqlArg<'_>],
+) -> AnalyzeResult {
+    let stats_ctx = Context::with_value::<tidb_kv::TraceContextKey, _>(&Context::background(), STATS_CONTEXT.clone());
+    catch_unwind(AssertUnwindSafe(|| {
+        run_analyze_stmt_with_ctx(
+            &stats_ctx,
+            context,
+            proc_ids,
+            sys_proc_tracker,
+            stats_version,
+            need_version_rewrite_warn,
             sql,
-            arguments,
+            params,
         )
-    })) {
-        Ok(result) => result,
-        Err(payload) => {
-            tidb_logutil::bg_logger().warn(
-                "panic in execAnalyzeStmt",
-                &[tidb_logutil::panic_field("error", &*payload), tidb_logutil::zap_stack()],
-            );
-            Ok((Vec::new(), Vec::new()))
+    }))
+    .unwrap_or_else(|payload| {
+        tidb_stats_handle_logutil::stats_logger().warn(
+            "panic in execAnalyzeStmt",
+            &[tidb_logutil::panic_field("error", &*payload), tidb_logutil::zap_stack()],
+        );
+        Ok((Vec::new(), Vec::new()))
+    })
+}
+
+/// Go `RunAnalyzeStmtWithCtx`: [`run_analyze_stmt`] that stops when `ctx` is
+/// cancelled. It recovers no panic: an unfinished statement must not look
+/// finished. `ctx` must carry an internal source type.
+///
+/// # Errors
+/// The statement failed or `ctx` was cancelled.
+#[allow(clippy::too_many_arguments)]
+pub fn run_analyze_stmt_with_ctx(
+    ctx: &Context,
+    context: &dyn AutoAnalyzeSessionContext,
+    proc_ids: &dyn AutoAnalyzeProcIdGenerator,
+    sys_proc_tracker: &Arc<dyn Tracker>,
+    stats_version: i32,
+    need_version_rewrite_warn: bool,
+    sql: &str,
+    params: &[SqlArg<'_>],
+) -> AnalyzeResult {
+    let process_id = proc_ids.auto_analyze_proc_id();
+    let tracker = Arc::new(AutoAnalyzeTracker::new(Arc::clone(sys_proc_tracker)));
+    let untracker = Arc::clone(&tracker);
+    let options = [
+        exec_option_for_analyze_version(stats_version, need_version_rewrite_warn, sql, params),
+        get_analyze_snapshot_option(context.enable_analyze_snapshot()),
+        get_partition_prune_mode_option(context.partition_prune_mode()),
+        Arc::new(exec_option_use_cur_session),
+        exec_option_with_sys_proc_track(
+            process_id,
+            Arc::new(move |id, process| tracker.track(id, process)),
+            Arc::new(move |id| untracker.un_track(id)),
+        ),
+    ];
+    let _kill_at_cancel = KillAtCancel::new(ctx, proc_ids, sys_proc_tracker, process_id);
+    context.restricted_sql_executor().exec_restricted_sql(ctx, &options, sql, params)
+}
+
+/// Kills the process when its context is cancelled: some steps, like the
+/// global stats merge, check only the SQL killer. If the context is cancelled
+/// before the statement starts, the session clears the kill, but then checks
+/// the context and does not run the statement.
+struct KillAtCancel<'a> {
+    stop: Option<tidb_gocontext::AfterFunc>,
+    killed: tidb_goruntime::chan::Receiver<()>,
+    proc_ids: &'a dyn AutoAnalyzeProcIdGenerator,
+    process_id: u64,
+}
+
+impl<'a> KillAtCancel<'a> {
+    fn new(
+        ctx: &Context,
+        proc_ids: &'a dyn AutoAnalyzeProcIdGenerator,
+        sys_proc_tracker: &Arc<dyn Tracker>,
+        process_id: u64,
+    ) -> Self {
+        let (done, killed) = tidb_goruntime::chan::bounded::<()>(0);
+        let sys_proc_tracker = Arc::clone(sys_proc_tracker);
+        let stop = Context::after_func(ctx, move || {
+            let _done = done;
+            sys_proc_tracker.kill_sys_process(process_id);
+        });
+        Self { stop: Some(stop), killed, proc_ids, process_id }
+    }
+}
+
+impl Drop for KillAtCancel<'_> {
+    fn drop(&mut self) {
+        // The kill must be over before the ID is released: a released ID can be
+        // given to another process.
+        if !self.stop.take().is_some_and(tidb_gocontext::AfterFunc::stop) {
+            let _ = self.killed.recv();
         }
+        self.proc_ids.release_auto_analyze_proc_id(self.process_id);
     }
 }
 
 /// Go `Runner` (b9c05e66744): runs the auto-analyze statements.
 pub struct Runner<'a> {
     proc_ids: &'a dyn AutoAnalyzeProcIdGenerator,
-    track: TrackSysProc,
-    untrack: UnTrackSysProc,
+    sys_proc_tracker: &'a Arc<dyn Tracker>,
+    dispatcher: Option<&'a dyn Dispatcher>,
 }
 
-/// Go `NewRunner`: a [`Runner`] that tracks each statement in the system
-/// process tracker (`track` / `untrack`) under an ID from `proc_ids`.
+/// Go `NewRunner`: a [`Runner`] that tracks each statement in
+/// `sys_proc_tracker` under an ID from `proc_ids`. With a `dispatcher` and
+/// `tidb_enable_dist_task_auto_analyze` ON, the runner gives the statements to
+/// the dispatcher and does not run them itself.
 #[must_use]
-pub fn new_runner(
-    proc_ids: &dyn AutoAnalyzeProcIdGenerator,
-    track: TrackSysProc,
-    untrack: UnTrackSysProc,
-) -> Runner<'_> {
-    Runner {
-        proc_ids,
-        track,
-        untrack,
-    }
+pub fn new_runner<'a>(
+    proc_ids: &'a dyn AutoAnalyzeProcIdGenerator,
+    sys_proc_tracker: &'a Arc<dyn Tracker>,
+    dispatcher: Option<&'a dyn Dispatcher>,
+) -> Runner<'a> {
+    Runner { proc_ids, sys_proc_tracker, dispatcher }
 }
 
 impl Runner<'_> {
-    /// Go `Runner.AutoAnalyze`: runs one auto-analyze statement in
-    /// `context` and reports whether it succeeded.
-    pub fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
+    /// Go `Runner.AutoAnalyze`: runs one auto-analyze statement of table
+    /// `table_id` in `context` and reports whether it succeeded.
+    pub fn auto_analyze(
         &self,
-        context: &C,
+        context: &dyn AutoAnalyzeSessionContext,
         stats_version: i32,
         need_version_rewrite_warn: bool,
+        table_id: i64,
         sql: &str,
-        arguments: &[SqlArg<'_>],
+        params: &[SqlArg<'_>],
     ) -> bool {
-        auto_analyze(
-            context,
-            self.proc_ids,
-            Arc::clone(&self.track),
-            Arc::clone(&self.untrack),
-            stats_version,
-            need_version_rewrite_warn,
-            sql,
-            arguments,
-        )
-    }
-}
-
-fn auto_analyze<C: AutoAnalyzeSessionContext + ?Sized>(
-    context: &C,
-    generator: &dyn AutoAnalyzeProcIdGenerator,
-    track: TrackSysProc,
-    untrack: UnTrackSysProc,
-    stats_version: i32,
-    need_version_rewrite_warn: bool,
-    sql: &str,
-    arguments: &[SqlArg<'_>],
-) -> bool {
-    let start = Instant::now();
-    let result = run_analyze_stmt(
-        context,
-        generator,
-        track,
-        untrack,
-        stats_version,
-        need_version_rewrite_warn,
-        sql,
-        arguments,
-    );
-    let elapsed = start.elapsed();
-    // Go `metrics.AutoAnalyzeHistogram`: the one histogram the stats
-    // metrics register.
-    tidb_stats_handle_metrics::AUTO_ANALYZE_HISTOGRAM.observe(elapsed.as_secs_f64());
-    match result {
-        Ok(_) => {
+        let start = Instant::now();
+        let dispatcher = self
+            .dispatcher
+            .filter(|_| context.enable_dist_task_auto_analyze());
+        let result = match dispatcher {
+            Some(dispatcher) => {
+                // The node that runs the task does not know about the version rewrite. Log the
+                // warning here, so that the task meta needs no field for it.
+                if need_version_rewrite_warn {
+                    warn_analyze_version_rewrite(sql, params);
+                }
+                dispatcher.dispatch(context, table_id, sql, params)
+            }
+            None => run_analyze_stmt(
+                context,
+                self.proc_ids,
+                self.sys_proc_tracker,
+                stats_version,
+                need_version_rewrite_warn,
+                sql,
+                params,
+            )
+            .map(drop),
+        };
+        let elapsed = start.elapsed();
+        // Go `metrics.AutoAnalyzeHistogram`: the one histogram the stats
+        // metrics register.
+        tidb_stats_handle_metrics::AUTO_ANALYZE_HISTOGRAM.observe(elapsed.as_secs_f64());
+        let Err(error) = result else {
             AUTO_ANALYZE_COUNTER.with_label_values(&["succ"]).inc();
-            true
-        }
-        Err(error) => {
-            let escaped = tidb_sqlescape::escape_sql(sql, arguments)
-                .ok()
-                .and_then(|sql| String::from_utf8(sql).ok())
-                .unwrap_or_default();
-            tidb_stats_handle_logutil::stats_err_verbose_sample_logger().error(
-                "auto analyze failed",
-                &[
-                    Field::new("sql", Value::Str(escaped)),
-                    Field::duration("cost_time", elapsed),
-                    Field::new("error", Value::Str(error.to_string())),
-                ],
-            );
-            AUTO_ANALYZE_COUNTER.with_label_values(&["failed"]).inc();
-            false
-        }
+            return true;
+        };
+        tidb_stats_handle_logutil::stats_err_verbose_sample_logger().error(
+            "auto analyze failed",
+            &[
+                Field::new("sql", Value::Str(escape_sql(sql, params).unwrap_or_default())),
+                Field::duration("cost_time", elapsed),
+                Field::new("error", Value::Str(error.to_string())),
+            ],
+        );
+        AUTO_ANALYZE_COUNTER.with_label_values(&["failed"]).inc();
+        false
     }
 }
 
 /// Go `GetAutoAnalyzeParameters`.
-pub fn get_auto_analyze_parameters<C: AutoAnalyzeSessionContext + ?Sized>(
-    context: &C,
-) -> HashMap<String, String> {
+pub fn get_auto_analyze_parameters<C: AutoAnalyzeSessionContext + ?Sized>(context: &C) -> HashMap<String, String> {
     let sql = "select variable_name, variable_value from mysql.global_variables where variable_name in (%?, %?, %?)";
     let arguments = [
         SqlArg::from(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO),
@@ -335,7 +409,7 @@ mod tests {
     use tidb_datatype::StringDatum;
 use tidb_charset::Collation;
     use tidb_sqlexec::{
-        exec_option, ExecutionContext, RecordSet, RestrictedSqlExecutor, SqlExecutor, TrackProc,
+        exec_option, ExecutionContext, RecordSet, RestrictedSqlExecutor, SqlExecutor,
     };
     use tidb_sqlexec_mock::MockRestrictedSqlExecutor;
     use tidb_stats_handle_util::Generator;
@@ -372,14 +446,14 @@ use tidb_charset::Collation;
         }
     }
 
-    struct Context {
+    struct SessionForTest {
         restricted: Arc<dyn RestrictedSqlExecutor>,
         registered: AtomicBool,
         prune_mode: String,
         analyze_snapshot: bool,
     }
 
-    impl Context {
+    impl SessionForTest {
         fn new(restricted: Arc<dyn RestrictedSqlExecutor>) -> Self {
             Self {
                 restricted,
@@ -390,7 +464,7 @@ use tidb_charset::Collation;
         }
     }
 
-    impl SessionContext for Context {
+    impl SessionContext for SessionForTest {
         fn close(&self) {}
         fn rollback_txn(&self, _context: &dyn ExecutionContext) {}
         fn has_prepared_txn_future(&self) -> bool {
@@ -419,7 +493,7 @@ use tidb_charset::Collation;
         }
     }
 
-    impl AutoAnalyzeSessionContext for Context {
+    impl AutoAnalyzeSessionContext for SessionForTest {
         fn partition_prune_mode(&self) -> String {
             self.prune_mode.clone()
         }
@@ -429,16 +503,32 @@ use tidb_charset::Collation;
         }
     }
 
-    fn callbacks(
-        tracked: Arc<Mutex<Vec<u64>>>,
-        untracked: Arc<Mutex<Vec<u64>>>,
-    ) -> (TrackSysProc, UnTrackSysProc) {
-        let track = Arc::new(move |id, _context: Arc<dyn TrackProc>| {
-            tracked.lock().unwrap().push(id);
+    /// The IDs a runner tracked, untracked and killed.
+    #[derive(Default)]
+    struct Recorded {
+        tracked: Mutex<Vec<u64>>,
+        untracked: Mutex<Vec<u64>>,
+        killed: Mutex<Vec<u64>>,
+    }
+
+    impl Tracker for Recorded {
+        fn track(&self, id: u64, _: Arc<dyn TrackProc>) -> Result<(), SqlExecError> {
+            self.tracked.lock().unwrap().push(id);
             Ok(())
-        }) as TrackSysProc;
-        let untrack = Arc::new(move |id| untracked.lock().unwrap().push(id)) as UnTrackSysProc;
-        (track, untrack)
+        }
+
+        fn un_track(&self, id: u64) {
+            self.untracked.lock().unwrap().push(id);
+        }
+
+        fn kill_sys_process(&self, id: u64) {
+            self.killed.lock().unwrap().push(id);
+        }
+    }
+
+    fn recorded() -> (Arc<Recorded>, Arc<dyn Tracker>) {
+        let recorded = Arc::new(Recorded::default());
+        (Arc::clone(&recorded), recorded)
     }
 
     #[test]
@@ -462,29 +552,26 @@ use tidb_charset::Collation;
                 Ok((Vec::new(), Vec::new()))
             });
         let restricted_executor: Arc<dyn RestrictedSqlExecutor> = restricted.clone();
-        let context = Context::new(restricted_executor);
+        let context = SessionForTest::new(restricted_executor);
         let released = Arc::new(AtomicU64::new(0));
         let released_by_generator = Arc::clone(&released);
         let generator = Generator::new(
             || 41,
             move |id| released_by_generator.store(id, Ordering::SeqCst),
         );
-        let tracked = Arc::new(Mutex::new(Vec::new()));
-        let untracked = Arc::new(Mutex::new(Vec::new()));
-        let (track, untrack) = callbacks(Arc::clone(&tracked), Arc::clone(&untracked));
+        let (recorded, tracker) = recorded();
 
-        assert!(auto_analyze(
+        assert!(new_runner(&generator, &tracker, None).auto_analyze(
             &context,
-            &generator,
-            track,
-            untrack,
             2,
             false,
+            1,
             "analyze table %n",
             &[SqlArg::from("t")],
         ));
-        assert_eq!(*tracked.lock().unwrap(), [41]);
-        assert_eq!(*untracked.lock().unwrap(), [41]);
+        assert_eq!(*recorded.tracked.lock().unwrap(), [41]);
+        assert_eq!(*recorded.untracked.lock().unwrap(), [41]);
+        assert!(recorded.killed.lock().unwrap().is_empty());
         assert_eq!(released.load(Ordering::SeqCst), 41);
     }
 
@@ -495,19 +582,13 @@ use tidb_charset::Collation;
             assert_eq!(exec_option(options).analyze_ver, 2);
             Ok((Vec::new(), Vec::new()))
         });
-        let context = Context::new(restricted);
+        let context = SessionForTest::new(restricted);
         let generator = Generator::new(|| 42, |_| {});
-        let (track, untrack) = callbacks(
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(Mutex::new(Vec::new())),
-        );
-        assert!(auto_analyze(
+        assert!(new_runner(&generator, &recorded().1, None).auto_analyze(
             &context,
-            &generator,
-            track,
-            untrack,
             2,
             true,
+            1,
             "analyze table %n partition %n",
             &[SqlArg::from("pt"), SqlArg::from("p0")],
         ));
@@ -521,22 +602,17 @@ use tidb_charset::Collation;
                 "[executor:1317]Query execution was interrupted",
             )))
         });
-        let context = Context::new(restricted);
+        let context = SessionForTest::new(restricted);
         let released = Arc::new(AtomicU64::new(0));
         let released_by_generator = Arc::clone(&released);
         let generator = Generator::new(
             || 43,
             move |id| released_by_generator.store(id, Ordering::SeqCst),
         );
-        let (track, untrack) = callbacks(
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(Mutex::new(Vec::new())),
-        );
         let error = run_analyze_stmt(
             &context,
             &generator,
-            track,
-            untrack,
+            &recorded().1,
             2,
             false,
             "analyze table %n",
@@ -555,23 +631,18 @@ use tidb_charset::Collation;
         restricted
             .expect()
             .exec_restricted_sql(|_, _, _, _| panic!("analyze executor panic"));
-        let context = Context::new(restricted);
+        let context = SessionForTest::new(restricted);
         let released = Arc::new(AtomicU64::new(0));
         let released_by_generator = Arc::clone(&released);
         let generator = Generator::new(
             || 44,
             move |id| released_by_generator.store(id, Ordering::SeqCst),
         );
-        let (track, untrack) = callbacks(
-            Arc::new(Mutex::new(Vec::new())),
-            Arc::new(Mutex::new(Vec::new())),
-        );
 
         let (rows, fields) = run_analyze_stmt(
             &context,
             &generator,
-            track,
-            untrack,
+            &recorded().1,
             2,
             false,
             "analyze table %n",
@@ -581,6 +652,64 @@ use tidb_charset::Collation;
         assert!(rows.is_empty());
         assert!(fields.is_empty());
         assert_eq!(released.load(Ordering::SeqCst), 44);
+    }
+
+    /// Go `RunAnalyzeStmtWithCtx`: the end of the context kills the process,
+    /// and the ID is released only after that kill.
+    #[test]
+    fn a_cancelled_context_kills_the_process_before_its_id_is_released() {
+        let (ctx, cancel) = Context::with_cancel(&Context::background());
+        let restricted = Arc::new(MockRestrictedSqlExecutor::new());
+        restricted.expect().exec_restricted_sql(move |context, _, _, _| {
+            assert!(context.as_any().is::<Context>());
+            cancel.cancel();
+            Err(Box::new(std::io::Error::other("interrupted")))
+        });
+        let context = SessionForTest::new(restricted);
+        let (recorded, tracker) = recorded();
+        let killed_before_release = Arc::new(AtomicBool::new(false));
+        let generator = {
+            let (recorded, seen) = (Arc::clone(&recorded), Arc::clone(&killed_before_release));
+            Generator::new(|| 45, move |_| seen.store(*recorded.killed.lock().unwrap() == [45], Ordering::SeqCst))
+        };
+        run_analyze_stmt_with_ctx(&ctx, &context, &generator, &tracker, 2, false, "analyze table %n", &[SqlArg::from("t")])
+            .expect_err("the statement was interrupted");
+        assert!(killed_before_release.load(Ordering::SeqCst));
+    }
+
+    /// Go `TestExecAutoAnalyzes`' dispatcher: with
+    /// `tidb_enable_dist_task_auto_analyze` OFF the statement runs here; with
+    /// it ON only the dispatcher sees it.
+    #[test]
+    fn the_variable_selects_the_dispatcher() {
+        struct Refuse(AtomicU64);
+        impl Dispatcher for Refuse {
+            fn dispatch(
+                &self,
+                _: &dyn AutoAnalyzeSessionContext,
+                table_id: i64,
+                _: &str,
+                _: &[SqlArg<'_>],
+            ) -> Result<(), SqlExecError> {
+                self.0.store(table_id as u64, Ordering::SeqCst);
+                Err("unexpected dispatch".into())
+            }
+        }
+        let restricted = Arc::new(MockRestrictedSqlExecutor::new());
+        restricted.expect().exec_restricted_sql(|_, _, _, _| Ok((Vec::new(), Vec::new())));
+        let context = SessionForTest::new(restricted);
+        let generator = Generator::new(|| 46, |_| {});
+        let tracker = recorded().1;
+        let dispatcher = Refuse(AtomicU64::new(0));
+        let runner = new_runner(&generator, &tracker, Some(&dispatcher));
+        let analyze = || runner.auto_analyze(&context, 2, false, 7, "analyze table %n", &[SqlArg::from("t")]);
+        let old = tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.swap(false, Ordering::SeqCst);
+        assert!(analyze());
+        assert_eq!(dispatcher.0.load(Ordering::SeqCst), 0);
+        tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.store(true, Ordering::SeqCst);
+        assert!(!analyze());
+        assert_eq!(dispatcher.0.load(Ordering::SeqCst), 7);
+        tidb_vardef::ENABLE_DIST_TASK_AUTO_ANALYZE.store(old, Ordering::SeqCst);
     }
 
     #[test]
@@ -611,7 +740,7 @@ use tidb_charset::Collation;
                     Vec::new(),
                 ))
             });
-        let context = Context::new(restricted);
+        let context = SessionForTest::new(restricted);
         let parameters = get_auto_analyze_parameters(&context);
         assert_eq!(
             parameters[tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO],

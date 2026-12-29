@@ -109,7 +109,7 @@ impl RecordedDdlSession {
                 region_store: None,
                 auto_ids: None,
                 start_mode: tidb_ddl::StartMode::Normal,
-            check_owner: Arc::new(|| Ok(())),
+                check_owner: Arc::new(|| Ok(())),
                 step_ctx: Default::default(),
                 // Go `jobContext.schemaVersionManager` over the session's
                 // store: a generated version lands in the store the
@@ -118,13 +118,14 @@ impl RecordedDdlSession {
                     tidb_store_driver_txn::meta_txn::MetaStore::new(std::sync::Arc::new(self.opener.clone()), Duration::from_secs(20)),
                 ))),
                 seq_allocator: Default::default(),
+                unsynced_jobs: Default::default(),
                 advisory_locks: Default::default(),
             },
         ))
     }
 
-    /// Go `insertDDLJobs2Table`: use the submitting session even when
-    /// the caller records the transaction instead of committing it.
+    /// Queues `specs` through a submitting session whose transaction the
+    /// caller records instead of committing.
     pub fn insert_jobs(
         &self,
         start_ts: u64,
@@ -141,8 +142,8 @@ impl RecordedDdlSession {
         .map_err(error)
     }
 
-    /// Go `worker.transitOneJobStep`: collect the step session's SQL writes
-    /// and separately committed GC records alongside the handler's meta writes.
+    /// Adds a step session's SQL writes and separately committed GC records
+    /// to the handler's meta writes.
     pub fn append_writes(&self, write: &mut DdlWrite) -> Result<(), DdlPlanError> {
         self.append_mutations(&mut write.mutations)
     }

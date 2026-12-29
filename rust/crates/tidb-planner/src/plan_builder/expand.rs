@@ -58,12 +58,15 @@ use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
+use std::sync::Arc;
+use tidb_exprctx::EvalError;
 use tidb_infoschema::table_source::TableSource;
-use super::{snapshot_schema_and_names, BlockExpand, PlanBuilder};
+use super::{snapshot_schema_and_names, PlanBuilder};
 use tidb_expr::grouping_sets::{
     adjust_nullability_from_grouping_sets, deduplicate_gby_expression, restore_gby_expression, rollup_grouping_sets,
 };
-use tidb_planner_core_operator_logicalop::expand::{GroupingMode, LogicalExpand};
+use tidb_expr::GroupingMode;
+use tidb_planner_core_operator_logicalop::expand::LogicalExpand;
 use tidb_planner_core_operator_logicalop::projection::LogicalProjection;
 use tidb_planner_core_rule::flags;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -150,7 +153,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut proj_columns = schema.columns.clone();
         let mut distinct_gby_cols = Vec::with_capacity(distinct_gby_exprs.len());
         let mut distinct_gby_col_names = Vec::with_capacity(distinct_gby_exprs.len());
-        let mut distinct_gby_field_names = Vec::with_capacity(distinct_gby_exprs.len());
 
         for expr in &distinct_gby_exprs {
             proj_exprs.push(expr.clone());
@@ -175,8 +177,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
             let mut column = Column::new(self.column_ids.alloc(), ret_type);
             column.index = proj_columns.len() as i64;
-            distinct_gby_col_names.push(name.names.column.original.to_string());
-            distinct_gby_field_names.push(name.clone());
+            distinct_gby_col_names.push(name.clone());
             names.push(name);
             proj_columns.push(column.clone());
             distinct_gby_cols.push(column);
@@ -214,17 +215,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // `:210` "if we want to use bitAnd for the quick computation of
         // grouping function, then the maximum capacity of num of grouping is
         // about 64."
-        let mode = if grouping_sets.len() > 64 {
+        expand.grouping_mode = Some(if grouping_sets.len() > 64 {
             GroupingMode::NumericSet
         } else {
             GroupingMode::BitAnd
-        };
-        expand.grouping_mode = Some(mode);
+        });
         expand.rollup_grouping_sets = grouping_sets;
         expand.set_distinct_size();
-        expand.distinct_group_by_col = distinct_gby_cols.clone();
+        expand.distinct_group_by_col = distinct_gby_cols;
         expand.distinct_gby_col_names = distinct_gby_col_names;
-        let distinct_gby_exprs_for_block = distinct_gby_exprs.clone();
         expand.distinct_gby_exprs = distinct_gby_exprs;
 
         // `:219` the generated `gid`, and `gpos` when two grouping sets are
@@ -237,21 +236,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         expand_columns.push(gid.clone());
         expand.extra_grouping_col_names.push("gid".to_owned());
         let gid_name = build_expand_field_name("gid", None, "gid_");
-        names.push(gid_name);
-        expand.gid_name = Some("gid_".to_owned());
-        expand.gid = Some(Box::new(gid.clone()));
-        let mut gpos_column = None;
+        names.push(gid_name.clone());
+        expand.gid_name = Some(gid_name);
+        expand.gid = Some(Box::new(gid));
         if has_duplicate_grouping_set {
             let mut gpos = Column::new(self.column_ids.alloc(), grouping_id_type());
             gpos.orig_name = tidb_ast::Name::new_static("gpos");
             gpos.index = expand_columns.len() as i64;
             expand_columns.push(gpos.clone());
             expand.extra_grouping_col_names.push("gpos".to_owned());
-            names.push(build_expand_field_name("gpos", None, "gpos_"));
-            expand.gpos_name = Some("gpos_".to_owned());
-            expand.gpos = Some(Box::new(gpos.clone()));
-            gpos_column = Some(gpos);
+            let gpos_name = build_expand_field_name("gpos", None, "gpos_");
+            names.push(gpos_name.clone());
+            expand.gpos_name = Some(gpos_name);
+            expand.gpos = Some(Box::new(gpos));
         }
+
+        // `:245` "register current rollup Expand operator in current select
+        // block."
+        self.current_block_expand = Some(Arc::new(expand.clone()));
 
         expand
             .base
@@ -262,21 +264,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             .set_schema(Some(Schema::new(expand_columns)));
         expand.base.base.set_output_names(names);
 
-        // `:245` "register current rollup Expand operator in current select
-        // block."
-        self.current_block_expand = Some(BlockExpand {
-            grouping_marks: expand.generate_grouping_marks(&distinct_gby_cols),
-            grouping_mode: Some(match mode {
-                GroupingMode::BitAnd => tidb_expr::GroupingMode::BitAnd,
-                GroupingMode::NumericCmp => tidb_expr::GroupingMode::NumericCmp,
-                GroupingMode::NumericSet => tidb_expr::GroupingMode::NumericSet,
-            }),
-            grouping_id_col: Some(gid),
-            grouping_pos_col: gpos_column,
-            distinct_group_by_cols: distinct_gby_cols,
-            distinct_group_by_names: distinct_gby_field_names,
-            distinct_group_by_exprs: distinct_gby_exprs_for_block,
-        });
         Ok((LogicalPlan::Expand(Box::new(expand)), new_gby_items))
     }
 
@@ -318,28 +305,19 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             return;
         };
         let projected: BTreeSet<i64> = columns.iter().map(|column| column.unique_id).collect();
-        for (index, grouping_col) in block.distinct_group_by_cols.iter().enumerate() {
+        for (grouping_col, name) in block.distinct_group_by_col.iter().zip(&block.distinct_gby_col_names) {
             if projected.contains(&grouping_col.unique_id) {
                 continue;
             }
             columns.push(grouping_col.clone());
             exprs.push(Expression::Column(grouping_col.clone()));
-            names.push(
-                block
-                    .distinct_group_by_names
-                    .get(index)
-                    .cloned()
-                    .unwrap_or_default(),
-            );
+            names.push(name.clone());
         }
-        for (column, gen_name) in [
-            (block.grouping_id_col.as_ref(), "gid_"),
-            (block.grouping_pos_col.as_ref(), "gpos_"),
-        ] {
-            let Some(column) = column else { continue };
-            columns.push(column.clone());
-            exprs.push(Expression::Column(column.clone()));
-            names.push(build_expand_field_name(&column.orig_name, None, gen_name));
+        for (column, name) in [(&block.gid, &block.gid_name), (&block.gpos, &block.gpos_name)] {
+            let (Some(column), Some(name)) = (column, name) else { continue };
+            columns.push(Column::clone(column));
+            exprs.push(Expression::Column(Column::clone(column)));
+            names.push(name.clone());
         }
     }
 }
@@ -352,28 +330,25 @@ impl<S: TableSource> PlanBuilder<'_, S> {
 /// before reallocating the `UniqueID`. The projection eliminator then resolves
 /// the clone through the stale cache back to the original column. So the
 /// column returned here keeps its populated cache, as Go's does.
-fn replace_grouping_expr(expr: Expression, block: &BlockExpand) -> Expression {
-    match expr {
-        Expression::Column(mut column) => {
-            let hash = column.hash_code().to_vec();
-            substitute_grouping_col(&hash, block).unwrap_or(Expression::Column(column))
+fn replace_grouping_expr(mut expr: Expression, block: &LogicalExpand) -> Expression {
+    match &mut expr {
+        Expression::Column(column) => {
+            column.hash_code();
         }
         // "select 1 in (select t2.a from t group by t2.a, b with rollup) from
         // t2": a correlated group-by item resolves the same way.
-        Expression::CorrelatedColumn(mut column) => {
-            let hash = column.hash_code().to_vec();
-            substitute_grouping_col(&hash, block).unwrap_or(Expression::CorrelatedColumn(column))
+        Expression::CorrelatedColumn(column) => {
+            column.hash_code();
         }
+        Expression::ScalarFunction(_) => {}
         // "constant just keep it real: select 1 from t group by a, b with rollup."
         // Go's `default: res = expr` keeps any other node.
-        Expression::Constant(_) | Expression::ScalarSubQuery(_) => expr,
+        Expression::Constant(_) | Expression::ScalarSubQuery(_) => return expr,
+    }
+    match block.try_substitute_expr_with_grouping_set_col(expr) {
         // "scalar function just try to resolve itself first, then if not
         // changed, trying resolve its children."
-        Expression::ScalarFunction(mut function) => {
-            let hash = function.canonical_hash_code();
-            if let Some(substituted) = substitute_grouping_col(&hash, block) {
-                return substituted;
-            }
+        (Expression::ScalarFunction(mut function), false) => {
             function.args = std::mem::take(&mut function.args)
                 .into_iter()
                 .map(|arg| replace_grouping_expr(arg, block))
@@ -383,66 +358,30 @@ fn replace_grouping_expr(expr: Expression, block: &BlockExpand) -> Expression {
             function.transform_substitute_source(|arg| replace_grouping_expr(arg, block));
             Expression::ScalarFunction(function)
         }
+        (expr, _) => expr,
     }
 }
 
-/// Go `LogicalExpand.TrySubstituteExprWithGroupingSetCol`
-/// (`logical_expand.go:290`) against the block record, which is what the
-/// builder holds rather than the operator.
-fn substitute_grouping_col(hash: &[u8], block: &BlockExpand) -> Option<Expression> {
-    let position = block
-        .distinct_group_by_exprs
-        .iter()
-        .position(|candidate| candidate.canonical_hash_code() == hash)?;
-    block
-        .distinct_group_by_cols
-        .get(position)
-        .cloned()
-        .map(Expression::Column)
-}
-
-impl BlockExpand {
-    /// What Go's `ast.Grouping` rewrite reads off `rollExpand`: the
-    /// arguments resolve to GROUP BY columns
-    /// (`ResolveGroupingFuncArgsInGroupBy`) whose marks
-    /// (`GenerateGroupingMarks`) become the function's metadata; only the
-    /// generated grouping id is evaluated per row.
-    pub(super) fn roll_expand_grouping(
-        &self,
-        args: &[Expression],
-    ) -> Result<tidb_expr::column_resolver::RollExpandGrouping, tidb_exprctx::EvalError> {
-        use tidb_exprctx::EvalError;
-        if args.len() > 64 {
-            return Err(EvalError::TooManyGroupingArguments);
-        }
-        let mut marks = Vec::with_capacity(args.len());
-        for (index, arg) in args.iter().enumerate() {
-            let substituted = substitute_grouping_col(&arg.canonical_hash_code(), self);
-            let col = match substituted.as_ref().unwrap_or(arg) {
-                Expression::Column(col) => Some(col),
-                _ => None,
-            };
-            let position = col.and_then(|col| {
-                self.distinct_group_by_cols
-                    .iter()
-                    .position(|candidate| candidate.unique_id == col.unique_id)
-            });
-            let Some(position) = position else {
-                return Err(EvalError::FieldInGroupingNotGroupBy(index));
-            };
-            marks.push(self.grouping_marks[position].clone());
-        }
-        let gid = self
-            .grouping_id_col
-            .clone()
-            .ok_or(EvalError::Unsupported("ROLLUP Expand has no grouping id"))?;
-        let grouping_mode = self
+/// Go's `ast.Grouping` rewrite over `rollExpand`: the arguments resolve to
+/// GROUP BY columns whose marks become the function's metadata; only the
+/// generated grouping id is evaluated per row.
+pub(super) fn roll_expand_grouping(
+    roll_expand: &LogicalExpand,
+    args: &[Expression],
+) -> Result<tidb_expr::column_resolver::RollExpandGrouping, EvalError> {
+    if args.len() > 64 {
+        return Err(EvalError::TooManyGroupingArguments);
+    }
+    let resolved_cols = roll_expand.resolve_grouping_func_args_in_group_by(args)?;
+    Ok(tidb_expr::column_resolver::RollExpandGrouping {
+        gid: roll_expand
+            .gid
+            .as_deref()
+            .cloned()
+            .ok_or(EvalError::Unsupported("ROLLUP Expand has no grouping id"))?,
+        grouping_mode: roll_expand
             .grouping_mode
-            .ok_or(EvalError::Unsupported("ROLLUP Expand has no grouping mode"))?;
-        Ok(tidb_expr::column_resolver::RollExpandGrouping {
-            gid,
-            grouping_mode,
-            grouping_marks: marks,
-        })
-    }
+            .ok_or(EvalError::Unsupported("ROLLUP Expand has no grouping mode"))?,
+        grouping_marks: roll_expand.generate_grouping_marks(&resolved_cols),
+    })
 }

@@ -18,7 +18,7 @@
 //!
 //! Go drives each row as `funcs[op].getFunction(datumsToConstants(
 //! types.MakeDatums(lhs, rhs)))` followed by `evalBuiltinFunc`, i.e. the
-//! operator applied to two already-evaluated constant `Datum`s. [`apply_binary`]
+//! operator applied to two already-evaluated constant `Datum`s. [`super::builtin`]
 //! is the exact same seam here, so every row is ported through it rather than
 //! re-parsed as SQL text: that keeps the operand's *kind* under the test's
 //! control the way `MakeDatums` does (`uint64(1)` really is an unsigned datum,
@@ -32,13 +32,13 @@
 //! mix int, uint, decimal and real result domains.
 
 use super::e;
-use crate::{apply_binary, Datum, Decimal, EvalError};
+use crate::{Datum, Decimal, EvalError};
 use tidb_ast::BinaryOp;
 use tidb_datatype::{BinaryLiteral, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType};
 use tidb_charset::Collation;
 
 fn apply(op: BinaryOp, l: Datum, r: Datum) -> Datum {
-    apply_binary(op, l.clone(), r.clone())
+    super::builtin(crate::scalar_function::binary_op_name(op), &[l.clone(), r.clone()])
         .unwrap_or_else(|err| panic!("{l:?} {op:?} {r:?} must evaluate: {err:?}"))
 }
 
@@ -405,10 +405,8 @@ fn binop_numeric_source_table() {
 /// with `ErrGroupDividedByZero` at `LevelError` every one must FAIL, and at
 /// `LevelWarn` every one must return NULL.
 ///
-/// `apply_binary` is the context-free seam and has no error-level input, so this
-/// test pins the level-independent half: the operator itself raises
-/// [`EvalError::DivisionByZero`], which the caller then downgrades. The
-/// statement-level halves -- fail under `ERROR_FOR_DIVISION_BY_ZERO`, warn 1365
+/// `NoColumns` warns, so this test pins the second run. The statement-level
+/// halves -- fail under `ERROR_FOR_DIVISION_BY_ZERO`, warn 1365
 /// and return NULL without it -- are asserted in
 /// `tidb-session/src/tests_core.rs` `division_by_zero`.
 #[test]
@@ -435,7 +433,6 @@ fn binop_numeric_source_zero_divisor_table() {
         ),
     ];
     for (lhs, op, rhs) in table {
-        // The warn-level answer, which `apply_binary` returns directly.
         assert_eq!(
             apply(op, lhs.clone(), rhs.clone()),
             Datum::Null,
@@ -450,20 +447,12 @@ fn binop_numeric_source_zero_divisor_table() {
 /// Go's arithmetic classes never see a string argument: `getFunction` reads
 /// `numericContextResultType` for both sides, and a string's numeric context
 /// is `ETReal`, so `newBaseBuiltinFuncWithTp` wraps it in
-/// `WrapWithCastAsReal` before the signature runs. `ops.rs` now does the same,
+/// `WrapWithCastAsReal` before the signature runs,
 /// so the first row -- the one whose operand is a genuine STRING -- answers
 /// Go's 2 instead of being refused.
 ///
-/// The two `Datum::Bytes` rows are answered now too. They used to be refused,
-/// because a hex/bit literal was once carried as `Datum::Bytes` as well, so
-/// the kind meant both "an ordinary byte string" (Go: `ETReal`, 2) and "a
-/// constant binary literal" (Go: `ETInt`, so `0x20000000000000 + 1` is
-/// 9007199254740993) and refusing was the safe half of an ambiguity.
-/// `binary_literal.rs::bytes_to_value` now gives the literal Go's own
-/// `KindBinaryLiteral`, so ONLY the byte-string meaning reaches here and the
-/// refusal had nothing left to protect -- while it did cost real answers:
-/// `SELECT VERSION() + 0` (Go: 8) and `SELECT DATABASE() + 0` (Go: 0) are
-/// `Datum::Bytes` operands and were hard statement errors.
+/// The two `Datum::Bytes` rows are ordinary byte strings; a hex or bit
+/// literal has Go's own `KindBinaryLiteral` and an ETInt context.
 #[test]
 fn binop_numeric_source_string_operand_rows() {
     // Go: 1 + '1' is 2, via the ETReal cast of the string.
@@ -490,8 +479,7 @@ fn binop_numeric_source_string_operand_rows() {
         ),
     ] {
         assert_eq!(
-            apply_binary(op, lhs.clone(), rhs.clone())
-                .unwrap_or_else(|e| panic!("{lhs:?} {op:?} {rhs:?}: {e:?}"))
+            apply(op, lhs.clone(), rhs.clone())
                 .to_f64()
                 .expect("numeric result")
                 .value,
@@ -502,7 +490,7 @@ fn binop_numeric_source_string_operand_rows() {
 }
 
 /// Regression test for the panic the temporal rows of `TestBinopNumeric`
-/// exposed: a `Time` or `Duration` operand reached `eval_binary`'s
+/// exposed: a `Time` or `Duration` operand reached an
 /// integer-only tail, whose `unreachable!` then aborted the statement -- and
 /// through a session, `SELECT dt * 0 FROM t` over a `DATETIME` column PANICKED
 /// and poisoned the catalog. It also covered every `TIME` column COMPARISON
@@ -522,10 +510,6 @@ fn binop_numeric_source_string_operand_rows() {
 fn temporal_operand_takes_gos_numeric_context() {
     let datetime = Datum::new_time(
         Time::from_date_checked(2020, 1, 2, 3, 4, 5, 0, TimeType::DateTime, 0).expect("datetime"),
-    );
-    let datetime6 = Datum::new_time(
-        Time::from_date_checked(2020, 1, 2, 3, 4, 5, 123_456, TimeType::DateTime, 6)
-            .expect("datetime(6)"),
     );
     let date = Datum::new_time(
         Time::from_date_checked(2020, 1, 2, 0, 0, 0, 0, TimeType::Date, 0).expect("date"),
@@ -569,14 +553,12 @@ fn temporal_operand_takes_gos_numeric_context() {
     );
 
     // fsp > 0 -> Go's ETDecimal, keeping the fractional digits.
+    let datetime6 = "cast('2020-01-02 03:04:05.123456' as datetime(6))";
     assert_eq!(
-        apply(BinaryOp::Mul, datetime6.clone(), Datum::Int(1)).label(),
+        super::e(&format!("{datetime6} * 1")),
         "DEC:20200102030405.123456"
     );
-    assert_eq!(
-        apply(BinaryOp::Mul, datetime6.clone(), Datum::Int(0)).label(),
-        "DEC:0.000000"
-    );
+    assert_eq!(super::e(&format!("{datetime6} * 0")), "DEC:0.000000");
 
     // A `TIME` comparison, which took the same panicking path.
     assert_eq!(
@@ -637,7 +619,7 @@ fn temporal_operand_takes_gos_numeric_context() {
 fn division_by_zero_signal_exists() {
     assert_eq!(e("1 / 0"), "NULL");
     assert!(matches!(
-        crate::ops::eval_binary(BinaryOp::Div, Datum::Int(1), Datum::Int(0)),
+        super::builtin("div", &[Datum::Int(1), Datum::Int(0)]),
         Ok(Datum::Null) | Err(EvalError::DivisionByZero)
     ));
 }

@@ -310,6 +310,8 @@ pub enum AggKind {
     Count,
     /// Go `AggSum`.
     Sum,
+    /// Go `AggAvg`: finalized from the matching SUM and COUNT state.
+    Avg,
     /// Go `AggMin`.
     Min,
     /// Go `AggMax`.
@@ -324,8 +326,9 @@ impl std::fmt::Display for AggKind {
             Self::CountStar => 0,
             Self::Count => 1,
             Self::Sum => 2,
-            Self::Min => 3,
-            Self::Max => 4,
+            Self::Avg => 3,
+            Self::Min => 4,
+            Self::Max => 5,
         };
         write!(f, "{value}")
     }
@@ -602,7 +605,11 @@ fn build_from_local(
     // TODO: Revisit dependency-check ownership. We currently validate/derive aggregate dependencies
     // in planner mview, but this may be moved to another stage (for example, MV creation-time checks)
     // after we evaluate end-to-end guarantees and maintenance cost.
-    let sum_to_count_expr_idx = map_sum_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
+    let mut sum_to_count_expr_idx = map_sum_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
+    let avg_dependencies = map_avg_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
+    for &[sum_idx, count_idx, _] in avg_dependencies.values() {
+        sum_to_count_expr_idx.insert(sum_idx, count_idx);
+    }
     let min_max_to_count_expr_idx = map_min_max_to_count_expr_dependencies(&local.agg_cols, &agg_arg_not_null_by_offset)?;
 
     // Patch delta offsets into AggInfos so executor can read delta payload by offset directly.
@@ -624,15 +631,25 @@ fn build_from_local(
         }
         match di.kind {
             AggKind::Sum => {
-                if !not_null(di.mv_offset) {
-                    let Some(&count_idx) = sum_to_count_expr_idx.get(&i) else {
-                        return Err(format!(
-                            "internal error: SUM at mv offset {} has no COUNT(expr) dependency",
-                            di.mv_offset
-                        ));
-                    };
+                // AVG also needs a count dependency for NOT NULL SUM,
+                // so SUM becomes NULL when the last row in a group is deleted.
+                if let Some(&count_idx) = sum_to_count_expr_idx.get(&i) {
                     deps.push(mv_column_offset_base + local.agg_cols[count_idx].info.mv_offset);
+                } else if !not_null(di.mv_offset) {
+                    return Err(format!(
+                        "internal error: SUM at mv offset {} has no COUNT(expr) dependency",
+                        di.mv_offset
+                    ));
                 }
+            }
+            AggKind::Avg => {
+                let Some(matches) = avg_dependencies.get(&i) else {
+                    return Err(format!(
+                        "internal error: AVG at mv offset {} has no resolved dependencies",
+                        di.mv_offset
+                    ));
+                };
+                deps.extend(matches.iter().map(|&idx| mv_column_offset_base + local.agg_cols[idx].info.mv_offset));
             }
             AggKind::Max | AggKind::Min => {
                 deps.push(delta_offset(&ac.added_count_delta_name)?);
@@ -880,6 +897,21 @@ fn extract_agg_infos_from_mv_select(sel: &SelectStmt) -> Result<(Vec<AggColInfo>
                 ac.arg_expr = args.first().map(strip_column_qualifier);
                 agg_cols.push(ac);
             }
+            "avg" => {
+                if args.len() != 1 {
+                    return Err("AVG must have exactly one argument for mview".to_owned());
+                }
+                if *distinct {
+                    return Err("AVG(DISTINCT ...) is not supported in mview".to_owned());
+                }
+                if !matches!(args.first(), Some(Expr::Column(_))) {
+                    return Err("AVG argument must be a column name for mview".to_owned());
+                }
+                // AVG is finalized from explicit SUM/COUNT state and never gets a delta column.
+                let mut ac = new(AggKind::Avg, arg_col_name(), String::new());
+                ac.arg_expr = args.first().cloned();
+                agg_cols.push(ac);
+            }
             lower @ ("max" | "min") => {
                 let (kind, upper) = if lower == "max" { (AggKind::Max, "MAX") } else { (AggKind::Min, "MIN") };
                 if !matches!(args.first(), Some(Expr::Column(_))) {
@@ -920,9 +952,8 @@ fn map_sum_to_count_expr_dependencies(
         let Some(arg_expr) = &ac.arg_expr else {
             return Err(format!("SUM aggregate argument is nil at mv offset {}", ac.info.mv_offset));
         };
-        let match_idx = agg_cols.iter().position(|cand| {
-            cand.info.kind == AggKind::Count && cand.arg_expr.as_ref().is_some_and(|cand| expr_structural_equal(arg_expr, cand))
-        });
+        let match_idx =
+            agg_cols.iter().position(|cand| cand.info.kind == AggKind::Count && aggregate_args_equal(ac, cand));
         let Some(match_idx) = match_idx else {
             return Err(format!(
                 "SUM expression {} at mv offset {} requires matching COUNT(expr) in SELECT list",
@@ -933,6 +964,41 @@ fn map_sum_to_count_expr_dependencies(
         sum_to_count_idx.insert(i, match_idx);
     }
     Ok(sum_to_count_idx)
+}
+
+/// Go master `mapAvgDependencies`: every AVG's first matching SUM, COUNT(expr)
+/// and COUNT(*) in SELECT-list order. For a NOT NULL AVG argument, COUNT(*)
+/// can replace COUNT(expr) because both counts are equivalent.
+fn map_avg_dependencies(
+    agg_cols: &[AggColInfo],
+    arg_not_null_by_offset: &HashMap<usize, bool>,
+) -> Result<HashMap<usize, [usize; 3]>, String> {
+    let mut avg_deps = HashMap::new();
+    let first = |kind: AggKind, arg_name: &str| {
+        agg_cols.iter().position(|ac| ac.info.kind == kind && ac.info.arg_col_name == arg_name)
+    };
+    for (i, ac) in agg_cols.iter().enumerate() {
+        if ac.info.kind != AggKind::Avg {
+            continue;
+        }
+        let requires = |what: &str| {
+            format!(
+                "AVG expression {} at mv offset {} requires matching {what}",
+                restore_expr(ac.arg_expr.as_ref()),
+                ac.info.mv_offset
+            )
+        };
+        let sum_idx = first(AggKind::Sum, &ac.info.arg_col_name).ok_or_else(|| requires("SUM(expr)"))?;
+        let count_star_idx = first(AggKind::CountStar, "");
+        let arg_not_null = arg_not_null_by_offset.get(&ac.info.mv_offset).copied().unwrap_or(false);
+        let count_idx = first(AggKind::Count, &ac.info.arg_col_name)
+            .or_else(|| count_star_idx.filter(|_| arg_not_null))
+            .ok_or_else(|| requires("COUNT(expr)"))?;
+        // `build_local` has refused a definition without COUNT(*).
+        let count_star_idx = count_star_idx.ok_or("materialized view definition must contain COUNT(*)")?;
+        avg_deps.insert(i, [sum_idx, count_idx, count_star_idx]);
+    }
+    Ok(avg_deps)
 }
 
 /// Go master `mapMinMaxToCountExprDependencies`: an optional first matching
@@ -996,7 +1062,7 @@ fn validate_agg_dependencies(
                 }
             }
             AggKind::Sum => {
-                // [self_delta] when SUM argument is NOT NULL; otherwise [self_delta, matched_count_expr_mv].
+                // [self_delta, matched_count_expr_mv] for nullable SUM or AVG state; otherwise [self_delta].
                 if deps.len() != 1 && deps.len() != 2 {
                     return Err(format!(
                         "SUM at mv offset {} expects dependencies [self_delta] or [self_delta, matched_count_expr_mv], got {}",
@@ -1012,6 +1078,23 @@ fn validate_agg_dependencies(
                         "SUM at mv offset {} has invalid matched_count_expr_mv offset {}",
                         ai.mv_offset, deps[1]
                     ));
+                }
+            }
+            AggKind::Avg => {
+                if deps.len() != 3 {
+                    return Err(format!(
+                        "AVG at mv offset {} expects dependencies [matching_sum_mv, matching_count_expr_mv, count_all_rows_mv], got {}",
+                        ai.mv_offset,
+                        tidb_goruntime::sprint_slice(deps)
+                    ));
+                }
+                for (dep_pos, &dep) in deps.iter().enumerate() {
+                    if dep < mv_column_offset_base || dep >= mv_column_end {
+                        return Err(format!(
+                            "AVG at mv offset {} has invalid dependency[{dep_pos}] offset {dep}",
+                            ai.mv_offset
+                        ));
+                    }
                 }
             }
             AggKind::Max | AggKind::Min => {
@@ -1076,6 +1159,16 @@ fn strip_column_qualifier(expr: &Expr) -> Expr {
     let mut expr = expr.clone();
     tidb_ast::Visitable::accept(&mut expr, &mut ColumnQualifierStripper);
     strip_all_parentheses(expr)
+}
+
+/// Go master `aggregateArgsEqual`: column arguments have been resolved
+/// against the single base table, so their lowercase names decide rather than
+/// the spelling.
+fn aggregate_args_equal(lhs: &AggColInfo, rhs: &AggColInfo) -> bool {
+    if !lhs.info.arg_col_name.is_empty() && !rhs.info.arg_col_name.is_empty() {
+        return lhs.info.arg_col_name == rhs.info.arg_col_name;
+    }
+    matches!((&lhs.arg_expr, &rhs.arg_expr), (Some(lhs), Some(rhs)) if expr_structural_equal(lhs, rhs))
 }
 
 /// Go master `exprStructuralEqual`: equality up to the outer parentheses
@@ -1223,7 +1316,8 @@ fn build_m_log_delta_select(
 
     for ac in agg_cols {
         match ac.info.kind {
-            AggKind::CountStar => {}
+            // The row count was added above. AVG is derived from SUM/COUNT state.
+            AggKind::CountStar | AggKind::Avg => {}
             AggKind::Count => {
                 let Some(arg) = &ac.arg_expr else {
                     return Err("COUNT aggregate argument is nil for mview".to_owned());
@@ -1323,7 +1417,8 @@ fn build_merge_source_select(
     add_delta_col(DELTA_CNT_STAR_NAME, &mut fields);
     for ac in agg_cols {
         match ac.info.kind {
-            AggKind::CountStar => {}
+            // The row-count delta was added above. AVG has no delta payload.
+            AggKind::CountStar | AggKind::Avg => {}
             AggKind::Max | AggKind::Min => {
                 for name in [&ac.delta_name, &ac.added_count_delta_name, &ac.removed_value_delta, &ac.removed_count_delta] {
                     add_delta_col(name, &mut fields);
@@ -1563,6 +1658,7 @@ fn build_full_update_agg_expr(sctx: Parse<'_>, ac: &AggColInfo) -> Result<String
             }
             Ok(format!("MIN({})", col_expr(&ac.info.arg_col_name)))
         }
+        AggKind::Avg => Err(format!("unsupported agg kind {} for full-update", ac.info.kind)),
     }
 }
 

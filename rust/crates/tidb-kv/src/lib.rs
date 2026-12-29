@@ -125,7 +125,7 @@ pub use inner_txn::{
 pub use iteration::{next_until, walk_mem_buffer, KvIterator, KvRetriever};
 pub use key::{key_range_slice_mem_usage, Entry, Key, KeyRange};
 pub use key_flags::{AssertionState, FlagsOp, KeyFlags};
-pub use keyspace::{is_system_keyspace, is_user_keyspace, KernelType, SYSTEM_KEYSPACE};
+pub use keyspace::{is_system_ks, is_user_ks, SYSTEM_KEYSPACE};
 pub use kv_api::{
     CopErrorResponse,
     batch_get_value, get_value, Client, ClientSendOption, Driver, EmptyIterator, EmptyRetriever,
@@ -134,10 +134,11 @@ pub use kv_api::{
     StagingHandle, Storage, StorageWithPd, Transaction,
 };
 pub use kv_contract::{
+    DmlRunawayChecker,
     find_keys_in_stage, new_copr_request_limiter, new_query_cop_store_limiter,
     set_txn_entry_size_limit, set_txn_total_size_limit, txn_entry_size_limit, txn_total_size_limit,
     CoprRequestLimiter, CoprocessorRequestAdjuster, IsolationLevel, Paging, PartitionIdAndRanges,
-    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, StoreType, TxnWriteLevel, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
+    PartitionedKeyRanges, Priority, QueryCopStoreLimiter, Request, RequestType, RunawayChecker, RunawayCheckerDeriver, StoreLabel, StoreType, TxnWriteLevel, WriteRunawayChecker, DEFAULT_TXN_ENTRY_SIZE_LIMIT,
     DEFAULT_TXN_TOTAL_SIZE_LIMIT, GLOBAL_REPLICA_SCOPE, SUPER_LARGE_TXN_SIZE, UNCOMMITTED_INDEX_KV_FLAG,
 };
 pub use kv_request::{
@@ -156,7 +157,7 @@ pub use new_txn::{
 };
 pub use option::{
     get_internal_source_type, OptionKey, PessimisticLockResourceGroupTagger, ReplicaReadType,
-    RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, KeyspaceSqlDigestTagger, StatementKvContext, StatementTagger,
+    RequestSource, RpcInterceptorOption, SnapshotReadOptions, SnapshotRuntimeStatsHandle, SqlDigestTagger, KeyspaceSqlDigestTagger, StatementKvContext, WriteRunawayPolicy, StatementTagger,
     StatementKvContextCell, StatementLockDetails, StatementResourceGroupTagger, StatementTaggers, TxnSizeLimits, INTERNAL_DDL_NOTIFIER,
     INTERNAL_DIST_TASK, INTERNAL_IMPORT_INTO, INTERNAL_LOAD_DATA, INTERNAL_TIMER,
     INTERNAL_TXN_ADMIN, INTERNAL_TXN_BACKFILL_DDL_PREFIX, INTERNAL_TXN_BIND_INFO,

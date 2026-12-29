@@ -1,0 +1,493 @@
+## charset_option_order
+create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin
+alter table t convert to character set utf8mb4 collate utf8mb4_general_ci, default character set utf8mb4 collate utf8mb4_unicode_ci
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+drop table t
+create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin
+alter table t convert to character set utf8mb4 collate utf8mb4_general_ci, default character set utf8mb4 collate utf8mb4_unicode_ci, rename column a to b
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `b` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+drop table t
+create table t(a varchar(10) character set latin1)
+alter table t convert to character set utf8mb4, rename column a to b
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `b` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## convert_after_rename
+create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin
+alter table t rename column a to x, add index ix(x), convert to character set utf8mb4 collate utf8mb4_general_ci
+=> ERR 8200 Unsupported converting collation of column 'a' from 'utf8mb4_bin' to 'utf8mb4_general_ci' when index is defined on it.
+show index from t
+=> RS 
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t
+create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin
+alter table t rename column a to x, add c int after x, convert to character set utf8mb4 collate utf8mb4_general_ci
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `x` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `c` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+drop table t
+create table t(a varchar(10)) charset utf8mb4 collate utf8mb4_bin
+alter table t rename column a to x, add c varchar(10) after x, convert to character set utf8mb4 collate utf8mb4_general_ci
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `x` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL,\n  `c` varchar(10) COLLATE utf8mb4_general_ci DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+## column_dependencies
+create table t(a int, b int, c int)
+alter table t modify column c int first, add column d int first
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `d` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t
+create table t(a int, b int, c int)
+alter table t modify column c int first, add column d int first, add index id(d)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `d` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  KEY `id` (`d`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t
+create table t(a int)
+alter table t rename column a to a, add index ia(a)
+alter table t rename column a to A, add index ia2(a)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  KEY `ia` (`a`),\n  KEY `ia2` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t
+create table t(a int, b int)
+alter table t rename column b to x, add unique index ix(x)
+show columns from t
+=> RS a|int|YES||NULL|;x|int|YES|UNI|NULL|
+drop table t
+create table t(a int, b int)
+alter table t rename column b to x, add index ix(x)
+show columns from t
+=> RS a|int|YES||NULL|;x|int|YES|MUL|NULL|
+drop table t
+create table t(a int, unrelated int)
+insert into t values(1,2)
+alter table t add column c int default 1, add index ic(c), modify column unrelated bigint
+admin check table t
+drop table t
+create table t(a int, unrelated int)
+insert into t values(1,2)
+alter table t add column c int default 1, add index ic(c), add index iexpr((a + 1))
+admin check table t
+drop table t
+create table t(a int,b int)
+insert into t values(1,2)
+alter table t add column c int not null default 3, add index ic(c)
+select c from t force index(ic) where c=3
+=> RS 3
+alter table t add column d int default 4 first, add column e int default 5 after d, add index ide(d,e)
+alter table t add index ih(h), add column h int default 8
+select * from t
+=> RS 4|5|1|2|3|8
+alter table t rename column b to x, add index ix(x), add column f int default 6 after x
+select job_type from information_schema.ddl_jobs limit 4
+=> RS add column /* subjob */;add index /* subjob */;alter table multi-schema change;modify column /* subjob */
+select * from t use index(ix) where x=2
+=> RS 4|5|1|2|6|3|8
+alter table t add index ig(g), drop column a, add column g int default 7
+admin check table t
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `d` int DEFAULT '4',\n  `e` int DEFAULT '5',\n  `x` int DEFAULT NULL,\n  `f` int DEFAULT '6',\n  `c` int NOT NULL DEFAULT '3',\n  `h` int DEFAULT '8',\n  `g` int DEFAULT '7',\n  KEY `ic` (`c`),\n  KEY `ide` (`d`,`e`),\n  KEY `ih` (`h`),\n  KEY `ix` (`x`),\n  KEY `ig` (`g`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+select * from t
+=> RS 4|5|2|6|3|8|7
+## column_added_after_an_added_column
+create table t(a int)
+insert into t values (1)
+alter table t add column b int after a, add column c int after b
+select * from t
+=> RS 1|NULL|NULL
+alter table t add column e int after d, add column d int
+=> ERR 1054 Unknown column 'd' in 't'
+alter table t add column d int, add column e int after d
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  `e` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## primary_key_dependency
+create table t(a int,b int)
+insert into t values(1,2)
+alter table t add column c int not null default 1, add primary key(a,c)
+select a,c from t force index(`primary`) where a=1
+=> RS 1|1
+insert into t(a,b) values(1,3)
+=> ERR 1062 Duplicate entry '1-1' for key 't.PRIMARY'
+drop table t
+create table t(a int,b int)
+insert into t values(1,2)
+alter table t add primary key(a,c) nonclustered, add column c int not null default 1
+select a,c from t force index(`primary`) where a=1
+=> RS 1|1
+insert into t(a,b) values(1,3)
+=> ERR 1062 Duplicate entry '1-1' for key 't.PRIMARY'
+drop table t
+create table t(a int,b int)
+insert into t values(1,2)
+alter table t add column c int not null default 1, add index ic(c), add primary key(a,c) nonclustered
+select a from t force index(ic) where c=1
+=> RS 1
+insert into t(a,b) values(1,3)
+=> ERR 1062 Duplicate entry '1-1' for key 't.PRIMARY'
+admin check table t
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int NOT NULL,\n  `b` int DEFAULT NULL,\n  `c` int NOT NULL DEFAULT '1',\n  KEY `ic` (`c`),\n  PRIMARY KEY (`a`,`c`) /*T![clustered_index] NONCLUSTERED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table t
+create table t(a int,b int)
+insert into t values(1,2),(1,3)
+alter table t add column c int default 1, add primary key(a,c)
+=> ERR 1171 All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use UNIQUE instead
+alter table t add column c int not null default 1, add primary key(a,c)
+=> ERR 1062 Duplicate entry '1-1' for key 't.PRIMARY'
+alter table t add column c int not null default 1, add primary key(c) clustered
+=> ERR 8200 Unsupported multi schema change for dependent primary key
+alter table t rename column b to x, add primary key(x)
+=> ERR 8200 Unsupported multi schema change for dependent primary key
+select * from t order by b
+=> RS 1|2;1|3
+show index from t
+=> RS 
+admin check table t
+## index_dependencies
+create table t(a int not null, unique index ua(a))
+alter table t modify column a int null, alter index ua invisible
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  UNIQUE KEY `ua` (`a`) /*!80000 INVISIBLE */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+admin check table t
+drop table t
+create table t(a int, index ia(a))
+alter table t rename index ia to IA, drop index ia
+=> ERR 8200 Unsupported operate same index 'ia'
+alter table t rename index ia to ia, drop index ia
+show index from t
+=> RS 
+drop table t
+create table t(a int,b int) partition by hash(a) partitions 2
+insert into t values(3,4)
+alter table t add column c int default 1 first, add unique index u(c) global
+select * from t
+=> RS 1|3|4
+insert into t(a) values(2)
+=> ERR 1062 Duplicate entry '1' for key 't.u'
+admin check table t
+drop table t
+create table t(a int,b int) partition by hash(a) partitions 2
+insert into t values(3,4)
+alter table t add column c int default 1 after a, add unique index u(c) global
+select * from t
+=> RS 3|1|4
+insert into t(a) values(2)
+=> ERR 1062 Duplicate entry '1' for key 't.u'
+admin check table t
+drop table t
+create table t(a int,b int) partition by hash(a) partitions 2
+insert into t values(3,4)
+alter table t add column c int not null default 1, add primary key(c) nonclustered global
+select * from t
+=> RS 3|4|1
+insert into t(a) values(2)
+=> ERR 1062 Duplicate entry '1' for key 't.PRIMARY'
+admin check table t
+drop table t
+create table t(a int,b int)
+insert into t values(1,2),(3,4)
+alter table t add column c int default 1, add index ie1((a + 1), c), add index ie2((b + 1), c)
+select b from t force index(ie1) where a+1=2 and c=1
+=> RS 2
+select a from t force index(ie2) where b+1=5 and c=1
+=> RS 3
+admin check table t
+drop table t
+create table t(a int)
+insert into t values(1),(2)
+alter table t add g int as (a+1) stored, add index ig(g)
+=> ERR 8200 Unsupported multi schema change for dependent generated column
+alter table t add c int, add g int as (c+1), add index ig(g)
+=> ERR 8200 Unsupported multi schema change for dependent generated column
+alter table t add column g int as (a+1) virtual, add index ig(g)
+=> ERR 8200 Unsupported multi schema change for dependent generated column
+alter table t add column c int default 1, add index imix((a+1),c)
+select a from t force index(imix) where a+1=2 and c=1
+=> RS 1
+admin check table t
+## expression_indexes
+create table t (a int)
+insert into t values (1), (2)
+alter table t add index ((a + 1)), add index ((a + 2))
+=> ERR 8200 Unsupported operate same index 'expression_index'
+alter table t add index e1((a + 1)), add index e2((a + 2))
+alter table t add column c int, add index iexpr((a + 1))
+select a, c from t force index(iexpr) where a + 1 = 2
+=> RS 1|NULL
+admin check table t
+## check_constraint
+create table t(b int)
+insert into t values (1)
+set global tidb_enable_check_constraint = 1
+alter table t add c int default 2, add constraint chk check (b > 0)
+=> ERR 8200 Unsupported multi schema change for add check constraint
+set global tidb_enable_check_constraint = 0
+alter table t add c int default 2, add constraint chk check (b > 0)
+show warnings
+=> RS Warning|1105|tidb_enable_check_constraint is off
+set global tidb_enable_check_constraint = 1
+alter table t add d int default 3, alter check chk enforced
+=> ERR 8200 Unsupported multi schema change for alter check constraint
+set global tidb_enable_check_constraint = 0
+alter table t add d int default 3, alter check chk enforced
+show warnings
+=> RS Warning|1105|tidb_enable_check_constraint is off
+select c, d from t
+=> RS 2|3
+## dependency_errors
+create table t1(i int, j int)
+alter table t1 drop column j, add column j int
+=> ERR 1060 Duplicate column name 'j'
+alter table t1 drop column j, rename column i to j
+=> ERR 1060 Duplicate column name 'j'
+alter table t1 change column i j int, change column j i int
+=> ERR 1060 Duplicate column name 'j'
+create table t(a int,b int)
+insert into t values (1,2),(2,3)
+alter table t add column c int default 1, add index ih(a) using hypo, add unique index uc(c)
+=> ERR 8200 Unsupported multi schema change for hypothetical index
+alter table t add column c int default 1, add index ih(a) using hypo
+=> ERR 8200 Unsupported multi schema change for hypothetical index
+alter table t add c int,add d int as (c+1)
+=> ERR 8200 Unsupported multi schema change for dependent generated column
+alter table t add c int,add index ie((c+1))
+=> ERR 8200 Unsupported multi schema change for dependent expression index
+alter table t add c int,add index ip(c) where a>0
+=> ERR 8200 Unsupported multi schema change for dependent index option
+alter table t add c int,add index ih(c) using hypo
+=> ERR 8200 Unsupported multi schema change for hypothetical index
+alter table t rename column a to a2, add index idx(a2), modify column b int after a
+=> ERR 1054 Unknown column 'a' in 't'
+alter table t rename column a to a2, add index idx(a2), change column b b2 int after a
+=> ERR 1054 Unknown column 'a' in 't'
+alter table t add d int after c,add c int
+=> ERR 1054 Unknown column 'c' in 't'
+alter table t drop b,add c int after b,add index ic(c)
+=> ERR 1054 Unknown column 'b' in 't'
+alter table t rename column b to x,add index ix(x),add index ib(b)
+=> ERR 1072 Key column 'b' doesn't exist in table
+alter table t drop column b,add column c int after b
+=> ERR 8200 Unsupported operate same column 'b'
+alter table t drop column b, add index ib(b)
+=> ERR 8200 Unsupported operate same column 'b'
+alter table t drop column b, add index ib(b), add column c int, add index ic(c)
+=> ERR 8200 Unsupported operate same column 'b'
+alter table t drop column b, rename column b to x
+=> ERR 8200 Unsupported operate same column 'b'
+alter table t add index i(a), add index i(b)
+=> ERR 8200 Unsupported operate same index 'i'
+alter table t add column c int, add column c int
+=> ERR 8200 Unsupported operate same column 'c'
+alter table t drop column a, drop column b
+=> ERR 1090 You can't delete all columns with ALTER TABLE; use DROP TABLE instead
+alter table t add column if not exists a int,add index ia2(a),modify column b bigint
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  `b` bigint DEFAULT NULL,\n  KEY `ia2` (`a`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## unsupported_specifications
+create table t(a int, b datetime) partition by hash(a) partitions 2
+alter table t add c int remove partitioning
+=> ERR 8200 Unsupported multi schema change for alter table remove partitioning
+alter table t add c int, set tiflash replica 1
+=> ERR 8200 Unsupported multi schema change for set tiflash replica
+alter table t add c int, ttl = b + interval 1 day
+=> ERR 8200 Unsupported multi schema change for alter table ttl
+alter table t add c int, placement policy pp
+=> ERR 8200 Unsupported multi schema change for alter table placement
+alter table t add c int, add columnar index idx(b) using inverted
+=> ERR 8200 Unsupported multi schema change for add columnar index
+alter table t add c int partition p0 placement policy pp
+=> ERR 8200 Unsupported multi schema change for alter table partition placement
+alter table t add c int, auto_random_base = 100
+=> ERR 8200 Unsupported multi schema change for rebase auto_random ID
+alter table t add c int, shard_row_id_bits = 1
+=> ERR 8200 Unsupported multi schema change for shard row ID
+alter table t add c int, add partition partitions 2
+=> ERR 8200 Unsupported multi schema change for alter table reorganize partition
+alter table t add c int, coalesce partition 1
+=> ERR 8200 Unsupported multi schema change for alter table reorganize partition
+alter table t add c int, truncate partition p0
+=> ERR 8200 Unsupported multi schema change for truncate partition
+alter table t add c int, cache
+=> ERR 8200 Unsupported multi schema change for alter table cache
+alter table t add c int, nocache
+=> ERR 8200 Unsupported multi schema change for alter table nocache
+alter table t add c int, rename to t2
+=> ERR 8200 Unsupported multi schema change for rename table
+alter table t add c int, auto_id_cache 5
+=> ERR 8200 Unsupported multi schema change for modify auto id cache
+alter table t add c int, stats_options = default
+=> ERR 8200 Unsupported Unsupported/unknown ALTER TABLE specification
+alter table t add c int, attributes = 'merge_option=allow'
+=> ERR 8200 Unsupported multi schema change for alter table attributes
+alter table t add c int, lock = none, algorithm = instant
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  `b` datetime DEFAULT NULL,\n  `c` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\nPARTITION BY HASH (`a`) PARTITIONS 2
+## invisible_implicit_primary_key
+create table t(a int)
+alter table t add c int not null default 1, add unique index uc(c) invisible
+=> ERR 3522 A primary key index cannot be invisible
+alter table t add c varchar(10)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int DEFAULT NULL,\n  `c` varchar(10) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## dependency_rollback
+create table t(a int,b int)
+insert into t values(1,2),(2,2)
+alter table t add c int default 1,add unique index ic(c)
+=> ERR 1062 Duplicate entry '1' for key 't.ic'
+alter table t rename column b to x,add unique index ix(x)
+=> ERR 1062 Duplicate entry '2' for key 't.ix'
+select * from t order by a
+=> RS 1|2;2|2
+show index from t
+=> RS 
+admin check table t
+## materialized_view_indexes
+set tidb_mview_enable=on
+create table t(a int not null,b int not null,index ia(a))
+create materialized view log on t(a,b)
+create materialized view mv(a,minb,cnt) refresh fast next now() as select a,min(b),count(1) from t group by a
+alter table t add c int,add index ic(c),drop index ia
+=> ERR 8200 Unsupported DROP INDEX on base table index ia required by materialized view mv for MIN/MAX fast refresh
+alter table t add c int,add index iac(a,c),drop index ia
+alter table t add d int, alter index iac invisible
+=> ERR 8200 Unsupported ALTER INDEX INVISIBLE on base table index iac required by materialized view mv for MIN/MAX fast refresh
+alter table t add d int,add index ib(b)
+show create table t
+=> RS t|CREATE TABLE `t` (\n  `a` int NOT NULL,\n  `b` int NOT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  KEY `iac` (`a`,`c`),\n  KEY `ib` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## rollback_add_foreign_key
+create table p(id int primary key)
+insert into p values(1)
+create table ch(pid int, index ip(pid))
+insert into ch values(1),(1)
+alter table ch add unique index uc(c), add constraint fk foreign key(pid) references p(id), add c int default 1
+=> ERR 1062 Duplicate entry '1' for key 'ch.uc'
+show create table ch
+=> RS ch|CREATE TABLE `ch` (\n  `pid` int DEFAULT NULL,\n  KEY `ip` (`pid`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+admin check table ch
+drop table ch
+create table ch(pid int)
+insert into ch values(1),(1)
+alter table ch add unique index uc(c), add constraint fk foreign key(pid) references p(id), add c int default 1
+=> ERR 1062 Duplicate entry '1' for key 'ch.uc'
+show create table ch
+=> RS ch|CREATE TABLE `ch` (\n  `pid` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+admin check table ch
+## rollback_drop_foreign_key
+create table p(id int primary key)
+insert into p values(1)
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references p(id))
+insert into child values(1,10),(1,10)
+alter table child drop foreign key fk, drop index ip, add unique index ux(v)
+=> ERR 1062 Duplicate entry '10' for key 'child.ux'
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL,\n  KEY `ip` (`pid`),\n  CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `p` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into child values(999,20)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `p` (`id`))
+admin check table child
+alter table child drop foreign key fk, drop index ip
+show index from child
+=> RS 
+insert into child values(999,20)
+## foreign_key_projection
+create table parent(id int primary key)
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))
+alter table child drop index ip, drop foreign key fk
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into child values(1,10)
+drop table child
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))
+alter table child drop index ip, drop foreign key fk, add index ix(v)
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL,\n  KEY `ix` (`v`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table child
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))
+alter table child drop index ip, add index j(pid)
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL,\n  KEY `j` (`pid`),\n  CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into child values(1,10)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`))
+drop table child
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))
+alter table child add index j(pid), drop index ip
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL,\n  KEY `j` (`pid`),\n  CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table child
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))
+alter table child drop index ip, add index j(pid), add index k(v)
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL,\n  KEY `j` (`pid`),\n  KEY `k` (`v`),\n  CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+drop table child
+create table child(pid int,v int,index ip(pid),constraint fk foreign key(pid) references parent(id))
+alter table child add index j(pid), drop index ip, add index k(v)
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `pid` int DEFAULT NULL,\n  `v` int DEFAULT NULL,\n  KEY `j` (`pid`),\n  KEY `k` (`v`),\n  CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+insert into child values(1,10)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`))
+## foreign_key_with_its_index
+create table parent(id int primary key)
+create table child(pid int)
+alter table child add constraint fk foreign key (pid) references parent(id)
+insert into child values(1)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fk` FOREIGN KEY (`pid`) REFERENCES `parent` (`id`))
+select job_type from information_schema.ddl_jobs limit 3
+=> RS add foreign key /* subjob */;add index /* subjob */;alter table multi-schema change
+alter table child add index other(pid), add column c int
+alter table child drop index fk, drop index other
+=> ERR 1553 Cannot drop index 'fk': needed in a foreign key constraint
+alter table child drop index other, add column d int
+admin check table child
+drop table child
+create table child(b int, index ib(b), constraint fk foreign key (b) references parent(id))
+alter table child rename column b to x, drop index ib
+=> ERR 1553 Cannot drop index 'ib': needed in a foreign key constraint
+alter table child add index ib2(b)
+alter table child rename column b to x, drop index ib
+insert into child(x) values(1)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`child`, CONSTRAINT `fk` FOREIGN KEY (`x`) REFERENCES `parent` (`id`))
+show create table child
+=> RS child|CREATE TABLE `child` (\n  `x` int DEFAULT NULL,\n  KEY `ib2` (`x`),\n  CONSTRAINT `fk` FOREIGN KEY (`x`) REFERENCES `parent` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+create table p(a int, index ia(a))
+create table c(a int, foreign key (a) references p(a))
+alter table p rename column a to x, drop index ia
+=> ERR 1553 Cannot drop index 'ia': needed in a foreign key constraint
+alter table child drop column x, drop foreign key fk
+=> ERR 1090 can't drop only column x in table child
+alter table child drop foreign key fk, drop column x
+=> ERR 1090 can't drop only column x in table child
+alter table p add index ia2(a)
+alter table p rename column a to x, drop index ia
+insert into c values(1)
+=> ERR 1452 Cannot add or update a child row: a foreign key constraint fails (`test`.`c`, CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`x`))
+show create table p
+=> RS p|CREATE TABLE `p` (\n  `x` int DEFAULT NULL,\n  KEY `ia2` (`x`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+show create table c
+=> RS c|CREATE TABLE `c` (\n  `a` int DEFAULT NULL,\n  KEY `fk_1` (`a`),\n  CONSTRAINT `fk_1` FOREIGN KEY (`a`) REFERENCES `p` (`x`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## merge_before_rename
+create table t (a int, b int)
+insert into t values (1, 2)
+alter table t rename column b to x, add index ix(x), add index ia(a)
+select x from t force index(ia) where a=1
+=> RS 2
+select a from t force index(ix) where x=2
+=> RS 1
+select job_type from information_schema.ddl_jobs limit 3
+=> RS add index /* subjob */;alter table multi-schema change;modify column /* subjob */
+create table tt(a int, b int)
+alter table tt add index ta(a), add column c int, add unique index tb(b), add column d int
+select job_type from information_schema.ddl_jobs limit 4
+=> RS add column /* subjob */;add column /* subjob */;add index /* subjob */;alter table multi-schema change
+## defaults_of_added_indexed_columns
+create table t(a int, b int default 0, u int, unique key(a,b))
+insert into t(a) values (1),(2),(3),(4)
+alter table t add column c int not null, add index ic(c)
+select a, c from t force index(ic) where c = 0 order by a
+=> RS 1|0;2|0;3|0;4|0
+alter table t add column d varchar(32) default (date_format('2020-01-02', '%Y-%m-%d')), add index id(d)
+=> ERR 3770 Default value expression of column 'd' contains a disallowed function: `date_format with disallowed args`.
+alter table t add column e enum('x','y') not null, add index ie(e)
+select a, e from t force index(ie) where e = 'x' order by a
+=> RS 1|x;2|x;3|x;4|x
+alter table t drop column u, add column f int default 1 first, add index iff(f)
+select * from t order by a
+=> RS 1|1|0|0|x;1|2|0|0|x;1|3|0|0|x;1|4|0|0|x
+admin check table t

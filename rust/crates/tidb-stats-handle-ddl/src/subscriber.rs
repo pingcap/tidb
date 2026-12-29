@@ -59,7 +59,7 @@ impl Subscriber<'_> {
         sctx: &C,
         change: &SchemaChangeEvent,
     ) -> Result<(), SqlExecError> {
-        match change.action_type() {
+        match change.get_type() {
             ActionType::ACTION_CREATE_TABLE => {
                 let info = change.get_create_table_info();
                 for id in get_physical_ids(sctx, info)? {
@@ -143,7 +143,7 @@ impl Subscriber<'_> {
             // global statistics by the deltas; Go ignores the rest.
             ActionType::ACTION_EXCHANGE_TABLE_PARTITION => {
                 let (global_table_info, original_part_info, original_table_info) =
-                    change.exchange_partition_info();
+                    change.get_exchange_partition_info();
                 self.update_global_table_stats_4_exchange_partition(
                     sctx,
                     global_table_info,

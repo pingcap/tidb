@@ -254,50 +254,6 @@ fn since_zero_date(vals: &[Datum], cols: &dyn Columns, unit: TimestampInterval) 
     Ok(Datum::Int(ret))
 }
 
-/// Go determines a temporal `DATE_ADD` result's FSP from the argument
-/// `FieldType`s while building the function. A string/numeric date result is
-/// different: its string signature prints no fraction for a whole-second
-/// answer and six digits otherwise, so it returns `None` here and lets the
-/// value choose that final rendering.
-pub(crate) fn date_add_result_fsp(
-    unit: &str,
-    date_type: Option<&tidb_datatype::FieldType>,
-    amount_type: Option<&tidb_datatype::FieldType>,
-) -> Option<u32> {
-    use tidb_datatype::EvalType;
-
-    let date_type = date_type?;
-    if !matches!(
-        date_type.eval_type(),
-        EvalType::Datetime | EvalType::Timestamp | EvalType::Duration
-    ) {
-        return None;
-    }
-    let field_fsp = |field_type: &tidb_datatype::FieldType| {
-        u32::try_from(field_type.decimal().clamp(0, 6)).unwrap_or(0)
-    };
-    if matches!(
-        unit.to_ascii_uppercase().as_str(),
-        "MICROSECOND"
-            | "SECOND_MICROSECOND"
-            | "MINUTE_MICROSECOND"
-            | "HOUR_MICROSECOND"
-            | "DAY_MICROSECOND"
-    ) {
-        return Some(6);
-    }
-    let interval_fsp = if unit.eq_ignore_ascii_case("SECOND") {
-        match amount_type.map(tidb_datatype::FieldType::eval_type) {
-            Some(EvalType::String | EvalType::Real | EvalType::Json) => 6,
-            Some(EvalType::Decimal) => amount_type.map_or(0, field_fsp),
-            _ => 0,
-        }
-    } else {
-        0
-    };
-    Some(field_fsp(date_type).max(interval_fsp))
-}
-
 // Go baseDateArithmetical.addDate sends out-of-range calendar results
 // through handleInvalidTimeError (the statement's truncation error group).
 pub(crate) fn date_arithmetic_overflow(ctx: &dyn Columns) -> Result<Datum, EvalError> {

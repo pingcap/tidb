@@ -146,10 +146,19 @@ impl PeerService {
         if let Some(user) = &dag.user {
             let name = user.user_name.as_deref().unwrap_or("");
             let host = user.user_host.as_deref().unwrap_or("");
-            let (auth_user, auth_host) = self
-                .privileges
-                .matching_account(name, host)
-                .unwrap_or_else(|| (name.to_owned(), host.to_owned()));
+            // `user_host` keeps the wire's old meaning, the client's host:
+            // it is resolved to the authenticated account here.
+            // Go `privileges.SkipWithGrant`.
+            let skip_with_grant = tidb_config::config_tree::config::get_global_config().security.skip_grant_table;
+            let (auth_user, auth_host) = if skip_with_grant {
+                session.enable_privilege_bypass();
+                (name.to_owned(), host.to_owned())
+            } else {
+                self.privileges.log_ensure_active_user(name);
+                self.privileges
+                    .match_identity(name, host, false, tidb_session::domain::configured_user_store::lookup_addr)
+                    .ok_or_else(|| format!("cannot resolve identity {name}@{host} for cluster request"))?
+            };
             session.set_user(tidb_parser::auth::UserIdentity::authenticated(name, host, &auth_user, &auth_host));
         }
         session.attach_privileges(self.privileges.clone());
@@ -168,7 +177,8 @@ impl PeerService {
             .map_err(|e| e.to_string())?,
         );
         // Go `core.NewPBPlanBuilder(sctx, is, req.Ranges).Build(executors)`.
-        let ctx = tidb_sessionctx::StmtContext::for_query().with_time_zone(zone.clone());
+        let ctx = tidb_sessionctx::StmtContext::for_query()
+            .init_from_pb_flag_and_tz(dag.flags.unwrap_or(0), zone.clone());
         let plan = tidb_executor::coprocessor::PBPlanBuilder::new(&ctx, &request.ranges)
             .build(&dag.executors)?;
         let result = match &plan.node {
@@ -464,7 +474,11 @@ mod tests {
                 Ok(session)
             }),
             processes,
-            PrivilegeRegistry::default(),
+            // The accounts whose requests the tests send: the node resolves
+            // each to a row of its own.
+            PrivilegeRegistry::bootstrapped_from(
+                ["diagnostic", "summary_reader", "summary_v2"].map(|user| (user.into(), "%".into(), String::new())),
+            ),
             None,
         ));
         let mut local = tidb_domain_serverinfo::serverinfo::ServerInfo::default();
@@ -1281,6 +1295,25 @@ mod tests {
             .unwrap();
     }
 
+    /// Go `CoprocessorDAGHandler.buildDAGExecutor`: a request whose account
+    /// this node doesn't know is refused, not run as the name it gave.
+    #[test]
+    fn a_cluster_request_of_an_unknown_account_is_refused() {
+        // A catalog holds its store's domain only while a session of it lives.
+        let store = Session::new_on_mock_store();
+        let service = PeerService::new(
+            store_sessions(&store),
+            ProcessRegistry::default(),
+            PrivilegeRegistry::bootstrapped_from([("known".into(), "127.0.0.%".into(), String::new())]),
+            None,
+        );
+        let response = |user| service.handle(request(scan(Some(user), tipb::EncodeType::TypeDefault)));
+        assert_eq!(response("known").other_error, "");
+        let refused = response("unknown");
+        assert_eq!(refused.other_error, "cannot resolve identity unknown@127.0.0.1 for cluster request");
+        assert!(refused.data.is_empty());
+    }
+
     /// Go `deadlocksTableRetriever.retrieve` refuses on the node the
     /// request reaches; its coprocessor handler answers the denial as the
     /// response's `OtherError`, which copr reports as `other error: ...`
@@ -1301,6 +1334,31 @@ mod tests {
             "{}",
             error.message
         );
+    }
+
+    /// Go `CoprocessorDAGHandler.buildDAGExecutor`'s `InitFromPBFlagAndTz`:
+    /// the node evaluates under the sending statement's flags, so a strict
+    /// INSERT ... SELECT fails where a SELECT only warns.
+    #[test]
+    fn a_cluster_request_runs_under_its_statements_flags() {
+        let mut session = Session::new();
+        let processes = ProcessRegistry::default();
+        session.attach_process(
+            7,
+            processes.register(7, "root".into(), "127.0.0.1:1".into(), "test".into(), None),
+        );
+        let _served = serve_own_status_port(&mut session, processes, |session| {
+            session.set_process_privilege(true)
+        });
+        session.set_process_privilege(true);
+        session.run("CREATE TABLE test.ids (id BIGINT)").unwrap();
+        for (predicate, refusal) in [("ID / 0 > 1", "Division by 0"), ("ID > CONCAT(ID, 'x')", "Truncated incorrect DOUBLE value: '7x'")] {
+            let select = format!("SELECT ID FROM information_schema.CLUSTER_PROCESSLIST WHERE {predicate}");
+            session.run(&select).unwrap();
+            let error = session.run(&format!("INSERT INTO test.ids {select}")).unwrap_err();
+            assert!(error.to_string().contains(refusal), "{predicate}: {error}");
+            session.run(&format!("INSERT IGNORE INTO test.ids {select}")).unwrap();
+        }
     }
 
     /// Go `TableReaderExecutor` on the `kv.TiDB` store, as a Go tidb-server

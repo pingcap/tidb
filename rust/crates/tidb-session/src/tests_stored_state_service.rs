@@ -77,7 +77,21 @@ impl crate::domain_services::AnalyzePlanService for Unreached {
         unreachable!("a SET plans no ANALYZE")
     }
 
-    fn analyze_version_matches(&self, _physical_id: i64, _table: &tidb_model::TableInfo, _version: i64) -> bool {
+    fn exec_rows(
+        &self,
+        _ctx: &tidb_gocontext::Context,
+        _sql: &str,
+        _args: &[tidb_sqlescape::SqlArg],
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, DriverError> {
+        unreachable!("a SET plans no ANALYZE")
+    }
+
+    fn analyze_version_matches(
+        &self,
+        _physical_ids: &[i64],
+        _table: &tidb_model::TableInfo,
+        _version: i64,
+    ) -> Result<bool, DriverError> {
         unreachable!("a SET plans no ANALYZE")
     }
 }
@@ -103,13 +117,15 @@ fn domain_with_sysvars(sysvars: FakeSysvars) -> DomainServices {
         ddl: Arc::new(Unreached),
         accounts: Arc::new(Unreached),
         sysvars: Arc::new(sysvars),
-        analyze: Arc::new(|_: &Session| -> Box<dyn AnalyzeService> {
-            unreachable!("a SET analyzes nothing")
-        }),
+        analyze: crate::domain_services::AnalyzeStatsHandle {
+            exec: Arc::new(|_: &Session| -> Box<dyn AnalyzeService> {
+                unreachable!("a SET analyzes nothing")
+            }),
+            plan: Arc::new(Unreached),
+        },
         stats: Arc::new(|_: &Session| -> Box<dyn StatsStatementService> {
             unreachable!("a SET changes no statistics")
         }),
-        analyze_plan: Arc::new(Unreached),
         domain: std::sync::Weak::new(),
     }
 }
@@ -213,8 +229,8 @@ mod analyze {
     /// The planner's `Analyze` for `sql`.
     fn plan(session: &mut Session, sql: &str) -> tidb_planner::plan_builder::analyze::Analyze {
         let stmt = tidb_parser::parse(sql).unwrap();
-        match session.compile_statement(&stmt).unwrap() {
-            crate::identity::CompiledExecutor::Analyze(plan, _) => *plan,
+        match session.compile_statement(&stmt).unwrap().as_ref().and_then(|compiled| compiled.plan()) {
+            Some(tidb_planner::common_plans::Plan::Analyze(plan)) => (**plan).clone(),
             _ => panic!("{sql} plans an Analyze"),
         }
     }

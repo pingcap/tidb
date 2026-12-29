@@ -26,7 +26,7 @@ use tidb_jemalloc as _;
 use std::sync::{Arc, OnceLock};
 use tidb_goruntime::sync::{Mutex, RwLock};
 use tidb_goruntime::proc::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use tidb_resourcemanager_scheduler::{Command, CpuScheduler, Scheduler};
 use tidb_resourcemanager_util::{
@@ -205,7 +205,7 @@ fn exec(pool: &PoolContainer, command: Command) {
     if command == Command::Hold {
         return;
     }
-    let elapsed = elapsed_nanos(pool.pool.last_tuner_ts());
+    let elapsed = tidb_resourcemanager_util::elapsed_nanos(pool.pool.last_tuner_ts());
     let minimum = MIN_SCHEDULER_INTERVAL_NANOS.load(std::sync::atomic::Ordering::Relaxed);
     if elapsed <= minimum as i128 {
         return;
@@ -243,13 +243,6 @@ fn exec(pool: &PoolContainer, command: Command) {
             pool.pool.tune(next);
         }
         Command::Hold => {}
-    }
-}
-
-fn elapsed_nanos(since: SystemTime) -> i128 {
-    match SystemTime::now().duration_since(since) {
-        Ok(elapsed) => elapsed.as_nanos() as i128,
-        Err(error) => -(error.duration().as_nanos() as i128),
     }
 }
 

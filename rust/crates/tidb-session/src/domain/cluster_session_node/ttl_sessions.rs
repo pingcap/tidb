@@ -23,6 +23,11 @@ use tidb_ttl_ttlworker::{InfoSchemaRef, Row, SessionVars, Store, TtlSessionConte
 use super::sessions::{ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor};
 use super::Domain;
 
+/// The session's `name` as a number, `default` when it is not one.
+pub(super) fn read_number<T: std::str::FromStr>(state: &ClusterStatsSessionState, name: &str, default: T) -> T {
+    read_system(state, name).ok().and_then(|value| value.parse().ok()).unwrap_or(default)
+}
+
 pub(super) fn read_system(state: &ClusterStatsSessionState, name: &str) -> Result<String, String> {
     state
         .with_session(|session| {
@@ -45,6 +50,16 @@ pub(super) fn read_global(state: &ClusterStatsSessionState, name: &str) -> Resul
                 .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
         })
         .map_err(|error| error.to_string())
+}
+
+/// Go `SessionVars.SetSystemVar(name, value)` on the session.
+pub(super) fn write_system(state: &ClusterStatsSessionState, name: &str, value: impl Into<String>) -> Result<(), tidb_sqlexec::SqlExecError> {
+    state.with_session(|session| {
+        session
+            .session
+            .set_internal_system_var(name, value.into())
+            .map_err(|error| tidb_domain_core::sys_session::stats_session_error(format!("{error:?}")))
+    })
 }
 
 fn location_of(state: &ClusterStatsSessionState) -> TimeZone {
@@ -221,10 +236,7 @@ impl SessionVars for TtlClusterSessionContext {
     }
 
     fn retry_limit(&self) -> i64 {
-        read_system(&self.state, tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
+        read_number(&self.state, tidb_vardef::tidb_vars::TIDB_RETRY_LIMIT, tidb_vardef::defaults::DEF_TIDB_RETRY_LIMIT)
     }
 
     fn enable_1pc(&self) -> bool {
@@ -247,10 +259,7 @@ impl SessionVars for TtlClusterSessionContext {
     }
 
     fn distsql_scan_concurrency(&self) -> i64 {
-        read_system(&self.state, tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY)
+        read_number(&self.state, tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY, tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY)
     }
 
     fn enable_paging(&self) -> bool {

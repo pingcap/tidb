@@ -143,12 +143,6 @@ fn cluster_session(
         .ok_or_else(|| NotifierError::Message("wrong notifier session implementation".to_owned()))
 }
 
-fn run_auto_analyze(global_vars: &tidb_domain::global_sysvars::GlobalSysvars) -> bool {
-    global_vars
-        .get(tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE)
-        .map_or(true, |value| value.eq_ignore_ascii_case("ON"))
-}
-
 fn finish_stats_handler(
     event: &tidb_ddl_notifier::SchemaChangeEvent,
     result: Result<(), NotifierError>,
@@ -216,114 +210,12 @@ fn build_notifier_with(
     }
 
     let queue = factory.auto_analyze_priority_queue(stats_lease);
-    let global_vars = factory.global_vars.clone();
     let priority_handler: Handler = Arc::new(move |_, event| {
-        use tidb_model::ActionType;
-        use tidb_stats_handle_autoanalyze_priorityqueue::{DdlHandleError, PriorityQueueDdlEvent};
-
-        let queue_event = match event.action_type() {
-            ActionType::ACTION_ADD_INDEX => {
-                let (table, _, analyzed) = event.get_add_index_info();
-                PriorityQueueDdlEvent::AddIndex {
-                    table_id: table.id,
-                    analyzed,
-                }
+        queue.handle_ddl_event(event).map_err(|error| match error {
+            tidb_stats_handle_autoanalyze_priorityqueue::DdlHandleError::NotReadyRetryLater => {
+                NotifierError::NotReadyRetryLater
             }
-            ActionType::ACTION_TRUNCATE_TABLE => {
-                let (_, dropped) = event.get_truncate_table_info();
-                PriorityQueueDdlEvent::TruncateTable {
-                    dropped_ids: dropped.physical_table_ids(),
-                }
-            }
-            ActionType::ACTION_DROP_TABLE => PriorityQueueDdlEvent::DropTable {
-                dropped_ids: event.get_drop_table_info().physical_table_ids(),
-            },
-            ActionType::ACTION_TRUNCATE_TABLE_PARTITION => {
-                let (table, _, dropped) = event.get_truncate_partition_info();
-                PriorityQueueDdlEvent::TruncatePartition {
-                    table_id: table.id,
-                    dropped_partition_ids: dropped
-                        .definitions
-                        .snapshot()
-                        .into_iter()
-                        .map(|definition| definition.id)
-                        .collect(),
-                }
-            }
-            ActionType::ACTION_DROP_TABLE_PARTITION => {
-                let (table, dropped) = event.get_drop_partition_info();
-                PriorityQueueDdlEvent::DropPartition {
-                    table_id: table.id,
-                    dropped_partition_ids: dropped
-                        .definitions
-                        .snapshot()
-                        .into_iter()
-                        .map(|definition| definition.id)
-                        .collect(),
-                }
-            }
-            ActionType::ACTION_REORGANIZE_PARTITION => {
-                let (table, _, dropped) = event.get_reorganize_partition_info();
-                PriorityQueueDdlEvent::ReorganizePartition {
-                    table_id: table.id,
-                    dropped_partition_ids: dropped
-                        .definitions
-                        .snapshot()
-                        .into_iter()
-                        .map(|definition| definition.id)
-                        .collect(),
-                }
-            }
-            ActionType::ACTION_ALTER_TABLE_PARTITIONING => {
-                let (old_table_id, table, _) = event.get_add_partitioning_info();
-                PriorityQueueDdlEvent::AlterTablePartitioning {
-                    old_table_id,
-                    new_table_id: table.id,
-                }
-            }
-            ActionType::ACTION_REMOVE_PARTITIONING => {
-                let (old_table_id, table, dropped) = event.get_remove_partitioning_info();
-                PriorityQueueDdlEvent::RemovePartitioning {
-                    old_table_id,
-                    dropped_partition_ids: dropped
-                        .definitions
-                        .snapshot()
-                        .into_iter()
-                        .map(|definition| definition.id)
-                        .collect(),
-                    new_table_id: table.id,
-                }
-            }
-            ActionType::ACTION_EXCHANGE_TABLE_PARTITION => {
-                let (table, partition, standalone) = event.exchange_partition_info();
-                let old_partition_id = partition
-                    .definitions
-                    .snapshot()
-                    .first()
-                    .expect("exchange event has one partition")
-                    .id;
-                PriorityQueueDdlEvent::ExchangePartition {
-                    partitioned_table_id: table.id,
-                    old_partition_id,
-                    old_standalone_table_id: standalone.id,
-                    new_standalone_table_id: Some(old_partition_id),
-                }
-            }
-            ActionType::ACTION_DROP_SCHEMA => {
-                let mut dropped_ids = Vec::new();
-                for table in &event.get_drop_schema_info().tables {
-                    dropped_ids.extend(table.partitions.iter().map(|partition| partition.id));
-                    dropped_ids.push(table.id);
-                }
-                PriorityQueueDdlEvent::DropSchema { dropped_ids }
-            }
-            _ => PriorityQueueDdlEvent::Other,
-        };
-        queue
-            .handle_ddl_event(run_auto_analyze(&global_vars), &queue_event)
-            .map_err(|error| match error {
-                DdlHandleError::NotReadyRetryLater => NotifierError::NotReadyRetryLater,
-            })
+        })
     });
     notifier.register_handler(PRIORITY_QUEUE_HANDLER_ID, priority_handler);
 
@@ -335,35 +227,12 @@ fn build_notifier_with(
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_stats_handler, run_auto_analyze};
+    use super::finish_stats_handler;
     use tidb_ddl_notifier::{NotifierError, SchemaChangeEvent};
-    use tidb_domain::global_sysvars::GlobalSysvars;
-
-    #[test]
-    fn auto_analyze_gate_reads_each_global_change() {
-        let globals = GlobalSysvars::new();
-        assert!(run_auto_analyze(&globals));
-
-        globals
-            .set(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
-                "OFF".to_owned(),
-            )
-            .unwrap();
-        assert!(!run_auto_analyze(&globals));
-
-        globals
-            .set(
-                tidb_vardef::tidb_vars::TIDB_ENABLE_AUTO_ANALYZE,
-                "ON".to_owned(),
-            )
-            .unwrap();
-        assert!(run_auto_analyze(&globals));
-    }
 
     #[test]
     fn stats_handler_marks_a_failed_event_processed_like_go() {
-        let event = SchemaChangeEvent::flashback_cluster();
+        let event = SchemaChangeEvent::new_flashback_cluster_event();
         assert!(finish_stats_handler(
             &event,
             Err(NotifierError::Message("subscriber failed".to_owned())),

@@ -28,6 +28,7 @@ use tidb_datatype::{
     MysqlSet, Time, TimeType,
 };
 use tidb_sqlkiller::SqlKiller;
+use tidb_stats::analyze::HistogramOptions;
 use tidb_stats::histogram::{merge_part_top_n_and_hist_to_global, Histogram};
 use tidb_stats::TopN;
 
@@ -154,11 +155,15 @@ fn assert_histogram_order(tc: &TypeCase) {
     assert_eq!(tc.lo.compare(&tc.hi, Collation::Binary).unwrap(), std::cmp::Ordering::Less, "{}: fixture lo must sort before hi", tc.name);
 }
 
-fn merge(top_ns: &[TopN], hists: &[Histogram], ft: &FieldType, num_top_n: u32, exp: i64, is_index: bool) -> (Option<TopN>, Histogram) {
+fn histogram_options(num_top_n: u64, num_buckets: u64, allow_top_n_pruning: bool) -> HistogramOptions {
+    HistogramOptions { num_buckets, num_top_n, allow_top_n_pruning, ..HistogramOptions::default() }
+}
+
+fn merge(top_ns: &[TopN], hists: &[Histogram], ft: &FieldType, opts: HistogramOptions, is_index: bool) -> (Option<TopN>, Histogram) {
     let killer = SqlKiller::default();
     let top_n_refs: Vec<_> = top_ns.iter().map(Some).collect();
     let hist_refs: Vec<_> = hists.iter().map(Some).collect();
-    merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &top_n_refs, &hist_refs, ft, num_top_n, exp, is_index).unwrap()
+    merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &top_n_refs, &hist_refs, ft, opts, is_index).unwrap()
 }
 
 /// Go `TestMergeRebuildsNonPromotedTopNAcrossTypes`: a TopN value that
@@ -171,7 +176,7 @@ fn test_merge_rebuilds_non_promoted_top_n_across_types() {
         let p0_hist = Histogram::new(1, 1, 0, 0, &tc.ft, 32, 0);
         let mut p1_hist = Histogram::new(1, 1, 0, 0, &tc.ft, 32, 0);
         p1_hist.append_bucket(tc.hi.clone(), tc.hi.clone(), 10, 10);
-        let (g_top_n, g_hist) = merge(&[p0_top_n, TopN::new(0)], &[p0_hist, p1_hist], &tc.ft, 1, 2, false);
+        let (g_top_n, g_hist) = merge(&[p0_top_n, TopN::new(0)], &[p0_hist, p1_hist], &tc.ft, histogram_options(1, 2, false), false);
         let mut total = g_hist.buckets.last().map_or(0, |bucket| bucket.count);
         if let Some(top_n) = &g_top_n {
             total += top_n.total_count() as i64;
@@ -196,7 +201,7 @@ fn test_merge_index_path_across_types() {
         let mut p1_hist = Histogram::new(1, 2, 0, 0, &blob, 32, 0);
         p1_hist.append_bucket(Datum::Bytes(lo.clone()), Datum::Bytes(lo.clone()), 3, 3);
         p1_hist.append_bucket(Datum::Bytes(hi.clone()), Datum::Bytes(hi.clone()), 10, 7);
-        let (g_top_n, _) = merge(&[p0_top_n, TopN::new(0)], &[p0_hist, p1_hist], &blob, 3, 2, true);
+        let (g_top_n, _) = merge(&[p0_top_n, TopN::new(0)], &[p0_hist, p1_hist], &blob, histogram_options(3, 2, true), true);
         let g_top_n = g_top_n.expect("a global TopN");
         let mut by_key: HashMap<Vec<u8>, u64> = HashMap::new();
         for m in g_top_n.entries() {
@@ -223,7 +228,7 @@ fn test_merge_aggregates_both_values_across_types() {
         let mut p1_hist = Histogram::new(1, 2, 0, 0, &tc.ft, 32, 0);
         p1_hist.append_bucket(tc.lo.clone(), tc.lo.clone(), 3, 3);
         p1_hist.append_bucket(tc.hi.clone(), tc.hi.clone(), 10, 7);
-        let (g_top_n, _) = merge(&[p0_top_n, TopN::new(0)], &[p0_hist, p1_hist], &tc.ft, 4, 2, false);
+        let (g_top_n, _) = merge(&[p0_top_n, TopN::new(0)], &[p0_hist, p1_hist], &tc.ft, histogram_options(4, 2, false), false);
         let g_top_n = g_top_n.unwrap_or_else(|| panic!("{}: a global TopN", tc.name));
         let mut by_key: HashMap<Vec<u8>, u64> = HashMap::new();
         for m in g_top_n.entries() {

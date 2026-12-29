@@ -131,7 +131,10 @@ impl ColumnResolver for FoldModeResolver<'_> {
         self.base.resolve_default_in_query(path)
     }
 
-    fn resolve_values(&self, path: &[tidb_ast::Name]) -> Option<(usize, FieldType)> {
+    fn resolve_values(
+        &self,
+        path: &[tidb_ast::Name],
+    ) -> Result<Option<(usize, FieldType)>, tidb_exprctx::EvalError> {
         self.base.resolve_values(path)
     }
 

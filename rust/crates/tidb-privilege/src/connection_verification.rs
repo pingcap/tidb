@@ -244,16 +244,30 @@ impl UserPrivileges<'_> {
                 return (info, Err(VerificationError::AccessDenied));
             }
         }
-        // Login a locked account is not allowed: a ROLE is a `mysql.user`
-        // row with `account_locked = 'Y'` and an empty password.
+        // A migrated session must remain usable even if the password expired
+        // after login.
+        self.check_account(user, host, request.default_password_lifetime, !session_token)
+    }
+
+    /// Go `UserPrivileges.checkAccount`: a locked account is refused (a ROLE
+    /// is a `mysql.user` row with `account_locked = 'Y'` and an empty
+    /// password), and so is an expired password unless the server puts the
+    /// session in the sandbox.
+    pub fn check_account(
+        &self,
+        user: &str,
+        host: &str,
+        default_password_lifetime: i64,
+        check_expiration: bool,
+    ) -> (VerificationInfo, Result<(), VerificationError>) {
+        let mut info = VerificationInfo::default();
         if self.handle.is_role(user, host) {
+            tidb_logutil::bg_logger()
+                .info(&format!("Access denied for authUser '{user}'@'{host}'. Account is locked."), &[]);
             return (info, Err(VerificationError::AccountLocked));
         }
-        // Skip checking password expiration if the session is migrated from
-        // another session. Otherwise, the user cannot log in or execute
-        // statements after migration.
-        if !session_token {
-            match self.handle.check_password_expired(user, host, request.default_password_lifetime) {
+        if check_expiration {
+            match self.handle.check_password_expired(user, host, default_password_lifetime) {
                 Ok(in_sandbox_mode) => info.in_sandbox_mode = in_sandbox_mode,
                 Err(_) => return (info, Err(VerificationError::PasswordExpired)),
             }

@@ -20,7 +20,7 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
-use tidb_datatype::{BinaryLiteralIntOutcome, Datum, Decimal};
+use tidb_datatype::{BinaryLiteralIntOutcome, Datum};
 
 use tidb_exprctx::context::EvalError;
 
@@ -66,31 +66,6 @@ pub(crate) fn integer_cmp(lhs: Integer, rhs: Integer) -> Ordering {
         (Integer::Unsigned(_), Integer::Signed(b)) if b < 0 => Ordering::Greater,
         (Integer::Unsigned(a), Integer::Signed(b)) => a.cmp(&(b as u64)),
     }
-}
-
-pub(crate) fn integer_bits(value: Integer) -> u64 {
-    match value {
-        Integer::Signed(value) => value as u64,
-        Integer::Unsigned(value) => value,
-    }
-}
-
-pub(crate) fn integer_to_decimal(value: Integer) -> Decimal {
-    match value {
-        Integer::Signed(value) => Decimal::from_int(value),
-        Integer::Unsigned(value) => Decimal::from_uint(value),
-    }
-}
-
-pub(crate) fn integer_to_f64(value: Integer) -> f64 {
-    match value {
-        Integer::Signed(value) => value as f64,
-        Integer::Unsigned(value) => value as f64,
-    }
-}
-
-pub(crate) fn bool_int(value: bool) -> Datum {
-    Datum::Int(i64::from(value))
 }
 
 /// A value's truth in SQL boolean context: source `Datum.ToBool`, which is the
@@ -273,4 +248,73 @@ pub(crate) fn binary_literal_value(value: &tidb_datatype::BinaryLiteral) -> u64 
             value
         }
     }
+}
+
+/// Coerces a scalar to the `ETReal` comparison/function domain used by TiDB
+/// when a string and a number meet.  The string case ports the numeric-prefix
+/// consumption performed by `types.StrToFloat`: leading ASCII whitespace and
+/// sign, digits, an optional fractional component, and a complete optional
+/// exponent are accepted; everything after that prefix is ignored.  No prefix
+/// is zero.  A string cut short raises `1292 Truncated incorrect DOUBLE
+/// value` ([`raise_truncated_double`]).  A kind with no numeric value (`Raw`,
+/// a vector, NULL) is an error, as Go `Datum.ToFloat64` answers.
+pub(crate) fn to_f64_with_mysql_string(
+    v: &Datum,
+    ctx: &dyn tidb_exprctx::context::Columns,
+) -> Result<f64, EvalError> {
+    match v {
+        Datum::String(s) => bytes_to_f64(s.bytes(), ctx),
+        Datum::Bytes(s) => bytes_to_f64(s, ctx),
+        other => other
+            .to_f64()
+            .map(|converted| converted.value)
+            .map_err(|_| EvalError::Unsupported("numeric argument conversion")),
+    }
+}
+
+/// `types.StrToFloat` over the RAW BYTES of a SQL string.
+///
+/// Go strings are byte slices, so `StrToFloat` scans a `latin1`/`binary`
+/// payload exactly as it scans a UTF-8 one: `ABS(0x3132FF)` is 12, not 0.
+/// Decoding lossily is equivalent AND total here, because every byte an
+/// invalid sequence can hold is a byte the numeric-prefix scan stops on
+/// anyway -- so U+FFFD ends the prefix precisely where the raw byte would.
+/// That leaves one implementation of the prefix rule instead of a decode
+/// that can fail and a fallback that has to guess.
+///
+/// `is_function_cast` is TRUE because that is the flag the expression engine
+/// reaches this conversion with: a string operand of a real-typed builtin or
+/// comparison is wrapped in `WrapWithCastAsReal`, and
+/// `builtinCastStringAsRealSig.evalReal` calls `types.StrToFloat(ctx, val,
+/// true)`. The flag changes nothing about the VALUE, only whether the EMPTY
+/// string counts as truncated -- and captured, an empty string raises no
+/// warning at all where `'abc' + 1` raises 1292.
+pub(crate) fn bytes_to_f64(
+    bytes: &[u8],
+    ctx: &dyn tidb_exprctx::context::Columns,
+) -> Result<f64, EvalError> {
+    let converted = tidb_datatype::str_to_float(bytes, true);
+    if converted.event.is_some() {
+        raise_truncated_double(ctx, &tidb_datatype::float_warning_input(bytes))?;
+    }
+    Ok(converted.value)
+}
+
+/// Go `ErrTruncatedWrongVal.GenWithStackByArgs("DOUBLE", s)` at warning
+/// level: `1292 Truncated incorrect DOUBLE value: '<s>'`.
+///
+/// `s` is the string AFTER `strings.TrimSpace`, because `StrToFloat` trims
+/// before handing the value to `getValidFloatPrefix`, and both of that
+/// function's raise sites name the trimmed form (captured: a padded
+/// `' 12abc '` warns about `'12abc'`, and a padded `' 12 '` does not warn).
+///
+/// Go raises this ONCE PER EVALUATION, so a query with three rows and two
+/// coercing sites records six warnings, not one (captured:
+/// `SELECT ABS(a), a+0 FROM t` over three rows lists all six). Nothing here
+/// deduplicates, for the same reason.
+pub(crate) fn raise_truncated_double(
+    ctx: &dyn tidb_exprctx::context::Columns,
+    text: &str,
+) -> Result<(), EvalError> {
+    crate::expression_errors::handle_truncate(ctx, &tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", &text))
 }

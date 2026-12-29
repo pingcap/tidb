@@ -78,7 +78,7 @@ pub fn get_hash_aggs(
         return Vec::new();
     }
     let can_push_down_to_mpp = ctx.should_check_tiflash_push_down(la.base.has_tiflash())
-        && check_can_push_down_to_mpp(&la.agg_funcs, &la.group_by_items, ctx.blacklist, &push_down_reporter(ctx.session));
+        && check_can_push_down_to_mpp(&la.agg_funcs, &la.group_by_items, ctx.sctx.expr_pushdown_blacklist(), &push_down_reporter(Some(ctx.sctx)));
     if prop.task_tp == TaskType::Mpp && !can_push_down_to_mpp {
         return Vec::new();
     }
@@ -178,7 +178,10 @@ fn try_to_get_mpp_hash_aggs(
         // If there are no available partition cols, but still have group by items, that means group by items are all expressions or constants.
         // To avoid mess, we don't do any one-phase aggregation in this case.
         // If this is a skew distinct group agg, skip generating 1-phase agg, because skew data will cause performance issue
-        if !partition_cols.is_empty() && !ctx.enable_skew_distinct_agg {
+        if !partition_cols.is_empty() {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SKEW_DISTINCT_AGG);
+        }
+        if !partition_cols.is_empty() && !ctx.sctx.enable_skew_distinct_agg() {
             let child_prop = PhysicalProperty {
                 mpp_partition_tp: MppPartitionType::Hash,
                 mpp_partition_cols: partition_cols.clone(),

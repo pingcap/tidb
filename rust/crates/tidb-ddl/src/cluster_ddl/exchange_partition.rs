@@ -530,7 +530,7 @@ pub(super) fn on_exchange_table_partition(
     let mut write = update_version_and_table_info_with_check(txn, active, &mut standalone, &mut [], true)?;
     async_notify_event(
         txn,
-        SchemaChangeEvent::exchange_partition(
+        SchemaChangeEvent::new_exchange_partition_event(
             partitioned.clone_like_go(),
             event_partition_info(vec![definition]),
             original_standalone,
@@ -972,8 +972,8 @@ fn exchange_refusal(proto: &'static TerrorError, message: impl Into<String>) -> 
     ))
 }
 
-/// Pinned Go `checkFieldTypeCompatible`.
-fn exchange_field_type_compatible(left: &FieldType, right: &FieldType) -> bool {
+/// Go `checkFieldTypeCompatible`.
+fn check_field_type_compatible(left: &FieldType, right: &FieldType) -> bool {
     const COMPARED_FLAGS: u32 = FieldTypeFlags::UNSIGNED
         | FieldTypeFlags::AUTO_INCREMENT
         | FieldTypeFlags::NOT_NULL
@@ -985,6 +985,7 @@ fn exchange_field_type_compatible(left: &FieldType, right: &FieldType) -> bool {
     let length_compatible = left.flen() == right.flen()
         || (left.code() != tidb_datatype::FieldTypeCode::Bit && left.storage_length() != tidb_datatype::VAR_STORAGE_LEN);
     left.code() == right.code()
+        && left.geometry_type() == right.geometry_type()
         && left.decimal() == right.decimal()
         && left.charset_name() == right.charset_name()
         && left.collation_name() == right.collation_name()
@@ -1099,7 +1100,8 @@ fn check_exchange_partition_table_def_compatible(partitioned: &TableInfo, standa
         }
         if source.name.lowercase() != target.name.lowercase()
             || source.hidden != target.hidden
-            || !exchange_field_type_compatible(&source.field_type, &target.field_type)
+            || !check_field_type_compatible(&source.field_type, &target.field_type)
+            || (source.has_srid, source.srid) != (target.has_srid, target.srid)
             || source.generated_expr_string != target.generated_expr_string
             || source.state != SchemaState::PUBLIC
             || target.state != SchemaState::PUBLIC

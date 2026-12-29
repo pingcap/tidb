@@ -414,6 +414,22 @@ impl ClusterDdl for FixtureDdl<'_> {
         tidb_ddl::executor::alter_placement_policy(self, statement, context)
     }
 
+    fn create_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        tidb_ddl::executor::create_affinity_table_group(self, stmt, context)
+    }
+
+    fn drop_affinity_table_group(
+        &self,
+        stmt: &tidb_ast::DropAffinityTableGroupStmt,
+        context: &dyn tidb_ddl_build::session_context::DdlSessionContext,
+    ) -> Result<ClusterDdlReport, MysqlError> {
+        tidb_ddl::executor::drop_affinity_table_group(self, stmt, context)
+    }
+
     fn create_placement_policy(
         &self,
         statement: &tidb_ast::CreatePlacementPolicyStmt,

@@ -408,6 +408,10 @@ async fn send_flashback_to_version_rpc<S: tikv_client::PdClient>(
 }
 
 impl<S: tikv_client::PdClient> RegionStore for TikvRegionStore<S> {
+    fn region_cache_store(&self) -> Option<&dyn crate::driver::tikv_store::RegionCacheStore> {
+        Some(&self.store)
+    }
+
     fn split_regions(
         &self,
         ctx: &tidb_gocontext::Context,

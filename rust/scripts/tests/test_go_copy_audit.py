@@ -148,6 +148,15 @@ class GoCopyAudit(unittest.TestCase):
         two = COMPARE.format(name="compare", trim="cut_spaces", decode="next_rune", weigh="rank", order="Relation")
         self.assertIn(("same", "a::compare@one.rs a::compare@two.rs"), self.found({"a/src/one.rs": one, "a/src/two.rs": two}))
 
+    def test_a_copy_go_has_too(self):
+        rust = {"a/src/lib.rs": "/// Go `addRule`.\n" + ADD + "/// Go `putRule`.\n" + EDITED}
+        body = "func %s(rule *Rule) error {\n\tif err := rule.Valid(); err != nil {\n\t\treturn err\n\t}\n\treturn insert(rule)\n}\n"
+        go = {"pkg/a/a.go": "package a\n" + body % "addRule" + body % "putRule"}
+        self.assertEqual({kind for kind, _ in self.found(rust, go)} - {"idle"}, set())
+        # Go's two do different work.
+        go["pkg/a/a.go"] = "package a\n" + body % "addRule" + "func putRule(a int) int {\n\treturn a*2 + weigh(a)\n}\n"
+        self.assertEqual({kind for kind, _ in self.found(rust, go)} - {"idle"}, {"near"})
+
     def test_an_edited_copy_in_one_crate(self):
         self.assertIn(("near", "a::add_rule a::put_rule"), self.found({"a/src/lib.rs": ADD + EDITED}))
 

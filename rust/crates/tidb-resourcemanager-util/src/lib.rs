@@ -32,6 +32,15 @@ pub static MIN_SCHEDULER_INTERVAL_NANOS: AtomicI64 = AtomicI64::new(200_000_000)
 /// Maximum concurrency increase over a pool's original size.
 pub static MAX_OVERCLOCK_COUNT: AtomicI32 = AtomicI32::new(1);
 
+/// Go `time.Since(since)`: negative when the clock went back.
+#[must_use]
+pub fn elapsed_nanos(since: SystemTime) -> i128 {
+    match SystemTime::now().duration_since(since) {
+        Ok(elapsed) => elapsed.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    }
+}
+
 /// A tunable goroutine-pool equivalent.
 pub trait GoroutinePool: Send + Sync {
     /// Releases the pool and waits for its workers.

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use tidb_table::tables::{AddRecordOpt, UpdateRecordOpt};
 use std::collections::BTreeMap;
 #[allow(unused_imports)]
 use tidb_table::tables::nonpublic_columns::*;
@@ -109,18 +110,14 @@ fn writes_carry_nonpublic_columns_like_go() {
     assert_eq!(table.writable_columns().map(|(offset, _)| offset).collect::<Vec<_>>(), vec![0, 1, 2, 3]);
     let ctx = crate::StmtContext::for_dml(false, false, false);
     let handle = table
-        .insert_row_with_row_id_checked(&mut store, &[Datum::Int(1), Datum::Int(5)], None, 0, &ctx, false)
+        .add_record(&store, &[Datum::Int(1), Datum::Int(5)], None, AddRecordOpt::new(), &ctx)
         .unwrap();
     let row = stored(&mut table, &mut store, &handle);
     assert_eq!(row.get(&3), Some(&Datum::Int(7)));
     assert_eq!(row.get(&4), Some(&Datum::Int(5)));
 
     table
-        .update_row_with_old_context(&mut store, &handle,
-            Some(&[Datum::Int(1), Datum::Int(5)]),
-            &[Datum::Int(1), Datum::Int(9)],
-            &ctx,
-        )
+        .update_row(&store, &handle, &[Datum::Int(1), Datum::Int(5)], &[Datum::Int(1), Datum::Int(9)], UpdateRecordOpt::new(), &ctx)
         .unwrap();
     let row = stored(&mut table, &mut store, &handle);
     assert_eq!(row.get(&2), Some(&Datum::Int(9)));
@@ -131,16 +128,27 @@ fn writes_carry_nonpublic_columns_like_go() {
     let mut later = table_with(tidb_model::SchemaState::DELETE_ONLY);
     assert_eq!(later.writable_columns().map(|(offset, _)| offset).collect::<Vec<_>>(), vec![0, 1, 3]);
     let handle = later
-        .insert_row_with_row_id_checked(&mut store, &[Datum::Int(2), Datum::Int(3)],
-            Some(2),
-            0,
-            &ctx,
-            false,
-        )
+        .add_record(&store, &[Datum::Int(2), Datum::Int(3)], Some(2), AddRecordOpt::new(), &ctx)
         .unwrap();
     let row = stored(&mut later, &mut store, &handle);
     assert_eq!(row.get(&3), None);
     assert_eq!(row.get(&4), Some(&Datum::Int(3)));
+}
+
+/// Go `TestMultiSchemaChangeDependencyDML`'s "sparse writable columns": a
+/// written value stays at its column's metadata offset past a delete-only
+/// column, and an explicit `_tidb_rowid` behind the public columns is none.
+#[test]
+fn a_write_row_keeps_metadata_offsets_across_a_gap() {
+    let table = table_with(tidb_model::SchemaState::DELETE_ONLY);
+    let ctx = crate::StmtContext::for_dml(false, false, false);
+    let row = [Datum::Int(2), Datum::Int(3), Datum::Int(99)];
+    let flags = tidb_exprctx::Columns::type_flags(&ctx);
+    let zone = tidb_exprctx::Columns::time_zone(&ctx);
+    assert_eq!(
+        table.insert_write_row(&row, &ctx, Some(&ctx), flags, &zone).unwrap().unwrap(),
+        [Datum::Int(2), Datum::Int(3), Datum::Null, Datum::Int(3)]
+    );
 }
 
 /// Go `mlogTable` (`pkg/table/tables/mview_log.go`): the MV log rows a base
@@ -186,11 +194,11 @@ fn mview_log_rows_follow_go_master() {
     let row = |a: i64, b: i64, c: i64| [Datum::Int(a), Datum::Int(b), Datum::Int(c)];
     let mut insert = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Insert).unwrap();
     let marker = insert.take_removed_conflict();
-    insert.add_record(&mut store, &row(1, 10, 100), false, marker, false, &ctx).unwrap();
+    insert.add_record(&mut store, &row(1, 10, 100), false, marker, &ctx).unwrap();
     let mut update = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Update).unwrap();
     // `b` (offset 1) assigned: logged; only `c` (offset 2): not.
-    update.update_record(&mut store, &row(1, 10, 100), &row(1, 11, 100), &|offset| offset == 1, false, &ctx).unwrap();
-    update.update_record(&mut store, &row(1, 11, 100), &row(1, 11, 101), &|offset| offset == 2, false, &ctx).unwrap();
+    update.update_record(&mut store, &row(1, 10, 100), &row(1, 11, 100), &|offset| offset == 1, &ctx).unwrap();
+    update.update_record(&mut store, &row(1, 11, 100), &row(1, 11, 101), &|offset| offset == 2, &ctx).unwrap();
     let mut delete = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Delete).unwrap();
     delete.remove_record(&mut store, &row(1, 11, 101), &ctx).unwrap();
     let mut replace = wrap_table_with_materialized_view_log(&base, mlog.clone(), MLogSourceStmt::Replace).unwrap();
@@ -198,7 +206,7 @@ fn mview_log_rows_follow_go_master() {
     for new in [row(2, 21, 200), row(3, 30, 300)] {
         // Go `mlogTable.AddRecord` takes the marker before the base add.
         let marker = replace.take_removed_conflict();
-        replace.add_record(&mut store, &new, false, marker, false, &ctx).unwrap();
+        replace.add_record(&mut store, &new, false, marker, &ctx).unwrap();
     }
     // The log's rows, in row-id order: tracked columns, type, old/new.
     let mut rows = Vec::new();

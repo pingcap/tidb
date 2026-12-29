@@ -244,7 +244,7 @@ impl RpcClient {
     async fn handle_delay(&self, start_ts: u64, context: Option<&kvrpcpb::Context>) {
         let region_id = context.map_or(0, |context| context.region_id);
         if let Some(delay) = self.cluster.take_delay(start_ts, region_id) {
-            tokio::time::sleep(delay).await;
+            Box::pin(tokio::time::sleep(delay)).await;
         }
     }
 
@@ -510,7 +510,7 @@ impl tikv_client::tikv::Client for RpcClient {
             // Go answers `context.Canceled`, which stops the backoff.
             return Err(Error::ContextCanceled);
         }
-        let mut response = self.serve(req).await?;
+        let mut response = self.send_request(req).await?;
         if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/unistoreRPCClientResponseHook").is_some_and(|val| val.bool()) {
             let hook = self
                 .response_hook
@@ -526,9 +526,56 @@ impl tikv_client::tikv::Client for RpcClient {
 }
 
 impl RpcClient {
-    /// Go `RPCClient.SendRequest`'s request switch: the store's response to
-    /// `req`, before the response hook sees it.
-    async fn serve(&self, req: &dyn Request) -> Result<Box<dyn Any>> {
+    /// Go `RPCClient.handleBatchCop`: the server's responses, collected while
+    /// it runs, answer as an already-received stream; `Recv` of the first one
+    /// answers `io.EOF` when there is none.
+    #[inline(never)]
+    fn handle_batch_cop(&self, request: &BatchCoprocessorStreamRequest) -> Result<BatchCoprocessorStreamResponse> {
+        let batch_responses = self
+            .handler
+            .batch_coprocessor(request.request())
+            .map_err(Error::StringError)?;
+        if batch_responses.is_empty() {
+            return Err(Error::StringError("EOF".to_owned()));
+        }
+        let response = BatchCoprocessorStreamResponse::from_responses(batch_responses);
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/batchCopRecvTimeout").is_some_and(|val| val.bool()) {
+            return Ok(response.with_recv_err(Error::ContextCanceled));
+        }
+        Ok(response)
+    }
+
+    /// Go `RPCClient.handleEstablishMPPConnection`: the sender task's packets,
+    /// collected while it runs, answer as an already-received stream.
+    async fn handle_establish_mpp_connection(
+        &self,
+        request: &mpp::EstablishMppConnectionRequest,
+        store_id: u64,
+    ) -> Result<MppStreamResponse> {
+        let target_task = request.receiver_meta.as_ref().map_or(0, |meta| meta.task_id);
+        let (rpc, request) = (self.clone(), request.clone());
+        let packets =
+            Box::pin(off_the_caller(move || rpc.establish_mpp_connection_with_store_id(&request, store_id)))
+                .await?
+                .map_err(Error::StringError)?;
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr").is_some_and(|val| val.bool()) {
+            return Err(Error::StringError("rpc error".to_owned()));
+        }
+        let response = MppStreamResponse::from_packets(packets);
+        // Go `mockMPPConnectionClient.Recv`: once the packets are read.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvTimeout")
+            .is_some_and(|val| val.int() == target_task)
+        {
+            return Ok(response.with_recv_err(Error::ContextCanceled));
+        }
+        Ok(response)
+    }
+
+    /// Go `RPCClient.SendRequest`, its request switch: the store's response
+    /// to `req`, before the response hook sees it.
+    /// Go serves it on the client's own goroutine; the server is synchronous, so
+    /// a tokio worker hands its other tasks over meanwhile (`rpc::blocking`).
+    async fn send_request(&self, req: &dyn Request) -> Result<Box<dyn Any>> {
         use tikv_client::proto::errorpb;
         let store_id = self
             .cluster
@@ -539,7 +586,7 @@ impl RpcClient {
         macro_rules! serve {
             ($request:ty, $method:ident) => {
                 if let Some(request) = any.downcast_ref::<$request>() {
-                    let response = serve_blocking(|| self.handler.$method(request));
+                    let response = tidb_kv::rpc::blocking(|| self.handler.$method(request));
                     return Ok(Box::new(response));
                 }
             };
@@ -553,7 +600,7 @@ impl RpcClient {
                     ..kvrpcpb::ScanResponse::default()
                 }));
             }
-            return Ok(Box::new(serve_blocking(|| self.handler.kv_scan(request))));
+            return Ok(Box::new(tidb_kv::rpc::blocking(|| self.handler.kv_scan(request))));
         }
         if let Some(request) = any.downcast_ref::<kvrpcpb::PrewriteRequest>() {
             if let Some(result) = tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteResult").and_then(|val| val.as_string()) {
@@ -582,7 +629,7 @@ impl RpcClient {
             }
             self.handle_delay(request.start_version, request.context.as_ref())
                 .await;
-            let response = serve_blocking(|| self.handler.kv_prewrite(request));
+            let response = tidb_kv::rpc::blocking(|| self.handler.kv_prewrite(request));
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcPrewriteTimeout").is_some_and(|val| val.bool()) {
                 return Err(undetermined_error());
             }
@@ -593,7 +640,7 @@ impl RpcClient {
                 .await;
             // Go `Server.KvPessimisticLock`: a conflicting lock is waited for
             // with the store released, so its holder can finish.
-            let (response, wait) = serve_blocking(|| self.handler.kv_pessimistic_lock_begin(request));
+            let (response, wait) = tidb_kv::rpc::blocking(|| self.handler.kv_pessimistic_lock_begin(request));
             let Some(wait) = wait else {
                 return Ok(Box::new(response));
             };
@@ -635,7 +682,7 @@ impl RpcClient {
                     _ => {}
                 }
             }
-            let response = serve_blocking(|| self.handler.kv_commit(request));
+            let response = tidb_kv::rpc::blocking(|| self.handler.kv_commit(request));
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/rpcCommitTimeout").is_some_and(|val| val.bool()) {
                 return Err(undetermined_error());
             }
@@ -656,7 +703,7 @@ impl RpcClient {
                     ..kvrpcpb::BatchGetResponse::default()
                 }));
             }
-            return Ok(Box::new(serve_blocking(|| self.handler.kv_batch_get(request))));
+            return Ok(Box::new(tidb_kv::rpc::blocking(|| self.handler.kv_batch_get(request))));
         }
         serve!(kvrpcpb::BatchRollbackRequest, kv_batch_rollback);
         serve!(kvrpcpb::ScanLockRequest, kv_scan_lock);
@@ -677,7 +724,10 @@ impl RpcClient {
             // (dr *delRange) startEmulator()".
             return Ok(Box::new(kvrpcpb::UnsafeDestroyRangeResponse::default()));
         }
-        serve!(kvrpcpb::FlushRequest, kv_flush);
+        if let Some(request) = any.downcast_ref::<kvrpcpb::FlushRequest>() {
+            self.handle_delay(request.start_ts, request.context.as_ref()).await;
+            return Ok(Box::new(tidb_kv::rpc::blocking(|| self.handler.kv_flush(request))));
+        }
         serve!(kvrpcpb::BufferBatchGetRequest, kv_buffer_batch_get);
         if let Some(request) = any.downcast_ref::<BatchCoprocessorStreamRequest>() {
             if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/BatchCopCancelled").is_some_and(|val| val.bool()) {
@@ -688,21 +738,7 @@ impl RpcClient {
             {
                 return Err(Error::StringError("rpc error".to_owned()));
             }
-            // Go `handleBatchCop`: the server's responses, collected while it
-            // runs, answer as an already-received stream; `Recv` of the first
-            // one answers `io.EOF` when there is none.
-            let batch_responses = self
-                .handler
-                .batch_coprocessor(request.request())
-                .map_err(Error::StringError)?;
-            if batch_responses.is_empty() {
-                return Err(Error::StringError("EOF".to_owned()));
-            }
-            let mut response = BatchCoprocessorStreamResponse::from_responses(batch_responses);
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/batchCopRecvTimeout").is_some_and(|val| val.bool()) {
-                response = response.with_recv_err(Error::ContextCanceled);
-            }
-            return Ok(Box::new(response));
+            return Ok(Box::new(self.handle_batch_cop(request)?));
         }
         if let Some(request) = any.downcast_ref::<MppStreamRequest>() {
             {
@@ -721,27 +757,7 @@ impl RpcClient {
                     return std::future::pending().await;
                 }
             }
-            // Go `handleEstablishMPPConnection`: the sender task's packets,
-            // collected while it runs, answer as an already-received stream.
-            let rpc = self.clone();
-            let request = request.0.clone();
-            let packets = Box::pin(off_the_caller({
-                let request = request.clone();
-                move || rpc.establish_mpp_connection_with_store_id(&request, store_id)
-            }))
-            .await?
-            .map_err(Error::StringError)?;
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/establishMppConnectionErr").is_some_and(|val| val.bool()) {
-                return Err(Error::StringError("rpc error".to_owned()));
-            }
-            let mut response = MppStreamResponse::from_packets(packets);
-            // Go `mockMPPConnectionClient.Recv`: once the packets are read.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/store/mockstore/unistore/mppRecvTimeout")
-                .is_some_and(|val| val.int() == request.sender_meta.as_ref().map_or(0, |meta| meta.task_id))
-            {
-                response = response.with_recv_err(Error::ContextCanceled);
-            }
-            return Ok(Box::new(response));
+            return Ok(Box::new(Box::pin(self.handle_establish_mpp_connection(&request.0, store_id)).await?));
         }
         if let Some(request) = any.downcast_ref::<mpp::DispatchTaskRequest>() {
             {
@@ -786,26 +802,6 @@ fn undetermined_error() -> Error {
     Error::UndeterminedError(Box::new(Error::StringError(
         "Execution result undetermined".to_owned(),
     )))
-}
-
-/// Go `RPCClient.SendRequest` calls the unistore server on the client's own
-/// goroutine, which parks while the server waits on latches or its writer
-/// and lets the other goroutines run. The server is synchronous here, so on
-/// the multi-thread runtime it runs in `block_in_place`: the worker's queued
-/// tasks move to another thread while it blocks. A current-thread runtime
-/// has no other thread to hand them to, and runs it inline.
-fn serve_blocking<T>(serve: impl FnOnce() -> T) -> T {
-    // A goroutine's worker is a current-thread runtime whatever runtime the
-    // goroutine has entered: it serves inline, as Go's goroutine does.
-    if tidb_goruntime::proc::is_goroutine() {
-        return serve();
-    }
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(serve)
-        }
-        _ => serve(),
-    }
 }
 
 /// A blocking wait the server runs while the caller's goroutine parks (Go's
@@ -900,6 +896,22 @@ mod tests {
         let mut empty = MppStreamResponse::from_packets(Vec::new());
         assert_eq!(empty.first, None);
         assert_eq!(empty.message().await.unwrap(), None);
+    }
+
+    /// Go `RPCClient.SendRequest`: a delay scheduled for a transaction's
+    /// region holds back its prewrite, its pessimistic lock and its flush.
+    #[tokio::test]
+    async fn a_scheduled_delay_holds_back_a_flush() {
+        let rpc = client().for_address("store1");
+        let region_id = tidb_unistore_tikv::region_manager::BOOTSTRAP_REGION_ID;
+        rpc.cluster.schedule_delay(10, region_id, Duration::from_millis(1));
+        let flush = kvrpcpb::FlushRequest {
+            context: Some(kvrpcpb::Context { region_id, ..Default::default() }),
+            start_ts: 10,
+            ..Default::default()
+        };
+        rpc.dispatch(&flush).await.unwrap();
+        assert_eq!(rpc.cluster.take_delay(10, region_id), None);
     }
 
     fn put(handler: &KvHandler, handle: i64, b: i64) {

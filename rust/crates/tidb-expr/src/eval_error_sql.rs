@@ -254,11 +254,9 @@ impl EvalErrorSql for EvalError {
             }
             // CAPTURED from TiDB: `select 9223372036854775807 + 1` is
             // `1690 / 22003 / BIGINT value is out of range in '(9223372036854775807 + 1)'`,
-            // `select 1e308 * 10` the DOUBLE spelling, and a 65-digit product the
-            // DECIMAL one. See [`out_of_range`] for the one part still missing.
+            // `select 1e308 * 10` the DOUBLE spelling. See [`out_of_range`] for the one part still missing.
             EvalError::IntOverflow => out_of_range("BIGINT"),
             EvalError::FloatOverflow => out_of_range("DOUBLE"),
-            EvalError::DecimalOverflow => out_of_range("DECIMAL"),
             // Porting boundaries with no TiDB answer to match: TiDB evaluates
             // these, so there is no Go message for "not ported yet". The carried
             // text is the whole diagnostic.
@@ -277,12 +275,6 @@ impl EvalErrorSql for EvalError {
             EvalError::UnknownColumnInClause(column, clause) => go(
                 &tidb_plannererrors::ERR_UNKNOWN_COLUMN,
                 &[column.into(), clause.into()],
-            ),
-            EvalError::UnsupportedOperandPair(lhs, rhs) => sql_error(
-                1105,
-                format!(
-                    "a binary operation between a {lhs:?} and a {rhs:?} value is not supported yet"
-                ),
             ),
             EvalError::Vector(message) | EvalError::Raw(message) => sql_error(1105, message),
             EvalError::ParamIndexExceedParamCounts => {

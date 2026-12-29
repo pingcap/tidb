@@ -18,7 +18,7 @@
 
 use std::collections::BTreeSet;
 
-use tidb_datatype::DatumRow as _;
+use tidb_datatype::{Datum, DatumRow as _};
 use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecError;
 use tidb_stats_handle_util::{exec_rows, get_start_ts, StatsSessionContext};
@@ -27,7 +27,8 @@ use crate::cluster_stats_lock::{apply_stats_lock_request, StatsLockRequest};
 use crate::lock_stats::StatsLockTransaction;
 
 /// Go `selectSQL` (`query_lock.go`).
-const SELECT_SQL: &str = "SELECT table_id FROM mysql.stats_table_locked";
+/// Go `selectSQL`.
+pub const SELECT_SQL: &str = "SELECT table_id FROM mysql.stats_table_locked";
 /// Go `insertSQL` (`lock_stats.go`).
 const INSERT_SQL: &str =
     "INSERT INTO mysql.stats_table_locked (table_id) VALUES (%?) ON DUPLICATE KEY UPDATE table_id = %?";
@@ -52,7 +53,13 @@ pub fn query_locked_tables<C: StatsSessionContext + ?Sized>(
     sctx: &C,
 ) -> Result<BTreeSet<i64>, SqlExecError> {
     let (rows, _) = exec_rows(sctx, SELECT_SQL, &[])?;
-    Ok(rows.iter().map(|row| row.get_int64(0)).collect())
+    Ok(locked_table_ids(&rows))
+}
+
+/// The table IDs of [`SELECT_SQL`]'s rows.
+#[must_use]
+pub fn locked_table_ids(rows: &[Vec<Datum>]) -> BTreeSet<i64> {
+    rows.iter().map(|row| row.get_int64(0)).collect()
 }
 
 impl<C: StatsSessionContext + ?Sized> StatsLockTransaction for SessionStatsLockTransaction<'_, C> {

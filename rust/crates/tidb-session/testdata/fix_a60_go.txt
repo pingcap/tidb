@@ -1,0 +1,34 @@
+## index_over_a_virtual_column_with_a_default
+create table t (id int primary key, v int default 3, g int as (default(v) + v) virtual, s varchar(10) default 'ab', u varchar(20) as (concat(default(s), s)) virtual, e datetime(3) default '2020-01-02 03:04:05.678', h datetime(3) as (default(e)) virtual)
+insert into t (id, v, s) values (1, 1, 'x'), (2, null, null), (3, 5, 'yz')
+alter table t add index ig (g)
+alter table t add unique index iu (u, id)
+alter table t add index ih (h, (g + 1))
+admin check table t
+select id, g from t use index (ig) where g > 0 order by id
+=> RS 1|4;3|8
+select id, u from t use index (iu) where u like 'ab%' order by id
+=> RS 1|abx;3|abyz
+select id, h from t use index (ih) where h > '2020-01-01' order by id
+=> RS 1|2020-01-02 03:04:05.678;2|2020-01-02 03:04:05.678;3|2020-01-02 03:04:05.678
+insert into t (id) values (4)
+admin check table t
+select * from t order by id
+=> RS 1|1|4|x|abx|2020-01-02 03:04:05.678|2020-01-02 03:04:05.678;2|NULL|NULL|NULL|NULL|2020-01-02 03:04:05.678|2020-01-02 03:04:05.678;3|5|8|yz|abyz|2020-01-02 03:04:05.678|2020-01-02 03:04:05.678;4|3|6|ab|abab|2020-01-02 03:04:05.678|2020-01-02 03:04:05.678
+create table n (id int primary key, v int not null, g int as (default(v)) virtual)
+=> ERR 1364 Field 'v' doesn't have a default value
+create table n2 (id int primary key, v int not null default 7, g int as (default(v)) virtual)
+insert into n2 values (1, 2, default)
+alter table n2 alter column v drop default
+alter table n2 add index ig (g)
+show create table n2
+=> RS n2|CREATE TABLE `n2` (\n  `id` int NOT NULL,\n  `v` int NOT NULL,\n  `g` int GENERATED ALWAYS AS (default(`v`)) VIRTUAL,\n  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,\n  KEY `ig` (`g`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin
+## admin_check_of_a_multi_valued_index_over_a_default
+set tidb_enable_fast_table_check = 1
+create table m (id int primary key, v int default 3, g int as (default(v) + v) virtual, j json)
+insert into m (id, v, j) values (1, 1, '[1, 2]'), (2, 5, '[3]'), (3, null, null)
+alter table m add index im (g, (cast(j as signed array)))
+select id from m where 2 member of (j) and g = 4
+=> RS 1
+admin check table m
+admin check index m im

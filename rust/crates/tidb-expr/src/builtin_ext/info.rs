@@ -15,7 +15,7 @@
 //! scalar presentation functions out of session-bound information functions
 //! such as `DATABASE()` and `CURRENT_USER()`.
 
-use crate::ops::to_f64_with_mysql_string;
+use crate::coerce::to_f64_with_mysql_string;
 use crate::{Datum, EvalError};
 
 /// `TIDB_ENCODE_SQL_DIGEST(sql)`: the digest of the parser-normalized SQL,

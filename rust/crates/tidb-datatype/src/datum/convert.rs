@@ -436,13 +436,8 @@ impl Datum {
 // and the exact input slice used by FromString after whitespace/sign removal.
 
 fn decimal_to_i64(decimal: Decimal) -> Converted<i64> {
-    match decimal.round_to_i64() {
-        Some(value) => Converted { value, event: None },
-        None => Converted {
-            value: decimal.round_to_i64_saturating(),
-            event: Some(ScalarConversionEvent::Truncated),
-        },
-    }
+    let (value, error) = decimal.round_to_int();
+    Converted { value, event: error.map(|_| ScalarConversionEvent::Truncated) }
 }
 
 /// Source `toSignedInteger`'s `KindBinaryLiteral`/`KindMysqlBit` arm after
@@ -575,7 +570,7 @@ mod tests {
         assert_eq!(Datum::new_duration(duration).to_bool().unwrap().value, 1);
         source_rows += 1;
         assert_eq!(
-            Datum::new_decimal(Decimal::from_signed_literal("0.14159"))
+            Datum::new_decimal(Decimal::from_literal("0.14159"))
                 .to_bool()
                 .unwrap()
                 .value,
@@ -600,7 +595,7 @@ mod tests {
             ),
             (Datum::new_json(BinaryJSON::parse("3").unwrap()), 3),
             (
-                Datum::new_decimal(Decimal::from_signed_literal("3.1415926")),
+                Datum::new_decimal(Decimal::from_literal("3.1415926")),
                 3,
             ),
         ] {
@@ -614,7 +609,7 @@ mod tests {
             (Datum::Real(3.1), 3.1),
             (Datum::new_string_datum("3.25"), 3.25),
             (
-                Datum::new_decimal(Decimal::from_signed_literal("-4.5")),
+                Datum::new_decimal(Decimal::from_literal("-4.5")),
                 -4.5,
             ),
             (Datum::new_json(BinaryJSON::parse("4.5").unwrap()), 4.5),
@@ -625,7 +620,7 @@ mod tests {
         // `MyDecimal.FromString` keeps the accepted `1.1` prefix and reports
         // ErrTruncated for the trailing `.1`; it does not fall back to zero.
         let malformed = Datum::new_string_datum("1.1.1").to_decimal().unwrap();
-        assert_eq!(malformed.value, Decimal::from_signed_literal("1.1"));
+        assert_eq!(malformed.value, Decimal::from_literal("1.1"));
         assert_eq!(
             malformed.event,
             Some(crate::ScalarConversionEvent::Truncated)

@@ -178,11 +178,6 @@ pub struct PauseV2 {
     pub payload: Vec<u8>,
 }
 
-/// Go `os.Hostname`, with Go's `[err: ...]` text on failure.
-fn hostname() -> String {
-    tidb_sem::operating_system_hostname().unwrap_or_else(|| "[err: hostname unavailable]".to_owned())
-}
-
 use tidb_go_time_layout::now_rfc3339;
 
 impl PauseV2 {
@@ -191,7 +186,7 @@ impl PauseV2 {
     pub fn new_local() -> Self {
         Self {
             severity: SEVERITY_MANUAL.to_owned(),
-            operator_host_name: hostname(),
+            operator_host_name: tidb_goruntime::go_os::hostname().unwrap_or_else(|err| format!("[err: {err}]")),
             operator_pid: i64::from(std::process::id()),
             operation_time: now_rfc3339(),
             ..Default::default()

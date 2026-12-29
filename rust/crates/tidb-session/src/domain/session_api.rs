@@ -331,7 +331,6 @@ pub struct CursorMaterializationAuthority {
 #[derive(Clone, Debug)]
 enum PreparedDefinition {
     Text,
-    TransactionControl(Arc<Stmt>),
     /// A statement EXECUTE routes by its text and compiles afresh.
     Routed(crate::PreparedAst),
     Planned(crate::PreparedAst),
@@ -340,7 +339,7 @@ enum PreparedDefinition {
 /// A connection-owned prepared statement.
 ///
 /// Ordinary statements retain the session-owned parsed definition and bind
-/// current values per EXECUTE. Transaction control reuses its parsed node.
+/// current values per EXECUTE.
 #[derive(Clone, Debug)]
 pub struct PreparedGeneral {
     /// The text with Go `PlanCacheStmt.NormalizedSQL` and `SQLDigest`,
@@ -361,21 +360,6 @@ impl PreparedGeneral {
             parameter_count,
             result_fields,
             definition: PreparedDefinition::Text,
-        }
-    }
-
-    /// Retains the control node parsed with the PREPARE-time SQL mode.
-    pub(super) fn with_transaction_control(sql: &str, stmt: Stmt) -> Self {
-        Self {
-            definition: PreparedDefinition::TransactionControl(Arc::new(stmt)),
-            ..Self::new(sql.to_owned(), 0, Vec::new())
-        }
-    }
-
-    pub(super) fn transaction_control(&self) -> Option<&Stmt> {
-        match &self.definition {
-            PreparedDefinition::TransactionControl(stmt) => Some(stmt),
-            _ => None,
         }
     }
 

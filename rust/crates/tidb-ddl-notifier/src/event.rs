@@ -157,12 +157,12 @@ impl std::fmt::Display for SchemaChangeEvent {
 
 impl SchemaChangeEvent {
     /// Go `GetType`.
-    pub const fn action_type(&self) -> ActionType {
+    pub const fn get_type(&self) -> ActionType {
         self.inner.action_type
     }
 
     /// Go `NewCreateTableEvent`.
-    pub fn create_table(table: TableInfo) -> Self {
+    pub fn new_create_table_event(table: TableInfo) -> Self {
         Self::with_table(ActionType::ACTION_CREATE_TABLE, table)
     }
 
@@ -173,7 +173,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go master `NewAlterMaterializedViewRefreshEvent`: an MV refresh metadata change.
-    pub fn alter_materialized_view_refresh(table: TableInfo, old_table: TableInfo) -> Self {
+    pub fn new_alter_materialized_view_refresh_event(table: TableInfo, old_table: TableInfo) -> Self {
         Self::with_table_and_old(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_REFRESH, table, old_table)
     }
 
@@ -184,7 +184,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go master `NewAlterMaterializedViewAttributesEvent`: an MV attributes change.
-    pub fn alter_materialized_view_attributes(table: TableInfo, old_table: TableInfo) -> Self {
+    pub fn new_alter_materialized_view_attributes_event(table: TableInfo, old_table: TableInfo) -> Self {
         Self::with_table_and_old(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_ATTRIBUTES, table, old_table)
     }
 
@@ -195,7 +195,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go master `NewAlterMaterializedViewLogPurgeEvent`: an MLog purge metadata change.
-    pub fn alter_materialized_view_log_purge(table: TableInfo, old_table: TableInfo) -> Self {
+    pub fn new_alter_materialized_view_log_purge_event(table: TableInfo, old_table: TableInfo) -> Self {
         Self::with_table_and_old(ActionType::ACTION_ALTER_MATERIALIZED_VIEW_LOG_PURGE, table, old_table)
     }
 
@@ -208,7 +208,7 @@ impl SchemaChangeEvent {
     /// Go master `NewMViewRefreshOutOfPlaceCutoverEvent`: the new and old
     /// view, and the replacement and retired output logs (`None` for a view
     /// without its own log).
-    pub fn mview_refresh_out_of_place_cutover(
+    pub fn new_mview_refresh_out_of_place_cutover_event(
         table: TableInfo,
         old_table: TableInfo,
         mlog: Option<TableInfo>,
@@ -246,7 +246,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewTruncateTableEvent`.
-    pub fn truncate_table(table: TableInfo, old_table: TableInfo) -> Self {
+    pub fn new_truncate_table_event(table: TableInfo, old_table: TableInfo) -> Self {
         Self {
             inner: JsonSchemaChangeEvent {
                 action_type: ActionType::ACTION_TRUNCATE_TABLE,
@@ -264,7 +264,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewDropTableEvent`.
-    pub fn drop_table(old_table: TableInfo) -> Self {
+    pub fn new_drop_table_event(old_table: TableInfo) -> Self {
         Self {
             inner: JsonSchemaChangeEvent {
                 action_type: ActionType::ACTION_DROP_TABLE,
@@ -281,7 +281,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewAddColumnEvent`.
-    pub fn add_columns(table: TableInfo, columns: Vec<ColumnInfo>) -> Self {
+    pub fn new_add_column_event(table: TableInfo, columns: Vec<ColumnInfo>) -> Self {
         Self::with_columns(ActionType::ACTION_ADD_COLUMN, table, columns, false)
     }
 
@@ -292,7 +292,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewModifyColumnEvent`.
-    pub fn modify_columns(table: TableInfo, columns: Vec<ColumnInfo>, analyzed: bool) -> Self {
+    pub fn new_modify_column_event(table: TableInfo, columns: Vec<ColumnInfo>, analyzed: bool) -> Self {
         Self::with_columns(ActionType::ACTION_MODIFY_COLUMN, table, columns, analyzed)
     }
 
@@ -359,7 +359,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewExchangePartitionEvent`.
-    pub fn exchange_partition(
+    pub fn new_exchange_partition_event(
         table: TableInfo,
         partition: PartitionInfo,
         old_table: TableInfo,
@@ -375,7 +375,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `GetExchangePartitionInfo`.
-    pub fn exchange_partition_info(&self) -> (&TableInfo, &PartitionInfo, &TableInfo) {
+    pub fn get_exchange_partition_info(&self) -> (&TableInfo, &PartitionInfo, &TableInfo) {
         self.assert_type(ActionType::ACTION_EXCHANGE_TABLE_PARTITION);
         (
             self.table_info(),
@@ -385,7 +385,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewReorganizePartitionEvent`.
-    pub fn reorganize_partitions(
+    pub fn new_reorganize_partition_event(
         table: TableInfo,
         added: PartitionInfo,
         dropped: PartitionInfo,
@@ -431,7 +431,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewRemovePartitioningEvent`.
-    pub fn remove_partitioning(
+    pub fn new_remove_partitioning_event(
         old_table_id: i64,
         table: TableInfo,
         dropped: PartitionInfo,
@@ -457,7 +457,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewAddIndexEvent`.
-    pub fn add_indexes(table: TableInfo, indexes: Vec<IndexInfo>, analyzed: bool) -> Self {
+    pub fn new_add_index_event(table: TableInfo, indexes: Vec<IndexInfo>, analyzed: bool) -> Self {
         Self {
             inner: JsonSchemaChangeEvent {
                 action_type: ActionType::ACTION_ADD_INDEX,
@@ -476,7 +476,7 @@ impl SchemaChangeEvent {
     }
 
     /// Go `NewFlashbackClusterEvent`.
-    pub fn flashback_cluster() -> Self {
+    pub fn new_flashback_cluster_event() -> Self {
         Self {
             inner: JsonSchemaChangeEvent {
                 action_type: ActionType::ACTION_FLASHBACK_CLUSTER,
@@ -485,24 +485,9 @@ impl SchemaChangeEvent {
         }
     }
 
-    /// Go `NewCreateSchemaEvent`.
-    pub fn create_schema(database: &DBInfo) -> Self {
-        Self {
-            inner: JsonSchemaChangeEvent {
-                action_type: ActionType::ACTION_CREATE_SCHEMA,
-                mini_db_info: Some(MiniDbInfoForSchemaEvent {
-                    id: database.id,
-                    name: database.name.clone(),
-                    tables: Vec::new(),
-                }),
-                ..JsonSchemaChangeEvent::default()
-            },
-        }
-    }
-
     /// Go `NewDropSchemaEvent`: a drop schema event from already-extracted
     /// table information, a deliberately small payload.
-    pub fn drop_schema(database: &DBInfo, tables: &[MiniTableInfoForSchemaEvent]) -> Self {
+    pub fn new_drop_schema_event(database: &DBInfo, tables: &[MiniTableInfoForSchemaEvent]) -> Self {
         let tables = tables.to_vec();
         Self {
             inner: JsonSchemaChangeEvent {
@@ -515,15 +500,6 @@ impl SchemaChangeEvent {
                 ..JsonSchemaChangeEvent::default()
             },
         }
-    }
-
-    /// Go `GetCreateSchemaInfo`.
-    pub fn get_create_schema_info(&self) -> &MiniDbInfoForSchemaEvent {
-        self.assert_type(ActionType::ACTION_CREATE_SCHEMA);
-        self.inner
-            .mini_db_info
-            .as_ref()
-            .expect("create-schema event has mini database info")
     }
 
     /// Go `GetDropSchemaInfo`.
@@ -687,7 +663,7 @@ mod tests {
             ),
             ..PartitionInfo::default()
         };
-        let mut event = SchemaChangeEvent::add_columns(
+        let mut event = SchemaChangeEvent::new_add_column_event(
             TableInfo {
                 id: 1,
                 name: CiString::new("Table1"),
@@ -733,7 +709,7 @@ mod tests {
 
     #[test]
     fn event_json_round_trips_go_shape() {
-        let event = SchemaChangeEvent::create_table(TableInfo {
+        let event = SchemaChangeEvent::new_create_table_event(TableInfo {
             id: 1000,
             name: CiString::new("t1"),
             ..Default::default()
@@ -782,10 +758,10 @@ mod tests {
             .expect("event deserializes")
         };
 
-        let event = round_trip(SchemaChangeEvent::create_table(table(1)));
+        let event = round_trip(SchemaChangeEvent::new_create_table_event(table(1)));
         assert_eq!(event.get_create_table_info().id, 1);
 
-        let event = round_trip(SchemaChangeEvent::truncate_table(table(2), table(1)));
+        let event = round_trip(SchemaChangeEvent::new_truncate_table_event(table(2), table(1)));
         assert_eq!(
             (
                 event.get_truncate_table_info().0.id,
@@ -794,10 +770,10 @@ mod tests {
             (2, 1)
         );
 
-        let event = round_trip(SchemaChangeEvent::drop_table(table(2)));
+        let event = round_trip(SchemaChangeEvent::new_drop_table_event(table(2)));
         assert_eq!(event.get_drop_table_info().id, 2);
 
-        let event = round_trip(SchemaChangeEvent::add_columns(
+        let event = round_trip(SchemaChangeEvent::new_add_column_event(
             table(3),
             vec![column.clone()],
         ));
@@ -809,7 +785,7 @@ mod tests {
             (3, 11)
         );
 
-        let event = round_trip(SchemaChangeEvent::modify_columns(
+        let event = round_trip(SchemaChangeEvent::new_modify_column_event(
             table(3),
             vec![column],
             true,
@@ -850,12 +826,12 @@ mod tests {
             (4, 42)
         );
 
-        let event = round_trip(SchemaChangeEvent::exchange_partition(
+        let event = round_trip(SchemaChangeEvent::new_exchange_partition_event(
             table(4),
             partition(43),
             table(5),
         ));
-        let (partitioned, exchanged, standalone) = event.exchange_partition_info();
+        let (partitioned, exchanged, standalone) = event.get_exchange_partition_info();
         assert_eq!(
             (
                 partitioned.id,
@@ -865,7 +841,7 @@ mod tests {
             (4, 43, 5)
         );
 
-        let event = round_trip(SchemaChangeEvent::reorganize_partitions(
+        let event = round_trip(SchemaChangeEvent::new_reorganize_partition_event(
             table(4),
             partition(44),
             partition(43),
@@ -895,7 +871,7 @@ mod tests {
             (6, 7, 71)
         );
 
-        let event = round_trip(SchemaChangeEvent::remove_partitioning(
+        let event = round_trip(SchemaChangeEvent::new_remove_partitioning_event(
             7,
             table(8),
             partition(71),
@@ -910,14 +886,14 @@ mod tests {
             (7, 8, 71)
         );
 
-        let event = round_trip(SchemaChangeEvent::add_indexes(table(9), vec![index], true));
+        let event = round_trip(SchemaChangeEvent::new_add_index_event(table(9), vec![index], true));
         let (indexed, indexes, analyzed) = event.get_add_index_info();
         assert_eq!((indexed.id, indexes[0].id, analyzed), (9, 12, true));
 
-        let event = round_trip(SchemaChangeEvent::flashback_cluster());
-        assert_eq!(event.action_type(), ActionType::ACTION_FLASHBACK_CLUSTER);
+        let event = round_trip(SchemaChangeEvent::new_flashback_cluster_event());
+        assert_eq!(event.get_type(), ActionType::ACTION_FLASHBACK_CLUSTER);
 
-        let event = round_trip(SchemaChangeEvent::drop_schema(
+        let event = round_trip(SchemaChangeEvent::new_drop_schema_event(
             &database,
             &[MiniTableInfoForSchemaEvent::new(&table(10))],
         ));

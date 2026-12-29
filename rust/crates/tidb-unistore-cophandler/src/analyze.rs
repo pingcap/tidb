@@ -12,378 +12,162 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Go cophandler/analyze.go FullSampling request execution.
-use std::borrow::Cow;
-use std::ops::Range;
-
-use tidb_datatype::CollationCollator;
+//! Go `cophandler/analyze.go`: the ANALYZE requests TiDB sends. Go also answers
+//! `TypeColumn` and `TypeMixed`, which no executor asks for any more.
 use super::*;
+use mpp_exec::{pair_error, record_scanned_kv, MppExecError, TableRowDecoder};
 use tidb_datatype::Datum;
-use tidb_murmur3::{sum64, Hasher128};
-use tidb_stats::row_sample_collector::{HashedSlotValue, RowSampleCollector, SamplePolicy};
+use tidb_proto::kvrpcpb::{ExecDetailsV2, ScanDetailV2};
+use tidb_stats::row_sampler::{GlobalRowSampleRng, RowSampleBuilder, SamplePolicy};
+use tidb_unistore_dbreader::{DbReader, ScanReq};
 
-struct KeyedColumn {
-    // A non-NULL encoding always includes a type flag. For a wide borrowed
-    // collation key, this range contains just the compact datum header.
-    bytes: Range<usize>,
-    // Zero means the entire key is in `bytes`.
-    borrowed_payload_len: u32,
-    original_size: i64,
-    same_encoding: bool,
+/// Go `dbreader.DBReader` as the ANALYZE handlers use it: the store, the
+/// request's ranges and start TS, and the scan detail NextGen reports.
+struct AnalyzeReader<'a> {
+    store: &'a dyn DbReader,
+    ranges: Vec<coprocessor::KeyRange>,
+    start_ts: u64,
+    scan_detail: Option<ScanDetailV2>,
 }
 
-impl KeyedColumn {
-    fn key_and_payload<'a>(&self, encoded: &'a [u8], value: &'a Datum) -> (&'a [u8], &'a [u8]) {
-        let payload = if self.borrowed_payload_len == 0 {
-            &[][..]
-        } else {
-            &string_or_binary_bytes(value).expect("borrowed string key")
-                [..self.borrowed_payload_len as usize]
-        };
-        (&encoded[self.bytes.clone()], payload)
-    }
-}
-
-fn string_or_binary_bytes(value: &Datum) -> Option<&[u8]> {
-    match value {
-        Datum::Bytes(bytes) => Some(bytes),
-        Datum::String(text) => Some(text.bytes()),
-        _ => None,
-    }
-}
-
-fn append_compact_datum(output: &mut Vec<u8>, bytes: &[u8]) {
-    output.push(tidb_codec::COMPACT_BYTES_FLAG);
-    tidb_codec::encode_compact_bytes(output, bytes);
-}
-
-fn hash_column_key(hash: &mut Hasher128, prefix: &mut Vec<u8>, key: &[u8], payload: &[u8]) {
-    if key.is_empty() {
-        hash.write(&[tidb_codec::NIL_FLAG]);
-    } else {
-        prefix.clear();
-        prefix.push(tidb_codec::COMPACT_BYTES_FLAG);
-        tidb_codec::encode_varint(prefix, (key.len() + payload.len()) as i64);
-        hash.write(prefix);
-        hash.write(key);
-        if !payload.is_empty() {
-            hash.write(payload);
+impl AnalyzeReader<'_> {
+    /// Go `dbReader.Scan` over every range, with `process` as the
+    /// `ScanProcessor`.
+    fn scan(
+        &mut self,
+        mut process: impl FnMut(&[u8], Vec<u8>) -> Result<(), MppExecError>,
+    ) -> Result<(), MppExecError> {
+        for range in &self.ranges {
+            let mut cursor = range.start.to_vec();
+            while cursor.as_slice() < range.end.as_ref() {
+                let pairs = self.store.scan(&ScanReq {
+                    start_key: cursor,
+                    end_key: range.end.to_vec(),
+                    limit: 1024,
+                    version: self.start_ts,
+                    sample_step: 0,
+                    reverse: false,
+                });
+                let Some(last) = pairs.last() else {
+                    break;
+                };
+                cursor = last.key.clone();
+                cursor.push(0);
+                for pair in pairs {
+                    if let Some(error) = pair_error(&pair) {
+                        return Err(error);
+                    }
+                    if let Some(detail) = &mut self.scan_detail {
+                        record_scanned_kv(detail, pair.key.len(), pair.value.len());
+                    }
+                    process(&pair.key, pair.value)?;
+                }
+            }
         }
+        Ok(())
     }
 }
 
-pub(super) fn handle(store: &dyn tidb_unistore_dbreader::DbReader, req: &coprocessor::Request) -> coprocessor::Response {
-    match execute(store, req) {
+fn other(error: impl ToString) -> MppExecError {
+    MppExecError::Other(error.to_string())
+}
+
+/// Go `handleCopAnalyzeRequest`.
+pub(super) fn handle_cop_analyze_request(store: &dyn DbReader, req: &coprocessor::Request) -> coprocessor::Response {
+    if req.ranges.is_empty() {
+        return coprocessor::Response::default();
+    }
+    let analyze_req = match tipb::AnalyzeReq::decode(req.data.as_ref()) {
+        Ok(analyze_req) => analyze_req,
+        Err(error) => return other_error(&error.to_string()),
+    };
+    let ranges = match mpp::extract_kv_ranges(&req.ranges, false) {
+        Ok(ranges) => ranges,
+        Err(error) => return other_error(&error),
+    };
+    let mut reader = AnalyzeReader {
+        store,
+        ranges,
+        start_ts: req.start_ts,
+        scan_detail: tidb_config_kerneltype::is_next_gen().then(ScanDetailV2::default),
+    };
+    let data = match analyze_req.tp() {
+        tipb::AnalyzeType::TypeIndex => handle_analyze_index_req(&mut reader, &analyze_req),
+        tipb::AnalyzeType::TypeCommonHandle => handle_analyze_common_handle_req(&mut reader, &analyze_req),
+        tipb::AnalyzeType::TypeFullSampling => handle_analyze_full_sampling_req(&mut reader, &analyze_req),
+        _ => Err(other("unsupported ANALYZE type")),
+    };
+    let mut resp = match data {
         Ok(data) => coprocessor::Response {
             data: data.into(),
             ..Default::default()
         },
-        Err(response) => response,
+        // Go's reader does not look at locks here; this store reports one as
+        // the pair's error, and the client resolves it.
+        Err(MppExecError::Locked(lock)) => coprocessor::Response {
+            locked: Some(*lock),
+            ..Default::default()
+        },
+        Err(MppExecError::Conflict(message) | MppExecError::Other(message)) => other_error(&message),
+        Err(MppExecError::Exec(error)) => other_error(&error.to_string()),
+    };
+    if let Some(detail) = reader.scan_detail {
+        resp.exec_details_v2 = Some(Box::new(ExecDetailsV2 {
+            scan_detail_v2: Some(detail),
+            ..Default::default()
+        }));
     }
+    resp
 }
 
-fn execute(
-    store: &dyn tidb_unistore_dbreader::DbReader,
-    req: &coprocessor::Request,
-) -> Result<Vec<u8>, coprocessor::Response> {
-    if req.ranges.is_empty() {
-        return Ok(Vec::new());
-    }
-    let request =
-        tipb::AnalyzeReq::decode(req.data.as_ref()).map_err(|e| other_error(&e.to_string()))?;
-    if request.tp() == tipb::AnalyzeType::TypeIndex {
-        return execute_index(store, req, &request);
-    }
-    if request.tp() == tipb::AnalyzeType::TypeCommonHandle {
-        return execute_index_ndv(store, req, &request);
-    }
-    if request.tp() != tipb::AnalyzeType::TypeFullSampling {
-        return Err(other_error("unsupported ANALYZE type"));
-    }
-    let columns = request
-        .col_req
-        .as_ref()
-        .ok_or_else(|| other_error("missing ANALYZE columns"))?;
-    let timezone = TimeZoneSpec::FixedOffset(request.time_zone_offset())
-        .resolve()
-        .map_err(|e| other_error(&e))?;
-    let types: std::collections::BTreeMap<_, _> = columns
-        .columns_info
-        .iter()
-        .map(|c| (c.column_id(), field_type_from_pb_column(c)))
-        .collect();
-    let policy = SamplePolicy::new_row_sample_collector(columns.sample_size() as usize, columns.sample_rate())
-        .ok_or_else(|| other_error("invalid sample policy"))?;
-    let column_count = columns.columns_info.len();
-    let mut collected_groups = Vec::new();
-    let mut single_column_groups = Vec::new();
-    for (group_index, group) in columns.column_groups.iter().enumerate() {
-        let offsets = group.column_offsets.as_slice();
-        let single_column = match offsets {
-            [column] => usize::try_from(*column)
-                .ok()
-                .filter(|&column| column < column_count),
-            _ => None,
-        };
-        if let Some(column) = single_column {
-            single_column_groups.push((column_count + group_index, column));
-        } else {
-            collected_groups.push(offsets);
-        }
-    }
-    let mut collector = RowSampleCollector::with_fm_sketch_size(
-        column_count + collected_groups.len(),
-        policy,
-        columns.sketch_size() as usize,
-    );
-    let mut key_prefix = Vec::new();
-    let mut encoded_keys = Vec::new();
-    let mut keyed_columns = Vec::with_capacity(column_count);
-    let mut slots = Vec::with_capacity(column_count + collected_groups.len());
-    for range in &req.ranges {
-        if range.start >= range.end {
-            return Err(other_error("invalid ANALYZE range"));
-        }
-        let mut cursor = range.start.to_vec();
-        loop {
-            let pairs = store.scan(&tidb_unistore_dbreader::ScanReq {
-                start_key: cursor,
-                end_key: range.end.to_vec(),
-                limit: 1024,
-                version: req.start_ts,
-                sample_step: 0,
-                reverse: false,
-            });
-            if pairs.is_empty() {
-                break;
-            }
-            let mut next = pairs.last().unwrap().key.clone();
-            next.push(0);
-            for pair in pairs {
-                if let Some(error) = pair.error {
-                    return Err(match *error {
-                        tidb_unistore_kverrors::KvError::Locked(lock) => coprocessor::Response {
-                            locked: Some(*lock),
-                            ..Default::default()
-                        },
-                        error => other_error(&error.to_string()),
-                    });
-                }
-                let handle = tidb_tablecodec::table_key::decode_row_key(&pair.key)
-                    .map_err(|e| other_error(&e.to_string()))?;
-                let common = match &handle {
-                    RecordHandle::Common(bytes) => {
-                        tidb_codec::decode(bytes, columns.primary_column_ids.len())
-                            .map_err(|e| other_error(&e.to_string()))?
-                    }
-                    _ => Vec::new(),
-                };
-                let decoded =
-                    tidb_tablecodec::decode_owned_table_row_to_map(pair.value, &types, Some(&timezone))
-                        .map_err(|e| other_error(&e.to_string()))?;
-                let mut values = Vec::with_capacity(column_count);
-                for column in &columns.columns_info {
-                    let value = if column.pk_handle() {
-                        Cow::Owned(match handle {
-                            RecordHandle::Int(value) => {
-                                if column.flag() & 32 != 0 {
-                                    Datum::UInt(value as u64)
-                                } else {
-                                    Datum::Int(value)
-                                }
-                            }
-                            _ => return Err(other_error("invalid integer handle")),
-                        })
-                    } else if let Some(value) = decoded
-                        .get(&column.column_id())
-                        .filter(|value| !matches!(value, Datum::Null))
-                    {
-                        Cow::Borrowed(value)
-                    } else if let Some(position) = columns
-                        .primary_column_ids
-                        .iter()
-                        .position(|id| *id == column.column_id())
-                        // Go `tryAppendHandleColumn`: a column whose key bytes
-                        // are not its value is never read from the handle.
-                        .filter(|_| !types[&column.column_id()].need_restored_data())
-                    {
-                        let value = common
-                            .get(position)
-                            .ok_or_else(|| other_error("missing common handle"))?;
-                        Cow::Borrowed(value)
-                    } else if decoded.contains_key(&column.column_id()) {
-                        Cow::Borrowed(&Datum::Null)
-                    } else if !column.default_val().is_empty() {
-                        Cow::Owned(tidb_tablecodec::decode_column_value(
-                            column.default_val(),
-                            &types[&column.column_id()],
-                            Some(&timezone),
-                        )
-                        .map_err(|e| other_error(&e.to_string()))?)
-                    } else {
-                        Cow::Borrowed(&Datum::Null)
-                    };
-                    values.push(value);
-                }
-                encoded_keys.clear();
-                keyed_columns.clear();
-                // Go `analyzeColumnsExec.Process`: the row decoded in the
-                // request's zone goes back out through
-                // `tablecodec.EncodeValue(sc.TimeZone(), ..)`, so a TIMESTAMP
-                // sample is the stored UTC value again.
-                for (value, column) in values.iter().zip(&columns.columns_info) {
-                    let value = value.as_ref();
-                    let start = encoded_keys.len();
-                    let (original_size, same_encoding, borrowed_payload_len) = if value.is_null() {
-                        (0, true, 0)
-                    } else if let Some(bytes) = string_or_binary_bytes(value) {
-                        let original_size = tidb_codec::estimate_value_size(value)
-                            .map_err(|e| other_error(&e.to_string()))? as i64 - 1;
-                        let key = types[&column.column_id()].collation().immutable_key(bytes);
-                        let borrowed_payload_len = if key.len() >= 2048
-                            && key.len() <= bytes.len()
-                            && std::ptr::eq(key.as_ptr(), bytes.as_ptr())
-                        {
-                            u32::try_from(key.len()).unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        if borrowed_payload_len != 0 {
-                            // The binary key is the original value or its
-                            // trimmed prefix. Keep its existing payload.
-                            encoded_keys.push(tidb_codec::COMPACT_BYTES_FLAG);
-                            tidb_codec::encode_varint(&mut encoded_keys, key.len() as i64);
-                        } else {
-                            append_compact_datum(&mut encoded_keys, &key);
-                        }
-                        (original_size, std::ptr::eq(bytes, key.as_ref()), borrowed_payload_len)
-                    } else {
-                        tidb_codec::append_value_refs_in_timezone(
-                            &timezone,
-                            &mut encoded_keys,
-                            &[value],
-                        )
-                        .map_err(|e| other_error(&e.to_string()))?;
-                        ((encoded_keys.len() - start) as i64 - 1, true, 0)
-                    };
-                    keyed_columns.push(KeyedColumn {
-                        bytes: start..encoded_keys.len(),
-                        borrowed_payload_len,
-                        original_size,
-                        same_encoding,
-                    });
-                }
-                slots.clear();
-                for (position, column) in keyed_columns.iter().enumerate() {
-                    let key = &encoded_keys[column.bytes.clone()];
-                    let hash = if key.is_empty() {
-                        0
-                    } else if key.len() <= 63 && column.borrowed_payload_len == 0 {
-                        // The zig-zag encoded non-negative length fits in one byte.
-                        let mut compact = [0; 65];
-                        compact[0] = tidb_codec::COMPACT_BYTES_FLAG;
-                        compact[1] = (key.len() * 2) as u8;
-                        compact[2..2 + key.len()].copy_from_slice(key);
-                        sum64(&compact[..2 + key.len()])
-                    } else {
-                        let (_, payload) = column.key_and_payload(&encoded_keys, &values[position]);
-                        let mut hash = Hasher128::default();
-                        hash_column_key(&mut hash, &mut key_prefix, key, payload);
-                        hash.finish().h1
-                    };
-                    slots.push(HashedSlotValue {
-                        hash,
-                        size: column.original_size,
-                        is_null: key.is_empty(),
-                    });
-                }
-                for offsets in &collected_groups {
-                    let mut hash = Hasher128::default();
-                    let mut size = 0;
-                    for &offset in *offsets {
-                        let position = usize::try_from(offset)
-                            .ok()
-                            .filter(|&position| position < keyed_columns.len())
-                            .ok_or_else(|| other_error("invalid ANALYZE column group"))?;
-                        let column = &keyed_columns[position];
-                        let (key, payload) = column.key_and_payload(&encoded_keys, &values[position]);
-                        hash_column_key(&mut hash, &mut key_prefix, key, payload);
-                        size += column.original_size;
-                    }
-                    slots.push(HashedSlotValue {
-                        hash: hash.finish().h1,
-                        size,
-                        is_null: false,
-                    });
-                }
-                collector.collect_hashed(&slots, || {
-                    values
-                        .iter()
-                        .zip(&keyed_columns)
-                        .map(|(value, column)| {
-                            let (key, payload) = column.key_and_payload(&encoded_keys, value);
-                            if key.is_empty() {
-                                return Datum::Null;
-                            }
-                            if column.same_encoding {
-                                if payload.is_empty() {
-                                    return Datum::Bytes(key.to_vec());
-                                }
-                                let mut original = Vec::with_capacity(key.len() + payload.len());
-                                original.extend_from_slice(key);
-                                original.extend_from_slice(payload);
-                                return Datum::Bytes(original);
-                            }
-                            let bytes = string_or_binary_bytes(value)
-                                .expect("only byte strings have collation keys");
-                            // The flag plus space for the longest varint prefix.
-                            let mut original = Vec::with_capacity(bytes.len() + 11);
-                            append_compact_datum(&mut original, bytes);
-                            Datum::Bytes(original)
-                        })
-                        .collect()
-                });
-            }
-            cursor = next;
-            if cursor.as_slice() >= range.end.as_ref() {
-                break;
-            }
-        }
-    }
-    drop(encoded_keys);
-    drop(key_prefix);
-    let mut result = collector.into_proto();
-    // Go's RowSampleBuilder copies these facts from the column after scanning.
-    for (slot, column) in single_column_groups {
-        result.null_counts.insert(slot, result.null_counts[column]);
-        result.total_sizes.insert(slot, result.total_sizes[column]);
-        result
-            .fm_sketches
-            .insert(slot, result.fm_sketches[column].clone());
-    }
+/// Go `handleAnalyzeFullSamplingReq` and its `analyzeColumnsExec`: the
+/// decoded rows, sampled by a [`RowSampleBuilder`].
+fn handle_analyze_full_sampling_req(
+    reader: &mut AnalyzeReader<'_>,
+    analyze_req: &tipb::AnalyzeReq,
+) -> Result<Vec<u8>, MppExecError> {
+    let col_req = analyze_req.col_req.as_ref().ok_or_else(|| other("missing ANALYZE columns"))?;
+    let time_zone = TimeZoneSpec::FixedOffset(analyze_req.time_zone_offset()).resolve().map_err(other)?;
+    let decoder = TableRowDecoder::new(&col_req.columns_info, &col_req.primary_column_ids, time_zone.clone());
+    let cols_field_type = col_req.columns_info.iter().map(field_type_from_pb_column).collect::<Vec<_>>();
+    let col_groups = col_req.column_groups.iter().map(|group| group.column_offsets.as_slice()).collect::<Vec<_>>();
+    let builder = RowSampleBuilder {
+        rng: GlobalRowSampleRng,
+        cols_field_type: &cols_field_type,
+        time_zone: &time_zone,
+        col_groups: &col_groups,
+        policy: SamplePolicy::new_row_sample_collector(col_req.sample_size() as usize, col_req.sample_rate())
+            .ok_or_else(|| other("invalid sample policy"))?,
+        max_fm_sketch_size: col_req.sketch_size() as usize,
+    };
+    let collector = builder
+        .collect(|collect_row| {
+            reader.scan(|key, value| Ok(collect_row(&decoder.decode_to_row(key, value, 0)?)?))
+        })?
+        .to_proto();
     Ok(tipb::AnalyzeColumnsResp {
         row_collector: Some(tipb::RowSampleCollector {
-            count: Some(result.count),
-            null_counts: result.null_counts,
-            total_size: result.total_sizes,
-            fm_sketch: result
+            count: Some(collector.count),
+            null_counts: collector.null_counts,
+            total_size: collector.total_sizes,
+            fm_sketch: collector
                 .fm_sketches
                 .into_iter()
-                .map(|f| {
-                    let f = f.unwrap_or_default();
+                .map(|sketch| {
+                    let sketch = sketch.unwrap_or_default();
                     tipb::FmSketch {
-                        mask: Some(f.mask),
-                        hashset: f.hashset,
+                        mask: Some(sketch.mask),
+                        hashset: sketch.hashset,
                         multi_hashset: Vec::new(),
                     }
                 })
                 .collect(),
-            samples: result
+            samples: collector
                 .samples
                 .into_iter()
-                .map(|s| tipb::RowSample {
-                    row: s.row,
-                    weight: Some(s.weight),
+                .map(|sample| tipb::RowSample {
+                    row: sample.row,
+                    weight: Some(sample.weight),
                 })
                 .collect(),
             ..Default::default()
@@ -393,86 +177,108 @@ fn execute(
     .encode_to_vec())
 }
 
+/// Go `statistics.NewSortedBuilder` and `NewCMSketch` for an index request.
+fn index_builders(
+    idx_req: &tipb::AnalyzeIndexReq,
+) -> Result<(tidb_stats::SortedHistogramBuilder, Option<tidb_stats::CmsSketch>), MppExecError> {
+    let stats_builder = tidb_stats::SortedHistogramBuilder::new(
+        idx_req.bucket_size(),
+        0,
+        &tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Blob),
+        idx_req.version.unwrap_or(1) as isize,
+    );
+    let cms = match (idx_req.cmsketch_depth, idx_req.cmsketch_width) {
+        (Some(depth), Some(width)) => Some(
+            tidb_stats::CmsSketch::try_new(depth as u32, width as u32)
+                .map_err(|_| other("invalid CMSketch dimensions"))?,
+        ),
+        _ => None,
+    };
+    Ok((stats_builder, cms))
+}
+
+/// The key's column values joined, each prefix counted by the CMSketch.
+fn join_key_values<V: AsRef<[u8]>>(values: Vec<V>, cms: &mut Option<tidb_stats::CmsSketch>) -> Vec<u8> {
+    let mut row = Vec::new();
+    for value in values {
+        row.extend_from_slice(value.as_ref());
+        if let Some(cms) = cms.as_mut() {
+            cms.insert_bytes(&row);
+        }
+    }
+    row
+}
+
 /// Go `handleAnalyzeIndexReq` with its `analyzeIndexProcessor`: every index
 /// key in the ranges, its columns cut from the key, feeds a sorted histogram
 /// of `bucket_size` buckets, the CMSketch (each column prefix), the FMSketch
 /// and, for stats version 2, the runs of equal values from which the
 /// `top_n_size` most frequent become the response's TopN (and leave the
 /// CMSketch).
-fn execute_index(
-    store: &dyn tidb_unistore_dbreader::DbReader,
-    req: &coprocessor::Request,
-    request: &tipb::AnalyzeReq,
-) -> Result<Vec<u8>, coprocessor::Response> {
-    let index = request
-        .idx_req
-        .as_ref()
-        .ok_or_else(|| other_error("missing ANALYZE index"))?;
-    let stats_version = index.version.unwrap_or(1);
-    let column_count = usize::try_from(index.num_columns()).map_err(|_| other_error("invalid index column count"))?;
-    let mut builder = tidb_stats::SortedHistogramBuilder::new(
-        index.bucket_size(),
-        0,
-        &tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Blob),
-        stats_version as isize,
-    );
-    let topn_count = index.top_n_size.unwrap_or(0);
-    let mut cms = match (index.cmsketch_depth, index.cmsketch_width) {
-        (Some(depth), Some(width)) => Some(
-            tidb_stats::CmsSketch::try_new(depth as u32, width as u32)
-                .map_err(|_| other_error("invalid CMSketch dimensions"))?,
-        ),
-        _ => None,
-    };
-    let mut fm_sketch = tidb_stats::FmSketch::new(index.sketch_size() as usize);
+fn handle_analyze_index_req(
+    reader: &mut AnalyzeReader<'_>,
+    analyze_req: &tipb::AnalyzeReq,
+) -> Result<Vec<u8>, MppExecError> {
+    let idx_req = analyze_req.idx_req.as_ref().ok_or_else(|| other("missing ANALYZE index"))?;
+    let stats_version = idx_req.version.unwrap_or(1);
+    let (mut stats_builder, mut cms) = index_builders(idx_req)?;
+    let mut fm_sketch = tidb_stats::FmSketch::new(idx_req.sketch_size() as usize);
     let mut topn_values: Vec<tidb_stats::TopNEntry> = Vec::new();
-    let mut current: Option<tidb_stats::TopNEntry> = None;
-    let mut row = Vec::new();
-    for_each_key(store, req, |key| {
-        let key = crate::mpp_exec::decode_index_keyspace_prefix(key).map_err(|error| other_error(&error))?;
-        let (values, _) = tidb_tablecodec::cut_index_key_refs(&key, column_count)
-            .map_err(|e| other_error(&e.to_string()))?;
-        row.clear();
-        for value in values {
-            row.extend_from_slice(value);
-            if let Some(cms) = cms.as_mut() {
-                cms.insert_bytes(&row);
-            }
-        }
-        let encoded = tidb_codec::encode_value(&[Datum::Bytes(row.clone())]).map_err(|e| other_error(&e.to_string()))?;
-        tidb_stats::insert_encoded_value(&mut fm_sketch, &encoded);
+    reader.scan(|key, _| {
+        let key = mpp_exec::decode_index_keyspace_prefix(key).map_err(other)?;
+        let (values, _) =
+            tidb_tablecodec::cut_index_key_refs(&key, idx_req.num_columns() as usize).map_err(other)?;
+        let row = join_key_values(values, &mut cms);
+        let datum = Datum::Bytes(row.clone());
+        tidb_stats::insert_encoded_value(
+            &mut fm_sketch,
+            &tidb_codec::encode_value(std::slice::from_ref(&datum)).map_err(other)?,
+        );
         if stats_version >= 2 {
-            match current.as_mut() {
+            match topn_values.last_mut() {
                 Some(run) if run.encoded == row => run.count += 1,
-                _ => {
-                    if let Some(run) = current.replace(tidb_stats::TopNEntry { encoded: row.clone(), count: 1 }) {
-                        topn_values.push(run);
-                    }
-                }
+                _ => topn_values.push(tidb_stats::TopNEntry { encoded: row, count: 1 }),
             }
         }
-        builder.iterate(Datum::Bytes(row.clone())).map_err(|e| other_error(&e.to_string()))
+        stats_builder.iterate(datum).map_err(other)
     })?;
-    if stats_version >= 2 {
-        topn_values.extend(current);
-        tidb_stats::sort_topn_meta(&mut topn_values);
-        topn_values.truncate(usize::try_from(topn_count).unwrap_or(0));
-    }
+    tidb_stats::sort_topn_meta(&mut topn_values);
+    topn_values.truncate(idx_req.top_n_size() as usize);
     let cms = cms.map(|mut cms| {
-        if stats_version >= 2 {
-            for entry in &topn_values {
-                cms.sub_hashed(tidb_murmur3::sum128(&entry.encoded), entry.count);
-            }
+        for entry in &topn_values {
+            cms.sub_hashed(tidb_murmur3::sum128(&entry.encoded), entry.count);
         }
         index_cmsketch_to_proto(&cms, topn_values)
     });
     Ok(tipb::AnalyzeIndexResp {
-        hist: Some(histogram_to_proto(builder.histogram())),
+        hist: Some(histogram_to_proto(stats_builder.histogram())),
         cms,
         collector: Some(tipb::SampleCollector {
             fm_sketch: Some(tipb::FmSketch { mask: Some(fm_sketch.mask()), hashset: fm_sketch.sorted_hashes(), multi_hashset: Vec::new() }),
             ..Default::default()
         }),
+    }
+    .encode_to_vec())
+}
+
+/// Go `handleAnalyzeCommonHandleReq` with its `analyzeCommonHandleProcessor`:
+/// the histogram and CMSketch of the clustered keys, and no FMSketch. Go's
+/// processor forgets the keyspace prefix its index processor removes.
+fn handle_analyze_common_handle_req(
+    reader: &mut AnalyzeReader<'_>,
+    analyze_req: &tipb::AnalyzeReq,
+) -> Result<Vec<u8>, MppExecError> {
+    let idx_req = analyze_req.idx_req.as_ref().ok_or_else(|| other("missing ANALYZE index"))?;
+    let (mut stats_builder, mut cms) = index_builders(idx_req)?;
+    reader.scan(|key, _| {
+        let key = mpp_exec::decode_index_keyspace_prefix(key).map_err(other)?;
+        let (values, _) = tidb_tablecodec::cut_common_handle(&key, idx_req.num_columns() as usize).map_err(other)?;
+        stats_builder.iterate(Datum::Bytes(join_key_values(values, &mut cms))).map_err(other)
+    })?;
+    Ok(tipb::AnalyzeIndexResp {
+        hist: Some(histogram_to_proto(stats_builder.histogram())),
+        cms: cms.map(|cms| index_cmsketch_to_proto(&cms, Vec::new())),
+        collector: None,
     }
     .encode_to_vec())
 }
@@ -520,165 +326,13 @@ fn histogram_to_proto(histogram: &tidb_stats::Histogram) -> tipb::Histogram {
     }
 }
 
-/// Go `dbReader.Scan` over every request range at the request's start TS,
-/// handing each key to `process` (Go's `ScanProcessor.Process`); a lock
-/// becomes the response's `locked`.
-fn for_each_key(
-    store: &dyn tidb_unistore_dbreader::DbReader,
-    req: &coprocessor::Request,
-    mut process: impl FnMut(&[u8]) -> Result<(), coprocessor::Response>,
-) -> Result<(), coprocessor::Response> {
-    for range in &req.ranges {
-        if range.start >= range.end {
-            return Err(other_error("invalid ANALYZE range"));
-        }
-        let mut cursor = range.start.to_vec();
-        loop {
-            let pairs = store.scan(&tidb_unistore_dbreader::ScanReq {
-                start_key: cursor,
-                end_key: range.end.to_vec(),
-                limit: 1024,
-                version: req.start_ts,
-                sample_step: 0,
-                reverse: false,
-            });
-            if pairs.is_empty() {
-                break;
-            }
-            let mut next = pairs.last().unwrap().key.clone();
-            next.push(0);
-            for pair in pairs {
-                if let Some(error) = pair.error {
-                    return Err(match *error {
-                        tidb_unistore_kverrors::KvError::Locked(lock) => coprocessor::Response {
-                            locked: Some(*lock),
-                            ..Default::default()
-                        },
-                        error => other_error(&error.to_string()),
-                    });
-                }
-                process(&pair.key)?;
-            }
-            cursor = next;
-        }
-    }
-    Ok(())
-}
-
-// The common-handle NDV subtask uses one bucket and no TopN/CMS.
-fn execute_index_ndv(
-    store: &dyn tidb_unistore_dbreader::DbReader,
-    req: &coprocessor::Request,
-    request: &tipb::AnalyzeReq,
-) -> Result<Vec<u8>, coprocessor::Response> {
-    let index = request
-        .idx_req
-        .as_ref()
-        .ok_or_else(|| other_error("missing ANALYZE index"))?;
-    if index.bucket_size() != 1
-        || index.top_n_size() != 0
-        || index.cmsketch_depth() != 0
-        || index.cmsketch_width() != 0
-        || index.version() != 2
-        || index.num_columns() <= 0
-        || index.sketch_size() <= 0
-    {
-        return Err(other_error("unsupported index ANALYZE options"));
-    }
-    let mut sketch = tidb_stats::FmSketch::new(index.sketch_size() as usize);
-    let mut count = 0;
-    let mut lower = None;
-    let mut upper = Vec::new();
-    let mut repeats = 0;
-    for range in &req.ranges {
-        if range.start >= range.end {
-            return Err(other_error("invalid ANALYZE range"));
-        }
-        let mut cursor = range.start.to_vec();
-        loop {
-            let pairs = store.scan(&tidb_unistore_dbreader::ScanReq {
-                start_key: cursor,
-                end_key: range.end.to_vec(),
-                limit: 1024,
-                version: req.start_ts,
-                sample_step: 0,
-                reverse: false,
-            });
-            if pairs.is_empty() {
-                break;
-            }
-            let mut next = pairs.last().unwrap().key.clone();
-            next.push(0);
-            for pair in pairs {
-                if let Some(error) = pair.error {
-                    return Err(match *error {
-                        tidb_unistore_kverrors::KvError::Locked(lock) => coprocessor::Response {
-                            locked: Some(*lock),
-                            ..Default::default()
-                        },
-                        error => other_error(&error.to_string()),
-                    });
-                }
-                let RecordHandle::Common(bytes) =
-                    tidb_tablecodec::table_key::decode_row_key(&pair.key)
-                        .map_err(|e| other_error(&e.to_string()))?
-                else {
-                    return Err(other_error("invalid common handle"));
-                };
-                let mut remaining = bytes.as_slice();
-                let mut key = Vec::new();
-                for _ in 0..index.num_columns() {
-                    let (part, rest) = tidb_codec::cut_one(remaining)
-                        .map_err(|e| other_error(&e.to_string()))?;
-                    key.extend_from_slice(part);
-                    remaining = rest;
-                }
-                let encoded = tidb_codec::encode_value(&[Datum::Bytes(key.clone())])
-                    .map_err(|e| other_error(&e.to_string()))?;
-                tidb_stats::insert_encoded_value(&mut sketch, &encoded);
-                count += 1;
-                if lower.is_none() {
-                    lower = Some(key.clone());
-                }
-                repeats = if key == upper { repeats + 1 } else { 1 };
-                upper = key;
-            }
-            cursor = next;
-        }
-    }
-    let buckets = lower
-        .map(|lower| {
-            vec![tipb::Bucket {
-                count: Some(count),
-                lower_bound: Some(lower),
-                upper_bound: Some(upper),
-                repeats: Some(repeats),
-                ..Default::default()
-            }]
-        })
-        .unwrap_or_default();
-    Ok(tipb::AnalyzeIndexResp {
-        hist: Some(tipb::Histogram {
-            ndv: Some(sketch.ndv()),
-            buckets,
-        }),
-        collector: Some(tipb::SampleCollector {
-            fm_sketch: Some(tipb::FmSketch {
-                mask: Some(sketch.mask()),
-                hashset: sketch.sorted_hashes(),
-                multi_hashset: Vec::new(),
-            }),
-            ..Default::default()
-        }),
-        ..Default::default()
-    }
-    .encode_to_vec())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_datatype::CollationCollator;
+    use tidb_tablecodec::table_key::RecordHandle;
     use tidb_unistore_tikv::mvcc_store::MvccStore;
+
     #[test]
     fn index_ndv_reads_encoded_prefix_keys() {
         check_index_ndv(false, false);
@@ -751,7 +405,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let response = handle(
+        let response = handle_cop_analyze_request(
             &mut store,
             &coprocessor::Request {
                 data: request.encode_to_vec().into(),
@@ -834,7 +488,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let response = handle(
+        let response = handle_cop_analyze_request(
             &reader,
             &coprocessor::Request {
                 data: request.encode_to_vec().into(),
@@ -924,7 +578,7 @@ mod tests {
             }),
             ..Default::default()
         };
-        let response = handle(
+        let response = handle_cop_analyze_request(
             &mut store,
             &coprocessor::Request {
                 data: request.encode_to_vec().into(),
@@ -934,12 +588,15 @@ mod tests {
             },
         );
         assert!(response.other_error.is_empty(), "{}", response.other_error);
+        let scanned = response.exec_details_v2.map(|details| details.scan_detail_v2.unwrap().processed_versions);
+        assert_eq!(scanned, tidb_config_kerneltype::is_next_gen().then_some(3));
         let response = tipb::AnalyzeIndexResp::decode(response.data.as_ref()).unwrap();
-        let sketch = response.collector.unwrap().fm_sketch.unwrap();
-        assert_eq!(
-            tidb_stats::FmSketch::from_raw_parts(sketch.mask(), 1000, sketch.hashset).ndv(),
-            if nulls { 1 } else { 2 }
-        );
+        // Go `handleAnalyzeCommonHandleReq` answers no collector.
+        let ndv = response.collector.map(|collector| {
+            let sketch = collector.fm_sketch.unwrap();
+            tidb_stats::FmSketch::from_raw_parts(sketch.mask(), 1000, sketch.hashset).ndv()
+        });
+        assert_eq!(ndv, (!common).then_some(if nulls { 1 } else { 2 }));
         assert_eq!(response.hist.unwrap().buckets.last().unwrap().count(), 3);
     }
 }

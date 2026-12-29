@@ -42,17 +42,23 @@ pub struct DomainServices {
     pub accounts: Arc<dyn AccountService + Send + Sync>,
     /// `mysql.global_variables` (Go `SetGlobalSysVar`).
     pub sysvars: Arc<dyn SysvarService + Send + Sync>,
-    /// The analyzer and the statistics it saves (Go `AnalyzeExec`'s handle).
-    pub analyze: StatementService<dyn AnalyzeService>,
+    /// Go `Handle.AnalyzeHandle()`.
+    pub analyze: AnalyzeStatsHandle,
     /// The statistics handle's statement surface: LOAD STATS, FLUSH
     /// STATS_DELTA, DROP STATS and the statistics locks.
     pub stats: StatementService<dyn StatsStatementService>,
-    /// What Go's `buildAnalyze` reads off the statistics handle while it
-    /// plans.
-    pub analyze_plan: Arc<dyn AnalyzePlanService + Send + Sync>,
     /// Go `domain.GetDomain(sctx)`, for what the session reads off the
     /// domain itself (its plan replayer handle).
     pub domain: std::sync::Weak<tidb_domain_core::domain::Domain>,
+}
+
+/// Go `analyze.Handle`: the statistics handle that ANALYZE uses.
+#[derive(Clone)]
+pub struct AnalyzeStatsHandle {
+    /// The analyzer and the statistics it saves (Go `AnalyzeExec`'s handle).
+    pub exec: StatementService<dyn AnalyzeService>,
+    /// What Go's `buildAnalyze` reads off the handle while it plans.
+    pub plan: Arc<dyn AnalyzePlanService + Send + Sync>,
 }
 
 /// The statistics handle as Go's `buildAnalyze` reads it.
@@ -63,9 +69,31 @@ pub trait AnalyzePlanService {
     ///
     /// The statistics read's failure.
     fn get_predicate_columns(&self, table: &tidb_model::TableInfo) -> Result<Vec<i64>, crate::DriverError>;
-    /// Go `statistics.AnalyzeVersionMatchesForTableStats(
-    /// statsHandle.GetPhysicalTableStats(physicalID, tblInfo), version)`.
-    fn analyze_version_matches(&self, physical_id: i64, table: &tidb_model::TableInfo, version: i64) -> bool;
+    /// Go `ExecRowsWithCtx(ctx, sctx, sql, args...)` in a session of
+    /// `handle.SPool()`.
+    ///
+    /// # Errors
+    ///
+    /// The statement's failure.
+    fn exec_rows(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        sql: &str,
+        args: &[tidb_sqlescape::SqlArg],
+    ) -> Result<Vec<Vec<tidb_datatype::Datum>>, crate::DriverError>;
+    /// Go `handle.AnalyzeVersionMatches(physicalIDs, version)`: whether the
+    /// statistics of each of `table`'s physical tables are missing, pseudo
+    /// or of `version`.
+    ///
+    /// # Errors
+    ///
+    /// The statistics read's failure.
+    fn analyze_version_matches(
+        &self,
+        physical_ids: &[i64],
+        table: &tidb_model::TableInfo,
+        version: i64,
+    ) -> Result<bool, crate::DriverError>;
 }
 
 impl Session {
@@ -79,5 +107,22 @@ impl Session {
     #[must_use]
     pub fn domain_services(&self) -> Option<&DomainServices> {
         self.domain_services.as_ref()
+    }
+
+    /// Go `BindAnalyzeStatsHandle`: supplies a handle for one ANALYZE
+    /// statement on a session without a domain; `None` ends the binding.
+    pub(crate) fn bind_analyze_stats_handle(&mut self, handle: Option<AnalyzeStatsHandle>) {
+        self.bound_analyze_stats_handle = handle;
+    }
+
+    /// Go `GetAnalyzeStatsHandle`: the stats handle that ANALYZE uses in the
+    /// session: the one of the session's domain, or the one bound to the
+    /// session when it has no domain.
+    #[must_use]
+    pub fn analyze_stats_handle(&self) -> Option<&AnalyzeStatsHandle> {
+        self.domain_services
+            .as_ref()
+            .map(|services| &services.analyze)
+            .or(self.bound_analyze_stats_handle.as_ref())
     }
 }

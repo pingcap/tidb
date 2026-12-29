@@ -1,0 +1,27 @@
+## hints_of_a_plan_with_an_apply
+create table t1 (a int, b int)
+create table t2 (a int, b int)
+create table t3 (a int, b int)
+create table t4 (a int, b int)
+explain format='hint' select /*+ hash_join(t2) */ (select /*+ no_decorrelate() */ max(t3.a) from t3 where t3.b = t1.b) from t1 join t2 on t1.a = t2.a
+=> RS no_decorrelate(@`sel_2`), hash_join_build(`test`.`t2`), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_1` `test`.`t2` ), stream_agg(@`sel_2`), use_index(@`sel_2` `test`.`t3` ), limit_to_cop(@`sel_2`), hash_join(`t2`)
+explain format='hint' select (select /*+ no_decorrelate() */ t3.a from t3 where t3.b = t1.b limit 1) from t1 join t2 on t1.a = t2.a
+=> RS no_decorrelate(@`sel_2`), hash_join_build(`test`.`t2`), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_1` `test`.`t2` ), use_index(@`sel_2` `test`.`t3` ), limit_to_cop(@`sel_2`)
+explain format='hint' select * from t1 join t2 on t1.a = t2.a join lateral (select /*+ no_decorrelate() */ * from t3 where t3.b = t1.b limit 3) d on d.a = t2.a
+=> RS hash_join_build(`test`.`t2`), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_1` `test`.`t2` ), use_index(@`sel_2` `test`.`t3` ), limit_to_cop(@`sel_2`)
+explain format='hint' select * from t1 join lateral (select * from t2 where t2.b = t1.b limit 3) d on d.a = t1.a join t3 on t3.a = d.a
+=> RS hash_join_probe(`test`.`t3`), use_index(@`sel_1` `test`.`t3` ), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_2` `test`.`t2` ), limit_to_cop(@`sel_2`)
+explain format='hint' select * from t1 join t2 on t1.a = t2.a join t3 on t2.a = t3.a where t1.b > (select /*+ no_decorrelate() */ count(*) from t4 where t4.b = t1.b)
+=> RS hash_join_build(`test`.`t3`), leading(`test`.`t1`, `test`.`t2`, `test`.`t3`), hash_join_build(`test`.`t1`), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_1` `test`.`t2` ), use_index(@`sel_1` `test`.`t3` ), stream_agg(@`sel_2`), use_index(@`sel_2` `test`.`t4` ), agg_to_cop(@`sel_2`)
+explain format='brief' select * from t1 join t2 on t1.a = t2.a join t3 on t2.a = t3.a where t1.b > (select /*+ no_decorrelate() */ count(*) from t4 where t4.b = t1.b)
+=> ROWS Projection|15593.77|root||test.t1.a, test.t1.b, test.t2.a, test.t2.b, test.t3.a, test.t3.b;└─Apply|15593.77|root||CARTESIAN inner join, other cond:gt(test.t1.b, Column#17);  ├─HashJoin(Build)|15593.77|root||inner join, equal:[eq(test.t2.a, test.t3.a)];  │ ├─TableReader(Build)|9990.00|root||data:Selection;  │ │ └─Selection|9990.00|cop[tikv]||not(isnull(test.t3.a));  │ │   └─TableFullScan|10000.00|cop[tikv]|table:t3|keep order:false, stats:pseudo;  │ └─HashJoin(Probe)|12475.01|root||inner join, equal:[eq(test.t1.a, test.t2.a)];  │   ├─TableReader(Build)|9980.01|root||data:Selection;  │   │ └─Selection|9980.01|cop[tikv]||not(isnull(test.t1.a)), not(isnull(test.t1.b));  │   │   └─TableFullScan|10000.00|cop[tikv]|table:t1|keep order:false, stats:pseudo;  │   └─TableReader(Probe)|9990.00|root||data:Selection;  │     └─Selection|9990.00|cop[tikv]||not(isnull(test.t2.a));  │       └─TableFullScan|10000.00|cop[tikv]|table:t2|keep order:false, stats:pseudo;  └─Selection(Probe)|12475.01|root||not(isnull(Column#17));    └─MaxOneRow|15593.77|root||;      └─StreamAgg|15593.77|root||funcs:count(Column#19)->Column#17;        └─TableReader|15593.77|root||data:StreamAgg;          └─StreamAgg|15593.77|cop[tikv]||funcs:count(1)->Column#19;            └─Selection|155937.66|cop[tikv]||eq(test.t4.b, test.t1.b);              └─TableFullScan|155937656.25|cop[tikv]|table:t4|keep order:false, stats:pseudo
+explain format='hint' select * from t1 join t2 on t1.a = t2.a where t1.b > (select /*+ no_decorrelate() */ count(*) from t4 where t4.b = t1.b)
+=> ROWS hash_join_build(`test`.`t1`), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_1` `test`.`t2` ), stream_agg(@`sel_2`), use_index(@`sel_2` `test`.`t4` ), agg_to_cop(@`sel_2`)
+explain format='hint' select * from t1 where t1.b > (select /*+ no_decorrelate() */ count(*) from t4 where t4.b = t1.b)
+=> ROWS use_index(@`sel_1` `test`.`t1` ), stream_agg(@`sel_2`), use_index(@`sel_2` `test`.`t4` ), agg_to_cop(@`sel_2`)
+explain format='hint' select * from t1 where t1.b > (select /*+ no_decorrelate() */ t4.a from t4 where t4.b = t1.b limit 1)
+=> ROWS use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_2` `test`.`t4` ), limit_to_cop(@`sel_2`)
+explain format='hint' select (select /*+ no_decorrelate() */ count(*) from t4 where t4.b = t1.b) from t1
+=> ROWS no_decorrelate(@`sel_2`), use_index(@`sel_1` `test`.`t1` ), stream_agg(@`sel_2`), use_index(@`sel_2` `test`.`t4` ), agg_to_cop(@`sel_2`)
+explain format='hint' select (select /*+ no_decorrelate() */ count(*) from t4 where t4.b = t1.b) from t1 join t2 on t1.a = t2.a join t3 on t2.a = t3.a
+=> ROWS no_decorrelate(@`sel_2`), hash_join_build(`test`.`t3`), leading(`test`.`t1`, `test`.`t2`, `test`.`t3`), hash_join_build(`test`.`t2`), use_index(@`sel_1` `test`.`t1` ), use_index(@`sel_1` `test`.`t2` ), use_index(@`sel_1` `test`.`t3` ), stream_agg(@`sel_2`), use_index(@`sel_2` `test`.`t4` ), agg_to_cop(@`sel_2`)

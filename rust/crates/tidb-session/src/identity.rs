@@ -160,10 +160,10 @@ impl Session {
     /// once and shared by every check (each used to clone the registry, the
     /// account and the roles for itself). `None` without an identity or a
     /// registry.
-    fn statement_account(&self) -> Option<Arc<StatementAccount>> {
+    fn statement_account(&self) -> Option<Arc<tidb_privilege::StatementAccount>> {
         let (user, host) = self.current_identity()?;
         let registry = self.privileges.as_ref()?;
-        Some(Arc::new(StatementAccount {
+        Some(Arc::new(tidb_privilege::StatementAccount {
             registry: registry.clone(),
             user: user.to_owned(),
             host: host.to_owned(),
@@ -174,7 +174,7 @@ impl Session {
     }
 
     /// The statement context's privilege checks, over one
-    /// [`StatementAccount`]. A bypassed session enforces none of them but the
+    /// [`tidb_privilege::StatementAccount`]. A bypassed session enforces none of them but the
     /// read-only-schema check, which reports it as an admin.
     ///
     /// Go's `StmtCtx` reaches the session's privilege manager; here the
@@ -224,7 +224,7 @@ impl Session {
     /// for the statement context.
     fn schema_read_only_write_check_over(
         &self,
-        account: Option<Arc<StatementAccount>>,
+        account: Option<Arc<tidb_privilege::StatementAccount>>,
     ) -> Option<tidb_sessionctx::SchemaReadOnlyWriteCheck> {
         let bypass = self.vars.schema_read_only_bypass.clone();
         if account.is_none() && bypass.is_empty() {
@@ -288,17 +288,8 @@ impl Session {
     /// with the catalog borrowed and cannot ask the session anything.
     #[must_use]
     pub(crate) fn schema_visibility(&self) -> tidb_executor::infoschema_reader::SchemaVisibility {
-        match self.privilege_context() {
-            Some((registry, user, host)) => {
-                tidb_executor::infoschema_reader::SchemaVisibility::for_session(
-                    registry.clone(),
-                    user,
-                    host,
-                    self.active_roles(),
-                )
-            }
-            None => tidb_executor::infoschema_reader::SchemaVisibility::unrestricted(),
-        }
+        let account = if self.privilege_bypassed { None } else { self.statement_account() };
+        tidb_executor::infoschema_reader::SchemaVisibility::for_session(account)
     }
 
     /// What the account tables read of this session (see
@@ -336,7 +327,14 @@ impl Session {
         let Some((registry, user, host)) = self.privilege_context() else {
             return true;
         };
-        registry.db_is_visible_with_roles(user, host, self.active_roles(), database)
+        tidb_privilege::UserPrivileges {
+            user,
+            host,
+            handle: registry,
+            extension_access_check_funcs: &[],
+            auth_plugin: self.privilege_extras.auth_plugin.as_ref(),
+        }
+        .db_is_visible(self.active_roles(), database)
     }
 
 
@@ -405,7 +403,12 @@ impl Session {
         let Some(registry) = self.privileges.as_ref() else {
             return false;
         };
-        registry.request_dynamic_verification_with_user(user, host, name)
+        let user = tidb_parser::auth::UserIdentity {
+            username: user.to_owned(),
+            hostname: host.to_owned(),
+            ..Default::default()
+        };
+        registry.request_dynamic_verification_with_user(name, false, &user)
     }
 
     /// Go's `CheckPrivilege` (`planner/core/optimizer.go` around line 187)
@@ -521,7 +524,7 @@ impl Session {
         let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt)
             .without_optimize_engine_removal();
         if in_prepare_stmt {
-            ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            ctx = ctx.with_truncate_level(tidb_exprctx::Level::Ignore);
         }
         let ctx = self.with_sub_query_privilege_check(ctx);
         let requests = self.collect_table_privileges_in(stmt, &ctx)?;
@@ -645,10 +648,12 @@ impl Session {
 
     /// Go `PlanBuilder.Build` for a statement [`Self::compiles_as_statement_plan`]
     /// admits: the common plan and its visit infos after
-    /// `VisitInfo4PrivCheck`. `None` for any other statement.
+    /// `VisitInfo4PrivCheck`, checked as `planner.optimize` does when
+    /// `check_privileges` is set. `None` for any other statement.
     pub(crate) fn build_statement_plan(
         &self,
         stmt: &tidb_ast::Stmt,
+        check_privileges: bool,
     ) -> Result<
         Option<(
             tidb_planner::common_plans::Plan,
@@ -665,17 +670,29 @@ impl Session {
         // statement funnel's compile phase).
         // Go's builder reaches the session's privilege manager itself
         // (`checkSubQueryPrivilege`, before a subquery runs while planning).
-        let ctx = self.with_sub_query_privilege_check(self.statement_context_for_stmt(stmt, false));
+        let mut ctx = self.with_sub_query_privilege_check(self.statement_context_for_stmt(stmt, false));
+        // Go `CheckTableMode` leaves an EXPLAIN alone: the build of the
+        // statement it explains is checked.
+        if check_privileges
+            && !matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Explain(_)))
+        {
+            ctx = ctx.with_protected_table_mode(self.protected_table_mode(stmt)?);
+        }
         let (plan, visits) = Self::retrieving_memory_tables_of(self, &ctx, |session| {
             session.with_planning_catalog(|catalog| {
-                tidb_executor::driver::plan_statement(stmt, catalog, &session.vars.current_db, &ctx, *session)
+                tidb_executor::driver::plan_statement(
+                    stmt,
+                    catalog,
+                    &session.vars.current_db,
+                    &ctx,
+                    *session,
+                    check_privileges,
+                )
             })
         })?;
-        let visits = tidb_planner::plan_builder::stmt_build::visit_info_4_priv_check(
-            stmt,
-            visits,
-            |database, table| self.is_local_temporary_table(database, table),
-        );
+        // The plan's warnings go with its context: the statement's reset, which
+        // may follow the compile, empties the stash.
+        ctx.drain_fold_warnings();
         Ok(Some((plan, visits, ctx)))
     }
 
@@ -705,55 +722,38 @@ impl Session {
 
     /// Go `Compile` for a statement that is not a query or DML: the plan,
     /// after `CheckPrivilege` over its visit infos -- or over the requests a
-    /// PREPARE derived (Go `checkPreparedPriv`). A statement the node already
-    /// compiled ([`Self::compile_statement`]) is not built or checked again.
+    /// PREPARE derived (Go `checkPreparedPriv`). A statement the node
+    /// `compiled` ([`Self::compile_statement`]) brings its checked plan.
     pub(crate) fn compile_stmt(
         &mut self,
         stmt: &tidb_ast::Stmt,
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
+        compiled: Option<&mut CompiledStmt>,
     ) -> Result<Option<tidb_planner::common_plans::Plan>, DriverError> {
-        if prepared.is_none()
-            && self
-                .precompiled
-                .as_ref()
-                .is_some_and(|precompiled| precompiled.stmt == *stmt)
-        {
-            let precompiled = self.precompiled.take().expect("matched above");
-            self.observe_privilege_tables(&precompiled.requests);
-            // The plan is rebuilt (it does not cross threads with the
-            // session), and what this build notes is the statement's: the
-            // node's compile filed none of it.
-            let Some((mut plan, _, ctx)) = self.build_statement_plan(stmt)? else {
-                return Ok(None);
-            };
-            self.optimize_refresh_implement(&mut plan, &ctx, &|| Self::stmt_for_update_ts_of(&ctx))?;
-            self.drain_eval_warnings(&ctx);
-            return Ok(Some(plan));
-        }
-        let Some((mut plan, visits, ctx)) = self.build_statement_plan(stmt)? else {
-            return Ok(None);
+        let compiled = compiled.and_then(|compiled| compiled.plan.take());
+        let node_compiled = compiled.is_some();
+        let (mut plan, ctx) = match compiled {
+            Some(compiled) => compiled,
+            None => {
+                let Some((plan, _, ctx)) = self.build_statement_plan(stmt, prepared.is_none())? else {
+                    return Ok(None);
+                };
+                (plan, ctx)
+            }
         };
         self.optimize_refresh_implement(&mut plan, &ctx, &|| Self::stmt_for_update_ts_of(&ctx))?;
         // What the build noted (`DROP PROCEDURE IF EXISTS`) is the
         // statement's.
         self.drain_eval_warnings(&ctx);
-        match prepared {
-            Some(requests) => self.check_table_privilege_requests(requests)?,
-            None => self.check_visit_infos(&visits)?,
+        if node_compiled {
+            self.observe_compiled_privilege_tables();
+        } else if let Some(requests) = prepared {
+            self.check_table_privilege_requests(requests)?;
+            self.check_table_mode(stmt)?;
         }
-        self.check_table_mode(stmt)?;
         Ok(Some(plan))
     }
 
-    /// Go `Compile` for a statement whose executor this session's node runs
-    /// (a DDL, an account statement): the preprocessor -- its grammar checks
-    /// and, for a DDL, its table-name resolution -- then
-    /// `PlanBuilder.Build`'s plan and `CheckPrivilege` over its visit infos,
-    /// all before the executor commits the user's transaction. The
-    /// executor's own compile ([`Self::compile_stmt`]) then takes the plan
-    /// without checking it again, and the statement's observation, which
-    /// begins after it, the tables it checked
-    /// ([`Self::observe_precompiled_privilege_tables`]).
     /// Go derives the next statement's `PrevAffectedRows` from the bits
     /// `ResetContextOfStmt` set before `Compile`, so a statement `Compile`
     /// refuses still counts: -1 after a SELECT, 0 after anything else (a
@@ -766,69 +766,51 @@ impl Session {
         self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select { -1 } else { 0 };
     }
 
-    /// Go `Compile`: preprocesses and plans `stmt` with the privilege check
-    /// EXECUTE makes, returning its executor.
-    pub fn compile_statement(
-        &mut self,
-        stmt: &tidb_ast::Stmt,
-    ) -> Result<CompiledExecutor, DriverError> {
-        self.precompiled = None;
+    /// Go `Compile` for a statement that is not a query or DML: the
+    /// preprocessor -- its grammar checks and, for a DDL, its table-name
+    /// resolution -- then `PlanBuilder.Build`'s plan and `CheckPrivilege`
+    /// over its visit infos, all before the executor commits the user's
+    /// transaction. `None` for a statement the executor compiles itself.
+    pub(crate) fn compile_statement(&mut self, stmt: &tidb_ast::Stmt) -> Result<Option<CompiledStmt>, DriverError> {
+        self.compiled_privilege_requests.clear();
         if !Self::compiles_as_statement_plan(stmt) {
-            return Ok(CompiledExecutor::Other);
+            return Ok(None);
         }
         // Go `ResetContextOfStmt` classifies the statement before `Compile`:
         // one this build refuses (a missing table's 1146) still sets what
         // the next `ROW_COUNT()` reads.
         self.classify_statement(stmt);
-        // Go `Compile`'s one preprocessor walk, whose statement and answers
-        // the funnel's compile phase takes over (`take_precompiled_preprocess`).
         let mut walked = stmt.clone();
         let scan = tidb_planner::preprocess::preprocess(&mut walked, &*self)
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         self.check_param_marker(&scan)?;
         self.deny_missing_tables_without_privileges(stmt, None)?;
-        // What the build notes is filed by the executor's own compile, which
-        // builds the plan again; a DDL job's lowering notes its own.
-        let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt)? else {
-            return Ok(CompiledExecutor::Other);
+        let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt, true)? else {
+            return Ok(None);
         };
-        let executor = match CompiledExecutor::of(&plan) {
-            // A routed ANALYZE is not built again, so its planner warnings
-            // stay with the plan.
-            CompiledExecutor::Analyze(plan, _) => CompiledExecutor::Analyze(plan, Some(BuildContext(build_ctx))),
-            executor => executor,
-        };
-        let requests: Vec<_> = visits
-            .iter()
-            .map(tidb_executor::table_privilege::request_of_visit)
-            .collect();
-        self.check_table_privilege_requests(&requests)?;
-        self.check_table_mode(stmt)?;
-        self.precompiled = Some(PrecompiledStatement {
-            stmt: walked.clone(),
-            requests,
-            preprocessed: Some(PrecompiledPreprocess { original: stmt.clone(), walked, scan }),
-        });
-        Ok(executor)
+        self.compiled_privilege_requests =
+            visits.iter().map(tidb_executor::table_privilege::request_of_visit).collect();
+        Ok(Some(CompiledStmt {
+            preprocessed: Some((walked, scan)),
+            plan: Some((plan, build_ctx)),
+        }))
     }
 
     /// Go `PREPARE` of a statement [`Self::compile_statement`] compiles
     /// (`GeneratePlanCacheStmtWithAST`): the preprocessor and
     /// `PlanBuilder.Build`, whose errors PREPARE reports, without the
     /// privilege check EXECUTE makes.
-    pub fn compile_statement_for_prepare(
+    pub(crate) fn compile_statement_for_prepare(
         &mut self,
         stmt: &tidb_ast::Stmt,
-    ) -> Result<CompiledExecutor, DriverError> {
+    ) -> Result<Option<CompiledStmt>, DriverError> {
         if !Self::compiles_as_statement_plan(stmt) {
-            return Ok(CompiledExecutor::Other);
+            return Ok(None);
         }
         let previous = std::mem::replace(&mut self.in_prepare, true);
         let result = self.preprocess_and_build(stmt);
         self.in_prepare = previous;
-        Ok(result?.map_or(CompiledExecutor::Other, |(plan, _, _)| {
-            CompiledExecutor::of(&plan)
-        }))
+        Ok(result?.map(|(plan, _, ctx)| CompiledStmt { preprocessed: None, plan: Some((plan, ctx)) }))
     }
 
     /// Go `Compile`'s preprocessor and `PlanBuilder.Build`.
@@ -845,38 +827,16 @@ impl Session {
     > {
         self.validate_ddl_preprocess(stmt)?;
         self.deny_missing_tables_without_privileges(stmt, None)?;
-        self.build_statement_plan(stmt)
-    }
-
-    /// The preprocessed statement and walk answers of the statement
-    /// [`Self::compile_statement`] compiled, when `stmt` is that statement.
-    pub(crate) fn take_precompiled_preprocess(
-        &mut self,
-        stmt: &tidb_ast::Stmt,
-    ) -> Option<(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn)> {
-        let precompiled = self.precompiled.as_mut()?;
-        if precompiled.preprocessed.as_ref()?.original != *stmt {
-            return None;
-        }
-        precompiled
-            .preprocessed
-            .take()
-            .map(|preprocessed| (preprocessed.walked, preprocessed.scan))
-    }
-
-    /// Forgets a statement [`Self::compile_statement`] compiled; the node
-    /// calls it at every statement's start, so no plan outlives its
-    /// statement.
-    pub fn clear_precompiled_statement(&mut self) {
-        self.precompiled = None;
+        self.build_statement_plan(stmt, false)
     }
 
     /// Files the tables [`Self::compile_statement`] checked privileges on
-    /// with the statement's observation, which the node begins after the
-    /// compile (Go's statement context records them during `Compile`).
-    pub fn observe_precompiled_privilege_tables(&self) {
-        if let Some(precompiled) = &self.precompiled {
-            self.observe_privilege_tables(&precompiled.requests);
+    /// with the statement's observation, which begins after the compile
+    /// (Go's statement context records them during `Compile`).
+    pub(crate) fn observe_compiled_privilege_tables(&mut self) {
+        let requests = std::mem::take(&mut self.compiled_privilege_requests);
+        if !requests.is_empty() {
+            self.observe_privilege_tables(&requests);
         }
     }
 
@@ -888,7 +848,7 @@ impl Session {
         _ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
         Ok(self
-            .build_statement_plan(stmt)?
+            .build_statement_plan(stmt, false)?
             .map(|(_, visits, _)| visits)
             .unwrap_or_default())
     }
@@ -1009,19 +969,6 @@ impl Session {
                 &tidb_executor::driver::planner_error_to_driver(warning),
             );
         }
-    }
-
-    /// Go `CheckPrivilege` (and `CheckTableLock`) over a plan's visit
-    /// infos, through the same request check every statement takes.
-    pub(crate) fn check_visit_infos(
-        &self,
-        visits: &[tidb_planner::plan_builder::visit_info::VisitInfo],
-    ) -> Result<(), DriverError> {
-        let requests: Vec<_> = visits
-            .iter()
-            .map(tidb_executor::table_privilege::request_of_visit)
-            .collect();
-        self.check_table_privilege_requests(&requests)
     }
 
     /// Checks one statement's `visitInfo`s as Go's optimizer does:
@@ -1431,6 +1378,23 @@ impl Session {
         self.process = Some(guard);
     }
 
+    /// Go `session.ForgetLastStatement`: drops what the last statement left
+    /// in the process list, its runaway checker and plan among it. Only an
+    /// idle session may.
+    pub fn forget_last_statement(&self) {
+        *self.process_plan_info.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Default::default();
+        if let Some(guard) = &self.process {
+            guard.forget_last_statement();
+        }
+    }
+
+    /// Go `session.ShowAsRunning`: shows `sql` as the running statement of
+    /// the session until the answer is dropped.
+    #[must_use]
+    pub fn show_as_running(&self, sql: &str) -> Option<process::ShownAsRunning> {
+        self.process.as_ref().map(|guard| guard.show_as_running(sql))
+    }
+
     /// Retains the running statement in the process list until the server has
     /// drained its result set. Go resets `ProcessInfo` to `ComSleep` in the
     /// command-loop defer, after `writeResultSet` returns.
@@ -1794,78 +1758,26 @@ fn scoped_privilege(
     .request_verification(roles, database, table, "", global_priv)
 }
 
-/// A statement [`Session::compile_statement`] compiled, and the privilege
-/// requests its visit infos made, which it passed.
-pub(crate) struct PrecompiledStatement {
-    stmt: tidb_ast::Stmt,
-    requests: Vec<tidb_executor::table_privilege::TablePrivilegeRequest>,
-    /// The statement as the preprocessor left it and what the walk
-    /// answered, which the statement funnel's compile phase takes instead of
-    /// walking again.
-    preprocessed: Option<PrecompiledPreprocess>,
+/// Go `ExecStmt`: a statement [`Session::compile_statement`] compiled, which
+/// its executor takes over. Each part goes to the first execution; a retry
+/// compiles again.
+pub(crate) struct CompiledStmt {
+    /// The statement as the preprocessor left it, and what the walk answered.
+    pub(crate) preprocessed: Option<(tidb_ast::Stmt, tidb_planner::preprocess::PreprocessorReturn)>,
+    /// The plan, and the statement context its build appended the planner's
+    /// warnings to.
+    plan: Option<(tidb_planner::common_plans::Plan, tidb_sessionctx::StmtContext)>,
 }
 
-/// [`PrecompiledStatement::preprocessed`]: the statement as compiled, as the
-/// walk left it, and the walk's answers.
-pub(crate) struct PrecompiledPreprocess {
-    original: tidb_ast::Stmt,
-    walked: tidb_ast::Stmt,
-    scan: tidb_planner::preprocess::PreprocessorReturn,
-}
-
-/// The statement context a plan's build appended its warnings to.
-#[derive(Clone)]
-pub struct BuildContext(pub tidb_sessionctx::StmtContext);
-
-impl std::fmt::Debug for BuildContext {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BuildContext").finish_non_exhaustive()
+impl CompiledStmt {
+    /// Go `ExecStmt.Plan`, which `executorBuilder.build` switches on.
+    pub(crate) fn plan(&self) -> Option<&tidb_planner::common_plans::Plan> {
+        self.plan.as_ref().map(|(plan, _)| plan)
     }
-}
 
-/// The executor Go's `executorBuilder.build` picks for a compiled plan, as
-/// far as this session's node runs it differently from the session's own
-/// statement path.
-#[derive(Clone, Debug)]
-pub enum CompiledExecutor {
-    /// Go `DDLExec` (`core.DDL`).
-    Ddl,
-    /// Go `AnalyzeExec` (`core.Analyze`), with the plan it executes and the
-    /// statement context its build appended the planner's warnings to.
-    Analyze(Box<tidb_planner::plan_builder::analyze::Analyze>, Option<BuildContext>),
-    /// Go `LoadStatsExec` (`core.LoadStats`).
-    LoadStats,
-    /// Go `LockStatsExec` / `UnlockStatsExec`.
-    StatsLock,
-    /// Go `SimpleExec` (`core.Simple`), which switches on the planned
-    /// statement node (`Simple.Statement`: a `REFRESH STATS` or `FLUSH
-    /// STATS_DELTA` with its objects qualified and deduplicated).
-    Simple(Box<tidb_ast::Stmt>),
-    /// Go `SQLBindExec.reloadClusterBindings` (`OpReloadClusterBindings`).
-    ReloadClusterBindings,
-    /// Any other plan, or a query / DML the session compiles itself.
-    Other,
-}
-
-impl CompiledExecutor {
-    fn of(plan: &tidb_planner::common_plans::Plan) -> Self {
-        use tidb_planner::common_plans::Plan;
-        match plan {
-            Plan::Ddl(_) => Self::Ddl,
-            Plan::Analyze(plan) => Self::Analyze(plan.clone(), None),
-            Plan::LoadStats(_) => Self::LoadStats,
-            Plan::LockStats(_) | Plan::UnlockStats(_) => Self::StatsLock,
-            Plan::Simple(simple) => Self::Simple(Box::new(simple.statement.clone())),
-            Plan::SqlBind(bind)
-                if matches!(
-                    bind.op,
-                    tidb_planner::common_plans::SqlBindOp::ReloadClusterBindings
-                ) =>
-            {
-                Self::ReloadClusterBindings
-            }
-            _ => Self::Other,
-        }
+    /// The statement context the plan was built under.
+    pub(crate) fn build_ctx(&self) -> Option<&tidb_sessionctx::StmtContext> {
+        self.plan.as_ref().map(|(_, ctx)| ctx)
     }
 }
 
@@ -2123,32 +2035,14 @@ struct CachedPrivilegeChecks {
     schema_read_only_bypass: Vec<String>,
     checks: Arc<tidb_sessionctx::StatementPrivilegeChecks>,
 }
-
-pub(crate) struct StatementAccount {
-    registry: tidb_privilege::PrivilegeRegistry,
-    user: String,
-    host: String,
-    roles: Vec<tidb_privilege::Account>,
-    access_checks: Vec<tidb_extension::AccessCheckFunc>,
-    auth_plugin: Option<tidb_privilege::AuthPluginVerification>,
-}
-
-fn dynamic_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::DynamicPrivilegeCheck {
+fn dynamic_privilege_check_over(account: &Arc<tidb_privilege::StatementAccount>) -> tidb_sessionctx::DynamicPrivilegeCheck {
     let account = Arc::clone(account);
     Arc::new(move |name: &str, grantable: bool| {
-        dynamic_privilege(
-            &account.registry,
-            &account.user,
-            &account.host,
-            &account.roles,
-            account.auth_plugin.as_ref(),
-            name,
-            grantable,
-        )
+        account.privileges().request_dynamic_verification(&account.roles, name, grantable)
     })
 }
 
-fn session_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::SessionPrivilegeCheck {
+fn session_privilege_check_over(account: &Arc<tidb_privilege::StatementAccount>) -> tidb_sessionctx::SessionPrivilegeCheck {
     let account = Arc::clone(account);
     Arc::new(
         move |database: &str, table: &str, _column: &str, privilege: tidb_mysql::PrivilegeType| {
@@ -2171,30 +2065,10 @@ fn session_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_session
     )
 }
 
-/// Go `RequestVerificationWithUser`: the view definer's grants, read from
-/// the registry alone.
-fn view_definer_privilege_check_over(account: &Arc<StatementAccount>) -> tidb_sessionctx::ViewDefinerPrivilegeCheck {
+/// Go `RequestVerificationWithUser`, asked for a view's definer.
+fn view_definer_privilege_check_over(account: &Arc<tidb_privilege::StatementAccount>) -> tidb_sessionctx::ViewDefinerPrivilegeCheck {
     let account = Arc::clone(account);
-    Arc::new(
-        move |user: &str,
-              host: &str,
-              database: &str,
-              table: &str,
-              _column: &str,
-              privilege: tidb_mysql::PrivilegeType| {
-            let registry = &account.registry;
-            registry.log_ensure_active_user(user);
-            let definer = registry
-                .matching_account(user, host)
-                .unwrap_or_else(|| (user.to_owned(), host.to_owned()));
-            let roles = registry.default_roles(&definer);
-            tidb_executor::table_privilege::global_privileges_of(privilege)
-                .into_iter()
-                .any(|global| {
-                    // Go `RequestVerificationWithUser` asks the handle
-                    // alone: no extension's access check.
-                    scoped_privilege(registry, &definer.0, &definer.1, &[], None, &roles, database, table, global)
-                })
-        },
-    )
+    Arc::new(move |db, table, column, privilege, user| {
+        account.registry.request_verification_with_user(db, table, column, privilege, user)
+    })
 }

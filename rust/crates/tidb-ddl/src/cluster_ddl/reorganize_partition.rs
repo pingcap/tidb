@@ -891,7 +891,7 @@ fn new_stats_ddl_event_for_job(
 ) -> Result<SchemaChangeEvent, DdlPlanError> {
     let info = info.clone_like_go();
     match job_type {
-        ActionType::ACTION_REORGANIZE_PARTITION => Ok(SchemaChangeEvent::reorganize_partitions(
+        ActionType::ACTION_REORGANIZE_PARTITION => Ok(SchemaChangeEvent::new_reorganize_partition_event(
             info,
             event_partition_info(added),
             event_partition_info(dropped),
@@ -900,7 +900,7 @@ fn new_stats_ddl_event_for_job(
             Ok(SchemaChangeEvent::new_add_partitioning_event(old_table_id, info, event_partition_info(added)))
         }
         ActionType::ACTION_REMOVE_PARTITIONING => {
-            Ok(SchemaChangeEvent::remove_partitioning(old_table_id, info, event_partition_info(dropped)))
+            Ok(SchemaChangeEvent::new_remove_partitioning_event(old_table_id, info, event_partition_info(dropped)))
         }
         _ => Err(DdlPlanError::plain_refusal(format!("unknown job type: {job_type}"))),
     }

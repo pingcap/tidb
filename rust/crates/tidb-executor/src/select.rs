@@ -20,6 +20,16 @@ use crate::driver::DriverError;
 use crate::adapter::exec_stmt::build;
 use crate::mem_table_retrieval::prepare_execution_plan;
 
+/// Go `executor.Start`: the backend components.
+pub fn start() {
+    tidb_pdhelper::GLOBAL_PD_HELPER.start();
+}
+
+/// Go `executor.Stop`.
+pub fn stop() {
+    tidb_pdhelper::GLOBAL_PD_HELPER.stop();
+}
+
 /// Go `executor.EvalSubqueryFirstRow` (`pkg/executor/select.go:598`): build
 /// the separately evaluated child, pull ONE chunk, and hand back its first
 /// row together with whether any row came back.
@@ -33,7 +43,30 @@ pub(crate) fn eval_subquery_first_row(
     catalog: &SessionExtendedInfoSchema,
     ctx: &crate::StmtContext,
 ) -> Result<(Vec<tidb_datatype::Datum>, bool), DriverError> {
+    if ctx.optimizer_fix_control().get_bool_with_default(tidb_fixcontrol::FIX_43817, false) {
+        return Err(DriverError::Mysql(crate::MysqlError::unknown(
+            "evaluate non-correlated sub-queries during optimization phase is not allowed by fix-control 43817",
+        )));
+    }
+    let begin = tidb_goruntime::time::Instant::now();
+    let region = tidb_tracing::start_thread_region_ex("executor.EvalSubQuery");
+    let evaluated = eval_first_row(physical, catalog, ctx);
+    region.end();
+    // Go's deferred function, error or not: the row is a constant no later
+    // EXECUTE may reuse.
+    tidb_exprctx::Columns::set_skip_plan_cache(ctx, "query has uncorrelated sub-queries is un-cacheable");
+    ctx.phase_durations().add_preprocess_sub_query(begin.elapsed());
+    evaluated
+}
+
+/// Go `EvalSubqueryFirstRow` under its deferred accounting.
+fn eval_first_row(
+    physical: &mut PhysicalPlan,
+    catalog: &SessionExtendedInfoSchema,
+    ctx: &crate::StmtContext,
+) -> Result<(Vec<tidb_datatype::Datum>, bool), DriverError> {
     prepare_execution_plan(physical, catalog, ctx)?;
+    ctx.count_subquery_keys(|| std::sync::Arc::new(crate::adapter::SubqueryKeyCounter::default()));
     let mut root = build(physical, catalog, ctx)?;
     let types = root.ret_field_types().to_vec();
     let result: Result<(Vec<tidb_datatype::Datum>, bool), DriverError> = (|| {

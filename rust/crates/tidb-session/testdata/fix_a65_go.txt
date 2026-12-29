@@ -1,0 +1,97 @@
+## a_hidden_column_is_unknown_in_every_clause
+create table h (a int, b int, key idx((a + 1)))
+insert into h values (1, 2), (3, 4)
+select b from h having `_V$_idx_0` > 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'having clause'
+select b from h having h.`_V$_idx_0` > 1
+=> ERR 1054 Unknown column 'h._v$_idx_0' in 'having clause'
+select b from h order by `_V$_idx_0`
+=> ERR 1054 Unknown column '_v$_idx_0' in 'order clause'
+select b from h order by `_V$_idx_0` + 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'order clause'
+select b from h order by h.`_V$_idx_0`
+=> ERR 1054 Unknown column 'h._v$_idx_0' in 'order clause'
+select max(`_V$_idx_0`) from h
+=> ERR 1054 Unknown column '_V$_idx_0' in ''
+select b from h group by b having max(`_V$_idx_0`) > 0
+=> ERR 1054 Unknown column '_V$_idx_0' in 'having clause'
+select b from h group by b order by max(`_V$_idx_0`)
+=> ERR 1054 Unknown column '_V$_idx_0' in 'order clause'
+select b, sum(a) over (order by `_V$_idx_0`) from h
+=> ERR 1054 Unknown column '_V$_idx_0' in 'window order by'
+select b, sum(a) over (partition by `_V$_idx_0`) from h
+=> ERR 1054 Unknown column '_V$_idx_0' in 'window partition by'
+select b, sum(`_V$_idx_0`) over () from h
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+select h1.b from h h1 join h h2 using (a) order by h2.`_V$_idx_0`
+=> ERR 1054 Unknown column 'h2._v$_idx_0' in 'order clause'
+select h1.b from h h1 join h h2 using (a) having h2.`_V$_idx_0` > 0
+=> ERR 1054 Unknown column 'h2._v$_idx_0' in 'having clause'
+select b from h where `_V$_idx_0` > 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'where clause'
+select b from h group by `_V$_idx_0`
+=> ERR 1055 Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.h.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+create view v1 as select b from h order by `_V$_idx_0`
+=> ERR 1054 Unknown column '_v$_idx_0' in 'order clause'
+create view v2 as select max(`_V$_idx_0`) from h
+=> ERR 1054 Unknown column '_V$_idx_0' in ''
+create view v3 as select b from h group by b having max(`_V$_idx_0`) > 0
+=> ERR 1054 Unknown column '_V$_idx_0' in 'having clause'
+## a_hidden_column_is_found_and_then_refused
+create table h (a int, b int, key idx((a + 1)))
+insert into h values (1, 2), (3, 4)
+create table o (`_V$_idx_0` int, c int)
+insert into o values (10, 20)
+select (select `_V$_idx_0`) from h
+=> RS 2;4
+select b from h where exists (select 1 from o where h.`_V$_idx_0` > 3)
+=> RS 4
+select b from h where exists (select 1 from o where o.c = 20 and h.a > 1)
+=> RS 4
+select c from o where exists (select 1 from h where `_V$_idx_0` = 10)
+=> ERR 1054 Unknown column '_V$_idx_0' in 'where clause'
+select h.b, o.c from h join o where `_V$_idx_0` = 10
+=> ERR 1052 Column '_V$_idx_0' in field list is ambiguous
+select h.b, o.c from h join o where o.`_V$_idx_0` = 10 order by h.b
+=> RS 2|20;4|20
+select * from (select * from h) x order by a
+=> RS 1|2;3|4
+select `_V$_idx_0` from (select * from h) x
+=> ERR 1054 Unknown column '_v$_idx_0' in 'field list'
+select * from h natural join (select 1 as `_V$_idx_0`, 1 as a) x
+=> RS 1|2|1
+select h1.a from h h1 natural join h h2 order by h1.a
+=> RS 1;3
+select h1.a from h h1 join h h2 using (`_V$_idx_0`)
+=> ERR 1054 Unknown column '_v$_idx_0' in 'from clause'
+update h set `_V$_idx_0` = 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+update h set b = `_V$_idx_0`
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+update h set b = default(`_V$_idx_0`)
+delete from h where `_V$_idx_0` = 4
+=> ERR 1054 Unknown column '_V$_idx_0' in 'where clause'
+insert into h (`_V$_idx_0`) values (1)
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+insert into h (a, b) values (5, 6) on duplicate key update `_V$_idx_0` = 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+select default(`_V$_idx_0`) from h
+=> RS NULL;NULL
+select count(*) from h group by `_V$_idx_0`
+=> ERR 1054 Unknown column '_V$_idx_0' in 'group statement'
+select count(*) from h group by h.`_V$_idx_0` + 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'group statement'
+select a from h group by a, `_V$_idx_0` order by a
+=> ERR 1054 Unknown column '_V$_idx_0' in 'group statement'
+select `_V$_idx_0` from h
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+select h.`_V$_idx_0` + 1 from h
+=> ERR 1054 Unknown column '_V$_idx_0' in 'field list'
+select count(*) from h, o where a = 1 having max(o.`_V$_idx_0`) = 10
+=> RS 1
+select max(`_V$_idx_0`) from h, o
+=> ERR 1052 Column '_V$_idx_0' in field list is ambiguous
+select b from h, o order by `_V$_idx_0`
+=> ERR 1052 Column '_v$_idx_0' in field list is ambiguous
+select b from h, o having `_V$_idx_0` > 1
+=> ERR 1054 Unknown column '_V$_idx_0' in 'having clause'

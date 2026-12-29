@@ -321,7 +321,7 @@ impl MaxMin {
             (MaxMinKind::Float64, Some(Datum::Real(value) | Datum::Float32(value))) => util::serialize_f64(*value, buf),
             (MaxMinKind::Float64, _) => util::serialize_f64(0.0, buf),
             (MaxMinKind::Decimal, Some(Datum::Decimal(value))) => util::serialize_my_decimal(
-                &value.to_my_decimal().expect("a decimal has Go's MyDecimal form"),
+                &value.to_my_decimal(),
                 buf,
             ),
             (MaxMinKind::Decimal, _) => util::serialize_my_decimal(&MyDecimal::default(), buf),

@@ -125,7 +125,7 @@ fn declared_decimal_key_and_value_are_go_byte_exact() {
 }
 
 fn column_value(literal: &str, flen: i64, decimal: i64) -> Datum {
-    Datum::new_decimal(Decimal::from_signed_literal(literal))
+    Datum::new_decimal(Decimal::from_literal(literal))
         .convert_to_in_context(
             &decimal_type(flen, decimal),
             &tidb_datatype::ConversionContext::default_statement_no_warning(),

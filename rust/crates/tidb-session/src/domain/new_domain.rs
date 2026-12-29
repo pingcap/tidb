@@ -691,6 +691,7 @@ where
     use crate::domain::real_tikv_node;
     let DomainOptions { config, users, etcd, .. } = options;
     let factory = &domain.factory;
+    crate::domain::cluster_session_node::install_auto_analyze_dispatcher(factory);
     let privilege_reloader = real_tikv_node::load_privilege_loop(config, users, factory)?;
     let privilege_watcher = real_tikv_node::spawn_privilege_watch(
         etcd.as_deref(),

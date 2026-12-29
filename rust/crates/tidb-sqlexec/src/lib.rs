@@ -60,6 +60,22 @@ pub trait TrackProc: Any + Send + Sync {}
 
 impl<T: Any + Send + Sync> TrackProc for T {}
 
+/// Go `sysproctrack.Tracker`: the system processes that run. (Go's
+/// `GetSysProcessList` is the process registry's `get_sys_process_list`.)
+pub trait Tracker: Send + Sync {
+    /// Go `Track`: publishes `process` as system process `id`.
+    ///
+    /// # Errors
+    /// Another process has the ID.
+    fn track(&self, id: u64, process: Arc<dyn TrackProc>) -> std::result::Result<(), SqlExecError>;
+
+    /// Go `UnTrack`.
+    fn un_track(&self, id: u64);
+
+    /// Go `KillSysProcess`: interrupts the statement of process `id`.
+    fn kill_sys_process(&self, id: u64);
+}
+
 /// Go `ExecOption`.
 #[derive(Default)]
 pub struct ExecOption {
@@ -194,13 +210,15 @@ pub trait RestrictedSqlExecutor: Send + Sync {
         arguments: &[SqlArg<'_>],
     ) -> Result<Stmt>;
 
-    /// Go `ExecRestrictedStmt`.
+    /// Go `ExecRestrictedStmt`: a statement runs from its text.
     fn exec_restricted_stmt(
         &self,
         context: &dyn ExecutionContext,
         statement: &Stmt,
         options: &[OptionFuncAlias],
-    ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>)>;
+    ) -> Result<(Vec<Vec<Datum>>, Vec<ResultFieldRef>)> {
+        self.exec_restricted_sql(context, options, std::str::from_utf8(statement.original_text())?, &[])
+    }
 
     /// Go `ExecRestrictedSQL`.
     fn exec_restricted_sql(

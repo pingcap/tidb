@@ -15,10 +15,21 @@
 //! Source-shaped byte-boundary coverage for `pkg/util/codec.EncodeValue`.
 
 use tidb_codec::{
-    decode_default_row, decode_default_rows, decode_value, CodecError, RawValue,
+    decode_value, CodecError, RawValue,
     VALUE_COMPACT_BYTES_FLAG, VALUE_FLOAT_FLAG, VALUE_INT_FLAG, VALUE_JSON_FLAG, VALUE_NIL_FLAG,
     VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG,
 };
+
+/// One four-column row.
+fn decode_row(mut input: &[u8]) -> (&[u8], Vec<RawValue<'_>>) {
+    let mut row = Vec::new();
+    for _ in 0..4 {
+        let (remain, value) = decode_value(input).expect("default value");
+        input = remain;
+        row.push(value);
+    }
+    (input, row)
+}
 
 #[test]
 fn encode_value_source_rows_preserve_default_row_boundaries() {
@@ -47,7 +58,7 @@ fn encode_value_source_rows_preserve_default_row_boundaries() {
         0x00,
     ];
 
-    let (remain, first) = decode_default_row(&encoded, 4).expect("first default row");
+    let (remain, first) = decode_row(&encoded);
     assert_eq!(
         first[0],
         RawValue {
@@ -77,17 +88,12 @@ fn encode_value_source_rows_preserve_default_row_boundaries() {
         }
     );
 
-    let (remain, second) = decode_default_row(remain, 4).expect("second default row");
+    let (remain, second) = decode_row(remain);
     assert!(remain.is_empty());
     assert_eq!(second[0].flag, VALUE_NIL_FLAG);
     assert_eq!(second[1].payload, &[0x02]);
     assert_eq!(second[2].payload, &[0x00]);
     assert_eq!(second[3].payload, &[0x00]);
-
-    let rows = decode_default_rows(&encoded, 4).expect("all default rows");
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[0], first);
-    assert_eq!(rows[1], second);
 }
 
 #[test]
@@ -132,9 +138,5 @@ fn encode_value_source_errors_preserve_malformed_payloads() {
     assert_eq!(
         decode_value(&[VALUE_VARINT_FLAG, 0x80]),
         Err(CodecError::InsufficientBytes)
-    );
-    assert_eq!(
-        decode_default_rows(&[VALUE_NIL_FLAG], 0),
-        Err(CodecError::InvalidEncoding("zero-column default row"))
     );
 }

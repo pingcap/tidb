@@ -497,6 +497,23 @@ pub fn calc_needed_batch_size(
         .wrapping_add((n - 1).wrapping_mul(increment))
 }
 
+/// The id before `next`, if the domain has one.
+fn id_before(next: u64, unsigned: bool) -> Option<u64> {
+    if unsigned {
+        next.checked_sub(1)
+    } else {
+        (next as i64).checked_sub(1).map(|base| base as u64)
+    }
+}
+
+/// The counter that makes `next` the next id, for a forced rebase.
+fn checked_force_rebase_base(next: u64, unsigned: bool) -> Result<u64, AutoIdError> {
+    if next == 0 {
+        return Err(AutoIdError::Exhausted);
+    }
+    id_before(next, unsigned).ok_or(AutoIdError::Exhausted)
+}
+
 /// True when `value` ranks after `other` in the column's domain.
 #[must_use]
 pub const fn exceeds(value: u64, other: u64, unsigned: bool) -> bool {
@@ -1051,28 +1068,7 @@ impl AutoIdAllocator {
     }
     /// Rebases so the next ID is `next`.
     pub fn rebase_to_next(&self, next: u64) -> Result<(), AutoIdStoreError> {
-        let base = if self.unsigned {
-            next.checked_sub(1)
-        } else {
-            (next as i64).checked_sub(1).map(|v| v as u64)
-        };
-        match base {
-            Some(base) => self.rebase(base),
-            None => Ok(()),
-        }
-    }
-    fn checked_force_rebase_base(&self, next: u64) -> Result<u64, AutoIdError> {
-        if next == 0 {
-            return Err(AutoIdError::Exhausted);
-        }
-        if self.unsigned {
-            Ok(next - 1)
-        } else {
-            (next as i64)
-                .checked_sub(1)
-                .map(|v| v as u64)
-                .ok_or(AutoIdError::Exhausted)
-        }
+        id_before(next, self.unsigned).map_or(Ok(()), |base| self.rebase(base))
     }
     /// Go `onRebaseAutoID`'s preparation: without FORCE the requested next id
     /// is raised to `NextGlobalAutoID` (`adjustNewBaseToNextGlobalID`).
@@ -1082,7 +1078,7 @@ impl AutoIdAllocator {
         force: bool,
     ) -> Result<PreparedAutoIdRebase, AutoIdError> {
         let adjusted = if force {
-            self.checked_force_rebase_base(next)?;
+            checked_force_rebase_base(next, self.unsigned)?;
             next
         } else {
             let global = self.next_global().map_err(AutoIdError::Store)?;
@@ -1101,7 +1097,7 @@ impl AutoIdAllocator {
     }
     /// Go `ForceRebase`: the next ID is `next`, even below the current one.
     pub fn force_rebase_to_next(&self, next: u64) -> Result<(), AutoIdError> {
-        let base = self.checked_force_rebase_base(next)?;
+        let base = checked_force_rebase_base(next, self.unsigned)?;
         match &self.backend {
             AllocatorBackend::Cached(c) => c.force_rebase_to_next(next),
             AllocatorBackend::Service(s) => s
@@ -1520,36 +1516,14 @@ impl CachedAutoIdAllocator {
     /// id is `n`, which is a rebase to its predecessor. `n` at the bottom of
     /// the domain has no predecessor and leaves the counter alone.
     pub fn rebase_to_next(&self, next: u64) -> Result<(), AutoIdStoreError> {
-        let last = if self.unsigned {
-            next.checked_sub(1)
-        } else {
-            (next as i64).checked_sub(1).map(|value| value as u64)
-        };
-        match last {
-            Some(last) => self.rebase(last),
-            None => Ok(()),
-        }
-    }
-
-    fn checked_force_rebase_base(&self, next: u64) -> Result<u64, AutoIdError> {
-        if next == 0 {
-            return Err(AutoIdError::Exhausted);
-        }
-        if self.unsigned {
-            Ok(next - 1)
-        } else {
-            (next as i64)
-                .checked_sub(1)
-                .map(|base| base as u64)
-                .ok_or(AutoIdError::Exhausted)
-        }
+        id_before(next, self.unsigned).map_or(Ok(()), |base| self.rebase(base))
     }
 
     /// Go `ALTER TABLE ... FORCE AUTO_INCREMENT = n`: discard any local
     /// reservation and replace the global base so the next allocation is
     /// exactly `n`, even when that moves the counter backwards.
     pub fn force_rebase_to_next(&self, next: u64) -> Result<(), AutoIdError> {
-        let base = self.checked_force_rebase_base(next)?;
+        let base = checked_force_rebase_base(next, self.unsigned)?;
         let mut cache = self.state.cache.lock().expect("auto id cache poisoned");
         self.store()
             .force_rebase(base, self.unsigned)

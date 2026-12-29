@@ -160,12 +160,7 @@ impl BrieStmt {
             BrieKind::Backup | BrieKind::Restore => {
                 if !self.tables.is_empty() {
                     out.push_str(" TABLE ");
-                    for (index, table) in self.tables.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        crate::select::restore_table_name(table, out, context);
-                    }
+                    crate::select::restore_table_names(&self.tables, out, context);
                 } else if !self.schemas.is_empty() {
                     out.push_str(" DATABASE ");
                     for (index, schema) in self.schemas.iter().enumerate() {

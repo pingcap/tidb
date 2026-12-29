@@ -34,7 +34,6 @@ pub use crate::history::HistoryInfo;
 use crate::job_enums::{JobState, JobVersion};
 use crate::reorg::{DDLReorgMeta, ReorgStage, ReorgType};
 use crate::schema_state::SchemaState;
-use crate::serde_helpers::GoJsonMerge;
 use crate::table_info::TableInfo;
 
 /// Go `AdminCommandOperator` (an `int`): who issued an admin DDL command.
@@ -217,6 +216,9 @@ pub struct InvolvingSchemaInfo {
     /// The resource group name.
     #[serde(default, skip_serializing_if = "GoString::is_empty")]
     pub resource_group: GoString,
+    /// The affinity table group name.
+    #[serde(default, skip_serializing_if = "GoString::is_empty")]
+    pub affinity_table_group: GoString,
     /// The involvement mode.
     #[serde(default, skip_serializing_if = "is_exclusive_mode")]
     pub mode: InvolvingSchemaInfoMode,
@@ -335,15 +337,6 @@ pub struct TraceInfo {
     pub connection_id: u64,
 }
 
-/// Go `AddForeignKeyInfo` (runtime-only; no JSON fields in its owner).
-#[derive(Clone, Debug, Default)]
-pub struct AddForeignKeyInfo {
-    /// Foreign-key constraint name.
-    pub name: tidb_ast::CiString,
-    /// Referencing column names.
-    pub columns: GoSharedSlice<tidb_ast::CiString>,
-}
-
 /// Go `MultiSchemaInfo`.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct MultiSchemaInfo {
@@ -360,37 +353,6 @@ pub struct MultiSchemaInfo {
     /// Runtime flag suppressing schema-version generation for a sub-job.
     #[serde(skip)]
     pub skip_version: bool,
-    /// Runtime set of columns being added.
-    #[serde(skip)]
-    pub add_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of columns being dropped.
-    #[serde(skip)]
-    pub drop_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of columns being modified.
-    #[serde(skip)]
-    pub modify_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// In-progress schema objects locked by the multi-schema change (Go's
-    /// non-serialized `MultiSchemaInfo.InvolvingSchemaInfo`).
-    #[serde(skip)]
-    pub involving_schema_info: GoSharedSlice<InvolvingSchemaInfo>,
-    /// Runtime set of indexes being added.
-    #[serde(skip)]
-    pub add_indexes: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of indexes being dropped.
-    #[serde(skip)]
-    pub drop_indexes: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime set of indexes being altered.
-    #[serde(skip)]
-    pub alter_indexes: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime foreign keys being added.
-    #[serde(skip)]
-    pub add_foreign_keys: GoSharedSlice<AddForeignKeyInfo>,
-    /// Runtime columns referenced by positional clauses.
-    #[serde(skip)]
-    pub relative_columns: GoSharedSlice<tidb_ast::CiString>,
-    /// Runtime target columns for positional clauses.
-    #[serde(skip)]
-    pub position_columns: GoSharedSlice<tidb_ast::CiString>,
 }
 
 impl Default for MultiSchemaInfo {
@@ -400,16 +362,6 @@ impl Default for MultiSchemaInfo {
             revertible: true,
             seq: 0,
             skip_version: false,
-            add_columns: GoSharedSlice::default(),
-            drop_columns: GoSharedSlice::default(),
-            modify_columns: GoSharedSlice::default(),
-            involving_schema_info: GoSharedSlice::default(),
-            add_indexes: GoSharedSlice::default(),
-            drop_indexes: GoSharedSlice::default(),
-            alter_indexes: GoSharedSlice::default(),
-            add_foreign_keys: GoSharedSlice::default(),
-            relative_columns: GoSharedSlice::default(),
-            position_columns: GoSharedSlice::default(),
         }
     }
 }
@@ -1054,14 +1006,7 @@ impl Job {
         // fields. The raw-member pass is still required: a Value would discard
         // duplicate keys, reject >u64 before field dispatch, and make member
         // errors transactional instead of allowing later fields to mutate.
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Explicit nullable receiver boundary for Go `(*Job).Decode`.
@@ -1330,6 +1275,7 @@ impl Job {
                 normalize_involving_name(&mut info.table);
                 normalize_involving_name(&mut info.policy);
                 normalize_involving_name(&mut info.resource_group);
+                normalize_involving_name(&mut info.affinity_table_group);
             }
         });
     }
@@ -1341,10 +1287,13 @@ impl Job {
         }
         self.involving_schema_info.with_visible(|entries| {
             for info in entries {
-                match (info.policy.is_empty(), info.resource_group.is_empty()) {
-                    (true, true) => check_involving_table(&info.database, &info.table, false)?,
-                    (true, false) | (false, true)
-                        if info.database.is_empty() && info.table.is_empty() => {}
+                let other_objects = [&info.policy, &info.resource_group, &info.affinity_table_group]
+                    .into_iter()
+                    .filter(|name| !name.is_empty())
+                    .count();
+                match other_objects {
+                    0 => check_involving_table(&info.database, &info.table, false)?,
+                    1 if info.database.is_empty() && info.table.is_empty() => {}
                     _ => return Err(INVALID_INVOLVING_OBJECT_TYPES),
                 }
             }
@@ -1375,7 +1324,7 @@ fn marshal_args(
     Ok(PersistedRawJson::from_marshaled_bytes(bytes))
 }
 
-const INVALID_INVOLVING_OBJECT_TYPES: &str = "InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group";
+const INVALID_INVOLVING_OBJECT_TYPES: &str = "InvolvingSchemaInfo must involve only one type of object among database/table, placement policy, resource group, affinity table group";
 
 fn check_involving_table(
     database: &GoString,
@@ -1422,7 +1371,7 @@ fn shared_map_is_none_or_empty<K, V>(values: &Option<GoShared<BTreeMap<K, V>>>) 
 
 impl std::fmt::Display for Job {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let start = format_tso_in_process_location(self.start_ts);
+        let start = crate::bdr::ts_convert_2_time(self.start_ts);
         let error = self
             .error
             .as_ref()
@@ -1474,26 +1423,6 @@ impl std::fmt::Display for Job {
         }
         Ok(())
     }
-}
-
-fn format_tso_in_process_location(tso: u64) -> String {
-    use chrono::TimeZone as _;
-
-    let millis = crate::bdr::ts_convert_2_time(tso).unix_milli();
-    let value = chrono::Local
-        .timestamp_millis_opt(millis)
-        .single()
-        .expect("TSO physical milliseconds fit Chrono");
-    let mut output = value.format("%Y-%m-%d %H:%M:%S").to_string();
-    let fractional = millis.rem_euclid(1_000);
-    if fractional != 0 {
-        let fraction = format!("{fractional:03}");
-        output.push('.');
-        output.push_str(fraction.trim_end_matches('0'));
-    }
-    output.push(' ');
-    output.push_str(&value.format("%z %Z").to_string());
-    output
 }
 
 #[cfg(test)]

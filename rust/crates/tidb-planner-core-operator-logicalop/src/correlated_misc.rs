@@ -31,7 +31,8 @@ pub fn extract_correlated_cols_4_logical_plan(plan: &LogicalPlan) -> Vec<Correla
     result
 }
 
-fn visit_expression_correlated_columns_mut(
+/// Calls `visitor` with every correlated column of `expression`.
+pub fn visit_expression_correlated_columns_mut(
     expression: &mut Expression,
     visitor: &mut impl FnMut(&mut CorrelatedColumn),
 ) {
@@ -40,6 +41,11 @@ fn visit_expression_correlated_columns_mut(
         Expression::ScalarFunction(function) => {
             for argument in &mut function.args {
                 visit_expression_correlated_columns_mut(argument, visitor);
+            }
+        }
+        Expression::Constant(constant) => {
+            if let Some(expression) = constant.deferred_expr.as_deref_mut() {
+                visit_expression_correlated_columns_mut(expression, visitor);
             }
         }
         _ => {}

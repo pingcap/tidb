@@ -421,12 +421,12 @@ impl Session {
             }
         }
         let database = self.current_database().to_owned();
-        // For Go `checkSubQueryPrivilege`, in a SET and in its PREPARE.
+        // For Go `CheckPrivilege` and `checkSubQueryPrivilege`, in a SET and in
+        // its PREPARE.
         let ctx = &self.with_sub_query_privilege_check(ctx.clone());
-        let (plan, visits) = self.with_catalog_retrieving(ctx, |catalog| {
+        let plan = self.with_catalog_retrieving(ctx, |catalog| {
             tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
         })?;
-        self.check_visit_infos(&visits)?;
         refuse_process_variables_to_tenants(&set)?;
         Ok(plan)
     }
@@ -438,7 +438,7 @@ impl Session {
         // Go `ResetContextOfStmt`'s `default` branch (SET is none of its
         // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
         // is neither an error nor a warning.
-        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::Level::Ignore);
         let compile_started = tidb_goruntime::time::Instant::now();
         let plan = self.plan_set(set, &ctx).inspect_err(|_| self.set_compile_failed())?;
         self.observe_compile_duration(compile_started.elapsed());
@@ -488,6 +488,13 @@ impl Session {
         value: String,
         is_global: bool,
     ) -> Result<(), DriverError> {
+        // Go checks the validated value, which is ON for exactly these.
+        if is_global
+            && name.eq_ignore_ascii_case(tidb_vardef::tidb_vars::TIDB_ENABLE_AFFINITY_TABLE_GROUP)
+            && tidb_vardef::option_values::tidb_opt_on(&value)
+        {
+            tidb_domain_infosync::check_affinity_table_group_supported()?;
+        }
         if is_global {
             if let Some(services) = &self.domain_services {
                 let sysvars = std::sync::Arc::clone(&services.sysvars);

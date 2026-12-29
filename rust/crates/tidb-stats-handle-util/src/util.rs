@@ -16,7 +16,6 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, LazyLock};
-use tidb_hack::GoToLower;
 use tidb_log::{Field, Value};
 use tidb_logutil::bg_logger;
 use tidb_vardef::option_values::tidb_opt_on;
@@ -139,24 +138,6 @@ fn error(message: impl Into<String>) -> SqlExecError {
     Box::new(StatsUtilError(message.into()))
 }
 
-/// Go `variable.ParseAnalyzeSkipColumnTypes`.
-pub fn parse_analyze_skip_column_types(value: &str) -> BTreeSet<String> {
-    const ALLOWED: [&str; 7] = [
-        "json",
-        "text",
-        "mediumtext",
-        "longtext",
-        "blob",
-        "mediumblob",
-        "longblob",
-    ];
-    value
-        .go_to_lower()
-        .split(',')
-        .filter(|column_type| ALLOWED.contains(column_type))
-        .map(ToOwned::to_owned)
-        .collect()
-}
 
 fn parse_i64(name: &str, value: &str) -> Result<i64, SqlExecError> {
     value
@@ -283,7 +264,7 @@ pub fn update_sctx_vars_for_stats<C: StatsSessionContext + ?Sized>(
 
     // enable skip column types
     let value = context.global_system_var(tidb_vars::TIDB_ANALYZE_SKIP_COLUMN_TYPES)?;
-    context.set_analyze_skip_column_types(parse_analyze_skip_column_types(&value));
+    context.set_analyze_skip_column_types(tidb_variable::varsutil::parse_analyze_skip_column_types(&value));
 
     // skip missing partition stats
     let value = context.global_system_var(tidb_vars::TIDB_SKIP_MISSING_PARTITION_STATS)?;

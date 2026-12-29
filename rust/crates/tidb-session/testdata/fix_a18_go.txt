@@ -87,7 +87,6 @@ show warnings
 alter table m add index ic(c), drop index ib, rename index ib to ix
 => ERR 1091 index ib doesn't exist
 alter table m add column e int, add index ie(e)
-=> ERR 1072 column does not exist: e
 alter table m rename column c to cc, add column c int
 => ERR 1060 Duplicate column name 'c'
 alter table m alter column a set default 5, add column g int after a
@@ -98,13 +97,13 @@ alter table m add primary key(a), drop primary key
 alter table m drop primary key
 => ERR 1091 Can't DROP 'PRIMARY'; check that column/key exists
 alter table m add unique (a), add fulltext index (c)
-=> ERR 8200 Unsupported add columnar index: columnar replica must exist to create vector index, columnar index or fulltext index
+=> ERR 8200 Unsupported multi schema change for add columnar index
 alter table m add column h int, cache
 => ERR 8200 Unsupported multi schema change for alter table cache
 alter table m add column h int, shard_row_id_bits=2
 => ERR 8200 Unsupported multi schema change for shard row ID
 show create table m
-=> RS m|CREATE TABLE `m` (\n  `a` int DEFAULT '5',\n  `g` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='x'
+=> RS m|CREATE TABLE `m` (\n  `a` int DEFAULT '5',\n  `g` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  `d` int DEFAULT NULL,\n  `e` int DEFAULT NULL,\n  KEY `ie` (`e`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='x'
 ## the_small_alter_table_methods_answer_like_go
 create table s(a int primary key, b int, c varchar(20) default 'x', key ib(b), unique key uc(c))
 alter table s order by b
@@ -221,7 +220,7 @@ show warnings
 alter table s add column q int
 => ERR 8242 'Alter Table' is unsupported on cache tables.
 alter table s cache, add column q int
-=> ERR 8242 'Alter Table' is unsupported on cache tables.
+=> ERR 8200 Unsupported multi schema change for alter table cache
 alter table s nocache
 show warnings
 => RS 

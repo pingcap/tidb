@@ -14,11 +14,11 @@ use tidb_ddl_session::DdlSession;
 use tidb_distsql::select_response::{select_response_error, SelectResponseIter};
 use tidb_distsql::select_result_stats::DistSqlStats;
 use tidb_distsql::{DistSQLContext, PagingConfig, QueryResultContext, RequestBuilder, RequestEnvelope, SelectInput};
-use tidb_errctx::{ErrGroup, Level, LevelMap};
+use tidb_errctx::{ErrGroup, LevelMap};
 use tidb_execdetails::runtime_stats::RuntimeStatsColl;
 use tidb_expr::expr_to_pb::{expressions_to_pb_list, PbConverter};
 use tidb_expr::expression::Expression;
-use tidb_exprctx::{Columns, ErrorLevel};
+use tidb_exprctx::Columns;
 use tidb_kv::{CancelHandle, Client, Key, KeyRange, StatementKvContext};
 use tidb_model::{ActionType, GoShared, IndexInfo, TableInfo};
 use tidb_proto::tipb;
@@ -66,14 +66,9 @@ pub fn new_reorg_cop_context(
 ) -> Result<CopContext, MysqlError> {
     let eval = StaticMutateContext::for_reorg_meta(vars.sql_mode, vars.time_zone.clone())
         .with_expr_pushdown_blacklist(blacklist);
-    let division_by_zero = match eval.division_by_zero_level() {
-        ErrorLevel::Error => Level::Error,
-        ErrorLevel::Warn => Level::Warn,
-        ErrorLevel::Ignore => Level::Ignore,
-    };
-    let push_down_flags = tidb_sessionctx::statement_pushdown::push_down_flags_with_type_flags_and_err_levels(
+    let push_down_flags = tidb_stmtctx::statement_pushdown::push_down_flags_with_type_flags_and_err_levels(
         eval.type_flags(),
-        LevelMap::strict().with_level(ErrGroup::DividedByZero, division_by_zero),
+        LevelMap::strict().with_level(ErrGroup::DividedByZero, eval.division_by_zero_level()),
     );
     new_cop_context(Arc::new(ExprContext::new(Arc::new(eval))), push_down_flags, table_info, all_index_info, request_source)
         .map_err(|error| cop_context_error(&error))
@@ -261,7 +256,10 @@ pub fn build_dag_pb(
 }
 
 /// Go `constructTableScanPB`.
-fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<tipb::Executor, MysqlError> {
+///
+/// # Errors
+/// A column's default does not encode.
+pub fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<tipb::Executor, MysqlError> {
     let table = base.table_info.read();
     let columns = &base.scan_column_infos;
     let mut scan = tidb_table::tables::scan_from_infos::build_table_scan_from_infos(&table, columns, false);
@@ -281,7 +279,7 @@ fn construct_table_scan_pb(base: &CopContextBase, physical_id: i64) -> Result<ti
 
 /// Go `TryPushDownSelection`: appends a selection to a table scan DAG if TiKV
 /// can evaluate the entire index condition.
-pub(crate) fn try_push_down_selection(
+pub fn try_push_down_selection(
     base: &CopContextBase,
     dag: &mut tipb::DagRequest,
     expr: Option<&Expression>,

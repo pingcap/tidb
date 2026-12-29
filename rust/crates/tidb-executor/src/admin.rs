@@ -86,11 +86,8 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         &self,
         path: &[tidb_ast::Name],
     ) -> Result<(String, String), DriverError> {
-        match path {
-            [name] => Ok((self.require_current_database()?.to_owned(), name.to_string())),
-            [database, name] => Ok((database.to_string(), name.to_string())),
-            _ => Err(DriverError::unsupported("empty table name")),
-        }
+        tidb_infoschema::split_table_path(path, &self.session_vars().current_db)
+            .map(|(database, name)| (database.to_owned(), name.to_owned()))
     }
 
     /// go `SplitTableRegionExec` / `SplitIndexRegionExec`
@@ -427,23 +424,12 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// rendered by `appendJobToChunk` with its COMMENTS, a multi-schema
     /// change followed by its sub-jobs. The statement checks no table
     /// privilege.
-    fn admin_show_ddl_jobs_stmt(
+    fn show_ddl_jobs_exec(
         &mut self,
-        show: &tidb_ast::AdminShowDdlJobsStmt,
+        physical: &tidb_planner_core_operator_physicalop::PhysicalPlan,
+        ctx: &crate::StmtContext,
     ) -> Result<StmtOutput, DriverError> {
-        // Go `buildAdmin`: `LogicalShowDDLJobs` under the WHERE's selection.
-        let ctx = self.statement_context(false);
-        let current_db = self.session_vars().current_db.clone();
-        let planned = self.with_catalog_mut(|catalog| {
-            crate::driver::plan_admin_show_ddl_jobs(
-                show.job_number,
-                show.where_clause.as_ref(),
-                catalog,
-                &current_db,
-                &ctx,
-            )
-        });
-        let mut physical = self.compile_step(planned)?;
+        let mut physical = physical.clone();
         if let Some(leaf) = crate::driver::physical_show_ddl_jobs_of(&physical) {
             let job_number = if leaf.job_number > 0 {
                 usize::try_from(leaf.job_number).unwrap_or(usize::MAX)
@@ -468,7 +454,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             ctx.show_retrieval().supply(plan_id, std::sync::Arc::new(rows));
         }
         ctx.set_reading_rows();
-        self.run_physical_show(&mut physical, &ctx)
+        self.run_physical_show(&mut physical, ctx)
     }
 
     /// Go `CheckTableExec` / `CheckIndexRangeExec`.
@@ -710,15 +696,15 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
         if let Some((table_info, index_infos)) = plan.filter(|_| fast_check) {
             let checked = index_infos.len();
             let is = self.with_catalog_mut(|catalog| Ok(catalog.clone()))?;
-            crate::fast_check_table::FastCheckTableExec::new(
+            let exec = crate::fast_check_table::FastCheckTableExec::new(
                 &ctx,
                 self.session_vars(),
                 database,
                 (table_info, index_infos),
                 self.snapshot_ts(&ctx),
                 is,
-            )?
-            .next(&|| self.get_sys_session())?;
+            )?;
+            std::sync::Arc::new(exec).next(self.get_sys_session()?)?;
             return Ok(checked);
         }
         self.run_check_table_exec(&database, &name, only_index.as_deref(), statement, &ctx)
@@ -838,9 +824,10 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     ) -> Result<(), DriverError>;
     /// Go `executor.TakeSnapshot`, which the workload repository installs.
     fn take_snapshot(&self) -> Option<TakeSnapshot>;
-    /// Go `BaseExecutor.GetSysSession`: a system session of the domain, whose
-    /// SQL `FastCheckTableExec` runs under `kv.InternalTxnAdmin`.
-    fn get_sys_session(&self) -> Result<Box<dyn crate::fast_check_table::SysSession>, DriverError>;
+    /// Go `BaseExecutor.GetSysSession`, for the workers of
+    /// `FastCheckTableExec`: a system session of the domain, whose SQL runs
+    /// under `kv.InternalTxnAdmin`.
+    fn get_sys_session(&self) -> Result<crate::fast_check_table::GetSysSession, DriverError>;
     /// Go `SimpleExec.executeFlush`'s `FlushPrivileges` arm: reload the
     /// privilege cache and notify the domain.
     fn flush_privileges(&mut self) -> Result<(), DriverError>;
@@ -1110,9 +1097,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 Ok(Some(self.admin_checksum_stmt(&checksum.tables)?))
             }
             tidb_ast::AdminStmt::ShowSlow(show) => Ok(Some(self.admin_show_slow_stmt(show)?)),
-            tidb_ast::AdminStmt::ShowDdlJobs(show) => {
-                Ok(Some(self.admin_show_ddl_jobs_stmt(show)?))
-            }
             tidb_ast::AdminStmt::ShowDdlJobQueries(show) => {
                 Ok(Some(self.admin_show_ddl_job_queries_stmt(show)?))
             }
@@ -1130,10 +1114,11 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
                 let rows = self.show_ddl_rows()?;
                 return Ok(Some(self.plan_rows(tidb_planner::show_schema::build_show_ddl_fields(), rows)));
             }
-            // Go `Compile` + `runStmt` over `buildShow`'s plan.
-            tidb_ast::AdminStmt::Show(show) if crate::show::is_planned_show(show.tp) => {
-                self.run_planned_show(show).map(Some)
+            tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
+                Ok(Some(StmtOutput::Affected(0)))
             }
+            // Go `Compile` + `runStmt` over `buildShow`'s plan.
+            tidb_ast::AdminStmt::Show(show) => self.run_planned_show(show).map(Some),
             tidb_ast::AdminStmt::AdminCheck(check) => {
                 self.admin_check_stmt(check.as_ref()).map(Some)
             }
@@ -1142,9 +1127,6 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
             }
             tidb_ast::AdminStmt::AdminCleanupIndex(cleanup) => {
                 self.admin_cleanup_index_stmt(cleanup.as_ref()).map(Some)
-            }
-            tidb_ast::AdminStmt::Show(show) if crate::show::answers_no_columns(show.tp) => {
-                Ok(Some(StmtOutput::Affected(0)))
             }
             _ => Ok(None),
         }

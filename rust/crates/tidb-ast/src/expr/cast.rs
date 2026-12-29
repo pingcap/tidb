@@ -53,7 +53,7 @@ pub enum CastStyle {
     /// a string literal — otherwise `DATE` is either a bare column
     /// reference or the `DATE(expr)` scalar function, both already
     /// handled by the ordinary non-reserved-keyword path (see
-    /// `tidb_parser::parse_prefix`'s own `"DATE"` dispatch doc).
+    /// `tidb_parser::parse_prefix_expr`'s own `"DATE"` dispatch doc).
     /// Evaluation is deliberately `Unsupported`, unconditionally — see
     /// this variant's own doc in `tidb_parser` for why reusing
     /// `CAST(... AS DATE)`'s own (never-fails: a warning plus `NULL`, or

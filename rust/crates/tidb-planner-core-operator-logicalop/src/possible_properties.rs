@@ -100,10 +100,18 @@ impl OwnedRewrite for Prepare {
             LogicalPlan::Selection(operator) => operator.prepare_possible_properties(first),
             LogicalPlan::Projection(operator) => operator.prepare_possible_properties(first),
             LogicalPlan::Aggregation(operator) => operator.prepare_possible_properties(first),
-            LogicalPlan::Join(operator) => match (children.first(), children.get(1)) {
-                (Some(left), Some(right)) => operator.prepare_possible_properties(left, right),
-                _ => PossiblePropertiesInfo::default(),
-            },
+            // Go `LogicalApply` embeds `LogicalJoin` and its `PreparePossibleProperties`.
+            LogicalPlan::Join(_) | LogicalPlan::Apply(_) => {
+                let join = match &mut node {
+                    LogicalPlan::Join(join) => &mut **join,
+                    LogicalPlan::Apply(apply) => &mut apply.join,
+                    _ => unreachable!("the arm admits only the two joins"),
+                };
+                match (children.first(), children.get(1)) {
+                    (Some(left), Some(right)) => join.prepare_possible_properties(left, right),
+                    _ => PossiblePropertiesInfo::default(),
+                }
+            }
             LogicalPlan::DataSource(operator) => {
                 let orders = data_source_orders(operator);
                 operator.prepare_possible_properties(orders, self.tiflash_in_isolation_read, self.mpp_allowed)

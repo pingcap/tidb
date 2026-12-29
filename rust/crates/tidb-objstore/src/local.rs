@@ -36,9 +36,8 @@ fn path_exists(path: &str) -> Result<bool> {
 
 /// Go `mkdirAll` (0o777 with a cleared umask).
 fn mkdir_all(base: &str) -> Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
     let mask = rustix::process::umask(rustix::fs::Mode::empty());
-    let result = fs::DirBuilder::new().recursive(true).mode(0o777).create(base);
+    let result = tidb_goruntime::go_os::mkdir_all(base, 0o777);
     rustix::process::umask(mask);
     result.map_err(|e| gopath::path_error("mkdir", base, &e))
 }
@@ -240,14 +239,7 @@ impl Storage for LocalStorage {
     fn create(&self, _ctx: &Context, name: &str, option: Option<&WriterOption>) -> Result<Box<dyn Writer>> {
         let filename = self.path(name);
         let dir = gopath::dir(&filename);
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o750)
-                .create(&dir)
-                .map_err(|e| gopath::path_error("mkdir", &dir, &e))?;
-        }
+        tidb_goruntime::go_os::mkdir_all(&dir, 0o750).map_err(|e| gopath::path_error("mkdir", &dir, &e))?;
         let file = fs::File::create(&filename).map_err(|e| gopath::path_error("open", &filename, &e))?;
         let buf = match option {
             Some(o) if o.part_size > 0 => BufWriter::with_capacity(o.part_size as usize, file),

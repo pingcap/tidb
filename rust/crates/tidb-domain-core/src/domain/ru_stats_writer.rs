@@ -24,7 +24,6 @@
 //! `RUStats` meta key, and `sessPool` runs `ExecRCRestrictedSQL`.
 
 use std::sync::{Arc, Weak};
-use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tidb_domain::ru_stats::{
@@ -40,7 +39,7 @@ use tidb_kv::{
     INTERNAL_TXN_OTHERS,
 };
 
-use super::{Domain, UsageWorkerStop};
+use super::{Domain, DomainWorker, UsageWorkerStop};
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnOthers)`, the context
 /// `ExecRCRestrictedSQL` executes under (`runaway/record.go:401`).
@@ -223,20 +222,14 @@ where
 
 /// The node's `requestUnitsWriterLoop`: one thread, Go's round, and a wait
 /// that shutdown interrupts.
-pub(super) struct RuStatsWriterWorker {
-    stop: Arc<UsageWorkerStop>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
-}
+pub(super) struct RuStatsWriterWorker(#[allow(dead_code)] DomainWorker);
 
 impl RuStatsWriterWorker {
     pub(super) fn start<D>(factory: &Arc<Domain>, deps: D) -> Self
     where
         D: RuStatsDeps + Send + 'static,
     {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak: Weak<Domain> = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("ru-stats-writer")
@@ -264,23 +257,7 @@ impl RuStatsWriterWorker {
                 }
             })
             .expect("RU statistics writer spawns");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
+        Self(DomainWorker::new(stop, thread))
     }
 }
 
-impl Drop for RuStatsWriterWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}

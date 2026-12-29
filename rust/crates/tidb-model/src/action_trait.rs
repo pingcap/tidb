@@ -222,6 +222,8 @@ const fn build_action_traits() -> [ActionTrait; 256] {
     traits[ActionType::ACTION_DROP_MATERIALIZED_VIEW_SHADOW.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_at_state_public);
     traits[ActionType::ACTION_ALTER_TABLE_AFFINITY_POLICY.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_always);
     traits[ActionType::ACTION_RECALCULATE_STORAGE_CLASS_INTERVAL.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_always);
+    traits[ActionType::ACTION_CREATE_AFFINITY_TABLE_GROUP.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_always);
+    traits[ActionType::ACTION_DROP_AFFINITY_TABLE_GROUP.0 as usize] = active_action_trait(ReorgNeed::Never, rollback_at_state_public);
     traits
 }
 

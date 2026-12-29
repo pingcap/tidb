@@ -144,6 +144,22 @@ fn mapping(agg: AggFuncDesc, col_id: &[i64], dependency_col_id: &[i64]) -> Mappi
     Mapping { agg_func: Some(agg), col_id: col_id.to_vec(), dependency_col_id: dependency_col_id.to_vec(), ..Mapping::default() }
 }
 
+/// Go's schema of the AVG tests: [0] delta_count(*), [1] delta_sum, [2]
+/// delta_count(expr), [3] group_key, [4] mv_sum, [5] mv_count(expr), [6]
+/// mv_count(*), [7] mv_avg.
+fn avg_exec(fts: &[FieldType], chk: Chunk, sum_dependencies: &[i64]) -> Exec<'static> {
+    let mut exec = Exec::new(new_mock_source(fts, vec![chk]));
+    exec.agg_mappings = vec![
+        mapping(count_star(), &[6], &[0]),
+        mapping(agg_desc(names::COUNT, vec![col_arg(2, fts[2].clone())]), &[5], &[2]),
+        mapping(agg_desc(names::SUM, vec![col_arg(1, fts[1].clone())]), &[4], sum_dependencies),
+        mapping(agg_desc(names::AVG, vec![col_arg(4, fts[4].clone())]), &[7], &[4, 5, 6]),
+    ];
+    exec.delta_agg_col_count = 3;
+    exec.worker_cnt = 2;
+    exec
+}
+
 /// Go `Open`, `Next` x2, `Close` with `ExecutorConcurrency = 2`; the collected
 /// results.
 fn run(mut exec: Exec) -> Result<Vec<ChunkResult>, ExecError> {
@@ -312,6 +328,94 @@ fn test_count_and_non_null_sum_real() {
     for (row, want) in [(0, 5.0), (1, 1.5), (2, 0.0)] {
         assert!((sum_col.get_float64(row) - want).abs() < 1e-9, "row {row}");
     }
+}
+
+#[test]
+fn test_avg_finalizes_from_updated_sum_and_counts() {
+    let ft_int = ft(FieldTypeCode::LongLong);
+    let decimal = |flen, frac| {
+        let mut tp = ft(FieldTypeCode::NewDecimal);
+        tp.set_flen(flen);
+        tp.set_decimal(frac);
+        tp
+    };
+    let (ft_sum, ft_avg) = (decimal(41, 0), decimal(20, 2));
+    let fts = [&ft_int, &ft_sum, &ft_int, &ft_int, &ft_sum, &ft_int, &ft_int, &ft_avg].map(Clone::clone);
+    let mut chk = Chunk::new_chunk_with_capacity(&fts, 2);
+    // Deliberately make the first stored AVG stale: the merger must not reconstruct state from it.
+    for (delta_count, delta_sum, group, avg) in [(1, 5, 1, 123), (-2, -10, 2, 5)] {
+        chk.append_int64(0, delta_count);
+        chk.append_my_decimal(1, &MyDecimal::from_int(delta_sum));
+        chk.append_int64(2, delta_count);
+        chk.append_int64(3, group);
+        chk.append_my_decimal(4, &MyDecimal::from_int(10));
+        chk.append_int64(5, 2);
+        chk.append_int64(6, 2);
+        chk.append_my_decimal(7, &MyDecimal::from_int(avg));
+    }
+
+    let results = run(avg_exec(&fts, chk, &[1, 5])).unwrap();
+    assert_eq!(1, results.len());
+    let res = &results[0];
+    assert_eq!(vec![RowOpType::Update, RowOpType::Delete], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    let col = |idx: usize| res.computed_cols[idx].as_ref().unwrap();
+    assert_eq!("15", tidb_datatype::Decimal::from_my_decimal(&col(4).get_my_decimal(0)).to_string());
+    assert_eq!((3, 3), (col(5).get_int64(0), col(6).get_int64(0)));
+    assert_eq!("5.00", tidb_datatype::Decimal::from_my_decimal(&col(7).get_my_decimal(0)).to_string());
+    assert!(col(4).is_null(1) && col(7).is_null(1));
+
+    // Go subtest `incompatible SUM and AVG types`.
+    let ft_real = ft(FieldTypeCode::Double);
+    let exec = avg_exec(&fts, Chunk::new_chunk_with_capacity(&fts, 1), &[1, 5]);
+    let computed = std::collections::HashMap::from([(4, 0), (5, 1), (6, 2)]);
+    for (sum_tp, avg_tp) in [(&ft_int, &ft_avg), (&ft_real, &ft_avg), (&ft_sum, &ft_real)] {
+        let mut child_types = fts.to_vec();
+        (child_types[4], child_types[7]) = (sum_tp.clone(), avg_tp.clone());
+        let error = exec.build_avg_merger(&exec.agg_mappings[3], &computed, &child_types).err().unwrap();
+        assert!(error_text(&error).contains("AVG SUM dependency type"), "{}", error_text(&error));
+    }
+}
+
+#[test]
+fn test_avg_finalizes_from_updated_real_sum_and_counts() {
+    let (ft_int, ft_real) = (ft(FieldTypeCode::LongLong), ft(FieldTypeCode::Double));
+    let fts = [&ft_int, &ft_real, &ft_int, &ft_int, &ft_real, &ft_int, &ft_int, &ft_real].map(Clone::clone);
+    let mut chk = Chunk::new_chunk_with_capacity(&fts, 2);
+    for (delta_count, delta_sum, group) in [(1, 4.0, 1), (-1, -2.0, 2)] {
+        chk.append_int64(0, delta_count);
+        chk.append_float64(1, delta_sum);
+        chk.append_int64(2, delta_count);
+        chk.append_int64(3, group);
+        chk.append_float64(4, 6.0);
+        chk.append_int64(5, 2);
+        chk.append_int64(6, 2);
+        chk.append_float64(7, 99.0);
+    }
+
+    let results = run(avg_exec(&fts, chk, &[1])).unwrap();
+    let res = &results[0];
+    assert_eq!(vec![RowOpType::Update, RowOpType::Update], res.row_ops.iter().map(|op| op.tp).collect::<Vec<_>>());
+    let avg = res.computed_cols[7].as_ref().unwrap();
+    assert!((avg.get_float64(0) - 10.0 / 3.0).abs() < 1e-12 && (avg.get_float64(1) - 4.0).abs() < 1e-12);
+}
+
+/// Go returns `types.DecimalAdd`'s and `types.AddInt64`'s own errors, which
+/// carry their codes.
+#[test]
+fn an_overflowing_sum_answers_the_out_of_range_error() {
+    let ft_int = ft(FieldTypeCode::LongLong);
+    let fts = vec![ft_int.clone(); 5];
+    let mut chk = Chunk::new_chunk_with_capacity(&fts, 1);
+    for (idx, value) in [1, i64::MAX, 1, 1, 1].into_iter().enumerate() {
+        chk.append_int64(idx, value);
+    }
+    let mut exec = Exec::new(new_mock_source(&fts, vec![chk]));
+    exec.agg_mappings =
+        vec![mapping(count_star(), &[3], &[0]), mapping(sum_not_null_int(), &[4], &[1])];
+    exec.delta_agg_col_count = 2;
+    exec.worker_cnt = 2;
+    let error = tidb_driver_error::DriverError::from(run(exec).err().expect("the sum overflows")).to_mysql_error();
+    assert_eq!((1690, "BIGINT value is out of range in '(1, 9223372036854775807)'"), (error.code, error.message.as_str()));
 }
 
 #[test]
@@ -587,7 +691,7 @@ fn test_mark_update_touched_rows_by_column_decimal_value_comparison() {
     let compact = MyDecimal::from_string(b"50").0;
     let compact_dec = tidb_datatype::Decimal::from_my_decimal(&compact);
     let (encoded, _) = compact_dec.to_bin(32, 0).unwrap();
-    let padded = tidb_datatype::Decimal::from_bin(&encoded, 32, 0).unwrap().0.to_my_decimal().unwrap();
+    let padded = MyDecimal::from_bin(&encoded, 32, 0).0;
     assert_eq!(std::cmp::Ordering::Equal, padded.compare(&compact));
     let fifty_one = MyDecimal::from_string(b"51").0;
     let rows: Vec<[Option<&MyDecimal>; 2]> = vec![

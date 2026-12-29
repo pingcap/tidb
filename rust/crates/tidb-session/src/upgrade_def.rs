@@ -2137,11 +2137,11 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     Ok(())
 }
 
-/// Go `upgradeToVer323`: DXF auto-analyze stays off on an upgraded cluster,
-/// whose nodes of the old version cannot run the tasks. This node does not
-/// know the variable yet and keeps the row for one that does.
+/// Go `upgradeToVer323`: auto-analyze stays on the stats owner in upgraded
+/// clusters: a node of an old version cannot run the tasks, so only new
+/// clusters get the ON default.
 fn upgrade_to_ver323(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, "tidb_enable_dist_task_auto_analyze", SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE, SqlArg::String(b"OFF"))
 }
 
 /// Go `upgradeToVer324`: "Existing IMPORT INTO and LOAD DATA jobs may use

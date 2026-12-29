@@ -40,6 +40,35 @@ pub fn get_type_flags_for_insert(
         )
 }
 
+/// Go `ddl.reorgTypeFlagsWithSQLMode`: the type flags a DDL reorganization
+/// decodes old rows and their origin defaults under.
+#[must_use]
+pub fn reorg_type_flags_with_sql_mode(modes: DateModes, strict: bool) -> tidb_datatype::ConversionFlags {
+    tidb_datatype::STRICT_FLAGS
+        .with_truncate_as_warning(!strict)
+        .with_ignore_invalid_date_err(modes.allow_invalid_dates)
+        .with_ignore_zero_in_date_err(!strict || modes.allow_invalid_dates)
+        .with_cast_time_to_year_through_concat(true)
+}
+
+/// Go `ResetContextOfStmt`'s `SELECT` flags.
+#[must_use]
+pub fn query_type_flags(modes: DateModes) -> tidb_datatype::ConversionFlags {
+    tidb_datatype::DEFAULT_STATEMENT_FLAGS
+        .with_truncate_as_warning(true)
+        .with_ignore_zero_in_date_err(true)
+        .with_ignore_invalid_date_err(modes.allow_invalid_dates)
+}
+
+/// Go `ResetContextOfStmt`'s `SHOW` flags.
+#[must_use]
+pub fn show_type_flags(modes: DateModes) -> tidb_datatype::ConversionFlags {
+    tidb_datatype::DEFAULT_STATEMENT_FLAGS
+        .with_ignore_truncate_err(true)
+        .with_ignore_zero_in_date_err(true)
+        .with_ignore_invalid_date_err(modes.allow_invalid_dates)
+}
+
 /// Go `SyntaxErrorPrefix`: the common prefix for SQL syntax errors in TiDB.
 pub const SYNTAX_ERROR_PREFIX: &str = "You have an error in your SQL syntax; check the manual that corresponds to your TiDB version for the right syntax to use";
 

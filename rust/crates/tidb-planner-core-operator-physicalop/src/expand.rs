@@ -114,7 +114,8 @@ mod tests {
         let allocator = PlanIdAllocator::default();
         let mut prop = PhysicalProperty::default();
         let exhaust = |prop: &PhysicalProperty, mpp_allowed| {
-            let ctx = ExhaustContext { mpp_allowed, ..ExhaustContext::new(&allocator) };
+            let sctx = tidb_sessionctx::StmtContext::for_query();
+            let ctx = ExhaustContext { mpp_allowed, ..ExhaustContext::new(&sctx, &allocator) };
             exhaust_physical_plans_4_logical_expand(&expand, prop, &ctx).0
         };
         let plans = exhaust(&prop, false);

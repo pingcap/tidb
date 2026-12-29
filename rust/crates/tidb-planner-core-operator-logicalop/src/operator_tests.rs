@@ -22,7 +22,7 @@
 
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
-use tidb_planner_property::ColumnSortItem;
+use tidb_planner_property::SortItem;
 
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{AggFuncDesc, AggFunctionMode, BaseFuncDesc, ByItems};
@@ -38,11 +38,12 @@ use super::aggregation::{
 };
 use super::apply::{find_child_full_schema, LogicalApply};
 use super::cte::{
-    get_has_tiflash, CteClass, CtePredicatePushDown, LogicalCTE,
+    get_has_tiflash, CteClass, LogicalCTE,
     LogicalCTETable,
 };
 use super::data_source::{DataSource};
-use super::expand::{GroupingMode, LogicalExpand};
+use super::expand::LogicalExpand;
+use tidb_expr::GroupingMode;
 use tidb_expr::grouping_sets::{GroupingExprs, GroupingSet, GroupingSets};
 use super::index_scan::{matches_indices_prop, LogicalIndexScan};
 use super::join::{is_eq_cond_from_in, LogicalJoin, OnConditionSplit};
@@ -797,6 +798,7 @@ fn join_append_conds_prepends() {
         left: vec![],
         right: vec![],
         other: vec![eq(col_expr(8), one())],
+        join: Vec::new(),
     });
     assert_eq!(join.equal_conditions.len(), 1);
     assert_eq!(join.other_conditions.len(), 2);
@@ -869,32 +871,27 @@ fn join_extract_used_cols_routes_by_child_schema() {
 /// filter or from the `ON` clause.
 #[test]
 fn join_push_down_const_expr_follows_the_join_type() {
-    let cond = one();
+    let split = |join_type, filter_cond| {
+        let mut split = crate::join::OnConditionSplit::default();
+        LogicalJoin::new(BaseLogicalPlan::default(), join_type).push_down_const_expr(&one(), &mut split, filter_cond);
+        (split.left.len(), split.right.len(), split.join.len())
+    };
+    assert_eq!(split(LogicalJoinType::Inner, false), (1, 1, 0));
+    // A left outer join from the ON clause: only the inner (right) side.
+    assert_eq!(split(LogicalJoinType::LeftOuter, false), (0, 1, 0));
+    // From a filter: the left side, plus a condition of the join's own.
+    assert_eq!(split(LogicalJoinType::LeftOuter, true), (1, 0, 1));
+    assert_eq!(split(LogicalJoinType::AntiSemi, false), (0, 1, 0));
 
-    let mut inner = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::Inner);
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    inner.push_down_const_expr(&cond, &mut left, &mut right, false);
-    assert_eq!((left.len(), right.len()), (1, 1));
-
-    // A LEFT OUTER join from the ON clause: only the inner (right) side.
-    let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    outer.push_down_const_expr(&cond, &mut left, &mut right, false);
-    assert_eq!((left.len(), right.len()), (0, 1));
-
-    // The same join from a FILTER: the left side, plus a right JOIN condition
-    // recorded on the operator so it can keep travelling.
-    let mut outer = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::LeftOuter);
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    outer.push_down_const_expr(&cond, &mut left, &mut right, true);
-    assert_eq!((left.len(), right.len()), (1, 0));
-    assert_eq!(outer.right_conditions.len(), 1);
-
-    // ANTI SEMI from the ON clause pushes only right.
-    let mut anti = LogicalJoin::new(BaseLogicalPlan::default(), LogicalJoinType::AntiSemi);
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    anti.push_down_const_expr(&cond, &mut left, &mut right, false);
-    assert_eq!((left.len(), right.len()), (0, 1));
+    // That condition is the null-supplying side's.
+    let builder = tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns);
+    let opts = tidb_expr::expr_util::substitute::SubstituteOptions::new(&builder);
+    let (left, right) = (schema(&[1]), schema(&[2]));
+    for (join_type, own) in [(LogicalJoinType::LeftOuter, (0, 1)), (LogicalJoinType::RightOuter, (1, 0))] {
+        let mut join = LogicalJoin::new(BaseLogicalPlan::default(), join_type);
+        let _ = join.extract_on_condition(&[one()], &left, &right, true, true, &opts);
+        assert_eq!((join.left_conditions.len(), join.right_conditions.len()), own);
+    }
 }
 
 /// Go `LogicalJoin.BuildKeyInfo` (`logical_join.go:365`): a semi join keeps
@@ -1218,7 +1215,7 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
             }),
     ].into();
     let mut output = schema(&[1, 2]);
-    source.build_key_info(&mut output, Vec::new());
+    source.build_key_info(&mut output);
     assert_eq!(output.pk_or_uk.len(), 1);
     assert_eq!(output.pk_or_uk[0][0].unique_id, 2);
     assert_eq!(source.get_pk_is_handle_col(&output).unwrap().unique_id, 2);
@@ -1247,7 +1244,7 @@ fn data_source_build_key_info_adds_the_int_primary_key() {
     // Without PKIsHandle there is no handle column and no derived key.
     source.set_pk_is_handle(false);
     let mut output = schema(&[1, 2]);
-    source.build_key_info(&mut output, Vec::new());
+    source.build_key_info(&mut output);
     assert!(output.pk_or_uk.is_empty());
     assert!(source.get_pk_is_handle_col(&output).is_none());
     assert_eq!(
@@ -1312,23 +1309,37 @@ fn data_source_unique_index_keys_keep_nullability_and_pruning_semantics() {
             .unwrap()
             .add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
     }
-    let (strong, nullable) = source.index_keys(&output);
-    assert_eq!(
-        strong[0]
-            .iter()
-            .map(|column| column.unique_id)
-            .collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-    assert!(nullable.is_empty());
+    source.build_key_info(&mut output);
+    let ids = output.pk_or_uk[0].iter().map(|column| column.unique_id).collect::<Vec<_>>();
+    assert_eq!(ids, vec![1, 2]);
+    assert!(output.nullable_uk.is_empty());
 
     source.columns[1].write().and_flag(!u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
-    let (strong, nullable) = source.index_keys(&output);
-    assert!(strong.is_empty());
-    assert_eq!(nullable.len(), 1);
+    source.build_key_info(&mut output);
+    assert!(output.pk_or_uk.is_empty());
+    assert_eq!(output.nullable_uk.len(), 1);
 
-    let (strong, nullable) = source.index_keys(&schema(&[1]));
-    assert!(strong.is_empty() && nullable.is_empty());
+    let mut pruned = schema(&[1]);
+    source.build_key_info(&mut pruned);
+    assert!(pruned.pk_or_uk.is_empty() && pruned.nullable_uk.is_empty());
+
+    // A `FOR UPDATE` read under a changed schema goes by the latest index
+    // states alone, and a failed lookup finds no key, not even the handle.
+    source.columns[1].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::NOT_NULL));
+    let index = source.table_indices()[0].clone();
+    index.write().state = tidb_model::SchemaState::WRITE_REORGANIZATION;
+    source.build_key_info(&mut output);
+    assert!(output.pk_or_uk.is_empty());
+    source.fd_latest_public_index_ids = Some(std::iter::once(index.read().id).collect());
+    source.build_key_info(&mut output);
+    assert_eq!(output.pk_or_uk.len(), 1);
+    source.set_pk_is_handle(true);
+    source.columns[0].write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+    source.build_key_info(&mut output);
+    assert_eq!(output.pk_or_uk.len(), 2);
+    source.fd_latest_index_lookup_failed = true;
+    source.build_key_info(&mut output);
+    assert!(output.pk_or_uk.is_empty());
 }
 
 /// Go `DataSource.HasTiFlash` (`logical_datasource.go:271`): an available
@@ -2324,7 +2335,7 @@ fn window(descs: usize) -> LogicalWindow {
 #[test]
 fn window_pushes_down_only_partition_column_predicates() {
     let mut w = window(1);
-    w.partition_by = vec![ColumnSortItem::new(column(1), false)];
+    w.partition_by = vec![SortItem::new(column(1), false)];
     let (pushed, kept) = w.predicate_push_down(&[
         eq(col_expr(1), one()),
         eq(col_expr(2), one()),
@@ -2361,8 +2372,8 @@ fn window_pruning_strips_its_own_outputs_and_adds_what_it_reads() {
         BaseLogicalPlan::with_id(1, LogicalWindow::TYPE, 0),
         vec![window_desc(vec![col_expr(5)])],
     );
-    w.partition_by = vec![ColumnSortItem::new(column(6), false)];
-    w.order_by = vec![ColumnSortItem::new(column(7), true)];
+    w.partition_by = vec![SortItem::new(column(6), false)];
+    w.order_by = vec![SortItem::new(column(7), true)];
     let output = schema(&[1, 2, 90]);
     // The parent asks for a child column and for the window's own output.
     let used = w.prune_columns_local(&[column(1), column(90)], &output);
@@ -2408,8 +2419,8 @@ fn window_derive_stats_gives_each_result_column_the_row_count() {
 #[test]
 fn window_offers_partition_by_then_order_by() {
     let mut w = window(1);
-    w.partition_by = vec![ColumnSortItem::new(column(3), false)];
-    w.order_by = vec![ColumnSortItem::new(column(4), true)];
+    w.partition_by = vec![SortItem::new(column(3), false)];
+    w.order_by = vec![SortItem::new(column(4), true)];
     let info = w.prepare_possible_properties(Some(&PossiblePropertiesInfo {
         orders: vec![vec![column(99)]],
         has_tiflash: true,
@@ -2474,17 +2485,17 @@ fn window_extracts_correlated_cols_from_args_and_frame_calc_funcs() {
 fn window_partition_equality_ignores_order_but_order_equality_does_not() {
     let mut a = window(1);
     a.partition_by = vec![
-        ColumnSortItem::new(column(1), false),
-        ColumnSortItem::new(column(2), false),
+        SortItem::new(column(1), false),
+        SortItem::new(column(2), false),
     ];
     a.order_by = vec![
-        ColumnSortItem::new(column(3), false),
-        ColumnSortItem::new(column(4), true),
+        SortItem::new(column(3), false),
+        SortItem::new(column(4), true),
     ];
     let mut b = window(1);
     b.partition_by = vec![
-        ColumnSortItem::new(column(2), true),
-        ColumnSortItem::new(column(1), false),
+        SortItem::new(column(2), true),
+        SortItem::new(column(1), false),
     ];
     b.order_by = a.order_by.clone();
     assert!(a.equal_partition_by(&b));
@@ -2495,14 +2506,14 @@ fn window_partition_equality_ignores_order_but_order_equality_does_not() {
     assert!(!a.equal_order_by(&b));
     // A different direction breaks it too.
     b.order_by = vec![
-        ColumnSortItem::new(column(3), true),
-        ColumnSortItem::new(column(4), true),
+        SortItem::new(column(3), true),
+        SortItem::new(column(4), true),
     ];
     assert!(!a.equal_order_by(&b));
     // A different partition column set breaks partition equality.
     b.partition_by = vec![
-        ColumnSortItem::new(column(1), false),
-        ColumnSortItem::new(column(9), false),
+        SortItem::new(column(1), false),
+        SortItem::new(column(9), false),
     ];
     assert!(!a.equal_partition_by(&b));
 }
@@ -2667,13 +2678,13 @@ fn window_refuses_duration_against_datetime_on_tiflash() {
         ..FrameBound::default()
     };
     let mut w = window(1);
-    w.order_by = vec![ColumnSortItem::new(typed(FieldTypeCode::Duration), false)];
+    w.order_by = vec![SortItem::new(typed(FieldTypeCode::Duration), false)];
     assert!(!w.check_comparison_for_tiflash(&bound(FieldTypeCode::Datetime)));
     assert!(!w.check_comparison_for_tiflash(&bound(FieldTypeCode::Timestamp)));
     assert!(w.check_comparison_for_tiflash(&bound(FieldTypeCode::LongLong)));
 
     let mut w = window(1);
-    w.order_by = vec![ColumnSortItem::new(typed(FieldTypeCode::Datetime), false)];
+    w.order_by = vec![SortItem::new(typed(FieldTypeCode::Datetime), false)];
     assert!(!w.check_comparison_for_tiflash(&bound(FieldTypeCode::Duration)));
 
     // A bound with no CompareCols is not a range bound and is always fine.
@@ -2724,45 +2735,39 @@ fn cte_records_no_predicate_for_a_recursive_or_inner_cte() {
         })))
     };
     let recursive = cte(cte_class(|c| c.recursive_part_logical_plan = Some(dual())));
-    assert!(matches!(
-        recursive.predicate_push_down(&[eq(col_expr(1), one())]),
-        CtePredicatePushDown::Unsupported
-    ));
+    recursive.predicate_push_down(&[eq(col_expr(1), one())]);
+    assert!(recorded_predicates(&recursive).is_empty());
     let inner = cte(cte_class(|c| c.is_outer_most_cte = false));
-    assert!(matches!(
-        inner.predicate_push_down(&[eq(col_expr(1), one())]),
-        CtePredicatePushDown::Unsupported
-    ));
+    inner.predicate_push_down(&[eq(col_expr(1), one())]);
+    assert!(recorded_predicates(&inner).is_empty());
 }
 
-/// Go's correlated-column caution (`logical_cte.go:115`), which applies only
-/// OUTSIDE an apply.
+fn recorded_predicates(cte: &LogicalCTE) -> Vec<Expression> {
+    cte.cte.as_ref().unwrap().read().unwrap().push_down_predicates.clone()
+}
+
+/// Go's correlated-column caution, which applies only OUTSIDE an apply.
 #[test]
 fn cte_drops_correlated_predicates_unless_it_is_inside_an_apply() {
-    let plain = cte(cte_class(|_| {}));
     let predicates = [eq(col_expr(1), one()), eq(cor_expr(2), one())];
-    let CtePredicatePushDown::Record(recorded) = plain.predicate_push_down(&predicates) else {
-        panic!("an outermost non-recursive CTE records something");
+    let conditions = |cte: &LogicalCTE| {
+        let recorded = recorded_predicates(cte).pop().expect("an outermost non-recursive CTE records something");
+        tidb_expr::expr_util::normal_form::split_cnf_items(&recorded).len()
     };
-    assert_eq!(recorded.len(), 1);
+    let plain = cte(cte_class(|_| {}));
+    plain.predicate_push_down(&predicates);
+    assert_eq!(conditions(&plain), 1);
 
     let in_apply = cte(cte_class(|c| c.is_in_apply = true));
-    let CtePredicatePushDown::Record(recorded) = in_apply.predicate_push_down(&predicates) else {
-        panic!("inside an apply, correlation is expected");
-    };
-    assert_eq!(recorded.len(), 2);
+    in_apply.predicate_push_down(&predicates);
+    assert_eq!(conditions(&in_apply), 2);
 
-    // Every candidate dropped: Go records a literal `1` so this reference does
-    // not let the others restrict the shared seed.
-    assert!(matches!(
-        plain.predicate_push_down(&[eq(cor_expr(2), one())]),
-        CtePredicatePushDown::RecordAlwaysTrue
-    ));
-    // No predicates at all takes the same branch.
-    assert!(matches!(
-        plain.predicate_push_down(&[]),
-        CtePredicatePushDown::RecordAlwaysTrue
-    ));
+    // Every candidate dropped, or none given: a literal `1`.
+    plain.predicate_push_down(&[eq(cor_expr(2), one())]);
+    plain.predicate_push_down(&[]);
+    let recorded = recorded_predicates(&plain);
+    assert_eq!(recorded.len(), 3);
+    assert!(recorded[1..].iter().all(|one| matches!(one, Expression::Constant(_))));
 }
 
 /// Go `LogicalCTE.PushDownTopN` (`logical_cte.go:139`): the TopN is attached
@@ -2808,7 +2813,7 @@ fn cte_derive_stats_maps_seed_ndvs_positionally_and_publishes_the_seed_stat() {
     let seed_schema = schema(&[10, 11]);
     let self_schema = schema(&[20, 21]);
     let seed = StatsInfo::new(300.0, [(10_i64, 30.0), (11, 7.0)]);
-    let (stats, derived) = c.derive_stats(&seed, &seed_schema, None, &self_schema, None, &[true]);
+    let (stats, derived) = c.set_stats_of_parts(&seed, &seed_schema, None, false, &self_schema, tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO);
     assert!(derived);
     assert!((stats.row_count() - 300.0).abs() < 1e-9);
     assert!((stats.col_ndvs()[&20] - 30.0).abs() < 1e-9);
@@ -2838,64 +2843,61 @@ fn cte_derive_stats_maps_seed_ndvs_positionally_and_publishes_the_seed_stat() {
     // Go caches the CTE result until reload, independently of the publication
     // slot. A reload must observe NDV changes even when the seed count is equal.
     let updated_seed = StatsInfo::new(300.0, [(10_i64, 90.0), (11, 9.0)]);
-    let (cached, derived) = c.derive_stats(
-        &updated_seed,
-        &seed_schema,
-        None,
-        &self_schema,
-        None,
-        &[false],
-    );
+    let env = crate::rewrite::DeriveStatsEnv {
+        expr_pushdown_blacklist: &Default::default(),
+        eval_context: &tidb_exprctx::NoColumns,
+        builder: &tidb_expr::expr_util::RealFunctionBuilder::new(&tidb_exprctx::NoColumns),
+        estimator_options: &Default::default(),
+        join_reorder_threshold: 0,
+        group_ndv_skew_ratio: tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
+        scale_ndv_skew_ratio: tidb_planner_cardinality::derive_stats::DEF_SCALE_NDV_SKEW_RATIO,
+        opt_prefix_index_single_scan: true,
+        index_merge_enabled: true,
+        use_plan_cache: false,
+        range_max_size: 0,
+        selectivity_factor: tidb_planner_core_cost::SELECTION_FACTOR,
+        range_fallback_handler: None,
+        rule_context: None,
+    };
+    let (cached, derived) = c.derive_stats(&self_schema, &[false], &env).unwrap();
     assert!(!derived);
     assert_eq!(cached.col_ndvs()[&20], 30.0);
-    let (updated, derived) = c.derive_stats(
-        &updated_seed,
-        &seed_schema,
-        None,
-        &self_schema,
-        None,
-        &[true],
-    );
+    // Without its plans, a reload has nothing to derive from.
+    assert!(c.derive_stats(&self_schema, &[true], &env).is_err());
+    let (updated, derived) =
+        c.set_stats_of_parts(&updated_seed, &seed_schema, None, false, &self_schema, tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO);
     assert!(derived);
     assert_eq!(updated.row_count(), 300.0);
     assert_eq!(updated.col_ndvs()[&20], 90.0);
     assert_eq!(seed_stat.read().unwrap().col_ndvs()[&10], 90.0);
 }
 
-/// The recursive half (`logical_cte.go:203`): NDVs ADD, and `DISTINCT` takes
-/// the caller's estimate instead of the row sum.
+/// The recursive half (`logical_cte.go:203`): NDVs add, and `DISTINCT` takes
+/// the NDV of all columns, blended by `tidb_opt_group_ndv_skew_ratio`, instead
+/// of the row sum.
 #[test]
 fn cte_derive_stats_adds_the_recursive_part_unless_distinct() {
-    let seed_schema = schema(&[10]);
-    let recur_schema = schema(&[30]);
-    let self_schema = schema(&[20]);
-    let seed = StatsInfo::new(100.0, [(10_i64, 10.0)]);
-    let recur = StatsInfo::new(40.0, [(30_i64, 4.0)]);
+    let seed_schema = schema(&[10, 11]);
+    let recur_schema = schema(&[30, 31]);
+    let self_schema = schema(&[20, 21]);
+    let seed = StatsInfo::new(100.0, [(10_i64, 10.0), (11, 4.0)]);
+    let recur = StatsInfo::new(40.0, [(30_i64, 4.0), (31, 3.0)]);
+    let derive = |is_distinct, ratio| {
+        cte(cte_class(|_| {}))
+            .set_stats_of_parts(&seed, &seed_schema, Some((&recur, &recur_schema)), is_distinct, &self_schema, ratio)
+            .0
+    };
 
-    let mut c = cte(cte_class(|_| {}));
-    let (stats, _) = c.derive_stats(
-        &seed,
-        &seed_schema,
-        Some((&recur, &recur_schema)),
-        &self_schema,
-        None,
-        &[true],
-    );
+    let stats = derive(false, 0.0);
     assert!((stats.row_count() - 140.0).abs() < 1e-9);
     assert!((stats.col_ndvs()[&20] - 14.0).abs() < 1e-9);
 
-    let mut c = cte(cte_class(|class| class.is_distinct = true));
-    let (stats, _) = c.derive_stats(
-        &seed,
-        &seed_schema,
-        Some((&recur, &recur_schema)),
-        &self_schema,
-        Some(120.0),
-        &[true],
-    );
-    assert!((stats.row_count() - 120.0).abs() < 1e-9);
-    // NDVs still add, DISTINCT or not.
+    // The largest single NDV; the full ratio backs off exponentially:
+    // 14 * sqrt(7).
+    let stats = derive(true, 0.0);
+    assert!((stats.row_count() - 14.0).abs() < 1e-9);
     assert!((stats.col_ndvs()[&20] - 14.0).abs() < 1e-9);
+    assert!((derive(true, 1.0).row_count() - 14.0 * 7f64.sqrt()).abs() < 1e-9);
 }
 
 /// Go `LogicalCTE.PreparePossibleProperties` (`logical_cte.go:239`): nil
@@ -3086,9 +3088,6 @@ fn lock_pruning_keeps_handles_only_for_a_supported_lock() {
 
     op.lock.lock_type = SelectLockType::None;
     assert_eq!(op.prune_columns_local(vec![column(1)]).len(), 1);
-    // A TopN always goes through the lock rather than removing it.
-    assert!(LogicalLock::pushes_topn_into_child(true));
-    assert!(!LogicalLock::pushes_topn_into_child(false));
 }
 
 /// Go `LogicalSequence`'s three single-child rules (`logical_sequence.go:47`,
@@ -3319,8 +3318,13 @@ fn table_scan_delegates_keys_and_reports_every_explain_list() {
     ts.source = Some(Box::new({ let mut fixture = DataSource {
         ..DataSource::default()
     }; fixture.set_table_name("t".to_owned()); fixture }));
+    let source = ts.source.as_mut().unwrap();
+    source.set_pk_is_handle(true);
+    let handle = tidb_model::GoShared::new(tidb_model::ColumnInfo::default());
+    handle.write().add_flag(u64::from(tidb_datatype::FieldTypeFlags::PRI_KEY));
+    source.columns = vec![handle, tidb_model::GoShared::new(tidb_model::ColumnInfo::default())].into();
     let mut output = schema(&[1, 2]);
-    ts.build_key_info(&mut output, vec![vec![column(1)]]);
+    ts.build_key_info(&mut output);
     assert_eq!(output.pk_or_uk.len(), 1);
 
     let table_only = ts.explain_info();
@@ -3383,12 +3387,12 @@ fn index_scan_finds_the_handle_in_its_own_schema() {
     is.source.as_mut().unwrap().set_pk_is_handle(false);
     assert!(is.get_pk_is_handle_col(&schema(&[1, 2])).is_none());
 
-    // BuildKeyInfo appends it above the caller's index keys.
+    // BuildKeyInfo adds it to the keys of the index paths.
     is.source.as_mut().unwrap().set_pk_is_handle(true);
     let mut output = schema(&[1, 2]);
-    is.build_key_info(&mut output, vec![vec![column(2)]], vec![vec![column(2)]]);
-    assert_eq!(output.pk_or_uk.len(), 2);
-    assert_eq!(output.nullable_uk.len(), 1);
+    is.build_key_info(&mut output);
+    assert_eq!(output.pk_or_uk.len(), 1);
+    assert_eq!(output.pk_or_uk[0][0].unique_id, 1);
 }
 
 /// Go `matchIndicesProp` (`logical_index_scan.go:204`): a PREFIX index cannot
@@ -3461,20 +3465,15 @@ fn expand_pushes_no_predicate_through() {
 /// schema loses whatever the widened set does not name.
 #[test]
 fn expand_pruning_re_adds_the_group_by_columns_and_narrows_its_schema() {
-    let expand = expand(&[2]);
-    let widened = expand.prune_columns_local(&[column(1)]);
-    assert_eq!(
-        widened.iter().map(|c| c.unique_id).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
-
-    let mut own = schema(&[1, 2, 3]);
-    // Go walks BACKWARDS, so the removed positions come out descending.
-    assert_eq!(LogicalExpand::prune_schema(&mut own, &widened), vec![2]);
-    assert_eq!(
-        own.columns.iter().map(|c| c.unique_id).collect::<Vec<_>>(),
-        vec![1, 2]
-    );
+    let mut expand = expand(&[2]);
+    expand.base.base.set_output_names(vec![field_name("a"), field_name("b"), field_name("c"), field_name("gid")]);
+    let mut own = schema(&[3, 1, 4, 2]);
+    let widened = expand.prune_columns(&mut own, vec![column(1)]);
+    let ids = |columns: &[Column]| columns.iter().map(|c| c.unique_id).collect::<Vec<_>>();
+    assert_eq!(ids(&widened), vec![1, 2]);
+    assert_eq!(ids(&own.columns), vec![1, 2]);
+    // The names go with their columns.
+    assert_eq!(expand.base.base.output_names(), [field_name("b"), field_name("gid")]);
     // Go's `GetUsedCols` answers nothing on purpose.
     assert!(LogicalExpand::get_used_cols().is_empty());
 }
@@ -3621,10 +3620,10 @@ fn expand_resolves_grouping_arguments_to_grouping_set_columns() {
     // The ORIGINAL group-by expressions, in the same order as the columns.
     expand.distinct_gby_exprs = vec![eq(col_expr(1), one()), col_expr(2)];
 
-    let (substituted, found) = expand.try_substitute_expr_with_grouping_set_col(&col_expr(2));
+    let (substituted, found) = expand.try_substitute_expr_with_grouping_set_col(col_expr(2));
     assert!(found);
     assert!(matches!(substituted, Expression::Column(c) if c.unique_id == 12));
-    let (unchanged, found) = expand.try_substitute_expr_with_grouping_set_col(&col_expr(9));
+    let (unchanged, found) = expand.try_substitute_expr_with_grouping_set_col(col_expr(9));
     assert!(!found);
     assert!(matches!(unchanged, Expression::Column(c) if c.unique_id == 9));
 

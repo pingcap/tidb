@@ -1425,7 +1425,8 @@ fn union_merge_completes_composite_ranges_from_top_level_predicates() {
         "Go removes a=1 after every selected branch absorbs it: {plan:?}"
     );
     let probe = plan.iter().find(|row| row[0].contains("TableRowIDScan")).unwrap();
-    // Go caps a union at the sum of its partials (07bf72745e).
+    // Go caps a union at the sum of its partials (07bf72745e,
+    // `TestIndexMergeRowCountBoundedByPartialPaths`).
     assert_eq!(probe[1], "0.20", "{plan:?}");
     for partial in plan.iter().filter(|row| row[0].contains("IndexRangeScan")) {
         assert_eq!(partial[1], "0.10", "{plan:?}");
@@ -1449,6 +1450,39 @@ fn union_merge_completes_composite_ranges_from_top_level_predicates() {
         rows.sort();
         assert_eq!(rows, expected, "{sql}: {plan:?}");
     }
+}
+
+/// Go `TestIndexMergeRowCountWithLargeTableStats`, over Go's own dump: the
+/// union is chosen without a hint, as its table side reads the two rows of
+/// its partials and not 144,000.
+#[test]
+fn test_index_merge_row_count_with_large_table_stats() {
+    let dump = std::process::Command::new("unzip")
+        .args(["-p", concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/index_merge_stats.zip"), "issue75052.json"])
+        .output()
+        .unwrap();
+    assert!(dump.status.success(), "{dump:?}");
+    let mut session = Session::new_on_mock_store();
+    session.set_client_local_file_reader(std::sync::Arc::new(move |_path: &str| Ok::<_, std::io::Error>(dump.stdout.clone())));
+    for sql in [
+        "use test",
+        "create table orders (id bigint primary key, is_deleted tinyint not null, buyer_id bigint not null, \
+         seller_id bigint not null, pad varchar(256) not null, index idx_del_buyer(is_deleted, buyer_id), \
+         index idx_del_seller(is_deleted, seller_id))",
+        "load stats 'issue75052.json'",
+    ] {
+        session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+    }
+    let plan = row_text(session.run(
+        "explain format = 'brief' select * from orders where is_deleted = 0 and (buyer_id = 1001 or seller_id = 1001002)",
+    ));
+    assert!(plan[0][0].contains("IndexMerge") && plan[0][4].contains("type: union"), "{plan:?}");
+    let rows_of = |operator: &str| -> f64 {
+        plan.iter().filter(|row| row[0].contains(operator)).map(|row| row[1].parse::<f64>().unwrap()).sum()
+    };
+    let partial_rows = rows_of("IndexRangeScan");
+    assert!((partial_rows - 2.02).abs() <= 0.01, "{plan:?}");
+    assert!((rows_of("TableRowIDScan") - partial_rows).abs() <= 0.01, "{plan:?}");
 }
 
 #[test]

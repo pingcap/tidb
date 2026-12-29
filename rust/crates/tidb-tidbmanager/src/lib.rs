@@ -73,17 +73,12 @@ pub fn new_client(
 
 impl Client for ManagerClient {
     fn free(&self, timeout: Duration, exit_reason: &str) -> Result<(), String> {
-        // Go `url.Values.Encode`: keys sorted, values `QueryEscape`d.
-        let query = [
-            ("normal_restart_log", exit_reason),
-            ("ns", self.namespace.as_str()),
-            ("pod_ip", self.pod_ip.as_str()),
-            ("pod_name", self.pod_name.as_str()),
-        ]
-        .iter()
-        .map(|(key, value)| format!("{key}={}", query_escape(value)))
-        .collect::<Vec<_>>()
-        .join("&");
+        let mut query = tidb_go_url::Values::default();
+        query.set("pod_name", self.pod_name.as_str());
+        query.set("pod_ip", self.pod_ip.as_str());
+        query.set("ns", self.namespace.as_str());
+        query.set("normal_restart_log", exit_reason);
+        let query = String::from_utf8(query.encode()).expect("percent-encoded text is ASCII");
         let response = self
             .http_client
             .put(format!("{}{FREE_REQ_PATH}?{query}", self.manager_addr))
@@ -105,8 +100,6 @@ impl Client for ManagerClient {
         Ok(())
     }
 }
-
-use tidb_go_url::query_escape_string as query_escape;
 
 #[cfg(test)]
 mod tests {

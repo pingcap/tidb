@@ -257,6 +257,9 @@ struct ProcessEntry {
     state: String,
     info: String,
     info_active: bool,
+    /// The shown statement runs elsewhere while this session waits for it:
+    /// the row's command stays `Sleep` (Go `session.ShowAsRunning`).
+    shown_as_running: bool,
     /// The running statement's digest, shared with its prepared statement
     /// and its transaction's history (Go copies a string header).
     digest: Option<Arc<str>>,
@@ -281,6 +284,9 @@ struct ProcessEntry {
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
     kill: Option<Arc<dyn ProcessKillTarget>>,
     transaction: Option<TransactionEntry>,
+    /// Whether Go's `LazyTxn.mu.TxnInfo` still records the running
+    /// statement: `changeToInvalid` forgets it with the transaction.
+    txn_info_holds_digest: bool,
     txn_state: TxnState,
     /// Go `TxnCtx`'s related tables recorded before the transaction is
     /// active: `PrepareTxnCtx` creates the context before the statement
@@ -459,6 +465,7 @@ impl ProcessEntry {
             self.info.clear();
             self.info.push_str(sql);
             self.info_active = true;
+            self.shown_as_running = false;
             self.digest = match digest {
                 Some(digest) => Some(Arc::clone(digest)),
                 None => Some(Arc::clone(normalize_statement_digest(sql).1.shared_str())),
@@ -483,6 +490,7 @@ impl ProcessEntry {
         self.publish_statement_with_digest(sql, digest, state);
         // Go `LazyTxn.onStmtStart`.
         let Some(digest) = &self.digest else { return };
+        self.txn_info_holds_digest = true;
         self.txn_state.update_state(TxnRunningState::Running, Instant::now());
         if let Some(transaction) = &mut self.transaction {
             transaction.current_sql_digest = Some(Arc::clone(digest));
@@ -529,6 +537,7 @@ impl ProcessEntry {
             return;
         }
         self.info_active = false;
+        self.shown_as_running = false;
         self.stmt_exec_details = None;
         self.digest = None;
         self.since = now;
@@ -547,6 +556,20 @@ impl ProcessEntry {
         }
     }
 
+    /// Go `SetProcessInfo(sql, time.Now(), mysql.ComSleep, 0)`; an empty
+    /// `sql` shows none.
+    fn set_waiting_process_info(&mut self, sql: &str) {
+        self.info.clear();
+        self.info.push_str(sql);
+        self.info_active = !sql.is_empty();
+        self.shown_as_running = self.info_active;
+        self.digest = None;
+        self.affected_rows = 0;
+        let now = Instant::now();
+        self.since = now;
+        self.started_at = fast_utc_now(now);
+    }
+
     fn activate_transaction(&mut self, start_ts: u64) {
         if start_ts == 0 || self.transaction.is_some() {
             return;
@@ -556,14 +579,16 @@ impl ProcessEntry {
             return;
         }
         // Go `LazyTxn.changeToValid`: `resetTxnInfo(startTS, TxnIdle, ...)`,
-        // keeping the statement it recorded while pending.
+        // keeping the statement it recorded while pending. One that ended a
+        // transaction before it opened this was forgotten with that one.
+        let recorded = self.digest.as_ref().filter(|_| self.txn_info_holds_digest);
         self.transaction = Some(TransactionEntry {
             start_ts,
             created: Instant::now(),
-            current_sql_digest: self.digest.clone(),
+            current_sql_digest: recorded.cloned(),
             mem_buffer_keys: 0,
             mem_buffer_bytes: 0,
-            all_sql_digests: self.digest.iter().cloned().collect(),
+            all_sql_digests: recorded.into_iter().cloned().collect(),
             related_table_ids: std::mem::take(&mut self.pending_related_table_ids),
         });
         self.cur_txn_start_ts = start_ts;
@@ -583,6 +608,7 @@ impl ProcessEntry {
     fn finish_transaction(&mut self) {
         self.txn_state.clear();
         if let Some(transaction) = self.transaction.take() {
+            self.txn_info_holds_digest = false;
             self.transaction_history
                 .on_transaction_end(transaction.start_ts, transaction.all_sql_digests);
         }
@@ -779,6 +805,33 @@ impl ProcessRegistry {
         }
     }
 
+    /// Go `SysProcesses.KillSysProcess`: interrupts the statement of system
+    /// process `id`, under the lock that serializes it with UnTrack's reset.
+    /// Whether there is such a process.
+    pub fn kill_sys_process(&self, id: u64) -> bool {
+        let systems = self.systems.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let process = systems.get(&id);
+        if let Some(process) = process {
+            process.cancellation.cancel();
+        }
+        process.is_some()
+    }
+
+    /// Go `Tracker.GetSysProcessList`: the system processes that run.
+    #[must_use]
+    pub fn get_sys_process_list(&self) -> HashMap<u64, Arc<ProcessInfo>> {
+        let ids: Vec<u64> =
+            self.systems.lock().unwrap_or_else(std::sync::PoisonError::into_inner).keys().copied().collect();
+        ids.into_iter().filter_map(|id| Some((id, self.process_info(id)?))).collect()
+    }
+
+    /// Go `Server.KillSysProcesses`: interrupts every system process.
+    pub fn kill_sys_processes(&self) {
+        for id in self.get_sys_process_list().into_keys() {
+            self.kill_sys_process(id);
+        }
+    }
+
     /// Go GetInternalSessionStartTSList, separate from visible clients/system tasks.
     /// `is_auto_analyze` is Go's `GlobalAutoAnalyzeProcessList.Contains`,
     /// which the server consults: an auto-analyze session's start TS is not
@@ -834,6 +887,7 @@ impl ProcessRegistry {
             state: String::new(),
             info: String::new(),
             info_active: false,
+            shown_as_running: false,
             digest: None,
             since: Instant::now(),
             started_at: Utc::now(),
@@ -850,6 +904,7 @@ impl ProcessRegistry {
             oom_alarm_variables_info: OOMAlarmVariablesInfo::default(),
             kill,
             transaction: None,
+            txn_info_holds_digest: false,
             txn_state: TxnState::default(),
             pending_related_table_ids: RelatedTableIds::default(),
             external_transaction_owner: false,
@@ -1069,7 +1124,7 @@ impl ProcessRegistry {
                     db: entry.db.clone(),
                     // Go reports `Query` while a statement runs and `Sleep` for a
                     // connection waiting on its next command.
-                    command: if entry.info_active {
+                    command: if entry.info_active && !entry.shown_as_running {
                         "Query".to_owned()
                     } else {
                         "Sleep".to_owned()
@@ -1189,17 +1244,8 @@ impl ProcessRegistry {
         tidb_metrics::server::EVENT_TOTAL.with_label_values(&["kill"]).inc();
         let client = self.lock().get(&id).cloned();
         let Some(client) = client else {
-            // Serialize interruption with UnTrack's reset, like Go SysProcesses.
-            let systems = self
-                .systems
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(process) = systems.get(&id) {
-                // Go KillSysProcess always interrupts the query, even for KILL CONNECTION.
-                process.cancellation.cancel();
-                return true;
-            }
-            return false;
+            // Go KillSysProcess always interrupts the query, even for KILL CONNECTION.
+            return self.kill_sys_process(id);
         };
         let target = client
             .lock()
@@ -1549,6 +1595,16 @@ impl ProcessTransactionObserver {
     }
 }
 
+/// Shows a statement as the running one of a waiting session until dropped
+/// ([`ProcessGuard::show_as_running`]).
+pub struct ShownAsRunning(SharedProcessEntry);
+
+impl Drop for ShownAsRunning {
+    fn drop(&mut self) {
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_waiting_process_info("");
+    }
+}
+
 /// Keeps one process-list statement active until its result set is finished.
 pub struct ProcessStatementGuard {
     entry: SharedProcessEntry,
@@ -1584,6 +1640,22 @@ impl Drop for ProcessStatementGuard {
 }
 
 impl ProcessGuard {
+    /// `Session::show_as_running`: shows `sql`, which another node runs while
+    /// this session waits, until the answer is dropped. The command stays
+    /// `Sleep`.
+    #[must_use]
+    pub fn show_as_running(&self, sql: &str) -> ShownAsRunning {
+        self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner).set_waiting_process_info(sql);
+        ShownAsRunning(Arc::clone(&self.entry))
+    }
+
+    /// Go `processInfo.Store(nil)`'s half of `session.ForgetLastStatement`.
+    pub fn forget_last_statement(&self) {
+        let mut entry = self.entry.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        entry.set_waiting_process_info("");
+        entry.stmt_exec_details = None;
+    }
+
     /// Retains this connection's transaction observation for physical storage.
     pub fn transaction_observer(&self) -> ProcessTransactionObserver {
         ProcessTransactionObserver {

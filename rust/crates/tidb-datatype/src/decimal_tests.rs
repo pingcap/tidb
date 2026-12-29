@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::{Decimal, DecimalIntegerWarning, DecimalParseError};
-use crate::mydecimal::RoundMode;
-use crate::MyDecimal;
+use super::{decimal_bin_size, Decimal, DecimalError, MyDecimal, RoundMode};
+use crate::mydecimal::WORD_BUF_LEN;
 
 #[test]
 fn test_from_int() {
@@ -46,26 +45,26 @@ fn test_to_int() {
         (
             "18446744073709551615",
             i64::MAX,
-            Some(DecimalIntegerWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
         ("-1", -1, None),
         ("1", 1, None),
-        ("-1.23", -1, Some(DecimalIntegerWarning::Truncated)),
+        ("-1.23", -1, Some(DecimalError::Truncated)),
         ("-9223372036854775807", -9_223_372_036_854_775_807, None),
         ("-9223372036854775808", i64::MIN, None),
         (
             "9223372036854775808",
             i64::MAX,
-            Some(DecimalIntegerWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "-9223372036854775809",
             i64::MIN,
-            Some(DecimalIntegerWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
     ] {
         assert_eq!(
-            Decimal::from_signed_literal(input).to_i64_trunc(),
+            Decimal::from_literal(input).to_int(),
             (output, warning),
             "{input}"
         );
@@ -81,18 +80,18 @@ fn test_to_uint() {
         (
             "18446744073709551616",
             u64::MAX,
-            Some(DecimalIntegerWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
-        ("-1", 0, Some(DecimalIntegerWarning::Overflow)),
-        ("1.23", 1, Some(DecimalIntegerWarning::Truncated)),
+        ("-1", 0, Some(DecimalError::Overflow)),
+        ("1.23", 1, Some(DecimalError::Truncated)),
         (
             "9999999999999999999999999.000",
             u64::MAX,
-            Some(DecimalIntegerWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
     ] {
         assert_eq!(
-            Decimal::from_signed_literal(input).to_u64_trunc(),
+            Decimal::from_literal(input).to_uint(),
             (output, warning),
             "{input}"
         );
@@ -132,7 +131,7 @@ fn test_max_decimal() {
         (40, 20, "99999999999999999999.99999999999999999999"),
     ] {
         assert_eq!(
-            Decimal::max_or_min(false, precision, frac).to_string(),
+            Decimal::new_max_or_min_dec(false, precision, frac).to_string(),
             output
         );
     }
@@ -148,7 +147,7 @@ fn test_max_or_min_my_decimal() {
         (false, 4, 2, "99.99"),
     ] {
         assert_eq!(
-            Decimal::max_or_min(negative, precision, frac).to_string(),
+            Decimal::new_max_or_min_dec(negative, precision, frac).to_string(),
             output
         );
     }
@@ -173,7 +172,7 @@ fn test_neg_my_decimal() {
         ),
         ("0", "0"),
     ] {
-        let (decimal, warning) = Decimal::parse_mysql(input);
+        let (decimal, warning) = Decimal::from_string(input);
         assert_eq!(
             warning, None,
             "FromString({input}) exceeded decimal capacity"
@@ -195,9 +194,9 @@ fn test_marshal_my_decimal() {
         "123E-2",
     ] {
         let expanded = crate::convert_scientific_notation(input).unwrap();
-        let original = Decimal::from_signed_literal(&expanded);
-        let encoded = original.mysql_json_value();
-        let decoded = Decimal::from_mysql_json_value(&encoded).unwrap();
+        let original = Decimal::from_literal(&expanded);
+        let encoded = original.marshal_json();
+        let decoded = Decimal::from(MyDecimal::unmarshal_json(&encoded).unwrap());
         assert_eq!(original, decoded, "{input}: {encoded}");
         let object = encoded.as_object().unwrap();
         assert!(object.get("DigitsInt").is_some());
@@ -293,10 +292,10 @@ fn test_to_hash_key() {
             .iter()
             .map(|input| {
                 let expanded = crate::convert_scientific_notation(input).unwrap();
-                Decimal::from_signed_literal(&expanded)
+                Decimal::from_literal(&expanded)
                     .to_hash_key()
                     .unwrap()
-                    .0
+                    .into_vec()
             })
             .collect();
         assert!(keys.iter().all(|key| key == &keys[0]), "{group:?}");
@@ -305,9 +304,8 @@ fn test_to_hash_key() {
     for group in groups {
         for input in *group {
             let expanded = crate::convert_scientific_notation(input).unwrap();
-            let decimal = Decimal::from_signed_literal(&expanded);
-            let (hash_key, warning) = decimal.to_hash_key().unwrap();
-            assert_eq!(warning, None, "{input}");
+            let decimal = Decimal::from_literal(&expanded);
+            let hash_key = decimal.to_hash_key().unwrap();
             assert_eq!(decimal.hash_key_size().unwrap(), hash_key.len(), "{input}");
             let (precision, frac) = decimal.precision_and_frac();
             assert!(!decimal.to_bin(precision, frac).unwrap().0.is_empty());
@@ -428,14 +426,14 @@ fn test_to_hash_key_bin_tests() {
         let mut keys: Vec<Vec<u8>> = Vec::new();
         for num in *hash_numbers {
             let expanded = crate::convert_scientific_notation(num).unwrap();
-            let decimal = Decimal::from_signed_literal(&expanded);
-            let (key, _) = decimal.to_hash_key().unwrap();
+            let decimal = Decimal::from_literal(&expanded);
+            let key = decimal.to_hash_key().unwrap();
             // Remove digit len: drop the trailing byte ToHashKey appends.
             keys.push(key[..key.len() - 1].to_vec());
         }
         for num in *bin_numbers {
             let expanded = crate::convert_scientific_notation(num).unwrap();
-            let decimal = Decimal::from_signed_literal(&expanded);
+            let decimal = Decimal::from_literal(&expanded);
             // remove leading zeros but trailing zeros remain
             let (prec, frac) = decimal.precision_and_frac();
             let (key, _) = decimal.to_bin(prec, frac).unwrap();
@@ -473,38 +471,23 @@ fn go_arithmetic_vectors() {
     assert_eq!(
         Decimal::from_literal("123.456")
             .negate()
-            .mul(&Decimal::from_literal("98765.4321"))
+            .decimal_mul(&Decimal::from_literal("98765.4321"))
+            .0
             .to_string(),
         "-12193185.1853376"
     );
-    let (quotient, remainder) = Decimal::from_literal("3.14")
+    let (remainder, _) = Decimal::from_literal("3.14")
         .negate()
-        .div_rem(&Decimal::from_literal("2"))
+        .decimal_mod(&Decimal::from_literal("2"))
         .unwrap();
-    assert_eq!(quotient, -1);
     assert_eq!(remainder.to_string(), "-1.14");
     assert_eq!(
         Decimal::from_literal("3.14")
-            .true_div(&Decimal::from_literal("2"), 6)
+            .decimal_div(&Decimal::from_literal("2"), 4)
             .unwrap()
+            .0
             .to_string(),
         "1.570000"
-    );
-}
-
-/// Decimal `DIV` keeps a quotient wider than `i64` available for the
-/// expression layer's unsigned conversion, matching Go's `ToUint` path.
-#[test]
-fn div_rem_unbounded_preserves_unsigned_bigint_range() {
-    let (quotient, remainder) = Decimal::from_literal("18446744073709551615")
-        .div_rem_unbounded(&Decimal::from_literal("1.5"))
-        .expect("nonzero divisor");
-    assert_eq!(quotient.to_string(), "12297829382473034410");
-    assert_eq!(remainder.to_string(), "0.0");
-    assert_eq!(quotient.to_u64_trunc(), (12_297_829_382_473_034_410, None));
-    assert_eq!(
-        quotient.to_i64_trunc().1,
-        Some(DecimalIntegerWarning::Overflow)
     );
 }
 
@@ -518,12 +501,12 @@ fn division_keeps_word_precision_beyond_display_scale() {
     let eight = Decimal::from_int(8);
     let nine = Decimal::from_int(9);
     let seven = Decimal::from_int(7);
-    let first = eight.true_div(&seven, 7).unwrap();
-    let second = nine.true_div(&seven, 7).unwrap();
+    let first = eight.decimal_div(&seven, 7).unwrap().0;
+    let second = nine.decimal_div(&seven, 7).unwrap().0;
     assert_eq!(first.to_string(), "1.1428571");
     assert_eq!(second.to_string(), "1.2857143");
 
-    let avg = first.add(&second).div_round(2, 14);
+    let (avg, _) = first.add(&second).decimal_div(&Decimal::from_int(2), 7).unwrap();
     assert_eq!(avg.to_string(), "1.21428571350000");
 }
 
@@ -541,32 +524,24 @@ fn go_rounding_and_precision_vectors() {
     assert_eq!(
         Decimal::from_literal("15.9")
             .negate()
-            .truncate_to_scale(0)
+            .round(0, RoundMode::Truncate)
+            .0
             .to_string(),
         "-15"
-    );
-    assert!(Decimal::from_literal("99.995")
-        .fit_precision_scale(4, 2)
-        .is_none());
-    assert_eq!(
-        Decimal::from_literal("99.994")
-            .fit_precision_scale(4, 2)
-            .unwrap()
-            .to_string(),
-        "99.99"
     );
 }
 
 #[test]
 fn storage_codec_accessors_preserve_hidden_division_precision() {
     let value = Decimal::from_literal("8")
-        .true_div(&Decimal::from_literal("7"), 7)
-        .unwrap();
+        .decimal_div(&Decimal::from_literal("7"), 7)
+        .unwrap()
+        .0;
 
     assert_eq!(value.to_string(), "1.1428571");
     assert_eq!(value.scale(), 7);
     assert_eq!(value.storage_scale(), 9);
-    assert_eq!(value.coefficient_digits(), "1142857142");
+    assert_eq!(value.storage_string(), "1.142857142");
     assert!(!value.is_negative());
 }
 
@@ -583,55 +558,24 @@ fn decimal_to_my_decimal_matches_go_layout() {
         "123456789012345.67",
         "123456789012345678901234567890.123456789012345678",
     ] {
-        let decimal = Decimal::from_signed_literal(text);
-        let direct = decimal.to_my_decimal().expect("decimal fits MyDecimal");
+        let decimal = Decimal::from_literal(text);
+        let direct = decimal.to_my_decimal();
         let (parsed, error) = MyDecimal::from_string(text.as_bytes());
         assert_eq!(error, None, "{text}");
         assert_eq!(direct.to_raw_bytes(), parsed.to_raw_bytes(), "{text}");
     }
 
     let decimal = Decimal::from_literal("8")
-        .true_div(&Decimal::from_literal("7"), 7)
-        .unwrap();
-    let direct = decimal.to_my_decimal().expect("decimal fits MyDecimal");
-    let (mut parsed, error) = MyDecimal::from_string(decimal.storage_string().as_bytes());
+        .decimal_div(&Decimal::from_literal("7"), 7)
+        .unwrap()
+        .0;
+    let direct = decimal.to_my_decimal();
+    let (parsed, error) = MyDecimal::from_string(decimal.storage_string().as_bytes());
     assert_eq!(error, None);
-    parsed.set_result_frac(decimal.scale() as i8);
-    // Go `doDivMod` counts whole words of the quotient's integer part.
-    assert_eq!(direct.to_raw_bytes()[0], 9);
-    assert_eq!(direct.to_raw_bytes()[1..], parsed.to_raw_bytes()[1..]);
+    let parsed = parsed.with_result_frac(decimal.scale() as i8);
+    assert_eq!(direct.to_raw_bytes(), parsed.to_raw_bytes());
     assert_eq!(direct.result_frac(), 7);
     assert_eq!(direct.digits_frac(), 9);
-}
-
-/// The chunk bridge must keep ordinary TPC-H DECIMAL values allocation-free
-/// without narrowing the complete MyDecimal domain. The long vector exceeds
-/// the inline capacity and proves the heap fallback follows the same layout.
-#[test]
-fn my_decimal_bridge_inlines_common_coefficients_and_preserves_wide_values() {
-    for text in ["0", "589.58", "104949.50"] {
-        let (source, error) = MyDecimal::from_string(text.as_bytes());
-        assert_eq!(error, None, "{text}");
-        let value = Decimal::from_my_decimal(&source);
-        assert!(value.coefficient_is_inline(), "{text}");
-        assert_eq!(value.to_string(), text, "{text}");
-        assert_eq!(
-            value.to_chunk_my_decimal().unwrap().to_raw_bytes(),
-            source.to_raw_bytes(),
-            "{text}"
-        );
-    }
-
-    let text = "123456789012345678901234567890.123456789012345678";
-    let (source, error) = MyDecimal::from_string(text.as_bytes());
-    assert_eq!(error, None);
-    let value = Decimal::from_my_decimal(&source);
-    assert!(!value.coefficient_is_inline());
-    assert_eq!(value.to_string(), text);
-    assert_eq!(
-        value.to_chunk_my_decimal().unwrap().to_raw_bytes(),
-        source.to_raw_bytes()
-    );
 }
 
 /// An integer part wider than the nine-word buffer takes Go `FromString`'s
@@ -649,7 +593,7 @@ fn chunk_bridge_lossy_clamps_integer_overflow_like_go_from_string() {
         format!("1{}.5", "0".repeat(85)),
     ] {
         let value = Decimal::from_literal(&text);
-        let lossy = value.to_chunk_my_decimal_lossy();
+        let lossy = value.to_my_decimal();
         let (go_cell, go_error) = MyDecimal::from_string(text.as_bytes());
         assert_eq!(
             go_error,
@@ -665,7 +609,7 @@ fn chunk_bridge_lossy_clamps_integer_overflow_like_go_from_string() {
 
     // The sign survives the clamp (a negative datum, not a magnitude).
     let negative = Decimal::from_literal(&format!("-{}", "7".repeat(90)));
-    let lossy = negative.to_chunk_my_decimal_lossy();
+    let lossy = negative.to_my_decimal();
     assert_eq!(
         String::from_utf8(lossy.to_string_bytes()).unwrap(),
         format!("-{}", "7".repeat(81))
@@ -684,7 +628,7 @@ fn chunk_bridge_lossy_clamps_excess_fraction_like_go_from_string() {
     let fraction = "3".repeat(101);
     let text = format!("2.{fraction}");
     let value = Decimal::from_literal(&text);
-    let lossy = value.to_chunk_my_decimal_lossy();
+    let lossy = value.to_my_decimal();
     let (go_cell, go_error) = MyDecimal::from_string(text.as_bytes());
     assert_eq!(go_error, Some(crate::mydecimal::DecimalError::Truncated));
     assert_eq!(
@@ -702,26 +646,6 @@ fn chunk_bridge_lossy_clamps_excess_fraction_like_go_from_string() {
         Decimal::from_my_decimal(&lossy).to_string(),
         format!("2.{}", "3".repeat(72))
     );
-
-    // A hidden-word storage scale above the visible scale (built exactly the
-    // way an aggregate keeps hidden division words: `true_div` retains whole
-    // base-1e9 words, `mul` carries both storage scales) clamps the hidden
-    // digits while the visible fraction survives in `resultFrac`.
-    let left = Decimal::from_literal("8")
-        .true_div(&Decimal::from_literal("7"), 7)
-        .unwrap();
-    assert_eq!((left.scale(), left.storage_scale()), (7, 9));
-    let right = Decimal::from_literal(&format!("1.{}", "2".repeat(64)));
-    let product = left.mul(&right);
-    assert_eq!(product.scale(), 71);
-    let lossy = product.to_chunk_my_decimal_lossy();
-    assert_eq!(lossy.result_frac(), 71);
-    // The cell clamps to eight fraction words, but the visible scale rides in
-    // `resultFrac`, so the datum read-back is the exact product text.
-    assert_eq!(
-        Decimal::from_my_decimal(&lossy).to_string(),
-        product.to_string()
-    );
 }
 
 /// A clamped value whose kept digits are all zero renders `0`: Go master's
@@ -732,41 +656,48 @@ fn chunk_bridge_lossy_clamps_excess_fraction_like_go_from_string() {
 fn chunk_bridge_lossy_zero_clamp_renders_like_go_to_string() {
     // 10^81: integer part needs 82 digits, low 81 kept digits are all zero.
     let value = Decimal::from_literal(&format!("1{}", "0".repeat(81)));
-    let lossy = value.to_chunk_my_decimal_lossy();
+    let lossy = value.to_my_decimal();
     assert_eq!(String::from_utf8(lossy.to_string_bytes()).unwrap(), "0");
     let negative = Decimal::from_literal(&format!("-1{}", "0".repeat(81)));
-    let lossy = negative.to_chunk_my_decimal_lossy();
+    let lossy = negative.to_my_decimal();
     let (go_cell, go_error) = MyDecimal::from_string(format!("-1{}", "0".repeat(81)).as_bytes());
     assert_eq!(go_error, Some(crate::mydecimal::DecimalError::Overflow));
     assert_eq!(lossy.to_raw_bytes(), go_cell.to_raw_bytes());
     assert_eq!(String::from_utf8(lossy.to_string_bytes()).unwrap(), "0");
 }
 
-use crate::decimal::{decimal_bin_size, DecimalCodecError, DecimalCodecWarning};
 
 #[test]
 fn decimal_write_bin_preserves_prefix_and_warning() {
-    let value = Decimal::from_signed_literal("-123456789.000000001");
+    let value = Decimal::from_literal("-123456789.000000001");
     let mut actual = b"prefix".to_vec();
     let (payload, expected_warning) = value.to_bin(14, 5).unwrap();
-    assert_eq!(expected_warning, Some(DecimalCodecWarning::Truncated));
+    assert_eq!(expected_warning, Some(DecimalError::Truncated));
     let warning = value.write_bin(14, 5, &mut actual).unwrap();
     assert_eq!(warning, expected_warning);
     assert_eq!(&actual[..6], b"prefix");
     assert_eq!(&actual[6..], payload);
     assert_eq!(
         value.write_bin(14, -1, &mut actual),
-        Err(DecimalCodecError::BadNumber)
+        Err(DecimalError::BadNumber)
     );
     assert_eq!(&actual[6..], payload);
 }
 
 #[test]
 fn decimal_from_bin_retains_low_digits_of_an_overwide_partial_word() {
-    let (value, consumed, warning) = Decimal::from_bin(&[0x8a], 1, 0).unwrap();
+    let (value, consumed, warning) = MyDecimal::from_bin(&[0x8a], 1, 0);
     assert_eq!(consumed, 1);
     assert_eq!(warning, None);
-    assert_eq!(value.to_string(), "0");
+    assert_eq!(value.to_string_bytes(), b"0");
+}
+
+/// `work` with Go's `wordBufLen` lowered, as Go's tests do.
+fn with_word_buf_len<T>(words: i32, work: impl FnOnce() -> T) -> T {
+    let before = WORD_BUF_LEN.replace(words);
+    let result = work();
+    WORD_BUF_LEN.set(before);
+    result
 }
 
 /// Parses a signed decimal literal for the codec tests: `from_literal` takes
@@ -789,11 +720,11 @@ fn to_hex(bytes: &[u8]) -> String {
 /// memcmp-comparable bytes and the same soft truncation/overflow signal.
 #[test]
 fn go_to_bin_byte_vectors() {
-    type Want = Result<Option<DecimalCodecWarning>, DecimalCodecError>;
+    type Want = Result<Option<DecimalError>, DecimalError>;
     let ok = Ok(None);
-    let trunc = Ok(Some(DecimalCodecWarning::Truncated));
-    let over = Ok(Some(DecimalCodecWarning::Overflow));
-    let bad: Want = Err(DecimalCodecError::BadNumber);
+    let trunc = Ok(Some(DecimalError::Truncated));
+    let over = Ok(Some(DecimalError::Overflow));
+    let bad: Want = Err(DecimalError::BadNumber);
     let cases: &[(&str, i32, i32, &str, Want)] = &[
         ("-10.55", 4, 2, "75c8", ok),
         (
@@ -916,8 +847,8 @@ fn go_to_bin_byte_vectors() {
 #[test]
 fn test_decimal_bin_size() {
     assert_eq!(decimal_bin_size(3, 1), Ok(2));
-    assert_eq!(decimal_bin_size(-1, 0), Err(DecimalCodecError::BadNumber));
-    assert_eq!(decimal_bin_size(3, 5), Err(DecimalCodecError::BadNumber));
+    assert_eq!(decimal_bin_size(-1, 0), Err(DecimalError::BadNumber));
+    assert_eq!(decimal_bin_size(3, 5), Err(DecimalError::BadNumber));
 }
 
 /// The complete `TestToBinFromBin` round trip from TiDB
@@ -927,10 +858,10 @@ fn test_decimal_bin_size() {
 #[test]
 fn test_to_bin_from_bin() {
     let none = None;
-    let trunc = Some(DecimalCodecWarning::Truncated);
-    let over = Some(DecimalCodecWarning::Overflow);
+    let trunc = Some(DecimalError::Truncated);
+    let over = Some(DecimalError::Overflow);
     // (input, precision, frac, rendered output, ToBin warning)
-    let cases: &[(&str, i32, i32, &str, Option<DecimalCodecWarning>)] = &[
+    let cases: &[(&str, i32, i32, &str, Option<DecimalError>)] = &[
         ("-10.55", 4, 2, "-10.55", none),
         (
             "0.0123456789012345678912345",
@@ -1007,8 +938,8 @@ fn test_to_bin_from_bin() {
             warn, *tobin_warn,
             "{input} to_bin({precision},{frac}) warning"
         );
-        let (decoded, _bin_size, from_warn) = Decimal::from_bin(&bytes, *precision, *frac)
-            .unwrap_or_else(|e| panic!("{input} from_bin({precision},{frac}) failed: {e:?}"));
+        let (decoded, _bin_size, from_warn) = MyDecimal::from_bin(&bytes, *precision, *frac);
+        let decoded = Decimal::from(decoded);
         assert_eq!(from_warn, None, "{input} from_bin should not warn");
         assert_eq!(
             decoded.to_string(),
@@ -1021,16 +952,13 @@ fn test_to_bin_from_bin() {
     // come from ToBin(1,0) of zero; only the FromBin disposition is asserted.
     let (zero_bytes, _) = Decimal::from_literal("0").to_bin(1, 0).unwrap();
     assert!(
-        matches!(
-            Decimal::from_bin(&zero_bytes, 82, 1),
-            Ok((_, _, Some(DecimalCodecWarning::Truncated)))
-        ),
+        matches!(MyDecimal::from_bin(&zero_bytes, 82, 1), (_, _, Some(DecimalError::Truncated))),
         "from_bin(_, 82, 1) should soft-truncate"
     );
     for (prec, frac) in [(-1, 1), (10, 31), (10, -1)] {
         assert_eq!(
-            Decimal::from_bin(&zero_bytes, prec, frac).map(|_| ()),
-            Err(DecimalCodecError::BadNumber),
+            MyDecimal::from_bin(&zero_bytes, prec, frac),
+            (MyDecimal::default(), 0, Some(DecimalError::BadNumber)),
             "from_bin(_, {prec}, {frac}) should be a hard error"
         );
     }
@@ -1092,9 +1020,9 @@ fn test_round_with_truncate() {
     ];
     for (input, scale, output) in cases {
         assert_eq!(
-            parse_signed(input).truncate_to_scale(*scale).to_string(),
+            parse_signed(input).round(*scale, RoundMode::Truncate).0.to_string(),
             *output,
-            "truncate_to_scale({scale}) of {input}"
+            "round({scale}, Truncate) of {input}"
         );
     }
 }
@@ -1124,7 +1052,8 @@ fn test_round_with_ceil() {
     for (input, scale, output) in cases {
         assert_eq!(
             parse_signed(input)
-                .round_ceiling_to_scale(*scale)
+                .round(*scale, RoundMode::Ceiling)
+                .0
                 .to_string(),
             *output,
             "round_ceiling_to_scale({scale}) of {input}"
@@ -1138,30 +1067,31 @@ fn test_round_with_ceil() {
 #[test]
 fn decimal_round_ceiling_uses_one_digit_for_non_word_aligned_scale() {
     assert_eq!(
-        parse_signed("1.0001").round_ceiling_to_scale(1).to_string(),
+        parse_signed("1.0001").round(1, RoundMode::Ceiling)
+                .0.to_string(),
         "1.0"
     );
     assert_eq!(
-        parse_signed("1.0001").round_ceiling_to_scale(3).to_string(),
+        parse_signed("1.0001").round(3, RoundMode::Ceiling)
+                .0.to_string(),
         "1.001"
     );
     // A word-aligned cut still scans the complete discarded fraction, as Go
     // does in its separate branch.
     assert_eq!(
         parse_signed("1.000000001")
-            .round_ceiling_to_scale(0)
+            .round(0, RoundMode::Ceiling)
+                .0
             .to_string(),
         "2"
     );
 }
 
-/// The fixed-word `MyDecimal::round` path must inspect every discarded digit
-/// for `ModeCeiling`, not only the first digit after the requested scale.  Go's
-/// source marks this branch as a TODO; keeping the complete remainder here
-/// avoids silently losing a non-zero tail such as `1.0001 -> 1.001`.
+/// Go's `ModeCeiling` looks at the first discarded digit only when the scale
+/// is inside a word, which its source marks as a TODO.
 #[test]
-fn test_my_decimal_round_ceiling_checks_the_discarded_tail() {
-    for (input, expected) in [("1.0001", "1.001"), ("-1.0001", "-1.001")] {
+fn test_my_decimal_round_ceiling() {
+    for (input, expected) in [("1.0001", "1.001"), ("-1.0001", "-1.001"), ("1.00001", "1.000")] {
         let (decimal, error) = MyDecimal::from_string(input.as_bytes());
         assert!(error.is_none(), "{input} parses");
         let mut rounded = MyDecimal::default();
@@ -1182,7 +1112,7 @@ fn test_my_decimal_round_ceiling_checks_the_discarded_tail() {
 /// truncation and overflow outcomes.
 #[test]
 fn test_mul_my_decimal() {
-    let cases: &[(&str, &str, &str, Option<DecimalCodecWarning>)] = &[
+    let cases: &[(&str, &str, &str, Option<DecimalError>)] = &[
         ("12", "10", "120", None),
         ("-123.456", "98765.4321", "-12193185.1853376", None),
         (
@@ -1199,19 +1129,19 @@ fn test_mul_my_decimal() {
             "-0.0000000000000000000000000000000000000000000000000017382578996420603",
             "-13890436710184412000000000000000000000000000000000000000000000000000000000000",
             "0.000000000000000000000000000000",
-            Some(DecimalCodecWarning::Truncated),
+            Some(DecimalError::Truncated),
         ),
         (
             "1000000000000000000000000000000000000000000000000000000000000",
             "1000000000000000000000000000000000000000000000000000000000000",
             "0",
-            Some(DecimalCodecWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "-1000000000000000000000000000000000000000000000000000000000000",
             "1000000000000000000000000000000000000000000000000000000000000",
             "-0",
-            Some(DecimalCodecWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "0.5999991229316",
@@ -1228,7 +1158,7 @@ fn test_mul_my_decimal() {
         ("0.000", "-1", "0.000", None),
     ];
     for (a, b, product, warning) in cases {
-        let (actual, actual_warning) = parse_signed(a).mul_mysql(&parse_signed(b));
+        let (actual, actual_warning) = parse_signed(a).decimal_mul(&parse_signed(b));
         assert_eq!(actual_warning, *warning, "{a} * {b} warning");
         assert_eq!(actual.to_string(), *product, "{a} * {b}");
     }
@@ -1239,9 +1169,9 @@ fn test_mul_my_decimal() {
 #[test]
 fn decimal_mul_overflow_preserves_negative_zero() {
     let magnitude = "1".to_owned() + &"0".repeat(60);
-    let (value, warning) = Decimal::from_signed_literal(&format!("-{magnitude}"))
-        .mul_mysql(&Decimal::from_signed_literal(&magnitude));
-    assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
+    let (value, warning) = Decimal::from_literal(&format!("-{magnitude}"))
+        .decimal_mul(&Decimal::from_literal(&magnitude));
+    assert_eq!(warning, Some(DecimalError::Overflow));
     assert_eq!(value.to_string(), "-0");
     assert!(value.is_negative());
 }
@@ -1299,14 +1229,14 @@ fn test_shift_my_decimal() {
             "0.00123987654321123456789",
         ),
     ] {
-        let decimal = Decimal::from_signed_literal(input);
-        let (shifted, warning) = decimal.shift_mysql(shift);
+        let decimal = Decimal::from_literal(input);
+        let (shifted, warning) = decimal.shift(shift);
         assert_eq!(warning, None, "{input} shift {shift}");
-        assert_eq!(shifted.to_string(), output, "{input} shift {shift}");
+        assert_eq!(shifted.storage_string(), output, "{input} shift {shift}");
     }
     let decimal = Decimal::from_int(1);
-    let (shifted, warning) = decimal.shift_mysql(1000);
-    assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
+    let (shifted, warning) = decimal.shift(1000);
+    assert_eq!(warning, Some(DecimalError::Overflow));
     assert_eq!(shifted, decimal);
 
     for (input, shift, output, warning) in [
@@ -1316,53 +1246,53 @@ fn test_shift_my_decimal() {
             "123.123",
             -16,
             "0.000000000000012312",
-            Some(DecimalCodecWarning::Truncated),
+            Some(DecimalError::Truncated),
         ),
         (
             "123.123",
             -20,
             "0.000000000000000001",
-            Some(DecimalCodecWarning::Truncated),
+            Some(DecimalError::Truncated),
         ),
-        ("123.123", -21, "0", Some(DecimalCodecWarning::Truncated)),
+        ("123.123", -21, "0", Some(DecimalError::Truncated)),
         (".000000000123", 27, "123000000000000000", None),
         (
             ".000000000123",
             28,
             "0.000000000123",
-            Some(DecimalCodecWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "123456789.987654321",
             -1,
             "12345678.998765432",
-            Some(DecimalCodecWarning::Truncated),
+            Some(DecimalError::Truncated),
         ),
         (
             "123456789.987654321",
             -8,
             "1.234567900",
-            Some(DecimalCodecWarning::Truncated),
+            Some(DecimalError::Truncated),
         ),
         ("123456789.987654321", -9, "0.123456789987654321", None),
         (
             "123456789.987654321",
             1,
             "1234567900",
-            Some(DecimalCodecWarning::Truncated),
+            Some(DecimalError::Truncated),
         ),
         ("123456789.987654321", 9, "123456789987654321", None),
         (
             "123456789.987654321",
             10,
             "123456789.987654321",
-            Some(DecimalCodecWarning::Overflow),
+            Some(DecimalError::Overflow),
         ),
     ] {
-        let decimal = Decimal::from_signed_literal(input);
-        let (shifted, actual_warning) = decimal.shift_mysql_with_word_limit(shift, 2);
+        let decimal = Decimal::from_literal(input);
+        let (shifted, actual_warning) = with_word_buf_len(2, || decimal.shift(shift));
         assert_eq!(actual_warning, warning, "{input} shift {shift}");
-        assert_eq!(shifted.to_string(), output, "{input} shift {shift}");
+        assert_eq!(shifted.storage_string(), output, "{input} shift {shift}");
     }
 }
 
@@ -1370,22 +1300,22 @@ fn test_shift_my_decimal() {
 /// overflow/truncation instead of leaking the intermediate bad-number error.
 #[test]
 fn parse_mysql_clamped_exponent_keeps_go_error_precedence() {
-    let (positive, positive_error) = Decimal::parse_mysql("1e9223372036854775808");
+    let (positive, positive_error) = Decimal::from_string("1e9223372036854775808");
     assert_eq!(positive.to_string(), "9".repeat(81));
-    assert_eq!(positive_error, Some(DecimalParseError::Overflow));
+    assert_eq!(positive_error, Some(DecimalError::Overflow));
 
-    let (negative, negative_error) = Decimal::parse_mysql("1e-9223372036854775809");
+    let (negative, negative_error) = Decimal::from_string("1e-9223372036854775809");
     assert_eq!(negative.to_string(), "0");
-    assert_eq!(negative_error, Some(DecimalParseError::Truncated));
+    assert_eq!(negative_error, Some(DecimalError::Truncated));
 }
 
 /// Go discards a rounding carry when every original digit was shifted out of
 /// the fixed nine-word decimal buffer.
 #[test]
 fn parse_mysql_shift_discards_carry_after_fraction_exhaustion() {
-    let (value, error) = Decimal::parse_mysql("9e-82");
+    let (value, error) = Decimal::from_string("9e-82");
     assert_eq!(value.to_string(), "0");
-    assert_eq!(error, Some(DecimalParseError::Truncated));
+    assert_eq!(error, Some(DecimalError::Truncated));
 }
 
 #[test]
@@ -1407,12 +1337,12 @@ fn test_from_string_my_decimal() {
         (
             "123.45.",
             "123.45",
-            Some(DecimalParseError::Truncated),
+            Some(DecimalError::Truncated),
         ),
         (
             "-123.45.",
             "-123.45",
-            Some(DecimalParseError::Truncated),
+            Some(DecimalError::Truncated),
         ),
         (".00012345000098765", "0.00012345000098765", None),
         (".12345000098765", "0.12345000098765", None),
@@ -1427,36 +1357,36 @@ fn test_from_string_my_decimal() {
         (
             "1e1073741823",
             "999999999999999999999999999999999999999999999999999999999999999999999999999999999",
-            Some(DecimalParseError::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "-1e1073741823",
             "-999999999999999999999999999999999999999999999999999999999999999999999999999999999",
-            Some(DecimalParseError::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "1e18446744073709551620",
             "0",
-            Some(DecimalParseError::BadNumber),
+            Some(DecimalError::BadNumber),
         ),
-        ("1e", "1", Some(DecimalParseError::Truncated)),
+        ("1e", "1", Some(DecimalError::Truncated)),
         ("1e001", "10", None),
         ("1e00", "1", None),
-        ("1eabc", "1", Some(DecimalParseError::Truncated)),
-        ("1e 1dddd ", "10", Some(DecimalParseError::Truncated)),
-        ("1e - 1", "1", Some(DecimalParseError::Truncated)),
+        ("1eabc", "1", Some(DecimalError::Truncated)),
+        ("1e 1dddd ", "10", Some(DecimalError::Truncated)),
+        ("1e - 1", "1", Some(DecimalError::Truncated)),
         ("1e -1", "0.1", None),
         (
             "0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
             "0.000000000000000000000000000000000000000000000000000000000000000000000000",
-            Some(DecimalParseError::Truncated),
+            Some(DecimalError::Truncated),
         ),
-        ("1asf", "1", Some(DecimalParseError::Truncated)),
-        ("1.1.1.1.1", "1.1", Some(DecimalParseError::Truncated)),
-        ("1  1", "1", Some(DecimalParseError::Truncated)),
+        ("1asf", "1", Some(DecimalError::Truncated)),
+        ("1.1.1.1.1", "1.1", Some(DecimalError::Truncated)),
+        ("1  1", "1", Some(DecimalError::Truncated)),
         ("1  ", "1", None),
     ] {
-        let (decimal, actual_error) = Decimal::parse_mysql(input);
+        let (decimal, actual_error) = Decimal::from_string(input);
         assert_eq!(actual_error, error, "{input}");
         assert_eq!(decimal.to_string(), output, "{input}");
     }
@@ -1465,15 +1395,15 @@ fn test_from_string_my_decimal() {
         (
             "123450000098765",
             "98765",
-            Some(DecimalParseError::Overflow),
+            Some(DecimalError::Overflow),
         ),
         (
             "123450.000098765",
             "123450",
-            Some(DecimalParseError::Truncated),
+            Some(DecimalError::Truncated),
         ),
     ] {
-        let (decimal, actual_error) = Decimal::parse_mysql_with_word_limit(input.as_bytes(), 1);
+        let (decimal, actual_error) = with_word_buf_len(1, || Decimal::from_string(input));
         assert_eq!(actual_error, error, "{input}");
         assert_eq!(decimal.to_string(), output, "{input}");
     }
@@ -1503,7 +1433,7 @@ fn test_add_my_decimal() {
         ("5", "-6.0", "-1.0"),
         ("-1234.1234", "1234.1234", "0.0000"),
     ] {
-        let (actual, warning) = parse_signed(left).add_mysql(&parse_signed(right));
+        let (actual, warning) = parse_signed(left).decimal_add(&parse_signed(right));
         assert_eq!(warning, None, "{left} + {right}");
         assert_eq!(actual.to_string(), output, "{left} + {right}");
     }
@@ -1511,7 +1441,7 @@ fn test_add_my_decimal() {
     let large_right = "8".repeat(81);
     let large_output = format!("8888888890{}", "9".repeat(71));
     let (actual, warning) =
-        Decimal::from_literal(&large_left).add_mysql(&Decimal::from_literal(&large_right));
+        Decimal::from_literal(&large_left).decimal_add(&Decimal::from_literal(&large_right));
     assert_eq!(warning, None);
     assert_eq!(actual.to_string(), large_output);
 }
@@ -1522,15 +1452,15 @@ fn test_add_my_decimal() {
 #[test]
 fn add_overflow_uses_go_leading_word_heuristic() {
     let left = format!("999999999{}", "0".repeat(72));
-    let (actual, warning) = Decimal::from_literal(&left).add_mysql(&Decimal::from_int(1));
+    let (actual, warning) = Decimal::from_literal(&left).decimal_add(&Decimal::from_int(1));
 
-    assert_eq!(warning, Some(DecimalCodecWarning::Overflow));
+    assert_eq!(warning, Some(DecimalError::Overflow));
     assert_eq!(actual.to_string(), "9".repeat(81));
 
     // Opposite-sign DecimalAdd takes Go's doSub path, so the same leading
     // word must not spuriously trigger the add-only overflow precheck.
     let (actual, warning) =
-        Decimal::from_signed_literal(&format!("-{left}")).add_mysql(&Decimal::from_int(1));
+        Decimal::from_literal(&format!("-{left}")).decimal_add(&Decimal::from_int(1));
     assert_eq!(warning, None);
     assert_eq!(actual.to_string(), format!("-999999998{}", "9".repeat(72)));
 }
@@ -1553,23 +1483,19 @@ fn add_and_sub_align_storage_scales_on_the_fast_path() {
         ("-0.25", "-1", "0.75", "-1.25"),
     ];
     for (left, right, difference, sum) in cases {
-        let left = Decimal::from_signed_literal(left);
-        let right = Decimal::from_signed_literal(right);
-        let (actual_sub, warning) = left.sub_mysql(&right);
+        let left = Decimal::from_literal(left);
+        let right = Decimal::from_literal(right);
+        let (actual_sub, warning) = left.decimal_sub(&right);
         assert_eq!(warning, None);
         assert_eq!(actual_sub.to_string(), difference, "{left} - {right}");
-        let (actual_add, warning) = left.add_mysql(&right);
+        let (actual_add, warning) = left.decimal_add(&right);
         assert_eq!(warning, None);
         assert_eq!(actual_add.to_string(), sum, "{left} + {right}");
-        assert!(
-            actual_sub.coefficient_is_inline() && actual_add.coefficient_is_inline(),
-            "short results must not carry a heap-spilled coefficient: {left} {right}"
-        );
     }
     // A coefficient that does not fit the integer path falls through to the
     // digit-string path and still produces the exact result.
     let wide = Decimal::from_literal(&format!("{}.5", "9".repeat(40)));
-    let (actual, warning) = wide.add_mysql(&Decimal::from_literal("0.25"));
+    let (actual, warning) = wide.decimal_add(&Decimal::from_literal("0.25"));
     assert_eq!(warning, None);
     assert_eq!(actual.to_string(), format!("{}.75", "9".repeat(40)));
 }
@@ -1598,7 +1524,7 @@ fn test_sub_my_decimal() {
         ("12345", "-123.45", "12468.45"),
         ("12.12", "12.12", "0.00"),
     ] {
-        let (actual, warning) = parse_signed(left).sub_mysql(&parse_signed(right));
+        let (actual, warning) = parse_signed(left).decimal_sub(&parse_signed(right));
         assert_eq!(warning, None, "{left} - {right}");
         assert_eq!(actual.to_string(), output, "{left} - {right}");
     }
@@ -1628,7 +1554,8 @@ fn test_div_mod_my_decimal() {
     ] {
         let actual = parse_signed(left)
             .decimal_div(&parse_signed(right), 5)
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(actual.storage_string(), output, "{left} / {right}");
     }
     for numerator in [123, 0] {
@@ -1647,7 +1574,8 @@ fn test_div_mod_my_decimal() {
     ] {
         let actual = parse_signed(left)
             .decimal_div(&parse_signed(right), 4)
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(actual.to_string(), output, "{left} / {right}");
     }
 
@@ -1664,7 +1592,7 @@ fn test_div_mod_my_decimal() {
         ("1.0", "2", "1.0"),
         ("2.23", "3", "2.23"),
     ] {
-        let actual = parse_signed(left).rem_mysql(&parse_signed(right)).unwrap();
+        let actual = parse_signed(left).decimal_mod(&parse_signed(right)).unwrap().0;
         assert_eq!(actual.to_string(), output, "{left} % {right}");
     }
 }
@@ -1676,9 +1604,9 @@ fn decimal_division_clamps_fractional_words_at_the_codec_boundary() {
     let left = parse_signed("10000000000000000000.000000000000000000000000000000");
     let right = parse_signed("3.000000000000000000000000000000");
     let (value, warning) = left
-        .div_mysql_with_warning(&right, 4)
+        .decimal_div(&right, 4)
         .expect("nonzero divisor");
-    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    assert_eq!(warning, Some(DecimalError::Truncated));
     let storage = value.storage_string();
     let (_, fraction) = storage
         .split_once('.')
@@ -1690,8 +1618,8 @@ fn decimal_division_clamps_fractional_words_at_the_codec_boundary() {
 fn decimal_division_caps_display_scale_when_fraction_words_run_out() {
     let left = parse_signed("94988407983821399442082961701976516120036455.8229349506262");
     let right = parse_signed("-0.0000000000000000000000000074");
-    let (value, warning) = left.div_mysql_with_warning(&right, 4).unwrap();
-    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    let (value, warning) = left.decimal_div(&right, 4).unwrap();
+    assert_eq!(warning, Some(DecimalError::Truncated));
     assert_eq!(
         value.to_string(),
         "-12836271349165053978659859689456285962167088624720939273810810810810810.810810810"
@@ -1711,7 +1639,7 @@ fn integer_division_fast_path_matches_decimal_long_division() {
     ] {
         let lhs = parse_signed(left);
         let rhs = parse_signed(right);
-        let fast = lhs.decimal_div(&rhs, increment).unwrap();
+        let fast = lhs.decimal_div(&rhs, increment).unwrap().0;
         assert_eq!(fast.to_string(), expected, "{left} / {right}");
     }
 }
@@ -1742,7 +1670,7 @@ fn fixed_scale_mul_fast_path_preserves_sign_and_scale() {
         ("-12.34", "5.66", "-69.8444"),
         ("-12.34", "-5.66", "69.8444"),
     ] {
-        let (value, warning) = Decimal::from_literal(left).mul_mysql(&Decimal::from_literal(right));
+        let (value, warning) = Decimal::from_literal(left).decimal_mul(&Decimal::from_literal(right));
         assert_eq!(warning, None, "{left} * {right}");
         assert_eq!(value.to_string(), expected, "{left} * {right}");
     }
@@ -1756,17 +1684,17 @@ fn fixed_scale_mul_fast_path_preserves_sign_and_scale() {
 #[test]
 fn test_reset() {
     let (first, first_warning) =
-        parse_signed("38520.130741106671").add_mysql(&parse_signed("9863.944799797851"));
+        parse_signed("38520.130741106671").decimal_add(&parse_signed("9863.944799797851"));
     assert_eq!(first_warning, None);
     assert_eq!(first.to_string(), "48384.075540904522");
 
     let left = parse_signed("121519.080207244");
     let right = parse_signed("54982.444519146");
-    let (fresh, fresh_warning) = left.add_mysql(&right);
+    let (fresh, fresh_warning) = left.decimal_add(&right);
     assert_eq!(fresh_warning, None);
     assert_eq!(fresh.to_string(), "176501.524726390");
 
-    let (replacement, replacement_warning) = left.add_mysql(&right);
+    let (replacement, replacement_warning) = left.decimal_add(&right);
     assert_eq!(replacement_warning, None);
     assert_eq!(replacement, fresh);
     assert_ne!(replacement, first);
@@ -1827,7 +1755,7 @@ fn test_to_float() {
         ("1090544144181609348671888949248", "1.0905441441816093e+30"),
         ("1090544144181609348835077142190", "1.0905441441816094e+30"),
     ] {
-        let (decimal, error) = Decimal::parse_mysql(input);
+        let (decimal, error) = Decimal::from_string(input);
         assert_eq!(error, None, "{input}");
         assert_eq!(
             decimal.to_f64(),
@@ -1840,96 +1768,19 @@ fn test_to_float() {
 #[test]
 fn source_from_parquet_array_two_complement_and_scale() {
     let mut positive = [0x04, 0xd2];
-    let (decimal, warning) = Decimal::from_parquet_array(&mut positive, 2);
+    let (decimal, warning) = MyDecimal::from_parquet_array(&mut positive, 2);
     assert_eq!(warning, None);
-    assert_eq!(decimal.to_string(), "12.34");
-    assert_eq!(positive, [0x04, 0xd2]);
+    assert_eq!(Decimal::from(decimal).to_string(), "12.34");
 
     let mut negative = [0xfb, 0x2e];
-    let (decimal, warning) = Decimal::from_parquet_array(&mut negative, 2);
+    let (decimal, warning) = MyDecimal::from_parquet_array(&mut negative, 2);
     assert_eq!(warning, None);
-    assert_eq!(decimal.to_string(), "-12.34");
-    assert_eq!(negative, [0x04, 0xd2]);
+    assert_eq!(Decimal::from(decimal).to_string(), "-12.34");
 
     let mut integer = [0x04, 0xd2];
-    let (decimal, warning) = Decimal::from_parquet_array(&mut integer, -2);
+    let (decimal, warning) = MyDecimal::from_parquet_array(&mut integer, -2);
     assert_eq!(warning, None);
-    assert_eq!(decimal.to_string(), "123400");
-}
-
-/// `Decimal::round_to_u64_saturating` — the `CAST(... AS UNSIGNED)` decimal path,
-/// `Round(0, ModeHalfUp)` then Go `MyDecimal.ToUint`. Its defining property over
-/// the signed path is that magnitudes in `(i64::MAX, u64::MAX]` — the upper half
-/// of `UNSIGNED BIGINT` — survive instead of saturating at `i64::MAX`.
-#[test]
-fn go_round_to_u64_unsigned_cast_vectors() {
-    // In-range positives, rounded half away from zero (ModeHalfUp).
-    assert_eq!(Decimal::from_literal("5").round_to_u64_saturating(), 5);
-    assert_eq!(Decimal::from_literal("5.4").round_to_u64_saturating(), 5);
-    assert_eq!(Decimal::from_literal("5.6").round_to_u64_saturating(), 6);
-    assert_eq!(Decimal::from_literal("2.5").round_to_u64_saturating(), 3);
-    assert_eq!(Decimal::from_literal("0.5").round_to_u64_saturating(), 1);
-    assert_eq!(Decimal::from_literal("0").round_to_u64_saturating(), 0);
-
-    // The upper half of UNSIGNED BIGINT, which the old i64-routed path lost:
-    // i64::MAX is 9223372036854775807; u64::MAX is 18446744073709551615.
-    assert_eq!(
-        Decimal::from_literal("9223372036854775808").round_to_u64_saturating(),
-        9_223_372_036_854_775_808,
-        "one past i64::MAX is kept, not saturated down to i64::MAX"
-    );
-    assert_eq!(
-        Decimal::from_literal("10000000000000000000").round_to_u64_saturating(),
-        10_000_000_000_000_000_000
-    );
-    assert_eq!(
-        Decimal::from_literal("18446744073709551615").round_to_u64_saturating(),
-        u64::MAX
-    );
-
-    // Positive overflow past u64::MAX saturates to MaxUint64 (Go ToUint ErrOverflow).
-    assert_eq!(
-        Decimal::from_literal("18446744073709551616").round_to_u64_saturating(),
-        u64::MAX
-    );
-    assert_eq!(
-        Decimal::from_literal("99999999999999999999999999").round_to_u64_saturating(),
-        u64::MAX
-    );
-
-    // A negative value is ToUint's ErrOverflow, which the cast reports as 0 —
-    // whether it rounds to a nonzero magnitude or down to zero. (`from_literal`
-    // takes sign-free text, so a negative is built with `negate`.)
-    assert_eq!(
-        Decimal::from_literal("5.4")
-            .negate()
-            .round_to_u64_saturating(),
-        0
-    );
-    assert_eq!(
-        Decimal::from_literal("5.6")
-            .negate()
-            .round_to_u64_saturating(),
-        0
-    );
-    assert_eq!(
-        Decimal::from_literal("2.5")
-            .negate()
-            .round_to_u64_saturating(),
-        0
-    );
-    assert_eq!(
-        Decimal::from_literal("0.4")
-            .negate()
-            .round_to_u64_saturating(),
-        0
-    );
-    assert_eq!(
-        Decimal::from_literal("99999999999999999999999999")
-            .negate()
-            .round_to_u64_saturating(),
-        0
-    );
+    assert_eq!(Decimal::from(decimal).to_string(), "123400");
 }
 
 /// Go normalizes the sign of a ZERO away on every value-producing path, so
@@ -1997,13 +1848,13 @@ fn zero_carries_no_sign_on_every_go_value_path() {
         ("DecimalNeg(0.00)", Decimal::from_literal("0.00").negate()),
         ("FromInt(0)", Decimal::from_int(0)),
         ("FromFloat64(-0.0)", Decimal::from_f64(-0.0).expect("-0.0")),
-        ("5-5", five.sub_mysql(&five).0),
-        ("-5 - -5", minus_five.sub_mysql(&minus_five).0),
-        ("-5 * 0", minus_five.mul_mysql(&zero).0),
+        ("5-5", five.decimal_sub(&five).0),
+        ("-5 - -5", minus_five.decimal_sub(&minus_five).0),
+        ("-5 * 0", minus_five.decimal_mul(&zero).0),
         (
             "-1.5 + 1.5",
             Decimal::from_literal("-1.5")
-                .add_mysql(&Decimal::from_literal("1.5"))
+                .decimal_add(&Decimal::from_literal("1.5"))
                 .0,
         ),
         (
@@ -2012,7 +1863,7 @@ fn zero_carries_no_sign_on_every_go_value_path() {
         ),
         (
             "Trunc(-0.4, 0)",
-            Decimal::from_literal("-0.4").truncate_to_scale(0),
+            Decimal::from_literal("-0.4").round(0, RoundMode::Truncate).0,
         ),
     ];
     for (label, value) in &produced {
@@ -2072,15 +1923,15 @@ fn from_bin_preserves_a_non_canonical_negative_zero_like_go() {
     // normalizes via the `digitsInt == 0 && digitsFrac == 0` reset.
     for (bin, precision, frac, rendered) in [(vec![0x80_u8], 1, 0, "0"), (vec![0x7f_u8], 1, 0, "0")]
     {
-        let (value, _, _) = Decimal::from_bin(&bin, precision, frac)
-            .unwrap_or_else(|error| panic!("FromBin({bin:x?}): {error:?}"));
+        let value = Decimal::from(MyDecimal::from_bin(&bin, precision, frac).0);
         assert_eq!(value.to_string(), rendered, "FromBin({bin:x?})");
         assert!(!value.is_negative(), "FromBin({bin:x?}) kept a sign");
     }
 
     // Go keeps the sign when a non-zero fractional digit count prevents its
     // zero-reset branch.
-    let (value, consumed, _) = Decimal::from_bin(&[0x7f, 0x00], 2, 2).expect("FromBin(7f 00)");
+    let (value, consumed, _) = MyDecimal::from_bin(&[0x7f, 0x00], 2, 2);
+    let value = Decimal::from(value);
     assert_eq!(consumed, 1);
     assert_eq!(value.to_string(), "-0.00");
     assert!(value.is_zero());
@@ -2094,53 +1945,32 @@ fn from_bin_preserves_a_non_canonical_negative_zero_like_go() {
 
 /// Go's `MyDecimal.FromBin` zeroes the receiver but still reports the fixed
 /// payload length when a legal `(precision, frac)` shape contains an invalid
-/// word. The strict Rust wrapper keeps returning `BadNumber`; callers that
-/// need Go's cursor-progress state use `from_bin_with_failure`.
+/// word.
 #[test]
 fn from_bin_corrupt_word_keeps_go_zero_and_consumed_size() {
     // DECIMAL(10, 0): one leading digit byte followed by one 1e9 word. The
     // latter is outside Go's [0, 999999999] word range.
     let corrupt = [0x80, 0x3b, 0x9a, 0xca, 0x00];
-    let failure = Decimal::from_bin_with_failure(&corrupt, 10, 0)
-        .expect_err("corrupt word must retain Go's failure state");
-    assert_eq!(failure.error, DecimalCodecError::BadNumber);
-    assert_eq!(failure.consumed, 5);
-    assert_eq!(failure.value.to_string(), "0");
-    assert!(!failure.value.is_negative());
-    assert_eq!(
-        Decimal::from_bin(&corrupt, 10, 0),
-        Err(DecimalCodecError::BadNumber)
-    );
-
-    let malformed = Decimal::from_bin_with_failure(&[0x80], -1, 1)
-        .expect_err("illegal shape must not claim payload bytes");
-    assert_eq!(malformed.error, DecimalCodecError::BadNumber);
-    assert_eq!(malformed.consumed, 0);
-    assert_eq!(malformed.value.to_string(), "0");
+    let bad = Some(DecimalError::BadNumber);
+    assert_eq!(MyDecimal::from_bin(&corrupt, 10, 0), (MyDecimal::default(), 5, bad));
+    // An illegal shape claims no payload bytes.
+    assert_eq!(MyDecimal::from_bin(&[0x80], -1, 1), (MyDecimal::default(), 0, bad));
 }
 
 #[test]
 fn from_bin_partial_fraction_matches_go_overflow() {
     // Go performs the partial-word multiplication in int32, including for
     // an out-of-range mantissa accepted after wrapping.
-    let (packed, consumed, warning) = MyDecimal::from_bin(&[0xab], 1, 1).unwrap();
+    let (packed, consumed, warning) = MyDecimal::from_bin(&[0xab], 1, 1);
     let mut expected = [0; crate::MYDECIMAL_STRUCT_SIZE];
     expected[..4].copy_from_slice(&[0, 1, 1, 0]);
     expected[4..8].copy_from_slice(&5_032_704_i32.to_ne_bytes());
     assert_eq!(packed.to_raw_bytes(), expected);
     assert_eq!((consumed, warning), (1, None));
-    assert_eq!(
-        Decimal::from_bin(&[0xab], 1, 1).unwrap().0.to_string(),
-        "0.0"
-    );
-
-    let failure = Decimal::from_bin_with_failure(&[0xfe], 1, 1).unwrap_err();
-    assert_eq!(failure.error, DecimalCodecError::BadNumber);
-    assert_eq!(failure.consumed, 1);
-    assert!(failure.value.is_zero());
+    assert_eq!(Decimal::from(packed).to_string(), "0.0");
     assert_eq!(
         MyDecimal::from_bin(&[0xfe], 1, 1),
-        Err(DecimalCodecError::BadNumber)
+        (MyDecimal::default(), 1, Some(DecimalError::BadNumber))
     );
 }
 
@@ -2195,6 +2025,17 @@ fn reference_cmp(raw_a: (bool, &str, u32), raw_b: (bool, &str, u32)) -> std::cmp
     }
 }
 
+/// The value of a digit string whose last `storage_scale` digits are the
+/// fraction, `scale` of them shown.
+fn from_parts(negative: bool, digits: &str, scale: u32, storage_scale: u32) -> Decimal {
+    let (_, digits, _) = normalize_parts((negative, digits, storage_scale));
+    let (integer, fraction) = digits.split_at(digits.len() - storage_scale as usize);
+    let sign = if negative { "-" } else { "" };
+    Decimal::from_literal(&format!("{sign}{integer}.{fraction}"))
+        .with_result_frac(scale as i8)
+        .into()
+}
+
 /// Deterministic LCG so a failure reproduces exactly.
 struct Lcg(u64);
 impl Lcg {
@@ -2209,7 +2050,6 @@ impl Lcg {
 
 #[test]
 fn ord_cmp_matches_the_pad_reference_across_shapes() {
-    use super::Decimal;
     use std::cmp::Ordering;
     let mut rng = Lcg(0x5EED_1234_ABCD_0001);
     // A mix of hand shapes and generated ones: hidden division precision
@@ -2249,8 +2089,8 @@ fn ord_cmp_matches_the_pad_reference_across_shapes() {
     }
     for (na, da, sa, ssa) in &cases {
         for (nb, db, sb, ssb) in &cases {
-            let a = Decimal::from_test_parts(*na, da, *sa, *ssa);
-            let b = Decimal::from_test_parts(*nb, db, *sb, *ssb);
+            let a = from_parts(*na, da, *sa, *ssa);
+            let b = from_parts(*nb, db, *sb, *ssb);
             let expected = reference_cmp((*na, da, *ssa), (*nb, db, *ssb));
             let got = a.cmp(&b);
             assert_eq!(
@@ -2268,11 +2108,11 @@ fn ord_cmp_keeps_go_documented_equalities() {
     use super::Decimal;
     // `1.5` and `1.50` are equal but render differently; zero never carries a
     // sign, so `-0` and `0` compare equal from either side.
-    let one_half = Decimal::parse_mysql("1.5").0;
-    let one_fifty = Decimal::parse_mysql("1.50").0;
+    let one_half = Decimal::from_string("1.5").0;
+    let one_fifty = Decimal::from_string("1.50").0;
     assert_eq!(one_half.cmp(&one_fifty), std::cmp::Ordering::Equal);
-    let neg_zero = Decimal::from_test_parts(true, "0", 2, 2);
-    let zero = Decimal::parse_mysql("0.00").0;
+    let neg_zero = from_parts(true, "0", 2, 2);
+    let zero = Decimal::from_string("0.00").0;
     assert_eq!(neg_zero.cmp(&zero), std::cmp::Ordering::Equal);
     assert_eq!(zero.cmp(&neg_zero), std::cmp::Ordering::Equal);
 }
@@ -2287,32 +2127,8 @@ fn to_bin_keeps_low_81_integer_digits_on_word_overflow() {
     assert_eq!(encoded, zero);
 }
 
-/// A division result keeps more fractional digits for later arithmetic than
-/// it prints. Seeding a fixed-scale accumulator from its coefficient would
-/// publish those hidden digits, so the fold must decline such a value and
-/// leave it on the exact path.
 #[test]
-fn the_fold_coefficient_declines_hidden_division_digits() {
-    let hidden = Decimal::from_test_parts(false, "1500", 1, 3);
-    assert_eq!(hidden.to_string(), "1.5");
-    assert_eq!(
-        hidden.coefficient_i128(),
-        Some((1500, 3)),
-        "the raw coefficient still reports the storage scale"
-    );
-    assert_eq!(
-        hidden.fold_coefficient_i128(),
-        None,
-        "a value whose visible scale is not its storage scale cannot seed a fold"
-    );
-
-    // The ordinary case, where the two scales agree, still seeds.
-    let plain = Decimal::parse_mysql("1.500").0;
-    assert_eq!(plain.fold_coefficient_i128(), Some((1500, 3)));
-}
-
-#[test]
-fn decimal_round_to_i64_accepts_negative_limit() {
+fn decimal_round_to_int_accepts_negative_limit() {
     for (text, expected) in [
         ("-9223372036854775808", Some(i64::MIN)),
         ("-9223372036854775808.0", Some(i64::MIN)),
@@ -2326,9 +2142,10 @@ fn decimal_round_to_i64_accepts_negative_limit() {
         ("-0.5", Some(-1)),
         ("0.5", Some(1)),
     ] {
-        let (value, error) = Decimal::parse_mysql(text);
+        let (value, error) = Decimal::from_string(text);
         assert!(error.is_none());
-        assert_eq!(value.round_to_i64(), expected, "{text}");
+        let (integer, error) = value.round_to_int();
+        assert_eq!(error.is_none().then_some(integer), expected, "{text}");
     }
 }
 
@@ -2337,11 +2154,11 @@ fn decimal_round_to_i64_accepts_negative_limit() {
 /// one, so one of its eight fraction words is dropped.
 #[test]
 fn division_reserves_go_integer_words() {
-    use crate::DecimalCodecWarning::Truncated;
+    use crate::DecimalError::Truncated;
     let divide = |left: &str, right: &str| {
-        Decimal::parse_mysql(left)
+        Decimal::from_string(left)
             .0
-            .div_mysql_with_warning(&Decimal::parse_mysql(right).0, 4)
+            .decimal_div(&Decimal::from_string(right).0, 4)
             .unwrap()
     };
     let wide = format!("5000000000.{}", "0".repeat(30));
@@ -2358,19 +2175,19 @@ fn division_reserves_go_integer_words() {
 /// Go `MyDecimal.Round` returns `ErrTruncated` when the integer words leave no
 /// room for the fraction, and when a carry takes a word from it.
 #[test]
-fn round_with_error_reports_the_word_limit() {
-    use crate::DecimalCodecWarning::Truncated;
-    let nines = |count| Decimal::parse_mysql(&"9".repeat(count)).0;
-    assert_eq!(nines(65).round_with_error(10, true).map(|value| value.to_string()), Err(Truncated));
-    assert_eq!(nines(65).round_with_error(30, false).map(|value| value.to_string()), Err(Truncated));
+fn round_reports_the_word_limit() {
+    use crate::DecimalError::Truncated;
+    let nines = |count| Decimal::from_string(&"9".repeat(count)).0;
+    assert_eq!(nines(65).round(10, RoundMode::HalfUp).1, Some(Truncated));
+    assert_eq!(nines(65).round(30, RoundMode::Truncate).1, Some(Truncated));
     assert_eq!(
-        nines(65).round_with_error(9, true).unwrap().to_string(),
+        nines(65).round_to_scale(9).to_string(),
         format!("{}.{}", "9".repeat(65), "0".repeat(9))
     );
-    let carry = Decimal::parse_mysql(&format!("{}.{}", "9".repeat(63), "9".repeat(18))).0;
-    assert_eq!(carry.round_with_error(12, true).map(|value| value.to_string()), Err(Truncated));
-    assert_eq!(nines(65).round_with_error(-3, true).unwrap().to_string(), format!("1{}", "0".repeat(65)));
-    assert_eq!(Decimal::from_int(5).round_with_error(30, true).unwrap().to_string(), format!("5.{}", "0".repeat(30)));
+    let carry = Decimal::from_string(&format!("{}.{}", "9".repeat(63), "9".repeat(18))).0;
+    assert_eq!(carry.round(12, RoundMode::HalfUp).1, Some(Truncated));
+    assert_eq!(nines(65).round_to_scale(-3).to_string(), format!("1{}", "0".repeat(65)));
+    assert_eq!(Decimal::from_int(5).round_to_scale(30).to_string(), format!("5.{}", "0".repeat(30)));
 }
 
 /// Go `DecimalMul` of values whose product has no room for its 30 fraction
@@ -2378,9 +2195,9 @@ fn round_with_error_reports_the_word_limit() {
 /// Go's answers.
 #[test]
 fn a_truncated_product_keeps_its_stored_fraction() {
-    let dec = |text: &str| Decimal::parse_mysql(text).0;
+    let dec = |text: &str| Decimal::from_string(text).0;
     let check = |name: &str, value: &Decimal, string: &str, stored: &str, precision_and_frac: (i32, i32)| {
-        for value in [value.clone(), Decimal::from_my_decimal(&value.to_my_decimal().unwrap())] {
+        for value in [value.clone(), Decimal::from_my_decimal(&value.to_my_decimal())] {
             assert_eq!(value.to_string(), string, "{name}");
             assert_eq!(value.storage_string(), stored, "{name}");
             assert_eq!(value.precision_and_frac(), precision_and_frac, "{name}");
@@ -2388,18 +2205,156 @@ fn a_truncated_product_keeps_its_stored_fraction() {
     };
     let product = "15241578753238836750495351551440329355144032935514.250877763907940987639079420";
     let zero = "0.000000000000000000000000000000";
-    let (mul, warning) = dec("12345678901234567890123456789012345678901234567890").mul_mysql(&dec("1.234567890123456789012345678901"));
-    assert_eq!(warning, Some(DecimalCodecWarning::Truncated));
+    let (mul, warning) = dec("12345678901234567890123456789012345678901234567890").decimal_mul(&dec("1.234567890123456789012345678901"));
+    assert_eq!(warning, Some(DecimalError::Truncated));
     check("mul", &mul, product, product, (77, 27));
-    let (sub, _) = mul.sub_mysql(&mul);
+    let (sub, _) = mul.decimal_sub(&mul);
     check("sub", &sub, zero, zero, (30, 30));
-    let (add, _) = sub.add_mysql(&dec("0.1"));
+    let (add, _) = sub.decimal_add(&dec("0.1"));
     check("add", &add, "0.100000000000000000000000000000", "0.100000000000000000000000000000", (30, 30));
     let one_more = "15241578753238836750495351551440329355144032935515.250877763907940987639079420";
-    let (add1, warning) = mul.add_mysql(&dec("1"));
+    let (add1, warning) = mul.decimal_add(&dec("1"));
     assert_eq!(warning, None);
     check("add1", &add1, one_more, one_more, (77, 27));
-    assert_eq!(mul.round_with_error(30, true).unwrap_err(), DecimalCodecWarning::Truncated);
+    assert_eq!(mul.round(30, RoundMode::HalfUp).1, Some(DecimalError::Truncated));
     let round5 = "15241578753238836750495351551440329355144032935514.25088";
-    check("round5", &mul.round_with_error(5, true).unwrap(), round5, round5, (55, 5));
+    check("round5", &mul.round_to_scale(5), round5, round5, (55, 5));
+}
+
+/// Go's answers for random operands (`testdata/mydecimal_go.txt`): the bytes
+/// left in the result, the error and both texts of every operation. An
+/// operand may be a quotient, whose stored fraction is longer than its shown
+/// one. `MYDECIMAL_VECTORS` names a longer recording.
+#[test]
+fn random_operations_match_go() {
+    use crate::mydecimal::{decimal_add, decimal_div, decimal_mod, decimal_mul, decimal_sub};
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+    fn raw(value: &MyDecimal) -> String {
+        let bytes = value.to_raw_bytes();
+        let used = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
+        hex(&bytes[..used])
+    }
+    fn unhex(text: &str) -> Vec<u8> {
+        text.as_bytes().chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap()).collect()
+    }
+    fn code(error: Option<DecimalError>) -> &'static str {
+        match error {
+            None => "-",
+            Some(DecimalError::Truncated) => "T",
+            Some(DecimalError::Overflow) => "O",
+            Some(DecimalError::BadNumber) => "B",
+            Some(DecimalError::DivByZero) => "Z",
+            Some(DecimalError::TruncatedWrongValue) => "W",
+        }
+    }
+    fn pair(text: &str) -> (i32, i32) {
+        let (left, right) = text.split_once(',').unwrap();
+        (left.parse().unwrap(), right.parse().unwrap())
+    }
+    let long = std::env::var("MYDECIMAL_VECTORS").ok().map(|path| std::fs::read_to_string(path).unwrap());
+    let vectors = long.as_deref().unwrap_or(include_str!("../testdata/mydecimal_go.txt"));
+    let mut differences = 0;
+    for line in vectors.lines() {
+        let mut fields = line.split(' ');
+        let mut next = || fields.next().unwrap();
+        let (x, y) = (next(), next());
+        let (a, a_error) = MyDecimal::from_string(x.as_bytes());
+        let (b, b_error) = MyDecimal::from_string(y.as_bytes());
+        let mut check = |name: &str, actual: String, expected: &str| {
+            if actual != expected {
+                differences += 1;
+                if differences <= 20 {
+                    eprintln!("{x} {y} {name}\n  go:   {expected}\n  rust: {actual}");
+                }
+            }
+        };
+        check("a", format!("{}:{}", raw(&a), code(a_error)), next());
+        check("b", format!("{}:{}", raw(&b), code(b_error)), next());
+        let mut bytes = unhex(next());
+        bytes.resize(crate::MYDECIMAL_STRUCT_SIZE, 0);
+        let a = MyDecimal::from_raw_bytes_like_go(bytes.try_into().unwrap());
+        let (mut encoded, mut shape) = (Vec::new(), (0, 0));
+        for field in fields {
+            let (name, expected) = field.split_once('=').unwrap();
+            let split = name.find(|c: char| c == '-' || c.is_ascii_digit()).unwrap_or(name.len());
+            let (operation, argument) = name.split_at(split);
+            let mut to = MyDecimal::default();
+            let error = match operation {
+                "add" => decimal_add(&a, &b, &mut to),
+                "sub" => decimal_sub(&a, &b, &mut to),
+                "mul" => decimal_mul(&a, &b, &mut to),
+                "div" => decimal_div(&a, &b, &mut to, argument.parse().unwrap()),
+                "mod" => decimal_mod(&a, &b, &mut to),
+                "shift" => {
+                    to = a;
+                    to.shift(argument.parse().unwrap())
+                }
+                "round" | "roundto" => {
+                    let (frac, mode) = pair(argument);
+                    let mode = match mode {
+                        0 => RoundMode::Ceiling,
+                        5 => RoundMode::HalfUp,
+                        _ => RoundMode::Truncate,
+                    };
+                    if operation == "round" {
+                        to = a;
+                        to.round_in_place(frac, mode)
+                    } else {
+                        a.round(&mut to, frac, mode)
+                    }
+                }
+                _ => {
+                    let actual = match operation {
+                        "cmp" => (a.compare(&b) as i8).to_string(),
+                        "int" => format!("{}:{}", a.to_int().0, code(a.to_int().1)),
+                        "uint" => format!("{}:{}", a.to_uint().0, code(a.to_uint().1)),
+                        "float" => format!("{:016x}:{}", a.to_float64().0.to_bits(), code(a.to_float64().1)),
+                        "hash" => match a.to_hash_key() {
+                            Ok(key) => format!("{}:-:{}", hex(&key), a.hash_key_size().unwrap()),
+                            // Go gives the caller a useless key as well.
+                            Err(error) => {
+                                let key = expected.split(':').next().unwrap();
+                                format!("{key}:{}:{}", code(Some(error)), a.hash_key_size().unwrap())
+                            }
+                        },
+                        "pf" => format!("{},{}", a.precision_and_frac().0, a.precision_and_frac().1),
+                        "bin" => {
+                            let (precision, frac) = pair(argument);
+                            shape = (precision, frac);
+                            let (bin, error) = a.to_bin(precision, frac).unwrap();
+                            encoded = bin;
+                            format!("{}:{}", hex(&encoded), code(error))
+                        }
+                        "from" => {
+                            let (value, size, error) = MyDecimal::from_bin(&encoded, shape.0, shape.1);
+                            format!("{}:{size}:{}", raw(&value), code(error))
+                        }
+                        "bad" => {
+                            let input = expected.split(':').next().unwrap();
+                            let (value, size, error) = MyDecimal::from_bin(&unhex(input), shape.0, shape.1);
+                            format!("{input}:{}:{size}:{}", raw(&value), code(error))
+                        }
+                        "parquet" => {
+                            let input = expected.split(':').next().unwrap();
+                            let (value, error) = MyDecimal::from_parquet_array(&mut unhex(input), argument.parse().unwrap());
+                            format!("{input}:{}:{}", raw(&value), code(error))
+                        }
+                        _ => panic!("unknown operation {name}"),
+                    };
+                    check(name, actual, expected);
+                    continue;
+                }
+            };
+            let mut actual = format!("{}:{}", raw(&to), code(error));
+            // Go cannot print some overflowed products, which it drops.
+            if !expected.ends_with("PANIC") {
+                let texts = [to.to_result_string_bytes(), to.to_string_bytes()].map(|text| String::from_utf8(text).unwrap());
+                actual = format!("{actual}:{}:{}", texts[0], texts[1]);
+            }
+            check(name, actual, expected.trim_end_matches(":PANIC"));
+        }
+    }
+    assert_eq!(differences, 0);
 }

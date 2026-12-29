@@ -433,10 +433,6 @@ pub fn transit_one_job_step<S: MetaSnapshot>(
 impl<S: MetaSnapshot> Worker<'_, S> {
     fn transit_one_job_step(&mut self, catalog: &SessionExtendedInfoSchema) -> Result<PersistedDdlJobPlan, DdlPlanError> {
         let schema_state = self.schema_state;
-        let (mdl_info, schema_sync) = recover_schema_before_step(self.snapshot, &self.active, schema_state, false)?;
-        if let Some(schema_sync) = schema_sync {
-            return Ok(schema_sync);
-        }
         self.check_job_meta_unchanged()?;
         self.prepare_txn();
 
@@ -528,7 +524,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
             }
         }
         let outcome = resolve_step_outcome(&self.active.job, step.res);
-        self.apply_step_outcome(step.write, &entry_job_bytes, outcome, mdl_info)
+        self.apply_step_outcome(step.write, &entry_job_bytes, outcome)
     }
 
     /// Go `worker.checkJobMetaUnchanged`: compare the exact bytes on `w.sess`,
@@ -594,7 +590,6 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         mut write: DdlWrite,
         entry_job_bytes: &[u8],
         outcome: StepOutcome,
-        mdl_info: Option<MdlInfoUpdate>,
     ) -> Result<PersistedDdlJobPlan, DdlPlanError> {
         self.schema_state.step_panicked.store(outcome.panicked, std::sync::atomic::Ordering::Relaxed);
         if outcome.discard_writes {
@@ -629,7 +624,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
                 }
                 self.finish_ddl_job(!outcome.restore_entry_job)
             }
-            StepFinishAction::UpdateJob => self.commit_active_job_step(write, update_raw_args, outcome.err, mdl_info),
+            StepFinishAction::UpdateJob => self.commit_active_job_step(write, update_raw_args, outcome.err),
         }
     }
 
@@ -656,7 +651,6 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         mut write: DdlWrite,
         update_raw_args: bool,
         run_job_err: Option<DdlPlanError>,
-        mdl_info: Option<MdlInfoUpdate>,
     ) -> Result<PersistedDdlJobPlan, DdlPlanError> {
         let raw_args_before_update = matches!(
             self.active.job.type_,
@@ -676,7 +670,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         // happened to be read.
         write.schema_version = write.diff.version;
         if write.schema_version != 0 {
-            write.mdl_info_update = mdl_info;
+            write.mdl_info_update = self.schema_state.mdl_info_update(&self.active.job);
         }
         Ok(PersistedDdlJobPlan::Step(PersistedDdlJobStep {
             job: Box::new(self.active.job.clone()),
@@ -758,7 +752,7 @@ impl<S: MetaSnapshot> Worker<'_, S> {
         let job = &mut self.active.job;
         // Go `addDelRangeJob`: the keys the job left behind, recorded before
         // it moves to history, on a pooled session in their own transactions.
-        if crate::ddl_delete_range::job_need_gc(job) {
+        if job_need_gc(job) {
             crate::ddl_delete_range::add_del_range_job(session.pool.as_ref(), job)?;
         }
         match job.type_ {
@@ -807,4 +801,17 @@ impl<S: MetaSnapshot> Worker<'_, S> {
             error_count: job.error_count,
         }))
     }
+}
+
+/// Go `JobNeedGC`: whether a finished job left keys to delete.
+pub fn job_need_gc(job: &mut Job) -> bool {
+    let Some(gc) = action_spec::action_gc(job.type_) else { return false };
+    // A field or key that did not exist left nothing behind.
+    let nothing_dropped = job.warning.as_ref().is_some_and(|warning| {
+        tidb_dbterror::ERR_CANT_DROP_FIELD_OR_KEY.equal(Some(&*warning.read()))
+    });
+    if !job.is_cancelled() && nothing_dropped {
+        return false;
+    }
+    (gc.need_gc)(job)
 }

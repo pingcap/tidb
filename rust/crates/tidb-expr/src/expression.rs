@@ -35,6 +35,7 @@ pub use crate::scalar_function::ScalarFunction;
 pub use crate::scalar_subquery::{ScalarSubQueryExpr, ScalarSubqueryEval};
 pub use crate::schema::{KeyInfo, Schema};
 use tidb_datatype::{Datum, EvalType, FieldType, FieldTypeCode};
+use tidb_exprctx::{Columns, EvalError};
 use tidb_mysql::consts::{MaxDecimalWidth, MaxRealWidth, NotFixedDec};
 
 // Type tags written as the first byte of an expression `HashCode`
@@ -592,6 +593,53 @@ fn proof_from_constant(constant: &Constant) -> NullRejectProof {
         non_true: crate::truthy_of(&constant.value).ok() == Some(Some(false)),
         must_null: false,
     }
+}
+
+/// The rows [`eval_expr`] gives through the vector kernels, which `expr` must
+/// have.
+#[cfg(test)]
+pub(crate) fn vec_eval_rows(
+    expr: &Expression,
+    ctx: &dyn Columns,
+    input: &tidb_chunk::chunk::Chunk,
+) -> Result<Vec<Datum>, EvalError> {
+    assert!(crate::chunk_executor::vectorized(expr), "no vector kernel for {expr:?}");
+    let field = expr.static_type().expect("typed expression");
+    let eval_type = field.eval_type();
+    eval_expr(ctx, true, expr, eval_type, input, |column, selection| {
+        (0..input.num_rows())
+            .map(|row| selection.map_or(row, |rows| rows[row]))
+            .map(|row| crate::scalar_function::vec_eval::value(column, row, eval_type, Some(field)))
+            .collect()
+    })
+}
+
+/// Go `EvalExpr`: evaluates `expr` over every row of `input`, by its vector
+/// kernels when it has them and `vec_enabled` allows them, else row by row.
+/// `consume` reads the result column through its row mapping, so the cells
+/// of a plain column are not copied.
+pub fn eval_expr<T>(
+    ctx: &dyn Columns,
+    vec_enabled: bool,
+    expr: &Expression,
+    eval_type: EvalType,
+    input: &tidb_chunk::chunk::Chunk,
+    consume: impl FnOnce(&tidb_chunk::column::Column, Option<&[usize]>) -> T,
+) -> Result<T, EvalError> {
+    use crate::scalar_function::vec_eval;
+    vec_eval::with_evaluated_column(
+        expr,
+        eval_type,
+        input,
+        |result| {
+            if vec_enabled && crate::chunk_executor::vectorized(expr) {
+                vec_eval::eval_into(expr, eval_type, ctx, input, result)
+            } else {
+                vec_eval::eval_rows(expr, eval_type, ctx, input, result)
+            }
+        },
+        consume,
+    )
 }
 
 impl Expression {

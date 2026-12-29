@@ -1684,6 +1684,7 @@ impl Drop for SnapshotCleanup<'_> {
 ///
 /// # Errors
 /// Any step's error.
+#[allow(clippy::too_many_lines)]
 pub fn run_snapshot_restore(
     c: &Context,
     mgr: &Mgr,
@@ -1692,21 +1693,14 @@ pub fn run_snapshot_restore(
     cfg: &mut RestoreConfig,
 ) -> Result<()> {
     cfg.adjust();
+    let mut defers = super::common::Defers::default();
+    {
+        let cmd_name = cmd_name.to_owned();
+        defers.push(move || crate::summary::summary(&cmd_name));
+    }
     let (ctx, cancel) = Context::with_cancel(c);
-    let res = run_snapshot_restore_inner(&ctx, mgr, g, cmd_name, cfg);
-    cancel.cancel();
-    crate::summary::summary(cmd_name);
-    res
-}
-
-#[allow(clippy::too_many_lines)]
-fn run_snapshot_restore_inner(
-    ctx: &Context,
-    mgr: &Mgr,
-    g: &dyn Glue,
-    cmd_name: &str,
-    cfg: &mut RestoreConfig,
-) -> Result<()> {
+    let ctx = &ctx;
+    defers.push(move || cancel.cancel());
     tidb_log::info("starting snapshot restore", &[]);
     let (mut load_sys_table_physical, mut load_stats_physical) =
         is_restore_sys_tables_physically(cfg);

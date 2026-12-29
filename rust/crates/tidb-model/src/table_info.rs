@@ -458,16 +458,7 @@ impl TableInfo {
     /// preflight, top-level-null no-op, ordered partial mutation and reuse of
     /// shared pointer/slice receivers.
     pub fn decode(&mut self, bytes: &[u8]) -> Result<(), serde_json::Error> {
-        use crate::serde_helpers::GoJsonMerge;
-
-        let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
-        if raw.get() == "null" {
-            return Ok(());
-        }
-        let mut deserializer = serde_json::Deserializer::from_str(raw.get());
-        self.go_json_merge(&mut deserializer)
-            .map_err(crate::serde_helpers::normalize_fatal_json_error)?;
-        deserializer.end()
+        crate::serde_helpers::go_json_unmarshal(self, bytes)
     }
 
     /// Nil-receiver-capable Go `Clone` boundary. A non-nil receiver allocates
@@ -1204,11 +1195,12 @@ mod tests {
         assert!(t.is_sequence());
     }
 
+    /// `TestTableInfoCloneConstraints` among them.
     #[test]
     fn clone_uses_the_source_top_level_deep_and_shallow_pointer_policy() {
         let column = GoShared::new(column("c", 0, true, false));
         let index = GoShared::new(IndexInfo::default());
-        let constraint = GoShared::new(ConstraintInfo::default());
+        let constraint = GoShared::new(ConstraintInfo { constraint_cols: vec!["a".into()].into(), ..Default::default() });
         let foreign_key = GoShared::new(FKInfo::default());
         let partition = GoShared::new(PartitionInfo {
             enable: true,
@@ -1239,7 +1231,7 @@ mod tests {
         let source = TableInfo {
             columns: GoSharedPointerSlice::from_handles(vec![Some(column.clone()), None]),
             indices: GoSharedPointerSlice::from_handles(vec![Some(index.clone()), None]),
-            constraints: GoSharedPointerSlice::from_handles(vec![Some(constraint.clone())]),
+            constraints: GoSharedPointerSlice::from_handles(vec![Some(constraint.clone()), None]),
             foreign_keys: GoSharedPointerSlice::from_handles(vec![Some(foreign_key.clone())]),
             partition: Some(partition.clone()),
             view: Some(view.clone()),
@@ -1270,7 +1262,12 @@ mod tests {
         assert!(!cloned.indices.get(0).unwrap().ptr_eq(&index));
         assert!(cloned.indices.get(1).is_none());
         assert!(!cloned.constraints.backing_ptr_eq(&source.constraints));
-        assert!(!cloned.constraints.get(0).unwrap().ptr_eq(&constraint));
+        let cloned_constraint = cloned.constraints.get(0).unwrap();
+        assert!(!cloned_constraint.ptr_eq(&constraint));
+        cloned_constraint.write().constraint_cols = vec!["b".into()].into();
+        assert_eq!(constraint.read().constraint_cols.len(), 1);
+        assert_eq!(constraint.read().constraint_cols[0].original(), "a");
+        assert!(cloned.constraints.get(1).is_none());
         assert!(!cloned.foreign_keys.backing_ptr_eq(&source.foreign_keys));
         assert!(!cloned.foreign_keys.get(0).unwrap().ptr_eq(&foreign_key));
 

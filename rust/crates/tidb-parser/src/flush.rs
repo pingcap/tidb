@@ -20,14 +20,9 @@ use tidb_lexer::kw;
 use crate::{is_identifier, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_flush(&mut self) -> PResult<FlushStmt> {
+    pub(crate) fn parse_flush_stmt(&mut self) -> PResult<FlushStmt> {
         self.expect_kw(kw::FLUSH)?;
-        let no_write_to_binlog = if self.is_kw(kw::NO_WRITE_TO_BINLOG) || self.is_kw(kw::LOCAL) {
-            self.advance();
-            true
-        } else {
-            false
-        };
+        let no_write_to_binlog = self.accept_no_write_to_binlog();
 
         let target = if self.is_kw(kw::STATUS) {
             self.advance();

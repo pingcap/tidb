@@ -433,9 +433,7 @@ impl StatsCacheImpl {
                 buckets[handle_metrics::STATS_HEALTHY_BUCKET_PSEUDO] += 1;
                 continue;
             }
-            if !table.meets_auto_analyze_min_count(tidb_stats::DEFAULT_AUTO_ANALYZE_MIN_COUNT)
-                && !table.is_analyzed()
-            {
+            if !table.meet_auto_analyze_min_cnt() && !table.is_analyzed() {
                 buckets[handle_metrics::STATS_HEALTHY_BUCKET_UNNEEDED_ANALYZE] += 1;
                 continue;
             }

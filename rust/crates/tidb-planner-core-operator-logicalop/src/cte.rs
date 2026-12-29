@@ -40,21 +40,6 @@
 //! retain the same class across threads. This preserves Go's pointer sharing,
 //! not a relaxation of the child rule: neither is a child edge, and neither is
 //! reached by a tree walk.
-//!
-//! # Narrowings, by name
-//!
-//! * `DeriveStats` calls `utilfuncp.DoOptimize` — the optimizer driver fills
-//!   [`CteClass::seed_part_physical_plan`] and
-//!   [`CteClass::recursive_part_physical_plan`] before this operator derives
-//!   its own statistics. [`LogicalCTE::derive_stats`] performs Go's arithmetic
-//!   over those already-selected plans.
-//! * `PredicatePushDown` composes with
-//!   `ruleutil.ResolveExprAndReplace(expr, p.Cte.ColumnMap)` and
-//!   `expression.ComposeCNFCondition`; the DECISION is
-//!   [`LogicalCTE::predicate_push_down`] and the composition is the driver's.
-//! * `LogicalCTE.OnlyUsedAsStorage` drives `p.SetChildren(SeedPartLogicalPlan)`
-//!   inside `DeriveStats`; that re-parenting moves a plan and belongs to the
-//!   driver, so the flag is carried and the move is not performed here.
 
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
@@ -65,7 +50,7 @@ use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::extract_cor_columns;
 
 use crate::{BaseLogicalPlan, LogicalPlan};
-use tidb_planner_core_base::PossiblePropertiesInfo;
+use tidb_planner_core_base::{PlanError, PossiblePropertiesInfo};
 use tidb_planner_property::stats_info::StatsInfo;
 
 /// Go `logicalop.CTEClass` (`logical_cte.go:51`): "holds the information and
@@ -141,29 +126,6 @@ impl CteClass {
     }
 }
 
-/// What [`LogicalCTE::predicate_push_down`] resolved.
-///
-/// Go's function ALWAYS returns `predicates` to the parent — a CTE never
-/// absorbs a filter on its parent's behalf, it only records a copy for the seed
-/// to be re-optimised with. These variants say what gets recorded.
-#[derive(Clone, Debug)]
-pub enum CtePredicatePushDown {
-    /// Go's two early returns (`logical_cte.go:105`, `:108`): a recursive CTE
-    /// ("Doesn't support recursive CTE yet") or a non-outermost one records
-    /// NOTHING.
-    Unsupported,
-    /// Go's `len(pushedPredicates) == 0` branch (`logical_cte.go:124`): every
-    /// candidate was dropped, so a literal `1` is recorded. That constant is
-    /// what makes the accumulated DNF in `DeriveStats` degenerate to "no
-    /// filter" — one reference with no predicate must not let the others'
-    /// predicates restrict the shared seed.
-    RecordAlwaysTrue,
-    /// The predicates to record, in order, after
-    /// `ruleutil.ResolveExprAndReplace` through `Cte.ColumnMap` and
-    /// `ComposeCNFCondition`; see this module's header.
-    Record(Vec<Expression>),
-}
-
 /// Go `logicalop.LogicalCTE` (`logical_cte.go:34`).
 #[derive(Clone, Debug, Default)]
 pub struct LogicalCTE {
@@ -199,30 +161,36 @@ impl LogicalCTE {
         }
     }
 
-    /// Go `LogicalCTE.PredicatePushDown(predicates)`
-    /// (`logical_cte.go:103`); see [`CtePredicatePushDown`].
+    /// Go `LogicalCTE.PredicatePushDown(predicates)`. A CTE never absorbs a
+    /// filter on its parent's behalf: the predicates all stay above it, and a
+    /// copy resolved against the seed's columns is recorded on the shared
+    /// class. `LogicalCTE.DeriveStats` optimizes the seed under the DNF of
+    /// what every reference recorded, so a reference without a predicate
+    /// records a literal `1`, which keeps the others' from restricting it.
     ///
-    /// The correlated-column filter is Go's own caution, kept with its reason:
-    /// "The filter might change the correlated status of the cte. We forbid the
-    /// push down that makes the change for now." It applies only when the CTE
-    /// is NOT inside an apply — inside one, correlation is expected.
-    #[must_use]
-    pub fn predicate_push_down(&self, predicates: &[Expression]) -> CtePredicatePushDown {
+    /// Outside an apply a correlated predicate is not recorded: "The filter
+    /// might change the correlated status of the cte."
+    pub fn predicate_push_down(&self, predicates: &[Expression]) {
+        // The storage of a `LogicalSequence` is one of its first children, and
+        // Go's `LogicalSequence.PredicatePushDown` visits only the last.
+        if self.only_used_as_storage {
+            return;
+        }
         let Some(cte) = &self.cte else {
-            return CtePredicatePushDown::Unsupported;
+            return;
         };
-        let cte = cte.read().unwrap();
+        let mut cte = cte.write().unwrap();
         if cte.recursive_part_logical_plan.is_some() || !cte.is_outer_most_cte {
-            return CtePredicatePushDown::Unsupported;
+            return;
         }
-        let mut pushed: Vec<Expression> = predicates.to_vec();
-        if !cte.is_in_apply {
-            pushed.retain(|pred| extract_cor_columns(pred).is_empty());
-        }
-        if pushed.is_empty() {
-            return CtePredicatePushDown::RecordAlwaysTrue;
-        }
-        CtePredicatePushDown::Record(pushed)
+        let resolved = predicates
+            .iter()
+            .filter(|pred| cte.is_in_apply || extract_cor_columns(pred).is_empty())
+            .map(|pred| tidb_planner_core_rule_util::resolve_expr_and_replace(pred, &cte.column_map))
+            .collect();
+        let recorded = tidb_expr::simple_expr::compose_cnf_condition(resolved)
+            .unwrap_or_else(|| Expression::Constant(tidb_expr::constant::Constant::new_one()));
+        cte.push_down_predicates.push(recorded);
     }
 
     /// Go `LogicalCTE.PruneColumns(_)` (`logical_cte.go:132`), whose whole body
@@ -255,63 +223,87 @@ impl LogicalCTE {
         }
     }
 
-    /// Go `LogicalCTE.DeriveStats(_, selfSchema, _, reloads)`'s ARITHMETIC
-    /// (`logical_cte.go:167`), once the caller has optimised the seed and the
-    /// recursive part; see this module's header for `utilfuncp.DoOptimize`.
+    /// Go `LogicalCTE.DeriveStats(_, selfSchema, _, reloads)`. The class is
+    /// optimized here, the first time any reference's statistics are needed,
+    /// under the predicates the references have recorded by then.
     ///
-    /// The mapping is POSITIONAL: this operator's i-th output column takes its
-    /// NDV from the seed plan's i-th column, because a CTE reference renames
-    /// but does not reorder. The recursive part's NDVs are ADDED on top, in the
-    /// same positional way.
+    /// # Errors
     ///
-    /// Row counts: a non-distinct recursive CTE adds the recursive part's rows;
-    /// a `DISTINCT` one takes `distinct_row_count`, which is Go's
-    /// `cardinality.EstimateColsNDVWithMatchedLen` over this operator's whole
-    /// schema. If the caller has not precomputed it, the context-aware body
-    /// uses the supplied session ratio.
-    ///
-    /// This also writes THROUGH [`Self::seed_stat`], which is what makes every
-    /// [`LogicalCTETable`] for the same storage see the seed profile.
+    /// The optimization's error, or a class without its plans.
     pub fn derive_stats(
         &mut self,
-        seed: &StatsInfo,
-        seed_schema: &Schema,
-        recursive: Option<(&StatsInfo, &Schema)>,
         self_schema: &Schema,
-        distinct_row_count: Option<f64>,
         reloads: &[bool],
-    ) -> (StatsInfo, bool) {
-        self.derive_stats_with_group_ndv_skew_ratio(
-            seed,
-            seed_schema,
-            recursive,
-            self_schema,
-            distinct_row_count,
-            reloads,
-            tidb_vardef::defaults::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-        )
-    }
-
-    /// Go `LogicalCTE.DeriveStats` with its session group-NDV ratio.
-    pub fn derive_stats_with_group_ndv_skew_ratio(
-        &mut self,
-        seed: &StatsInfo,
-        seed_schema: &Schema,
-        recursive: Option<(&StatsInfo, &Schema)>,
-        self_schema: &Schema,
-        distinct_row_count: Option<f64>,
-        reloads: &[bool],
-        group_ndv_skew_ratio: f64,
-    ) -> (StatsInfo, bool) {
-        let reload = reloads.len() == 1 && reloads[0];
-        if !reload {
+        env: &crate::rewrite::DeriveStatsEnv<'_>,
+    ) -> Result<(StatsInfo, bool), PlanError> {
+        let missing = |what: &str| PlanError::internal(format!("LogicalCTE.DeriveStats: {what} is nil"));
+        if !matches!(reloads, [true]) {
             if let Some(existing) = self.base.base.stats_info() {
-                return (existing.clone(), false);
+                return Ok((existing.clone(), false));
             }
         }
-        // The driver passes SeedPartPhysicalPlan.StatsInfo(), as Go does.
-        // SeedStat is the shared publication slot, not a second input owner.
-        let seed_profile = seed;
+        let class = self.cte.clone().ok_or_else(|| missing("CTEClass"))?;
+        if class.read().unwrap().seed_part_physical_plan.is_none() {
+            if let Some((context, optimizer)) =
+                env.rule_context.and_then(|context| context.cte_optimizer.map(|optimizer| (context, optimizer)))
+            {
+                optimizer.optimize_cte(&class, self.seed_stat.as_ref(), context)?;
+            }
+        }
+        let class = class.read().unwrap();
+        // Go `if p.OnlyUsedAsStorage { p.SetChildren(p.Cte.SeedPartLogicalPlan) }`:
+        // a shared CTE's producer plans its seed as its child.
+        let seed_part = class.seed_part_logical_plan.as_deref();
+        if let Some(seed) = seed_part.filter(|_| self.only_used_as_storage) {
+            self.base.set_children(vec![seed.clone()]);
+        }
+        let seed_stats = class
+            .seed_part_physical_plan
+            .as_deref()
+            .ok_or_else(|| missing("seed physical plan"))?
+            .stats_info()
+            .ok_or_else(|| missing("seed stats"))?;
+        let seed_schema = seed_part.and_then(LogicalPlan::schema).ok_or_else(|| missing("seed schema"))?;
+        // Go reads `RecursivePartLogicalPlan.StatsInfo()`: the logical root,
+        // whose projection the physical plan may have eliminated.
+        let recursive = class
+            .recursive_part_logical_plan
+            .as_deref()
+            .map(|logical| {
+                Ok::<_, PlanError>((
+                    logical.stats_info().ok_or_else(|| missing("recursive stats"))?,
+                    logical.schema().ok_or_else(|| missing("recursive schema"))?,
+                ))
+            })
+            .transpose()?;
+        Ok(self.set_stats_of_parts(
+            seed_stats,
+            seed_schema,
+            recursive,
+            class.is_distinct,
+            self_schema,
+            env.group_ndv_skew_ratio,
+        ))
+    }
+
+    /// The statistics of a CTE from its two parts'. The mapping is
+    /// positional: the i-th output column takes the NDV of the seed's i-th
+    /// column, because a reference renames but does not reorder, and the
+    /// recursive part's NDVs are added on top. A recursive `UNION ALL` adds
+    /// the recursive part's rows; a `UNION DISTINCT` takes the NDV of all its
+    /// columns.
+    ///
+    /// This also writes through [`Self::seed_stat`], which is what makes every
+    /// [`LogicalCTETable`] for the same storage see the seed's profile.
+    pub(crate) fn set_stats_of_parts(
+        &mut self,
+        seed_profile: &StatsInfo,
+        seed_schema: &Schema,
+        recursive: Option<(&StatsInfo, &Schema)>,
+        is_distinct: bool,
+        self_schema: &Schema,
+        group_ndv_skew_ratio: f64,
+    ) -> (StatsInfo, bool) {
         if let Some(seed_stat) = &self.seed_stat {
             *seed_stat.write().unwrap() = seed_profile.clone();
         }
@@ -339,26 +331,15 @@ impl LogicalCTE {
                     .copied()
                     .unwrap_or(0.0);
             }
-            let is_distinct = self
-                .cte
-                .as_ref()
-                .is_some_and(|cte| cte.read().unwrap().is_distinct);
             if is_distinct {
-                row_count = distinct_row_count.unwrap_or_else(|| {
-                    let profile = StatsInfo::new(row_count, ndvs.iter().copied());
-                    let columns = self_schema
-                        .columns
-                        .iter()
-                        .map(|column| column.unique_id)
-                        .collect::<Vec<_>>();
-                    tidb_planner_cardinality::derive_stats::
-                        estimate_cols_ndv_with_matched_len_and_skew_ratio(
-                            &columns,
-                            &profile,
-                            group_ndv_skew_ratio,
-                        )
-                        .0
-                });
+                let profile = StatsInfo::new(row_count, ndvs.iter().copied());
+                let columns = self_schema.columns.iter().map(|column| column.unique_id).collect::<Vec<_>>();
+                row_count = tidb_planner_cardinality::derive_stats::estimate_cols_ndv_with_matched_len_and_skew_ratio(
+                    &columns,
+                    &profile,
+                    group_ndv_skew_ratio,
+                )
+                .0;
             } else {
                 row_count += recur.row_count();
             }

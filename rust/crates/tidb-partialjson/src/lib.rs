@@ -329,174 +329,156 @@ fn tokenize(value: &str) -> Result<Vec<JsonToken>, PartialJsonError> {
 
 // The deserializer has already validated the syntax. The byte-only path
 // additionally repairs strings without copying the rest of the value.
+/// The JSON tokenizer behind [`tokenize_bytes`]; Go's is `encoding/json`'s
+/// `Decoder.Token`.
+struct Parser<'a, 'repair> {
+    value: &'a [u8],
+    utf8: Option<&'a str>,
+    repaired: &'repair mut bool,
+    pos: usize,
+    tokens: Vec<JsonToken>,
+}
+
+impl Parser<'_, '_> {
+    fn skip_space(&mut self) {
+        let input = &self.value[self.pos..];
+        self.pos += input.len() - skip_json_space(input).len();
+    }
+
+    fn text_slice(&self, range: std::ops::Range<usize>) -> Result<&str, std::str::Utf8Error> {
+        match self.utf8 {
+            Some(value) => Ok(&value[range]),
+            None => std::str::from_utf8(&self.value[range]),
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, PartialJsonError> {
+        let start = self.pos + 1;
+        let mut next = start;
+        while let Some(input) = self.value.get(next..) {
+            let Some(offset) = next_string_delimiter(input) else {
+                break;
+            };
+            let end = next + offset;
+            if input[offset] == b'\\' {
+                next = end + 2;
+                continue;
+            }
+
+            self.pos = end + 1;
+            if next == start {
+                return Ok(match self.text_slice(start..end) {
+                    Ok(value) => value.to_owned(),
+                    Err(error) => {
+                        *self.repaired = true;
+                        let bytes = &self.value[start..end];
+                        let mut value = String::with_capacity(bytes.len() + 2);
+                        append_repaired_utf8(&mut value, bytes, error);
+                        value
+                    }
+                });
+            }
+            let quoted = &self.value[start - 1..=end];
+            return serde_json::from_slice(quoted)
+                .or_else(|_| {
+                    *self.repaired |= self.utf8.is_none() && std::str::from_utf8(quoted).is_err();
+                    repair_quoted_string(quoted)
+                })
+                .map_err(|error| PartialJsonError(error.to_string()));
+        }
+        Err(PartialJsonError("unexpected EOF".to_owned()))
+    }
+
+    fn parse_value(&mut self) -> Result<(), PartialJsonError> {
+        self.skip_space();
+        let bytes = self.value;
+        match bytes.get(self.pos).copied() {
+            Some(b'{') => self.parse_container('{', '}'),
+            Some(b'[') => self.parse_container('[', ']'),
+            Some(b'"') => {
+                let value = self.parse_string()?;
+                self.tokens.push(JsonToken::String(value));
+                Ok(())
+            }
+            Some(b't') if bytes.get(self.pos..self.pos + 4) == Some(b"true") => {
+                self.pos += 4;
+                self.tokens.push(JsonToken::Bool(true));
+                Ok(())
+            }
+            Some(b'f') if bytes.get(self.pos..self.pos + 5) == Some(b"false") => {
+                self.pos += 5;
+                self.tokens.push(JsonToken::Bool(false));
+                Ok(())
+            }
+            Some(b'n') if bytes.get(self.pos..self.pos + 4) == Some(b"null") => {
+                self.pos += 4;
+                self.tokens.push(JsonToken::Null);
+                Ok(())
+            }
+            Some(_) => {
+                let start = self.pos;
+                while bytes
+                    .get(self.pos)
+                    .is_some_and(|byte| !byte.is_ascii_whitespace() && !b",]}".contains(byte))
+                {
+                    self.pos += 1;
+                }
+                let number = self
+                    .text_slice(start..self.pos)
+                    .map_err(|error| PartialJsonError(error.to_string()))?
+                    .to_owned();
+                self.tokens.push(JsonToken::Number(number));
+                Ok(())
+            }
+            None => Err(PartialJsonError("unexpected EOF".to_owned())),
+        }
+    }
+
+    /// An object, whose elements have names, or an array.
+    fn parse_container(&mut self, open: char, close: char) -> Result<(), PartialJsonError> {
+        self.pos += 1;
+        self.tokens.push(JsonToken::Delim(open));
+        self.skip_space();
+        if self.value.get(self.pos).copied().map(char::from) != Some(close) {
+            loop {
+                if open == '{' {
+                    self.parse_name()?;
+                }
+                self.parse_value()?;
+                self.skip_space();
+                match self.value.get(self.pos).copied().map(char::from) {
+                    Some(',') => self.pos += 1,
+                    Some(end) if end == close => break,
+                    _ => return Err(PartialJsonError("unexpected EOF".to_owned())),
+                }
+            }
+        }
+        self.pos += 1;
+        self.tokens.push(JsonToken::Delim(close));
+        Ok(())
+    }
+
+    fn parse_name(&mut self) -> Result<(), PartialJsonError> {
+        self.skip_space();
+        if self.value.get(self.pos) != Some(&b'"') {
+            return Err(PartialJsonError("unexpected JSON name".to_owned()));
+        }
+        let name = self.parse_string()?;
+        self.tokens.push(JsonToken::String(name));
+        self.skip_space();
+        if self.value.get(self.pos) != Some(&b':') {
+            return Err(PartialJsonError("expected ':'".to_owned()));
+        }
+        self.pos += 1;
+        Ok(())
+    }
+}
+
 fn tokenize_bytes(
     value: &[u8],
     utf8: Option<&str>,
     repaired: &mut bool,
 ) -> Result<Vec<JsonToken>, PartialJsonError> {
-    struct Parser<'a, 'repair> {
-        value: &'a [u8],
-        utf8: Option<&'a str>,
-        repaired: &'repair mut bool,
-        pos: usize,
-        tokens: Vec<JsonToken>,
-    }
-
-    impl Parser<'_, '_> {
-        fn skip_space(&mut self) {
-            let input = &self.value[self.pos..];
-            self.pos += input.len() - skip_json_space(input).len();
-        }
-
-        fn text_slice(&self, range: std::ops::Range<usize>) -> Result<&str, std::str::Utf8Error> {
-            match self.utf8 {
-                Some(value) => Ok(&value[range]),
-                None => std::str::from_utf8(&self.value[range]),
-            }
-        }
-
-        fn parse_string(&mut self) -> Result<String, PartialJsonError> {
-            let start = self.pos + 1;
-            let mut next = start;
-            while let Some(input) = self.value.get(next..) {
-                let Some(offset) = next_string_delimiter(input) else {
-                    break;
-                };
-                let end = next + offset;
-                if input[offset] == b'\\' {
-                    next = end + 2;
-                    continue;
-                }
-
-                self.pos = end + 1;
-                if next == start {
-                    return Ok(match self.text_slice(start..end) {
-                        Ok(value) => value.to_owned(),
-                        Err(error) => {
-                            *self.repaired = true;
-                            let bytes = &self.value[start..end];
-                            let mut value = String::with_capacity(bytes.len() + 2);
-                            append_repaired_utf8(&mut value, bytes, error);
-                            value
-                        }
-                    });
-                }
-                let quoted = &self.value[start - 1..=end];
-                return serde_json::from_slice(quoted)
-                    .or_else(|_| {
-                        *self.repaired |= self.utf8.is_none() && std::str::from_utf8(quoted).is_err();
-                        repair_quoted_string(quoted)
-                    })
-                    .map_err(|error| PartialJsonError(error.to_string()));
-            }
-            Err(PartialJsonError("unexpected EOF".to_owned()))
-        }
-
-        fn parse_value(&mut self) -> Result<(), PartialJsonError> {
-            self.skip_space();
-            let bytes = self.value;
-            match bytes.get(self.pos).copied() {
-                Some(b'{') => self.parse_object(),
-                Some(b'[') => self.parse_array(),
-                Some(b'"') => {
-                    let value = self.parse_string()?;
-                    self.tokens.push(JsonToken::String(value));
-                    Ok(())
-                }
-                Some(b't') if bytes.get(self.pos..self.pos + 4) == Some(b"true") => {
-                    self.pos += 4;
-                    self.tokens.push(JsonToken::Bool(true));
-                    Ok(())
-                }
-                Some(b'f') if bytes.get(self.pos..self.pos + 5) == Some(b"false") => {
-                    self.pos += 5;
-                    self.tokens.push(JsonToken::Bool(false));
-                    Ok(())
-                }
-                Some(b'n') if bytes.get(self.pos..self.pos + 4) == Some(b"null") => {
-                    self.pos += 4;
-                    self.tokens.push(JsonToken::Null);
-                    Ok(())
-                }
-                Some(_) => {
-                    let start = self.pos;
-                    while bytes
-                        .get(self.pos)
-                        .is_some_and(|byte| !byte.is_ascii_whitespace() && !b",]}".contains(byte))
-                    {
-                        self.pos += 1;
-                    }
-                    let number = self
-                        .text_slice(start..self.pos)
-                        .map_err(|error| PartialJsonError(error.to_string()))?
-                        .to_owned();
-                    self.tokens.push(JsonToken::Number(number));
-                    Ok(())
-                }
-                None => Err(PartialJsonError("unexpected EOF".to_owned())),
-            }
-        }
-
-        fn parse_object(&mut self) -> Result<(), PartialJsonError> {
-            self.pos += 1;
-            self.tokens.push(JsonToken::Delim('{'));
-            self.skip_space();
-            if self.value.get(self.pos) == Some(&b'}') {
-                self.pos += 1;
-                self.tokens.push(JsonToken::Delim('}'));
-                return Ok(());
-            }
-            loop {
-                self.skip_space();
-                if self.value.get(self.pos) != Some(&b'"') {
-                    return Err(PartialJsonError("unexpected JSON name".to_owned()));
-                }
-                let name = self.parse_string()?;
-                self.tokens.push(JsonToken::String(name));
-                self.skip_space();
-                if self.value.get(self.pos) != Some(&b':') {
-                    return Err(PartialJsonError("expected ':'".to_owned()));
-                }
-                self.pos += 1;
-                self.parse_value()?;
-                self.skip_space();
-                match self.value.get(self.pos) {
-                    Some(b',') => self.pos += 1,
-                    Some(b'}') => {
-                        self.pos += 1;
-                        self.tokens.push(JsonToken::Delim('}'));
-                        return Ok(());
-                    }
-                    _ => return Err(PartialJsonError("unexpected EOF".to_owned())),
-                }
-            }
-        }
-
-        fn parse_array(&mut self) -> Result<(), PartialJsonError> {
-            self.pos += 1;
-            self.tokens.push(JsonToken::Delim('['));
-            self.skip_space();
-            if self.value.get(self.pos) == Some(&b']') {
-                self.pos += 1;
-                self.tokens.push(JsonToken::Delim(']'));
-                return Ok(());
-            }
-            loop {
-                self.parse_value()?;
-                self.skip_space();
-                match self.value.get(self.pos) {
-                    Some(b',') => self.pos += 1,
-                    Some(b']') => {
-                        self.pos += 1;
-                        self.tokens.push(JsonToken::Delim(']'));
-                        return Ok(());
-                    }
-                    _ => return Err(PartialJsonError("unexpected EOF".to_owned())),
-                }
-            }
-        }
-    }
-
     let mut parser = Parser {
         value,
         utf8,

@@ -1,0 +1,52 @@
+## begin_as_of_reads_tables
+create table t(c varchar(20))
+insert into t values ('secret')
+start transaction read only as of timestamp uuid_to_bin((select min(c) from t))
+=> ERR 1411 Incorrect string value: 'secret' for function uuid_to_bin
+show warnings
+=> RS Error|1411|Incorrect string value: 'secret' for function uuid_to_bin
+start transaction read only as of timestamp (select min(c) from t)
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+start transaction read only as of timestamp concat('2000-01-0', (select count(*) from t))
+select @@tidb_current_ts > 0
+=> RS 1
+select count(*) from t
+=> ERR 1146 Table 'test.t' doesn't exist
+rollback
+prepare p from "start transaction read only as of timestamp concat('2000-01-0', (select count(*) from t))"
+execute p
+select count(*) from t
+=> ERR 1146 Table 'test.t' doesn't exist
+rollback
+begin
+insert into t values ('b')
+start transaction read only as of timestamp concat('2000-01-0', (select count(*) from t), 'x')
+=> ERR 8135 invalid as of timestamp: cannot parse AS OF TIMESTAMP expression as datetime or TSO
+start transaction read only as of timestamp if((select count(*) from t) = 2, '2000-01-01', 'x')
+rollback
+select count(*) from t
+=> RS 2
+set autocommit = 0
+start transaction read only as of timestamp if((select count(*) from t) = 2, '2000-01-01', 'x')
+rollback
+select count(*) from t
+=> RS 2
+commit
+set autocommit = 1
+start transaction read only
+=> ERR 1235 function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+show warnings
+=> RS Error|1235|function READ ONLY has only noop implementation in tidb now, use tidb_enable_noop_functions to enable these functions
+savepoint a
+rollback to b
+=> ERR 1305 SAVEPOINT b does not exist
+show warnings
+=> RS Error|1305|SAVEPOINT b does not exist
+release savepoint b
+=> ERR 1305 SAVEPOINT b does not exist
+show warnings
+=> RS Error|1305|SAVEPOINT b does not exist
+set nosuchvar = 1
+=> ERR 1193 Unknown system variable 'nosuchvar'
+show warnings
+=> RS Error|1193|Unknown system variable 'nosuchvar'

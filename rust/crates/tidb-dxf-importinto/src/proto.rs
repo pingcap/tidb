@@ -246,15 +246,10 @@ struct GoIntMap<'a, V>(&'a Option<BTreeMap<i64, V>>);
 
 impl<V: serde::Serialize> serde::Serialize for GoIntMap<'_, V> {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::SerializeMap;
-        let Some(m) = self.0 else { return s.serialize_none() };
-        let mut entries: Vec<(String, &V)> = m.iter().map(|(k, v)| (k.to_string(), v)).collect();
-        entries.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut map = s.serialize_map(Some(entries.len()))?;
-        for (k, v) in entries {
-            map.serialize_entry(&k, v)?;
+        match self.0 {
+            None => s.serialize_none(),
+            Some(m) => tidb_model::serde_helpers::go_int_key_map(m, s),
         }
-        map.end()
     }
 }
 

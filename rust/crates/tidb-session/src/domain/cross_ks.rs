@@ -27,6 +27,9 @@ pub struct SessionManager<S: StoreClient> {
 }
 
 struct Workers {
+    /// Go `SessionManager.cancel`.
+    cancel: tidb_gocontext::CancelFunc,
+    global_vars: Option<tidb_goruntime::proc::JoinHandle<()>>,
     server_info: Option<SyncerRunner>,
     info_schema: Option<InfoSchemaSyncer>,
     schema_version: Option<tidb_ddl::schema_sync::SchemaSyncAck>,
@@ -37,7 +40,11 @@ struct Workers {
 impl Workers {
     /// Go `SessionManager.close`: cancel and join runtime workers.
     fn stop(&mut self) {
+        self.cancel.cancel();
         drop(self.min_job_stop.take());
+        if let Some(refresh) = self.global_vars.take() {
+            let _ = refresh.join();
+        }
         if let Some(thread) = self.min_job_thread.take() {
             let _ = thread.join();
         }
@@ -88,6 +95,8 @@ impl<S: StoreClient> Drop for InitializationGuard<S> {
 impl<S: StoreClient + Send + 'static> SessionManager<S> {
     /// Go `Manager.createSessionManager`: the caller opens the target store,
     /// supplies its scoped etcd handle and its store-owned KV/MPP clients.
+    /// `instance_vars` are the variables of this instance, which answer what
+    /// a session reads from it and not from the target keyspace.
     pub fn create_session_manager(
         current_keyspace: &str,
         opener: TikvStorage<S>,
@@ -96,6 +105,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         schema_lease: Duration,
         kv_client: Option<Arc<dyn tidb_kv::Client>>,
         mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
+        instance_vars: tidb_domain::global_sysvars::GlobalSysvars,
     ) -> Result<Arc<Self>, String> {
         let keyspace = opener.store().get_keyspace().to_owned();
         if current_keyspace == keyspace {
@@ -118,7 +128,10 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         };
         server_info.new_session_and_store_server_info()?;
         guard.registered = true;
+        let (ctx, cancel) = tidb_gocontext::Context::with_cancel(&tidb_gocontext::Context::background());
         let mut workers = Workers {
+            cancel,
+            global_vars: None,
             server_info: None,
             info_schema: None,
             schema_version: Some(tidb_ddl::schema_sync::SchemaSyncAck::initialize(
@@ -132,7 +145,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
         let server_state: Arc<dyn tidb_ddl_serverstate::Syncer> = match &etcd {
             Some(client) => Arc::new(tidb_ddl_serverstate::EtcdSyncer::new(
                 client.clone(),
-                tidb_ddl_serverstate::SERVER_GLOBAL_STATE.as_bytes(),
+                tidb_ddl_serverstate::SERVER_GLOBAL_STATE,
             )),
             None => Arc::new(tidb_ddl_serverstate::MemSyncer::new()),
         };
@@ -207,9 +220,22 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             schema_pins: pins.clone(),
             kv_client,
             mpp_client,
-            // Go cross-KS sessions have no Domain/global-variable cache and
-            // begin with NewSessionVars defaults. Do not publish target globals.
-            global_vars: tidb_domain::global_sysvars::GlobalSysvars::from_cluster_rows(Vec::new()),
+            global_vars: Arc::new(tidb_domain_crossks::GlobalVarCache::new(
+                ctx,
+                opener.store().get_keyspace().to_owned(),
+                etcd.clone(),
+                instance_vars,
+            )),
+            new_analyzer: {
+                let opener = Arc::new(opener.clone());
+                Box::new(move |stats_lease| {
+                    Arc::new(tidb_executor::cluster_analyze_seam::ClusterAnalyzeWithoutCache::new(
+                        Arc::clone(&opener),
+                        transaction_timeout,
+                        stats_lease,
+                    ))
+                })
+            },
         });
         let pool = new_cross_ks_session_pool(current_keyspace.to_owned(), resources.clone());
         let reload_opener = opener.clone();
@@ -289,6 +315,12 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             });
         }).map_err(|error|error.to_string())?);
         }
+        let global_vars = resources.global_vars.clone();
+        workers.global_vars = Some(
+            tidb_worker_stack::sql_worker_thread("cross-ks-global-vars")
+                .spawn(move || global_vars.refresh_loop())
+                .map_err(|error| error.to_string())?,
+        );
         workers.server_info = Some(SyncerRunner::start_cross_ks(server_info)?);
         guard.armed = false;
         Ok(Arc::new(Self {
@@ -303,6 +335,10 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
     /// Go `SessionManager.InfoCache`.
     pub fn info_cache(&self) -> Arc<InfoCache> {
         self.resources.info_cache.clone()
+    }
+    /// Go `SessionManager.GlobalVarAccessor`.
+    pub fn global_var_accessor(&self) -> Arc<tidb_domain_crossks::GlobalVarCache<dyn tidb_dxf_storage::SessionContext>> {
+        self.resources.global_vars.clone()
     }
     /// Go `SessionManager.Coordinator`.
     pub fn coordinator(&self) -> Arc<super::cluster_session_node::SchemaCoordinator> {
@@ -433,6 +469,7 @@ impl<S: StoreClient> tidb_copr::cop_client::RealTiKvSessionTransportFactory
 struct StoreFactory {
     config: tidb_domain_core::node_config::NodeConfig,
     current_keyspace: String,
+    instance_vars: tidb_domain::global_sysvars::GlobalSysvars,
     system: Mutex<Option<tidb_kv::driver::tikv_store::TikvStore>>,
 }
 impl StoreFactory {
@@ -510,6 +547,7 @@ impl StoreFactory {
             self.config.schema_lease,
             None,
             None,
+            self.instance_vars.clone(),
         )
         .map(|manager| {
             manager
@@ -528,6 +566,7 @@ pub fn install_cross_ks_runtime_factory(
     let stores = Arc::new(StoreFactory {
         config: config.clone(),
         current_keyspace: domain.store_keyspace().to_owned(),
+        instance_vars: domain.global_vars.clone(),
         system: Mutex::new(None),
     });
     domain.install_cross_ks_factory(Arc::new(move |ctx, target| stores.create(ctx, target)))
@@ -559,6 +598,7 @@ mod live_tests {
         let factory = StoreFactory {
             config,
             current_keyspace: "SYSTEM".into(),
+            instance_vars: tidb_domain::global_sysvars::GlobalSysvars::new(),
             system: Mutex::new(None),
         };
         let observer =

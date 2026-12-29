@@ -49,9 +49,9 @@ fn prometheus_push_client(pusher: &Pusher, interval: Duration) {
 /// Go `instanceName`: "TiDB do not have uniq name, so we use host+port to
 /// compose a name".
 fn instance_name() -> String {
-    match tidb_sem::operating_system_hostname() {
-        Some(hostname) => format!("{hostname}_{}", tidb_config::config_tree::config::get_global_config().port),
-        None => "unknown".to_owned(),
+    match tidb_goruntime::go_os::hostname() {
+        Ok(hostname) => format!("{hostname}_{}", tidb_config::config_tree::config::get_global_config().port),
+        Err(_) => "unknown".to_owned(),
     }
 }
 

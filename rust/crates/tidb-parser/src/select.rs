@@ -230,7 +230,7 @@ impl<'sql> Parser<'sql> {
     /// A `SELECT`, `TABLE`, `VALUES` or `SubSelect` and any set operations
     /// after it. Also tells whether the query is one `SubSelect`.
     fn parse_query_expression(&mut self) -> PResult<(bool, QueryStmt)> {
-        // Parenthesized queries recurse here without passing through parse_expr.
+        // Parenthesized queries recurse here without passing through parse_expression.
         tidb_goruntime::proc::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
             self.parse_query_expression_inner()
         })
@@ -379,7 +379,7 @@ impl<'sql> Parser<'sql> {
         };
         let where_clause = if self.is_kw(kw::WHERE) {
             self.advance();
-            Some(self.parse_expr(prec::NONE)?)
+            Some(self.parse_expression(prec::NONE)?)
         } else {
             None
         };
@@ -612,7 +612,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_select_limit(&mut self) -> PResult<Option<Limit>> {
         if self.is_kw(kw::LIMIT) {
             self.advance();
-            return self.parse_limit().map(Some);
+            return self.parse_limit_clause().map(Some);
         }
         if !self.is_kw(kw::FETCH) {
             return Ok(None);
@@ -685,7 +685,7 @@ impl<'sql> Parser<'sql> {
             return Ok(None);
         }
         self.advance();
-        self.parse_expr(prec::NONE).map(Some)
+        self.parse_expression(prec::NONE).map(Some)
     }
 
     fn parse_select_lock(&mut self) -> PResult<tidb_ast::SelectLock> {
@@ -805,10 +805,10 @@ impl<'sql> Parser<'sql> {
     }
 
     pub(crate) fn parse_expr_list(&mut self) -> PResult<Vec<Expr>> {
-        let mut list = vec![self.parse_expr(prec::NONE)?];
+        let mut list = vec![self.parse_expression(prec::NONE)?];
         while self.is_op(",") {
             self.advance();
-            list.push(self.parse_expr(prec::NONE)?);
+            list.push(self.parse_expression(prec::NONE)?);
         }
         Ok(list)
     }
@@ -824,7 +824,7 @@ impl<'sql> Parser<'sql> {
     fn parse_group_by_list(&mut self) -> PResult<Vec<tidb_ast::GroupByItem>> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             let desc = if self.is_kw(kw::ASC) {
                 self.advance();
                 Some(false)
@@ -847,7 +847,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_order_list(&mut self) -> PResult<Vec<OrderItem>> {
         let mut items = Vec::new();
         loop {
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             let desc = if self.is_kw(kw::ASC) {
                 self.advance();
                 false
@@ -867,7 +867,7 @@ impl<'sql> Parser<'sql> {
         Ok(items)
     }
 
-    pub(crate) fn parse_limit(&mut self) -> PResult<Limit> {
+    pub(crate) fn parse_limit_clause(&mut self) -> PResult<Limit> {
         // `LIMIT count`, `LIMIT offset, count`, or `LIMIT count OFFSET offset`.
         let first = self.parse_limit_option()?;
         if self.is_op(",") {
@@ -896,7 +896,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_limit_option(&mut self) -> PResult<Expr> {
         let token = self.peek();
         if token.kind == TokenKind::IntLit || (token.kind == TokenKind::Op && token.text == "?") {
-            return self.parse_prefix(prec::NONE);
+            return self.parse_prefix_expr(prec::NONE);
         }
         Err(self.err_here("expected an unsigned integer or a parameter in LIMIT"))
     }
@@ -930,7 +930,7 @@ impl<'sql> Parser<'sql> {
             SelectField::Wildcard(path)
         } else {
             self.string_projection_offset = None;
-            let expr = self.parse_expr(prec::NONE)?;
+            let expr = self.parse_expression(prec::NONE)?;
             if is_string_value_literal(&expr) {
                 projection_offset = self.string_projection_offset;
             }

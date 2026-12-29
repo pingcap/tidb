@@ -819,16 +819,13 @@ fn timeout_recv() {
 }
 
 fn backup_of_a_silent_store_times_out(rt: &tokio::runtime::Runtime, headers: bool) {
-    let addr = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let addr = listener.local_addr().unwrap();
     rt.spawn(
         tonic::transport::Server::builder()
             .add_service(backuppb::backup_server::BackupServer::new(SilentBackup { headers }))
-            .serve(addr),
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
     );
-    tidb_goruntime::proc::sleep(Duration::from_millis(200));
     let origin = *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap();
     *super::store::TIMEOUT_ONE_RESPONSE.lock().unwrap() = Duration::from_millis(800);
     let (tx, _rx) = tidb_goruntime::chan::unbounded();
@@ -855,7 +852,7 @@ fn backup_of_a_silent_store_times_out(rt: &tokio::runtime::Runtime, headers: boo
 }
 
 /// Go `TestSkipUnsupportedDDLJob`'s job types (Go master dae13f380e6): the
-/// placement, attribute and AFFINITY_POLICY jobs are skipped, the balance
+/// placement, attribute, AFFINITY_POLICY and AFFINITY TABLE GROUP jobs are skipped, the balance
 /// policy being stored only in PD; ALTER TABLE ... AFFINITY is kept.
 #[test]
 fn skip_unsupported_ddl_job_types() {
@@ -870,6 +867,8 @@ fn skip_unsupported_ddl_job_types() {
         A::ACTION_ALTER_TABLE_ATTRIBUTES,
         A::ACTION_ALTER_TABLE_PARTITION_ATTRIBUTES,
         A::ACTION_ALTER_TABLE_AFFINITY_POLICY,
+        A::ACTION_CREATE_AFFINITY_TABLE_GROUP,
+        A::ACTION_DROP_AFFINITY_TABLE_GROUP,
     ] {
         assert!(skipped(action), "{action}");
     }

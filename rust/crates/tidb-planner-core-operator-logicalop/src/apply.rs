@@ -44,8 +44,6 @@
 //! * `ExtractColGroups` is dispatched through [`LogicalPlan`] because it needs
 //!   the outer child's schema; its join-type gate lives in
 //!   [`LogicalApply::col_groups_outer_side`].
-//! * `ExtractFD` needs `pkg/planner/funcdep`; see the
-//!   [`crate::BaseLogicalPlan`] header.
 //! * `ReplaceExprColumns` needs `ruleutil.ResolveExprAndReplace`.
 
 use tidb_datatype::{FieldType, FieldTypeCode};
@@ -54,6 +52,10 @@ use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 
 use tidb_planner_core_base::LogicalJoinType;
+use tidb_funcdep::FdSet;
+use tidb_intset::FastIntSet;
+use crate::correlated_misc::extract_correlated_cols_4_logical_plan;
+use crate::functional_dependencies::FdExtractionContext;
 use crate::join::LogicalJoin;
 use crate::selection::SELECTION_FACTOR;
 use crate::{BaseLogicalPlan, LogicalPlan};
@@ -376,6 +378,50 @@ impl LogicalApply {
             FieldType::new(FieldTypeCode::Tiny),
             vec![decorrelated, Expression::Column(column.clone())],
         )
+    }
+
+    /// Go `LogicalApply.ExtractFD` (`logical_apply.go`).
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let join = &self.join;
+        let inner_plan = &join.base.children()[1];
+        // "for case like select (select t1.a from t2) from t1. <t1.a> will be
+        // assigned with new UniqueID after sub query projection is built.
+        // [...] for every correlated column, find the connection with the
+        // inner newly built column."
+        let inner_columns = inner_plan.schema().map_or(&[][..], |schema| &schema.columns[..]);
+        let equivs = inner_columns
+            .iter()
+            .filter(|column| column.correlated_col_unique_id != 0)
+            .map(|column| {
+                [FastIntSet::new([column.correlated_col_unique_id]), FastIntSet::new([column.unique_id])]
+            })
+            .collect();
+        match join.join_type {
+            LogicalJoinType::Inner => join.extract_fd_for_inner_join(equivs, ctx),
+            LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => join.extract_fd_for_outer_join(equivs, ctx),
+            LogicalJoinType::Semi => join.extract_fd_for_semi_join(equivs, ctx),
+            // "Only an uncorrelated, condition-free outer semi apply (i.e. an
+            // uncorrelated EXISTS/NOT EXISTS) appends a boolean column whose
+            // value is constant for the whole statement. Conditional outer
+            // semi applies (for example scalarized IN/NOT IN) depend on the
+            // current outer row."
+            LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
+                if self.cor_cols.is_empty()
+                    && extract_correlated_cols_4_logical_plan(inner_plan).is_empty()
+                    && join.equal_conditions.is_empty()
+                    && join.na_eq_conditions.is_empty()
+                    && join.left_conditions.is_empty()
+                    && join.right_conditions.is_empty()
+                    && join.other_conditions.is_empty() =>
+            {
+                let mut fds = join.base.children()[0].extract_fd_with_context(ctx);
+                if let Some(result) = join.base.base.schema().and_then(|schema| schema.columns.last()) {
+                    fds.add_constants(FastIntSet::new([result.unique_id]));
+                }
+                fds
+            }
+            _ => FdSet::new(),
+        }
     }
 
     /// This operator's own fields with NO children; see

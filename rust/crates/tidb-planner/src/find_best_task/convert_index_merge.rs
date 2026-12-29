@@ -145,7 +145,7 @@ pub(super) fn convert_to_index_merge_scan(
     cop.index_plan_finished = is_root || !matches!(cop.table_plan.as_ref(), Some(PhysicalPlan::TableScan(_)));
     let task = Task::Cop(Box::new(cop));
     if is_root {
-        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator);
+        return task.into_root_task_in(ctx.allocator, ctx.expression_evaluator, Some(ctx.sctx));
     }
     Ok(task)
 }
@@ -225,7 +225,7 @@ fn selection_stats(
         return None;
     }
     let selectivity = filter_selectivity(ds, conditions, &ctx.access_path_derivation_context());
-    input.map(|stats| stats.scale_by_expect_cnt(selectivity * row_count, ctx.skew_ratio))
+    input.map(|stats| stats.scale_by_expect_cnt(selectivity * row_count, ctx.session.scale_ndv_skew_ratio))
 }
 
 /// Go `ConvertToPartialIndexScan`: a partial scan of `path`'s index with the
@@ -259,8 +259,8 @@ fn convert_to_partial_index_scan(
     }
     let (pushed_filters, remaining_filters) = extract_filters_for_index_merge(
         index_conds,
-        &ctx.expr_pushdown_blacklist,
-        &push_down_reporter(ctx.mpp_warning_sink),
+        ctx.sctx.expr_pushdown_blacklist(),
+        &push_down_reporter(Some(ctx.sctx)),
     );
     let count_after_access = path.count_after_access().unwrap_or(0.0);
     let selectivity = if count_after_access > 0.0 {
@@ -296,11 +296,11 @@ fn build_index_merge_table_scan(
     ts.handle_cols = index_merge_table_scan_handle_cols(ds, ctx);
     ts.base
         .base
-        .set_stats_shared(ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(total_row_count, ctx.skew_ratio)));
+        .set_stats_shared(ds.table_stats.as_ref().map(|stats| stats.scale_by_expect_cnt(total_row_count, ctx.session.scale_ndv_skew_ratio)));
     let (pushed_filters, remaining_filters) = split_index_merge_table_filters(
         table_filters.to_vec(),
-        &ctx.expr_pushdown_blacklist,
-        &push_down_reporter(ctx.mpp_warning_sink),
+        ctx.sctx.expr_pushdown_blacklist(),
+        &push_down_reporter(Some(ctx.sctx)),
     );
     // An ordered merge reads the columns it sorts and routes by.
     let more_column = match_prop && append_index_merge_scan_columns(ds, ctx, &mut ts);
@@ -319,7 +319,7 @@ fn build_index_merge_table_scan(
 /// column needs no table side. Limited to a plain EXPLAIN until the executor
 /// supports it.
 fn can_build_single_mv_index_only_index_merge(ds: &DataSource, path: &AccessPath, ctx: &DispatchContext<'_>) -> bool {
-    if !ctx.in_plain_explain || path.index_merge_is_intersection || !path.index_merge_access_mv_index {
+    if !ctx.sctx.in_explain_stmt() || ctx.sctx.in_explain_analyze_stmt() || path.index_merge_is_intersection || !path.index_merge_access_mv_index {
         return false;
     }
     let [partial] = &path.partial_index_paths[..] else {
@@ -932,7 +932,8 @@ mod tests {
         );
         let column_ids = tidb_planner_core_base::ColumnIdAllocator::new();
         let coster = crate::find_best_task::coster::Ver2Coster::default();
-        let mut ctx = DispatchContext::new(&allocator, &coster, 1.0).with_column_ids(&column_ids);
+        let sctx = tidb_sessionctx::StmtContext::for_query();
+        let mut ctx = DispatchContext::new(&sctx, &allocator, &coster).with_column_ids(&column_ids);
         // A merge that keeps its cop task.
         let double_read = PhysicalProperty { task_tp: TaskType::CopMultiRead, ..Default::default() };
         let advisory = PhysicalProperty { task_tp: TaskType::CopMultiRead, ..advisory };
@@ -1003,7 +1004,8 @@ mod tests {
         ordinary
             .recursive_derive_stats_with_context(&[], &rule_context)
             .unwrap();
-        let mut ordinary_context = DispatchContext::new(&allocator, &coster, 1.0)
+        let sctx = tidb_sessionctx::StmtContext::for_query();
+        let mut ordinary_context = DispatchContext::new(&sctx, &allocator, &coster)
             .with_column_ids(&column_ids)
             .with_expression_evaluator(&must_not_evaluate);
         let before_ordinary = allocator.current();
@@ -1036,7 +1038,8 @@ mod tests {
                 tidb_planner_core_operator_logicalop::data_source::PossibleAccessPath::IndexMerge(_) => false,
             });
         let before_survivor = allocator.current();
-        let mut survivor_context = DispatchContext::new(&allocator, &coster, 1.0)
+        let sctx = tidb_sessionctx::StmtContext::for_query();
+        let mut survivor_context = DispatchContext::new(&sctx, &allocator, &coster)
             .with_column_ids(&column_ids)
             .with_expression_evaluator(&must_not_evaluate);
         let survivor_task = crate::find_best_task::dispatch::find_best_task(
@@ -1067,7 +1070,8 @@ mod tests {
         table
             .recursive_derive_stats_with_context(&[], &rule_context)
             .unwrap();
-        let mut table_context = DispatchContext::new(&allocator, &coster, 1.0)
+        let sctx = tidb_sessionctx::StmtContext::for_query();
+        let mut table_context = DispatchContext::new(&sctx, &allocator, &coster)
             .with_column_ids(&column_ids)
             .with_expression_evaluator(&must_not_evaluate);
         let table_task = crate::find_best_task::dispatch::find_best_task(

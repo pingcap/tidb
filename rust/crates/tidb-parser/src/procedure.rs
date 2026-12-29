@@ -24,7 +24,7 @@ use tidb_lexer::{kw, KeywordId, TokenKind};
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_create_procedure(&mut self) -> PResult<CreateProcedureStmt> {
+    pub(crate) fn parse_create_procedure_stmt(&mut self) -> PResult<CreateProcedureStmt> {
         self.expect_kw(kw::CREATE)?;
         self.expect_kw(kw::PROCEDURE)?;
         let if_not_exists = if self.is_kw(kw::IF) {
@@ -82,7 +82,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    pub(crate) fn parse_drop_procedure(&mut self) -> PResult<DropProcedureStmt> {
+    pub(crate) fn parse_drop_procedure_stmt(&mut self) -> PResult<DropProcedureStmt> {
         self.expect_kw(kw::DROP)?;
         self.expect_kw(kw::PROCEDURE)?;
         let if_exists = if self.is_kw(kw::IF) {
@@ -213,22 +213,7 @@ impl<'sql> Parser<'sql> {
     /// Whether a Go `ProcedureIdentifier` is next: an identifier that is no
     /// keyword, or one of the full-text words.
     fn at_procedure_identifier(&self) -> bool {
-        self.peek().kind == TokenKind::Ident
-            || [
-                kw::FTS_MATCH_WORD,
-                kw::STANDARD,
-                kw::MULTILINGUAL,
-                kw::NGRAM,
-                kw::EXACT,
-                kw::PATH_HIERARCHY,
-                kw::MIN_GRAM,
-                kw::MAX_GRAM,
-                kw::LOWER_CASE,
-                kw::GRANULARITY,
-                kw::DELIMITER,
-            ]
-            .into_iter()
-            .any(|word| self.is_kw(word))
+        self.is_kw(kw::FTS_MATCH_WORD) || self.is_plain_name_at(0)
     }
 
     fn parse_procedure_identifier(&mut self) -> PResult<String> {
@@ -301,7 +286,7 @@ impl<'sql> Parser<'sql> {
         let ty = self.parse_column_type()?;
         let default = if self.is_kw(kw::DEFAULT) {
             self.advance();
-            Some(Box::new(self.parse_expr(prec::NONE)?))
+            Some(Box::new(self.parse_expression(prec::NONE)?))
         } else {
             None
         };
@@ -339,7 +324,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::IF)?;
         let mut branches = Vec::new();
         loop {
-            let condition = self.parse_expr(prec::NONE)?;
+            let condition = self.parse_expression(prec::NONE)?;
             self.expect_kw(kw::THEN)?;
             let statements = self.parse_procedure_list_until(&[kw::ELSEIF, kw::ELSE, kw::END])?;
             branches.push((condition, statements));
@@ -367,12 +352,12 @@ impl<'sql> Parser<'sql> {
         let value = if self.is_kw(kw::WHEN) {
             None
         } else {
-            Some(self.parse_expr(prec::NONE)?)
+            Some(self.parse_expression(prec::NONE)?)
         };
         let mut when = Vec::new();
         loop {
             self.expect_kw(kw::WHEN)?;
-            let expression = self.parse_expr(prec::NONE)?;
+            let expression = self.parse_expression(prec::NONE)?;
             self.expect_kw(kw::THEN)?;
             let statements = self.parse_procedure_list_until(&[kw::WHEN, kw::ELSE, kw::END])?;
             when.push(ProcedureWhen {
@@ -407,7 +392,7 @@ impl<'sql> Parser<'sql> {
 
     fn parse_procedure_while(&mut self) -> PResult<ProcedureStatement> {
         self.expect_kw(kw::WHILE)?;
-        let condition = self.parse_expr(prec::NONE)?;
+        let condition = self.parse_expression(prec::NONE)?;
         self.expect_kw(kw::DO)?;
         let body = self.parse_procedure_list_until(&[kw::END])?;
         self.expect_kw(kw::END)?;
@@ -419,7 +404,7 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::REPEAT)?;
         let body = self.parse_procedure_list_until(&[kw::UNTIL])?;
         self.expect_kw(kw::UNTIL)?;
-        let condition = self.parse_expr(prec::NONE)?;
+        let condition = self.parse_expression(prec::NONE)?;
         self.expect_kw(kw::END)?;
         self.expect_kw(kw::REPEAT)?;
         Ok(ProcedureStatement::Repeat { body, condition })

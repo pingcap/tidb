@@ -23,9 +23,8 @@ fn attach(
     column_ids: Option<&ColumnIdAllocator>,
     allocator: &PlanIdAllocator,
 ) -> Result<Task, PlanError> {
-    let blacklist = ExprPushDownBlacklist::default();
     let evaluate = &tidb_ranger::points::evaluate_static;
-    attach2_task(&AttachContext::new(column_ids, allocator, evaluate, &blacklist), plan, tasks)
+    attach2_task(&AttachContext { sctx: &StmtContext::for_query(), column_ids, allocator, evaluate }, plan, tasks)
 }
 
 mod attach_tests {
@@ -627,12 +626,10 @@ mod attach_tests {
             MppPartitionType::Any,
             [],
         )));
-        let blacklist = ExprPushDownBlacklist::default();
         let evaluate = &tidb_ranger::points::evaluate_static;
-        let context = AttachContext {
-            enable_3_stage_multi_distinct_agg: true,
-            ..AttachContext::new(Some(&column_allocator), &plan_allocator, evaluate, &blacklist)
-        };
+        let sctx = StmtContext::for_query().with_vars(|vars| vars.enable_3_stage_multi_distinct_agg = true);
+        let context =
+            AttachContext { sctx: &sctx, column_ids: Some(&column_allocator), allocator: &plan_allocator, evaluate };
         let attached =
             attach2_task(&context, hash, vec![child]).expect("multi-distinct scalar MPP HashAgg attaches");
         let Task::Mpp(mpp) = attached else {
@@ -1554,7 +1551,7 @@ mod task_tests {
         for task in [task, mpp] {
             let converted = task
                 .copy()
-                .into_root_task_in(&allocator, &evaluate)
+                .into_root_task_in(&allocator, &evaluate, None)
                 .unwrap();
             assert_eq!(
                 converted.plan().unwrap().stats_info().unwrap().row_count(),
@@ -1570,11 +1567,12 @@ mod task_tests {
                 conditions: vec![].into(),
                 from_data_source: false,
             }));
-            let blacklist = ExprPushDownBlacklist::default();
+            let sctx = StmtContext::for_query();
+            let attacher = AttachContext { sctx: &sctx, column_ids: None, allocator: &allocator, evaluate: &evaluate };
             let attached =
-                attach2_task(&AttachContext::new(None, &allocator, &evaluate, &blacklist), parent, vec![task.copy()])
+                attach2_task(&attacher, parent, vec![task.copy()])
                     .unwrap();
-            let attached = attached.into_root_task_in(&allocator, &evaluate).unwrap();
+            let attached = attached.into_root_task_in(&allocator, &evaluate, None).unwrap();
             assert_eq!(filter_rows(attached.plan().unwrap()), Some(10.0));
 
             let property = tidb_planner_property::PhysicalProperty {
@@ -1588,7 +1586,7 @@ mod task_tests {
                     &allocator,
                     &evaluate,
                     None,
-                    &CoreTaskAttacher,
+                    &attacher,
                     None,
                 )
                     .unwrap();
@@ -2622,6 +2620,7 @@ mod task_tests {
 
     #[test]
     fn lookup_pushdown_is_applied_only_without_keep_order() {
+        let session = tidb_sessionctx::StmtContext::default();
         let build = |keep_order| {
             Task::Cop(Box::new(CopTask {
                 index_plan: Some(dual_with_rows(1.0)),
@@ -2630,7 +2629,11 @@ mod task_tests {
                 keep_order,
                 ..CopTask::default()
             }))
-            .convert_to_root_task(&PlanIdAllocator::new())
+            .convert_to_root_task_in(
+                &PlanIdAllocator::new(),
+                &tidb_ranger::points::evaluate_static,
+                Some(&session),
+            )
             .expect("lookup task builds")
         };
 
@@ -2644,19 +2647,18 @@ mod task_tests {
         // the flag stays off.
         assert!(!reader.index_look_up_push_down);
 
+        assert_eq!(session.warning_count(), 0);
+
+        // Go tells the statement when it builds the reader, whether or not
+        // the search keeps it.
         let ordered = build(true);
-        let Task::Root(root) = &ordered else {
-            panic!("a root task");
-        };
         let Some(PhysicalPlan::IndexLookUpReader(reader)) = ordered.plan() else {
             panic!("an IndexLookUpReader");
         };
         assert!(!reader.index_look_up_push_down);
-        assert_eq!(root.warnings.warning_count(), 1);
-        assert_eq!(
-            root.warnings.warnings[0].message,
-            "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported."
-        );
+        assert_eq!(session.warning_count(), 1);
+        assert!(session
+            .has_warning("hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported."));
     }
 
     #[test]

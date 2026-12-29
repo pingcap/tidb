@@ -12,27 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Bottom-up `ExtractFD` dispatch from pinned Go logical operators.
+//! Go `LogicalPlan.ExtractFD`: the operators' `extract_fd` methods derive a
+//! plan's functional dependencies bottom-up; what they share is here.
 
-use tidb_model::TableInfoHolder;
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::Schema;
 use tidb_expr::simple_expr::{column_refs, extract_cor_columns};
 use tidb_funcdep::FdSet;
 use tidb_intset::FastIntSet;
+use tidb_planner_core_base::ColumnIdAllocator;
+use tidb_planner_util::funcdep_misc::{extract_constant_cols, extract_equivalence_cols, extract_not_null_from_conds};
 
-use super::aggregation::AGG_FUNC_FIRST_ROW;
-use super::LogicalPlan;
-use tidb_planner_core_base::{ColumnIdAllocator, LogicalJoinType};
+use crate::{BaseLogicalPlan, LogicalPlan};
 
-struct FdExtractionContext<'a> {
+/// What Go's `ExtractFD` methods reach through `p.SCtx()`.
+pub(crate) struct FdExtractionContext<'a> {
     /// Go `p.SCtx()`, which the null-reject proofs evaluate under.
-    eval: &'a dyn tidb_exprctx::Columns,
+    pub(crate) eval: &'a dyn tidb_exprctx::Columns,
     /// Go `SessionVars.AllocPlanColumnID()`, which names an expression the
     /// dependencies speak of.
-    column_ids: &'a ColumnIdAllocator,
+    pub(crate) column_ids: &'a ColumnIdAllocator,
     /// Go `SessionVars.MapHashCode2UniqueID4ExtendedCol`.
-    projected_expression_ids: hashbrown::HashMap<Vec<u8>, i64>,
+    pub(crate) projected_expression_ids: hashbrown::HashMap<Vec<u8>, i64>,
 }
 
 impl FdExtractionContext<'_> {
@@ -53,146 +54,49 @@ impl FdExtractionContext<'_> {
     }
 }
 
-fn schema_columns(schema: Option<&Schema>) -> FastIntSet {
-    FastIntSet::new(
-        schema
-            .into_iter()
-            .flat_map(|schema| schema.columns.iter())
-            .map(|column| column.unique_id),
-    )
+/// The unique ids of a schema's columns.
+pub(crate) fn schema_columns(schema: Option<&Schema>) -> FastIntSet {
+    FastIntSet::new(schema.into_iter().flat_map(|schema| &schema.columns).map(|column| column.unique_id))
 }
 
-fn fd_object_id(
-    context: &mut FdExtractionContext<'_>,
-    fds: &mut FdSet,
-    expression: &Expression,
-) -> Option<i64> {
-    match expression {
-        Expression::Column(column) => Some(column.unique_id),
-        Expression::ScalarFunction(_) => {
-            let mut expression = expression.clone();
-            let hash = expression.hash_code().to_vec();
-            if let Some(id) = fds.is_hash_code_registered(&hash) {
-                return Some(id);
-            }
-            let id = context.column_ids.alloc();
-            fds.register_unique_id(hash, id);
-            Some(id)
-        }
-        _ => None,
-    }
-}
-
-fn base_dependencies(plan: &LogicalPlan, context: &mut FdExtractionContext<'_>) -> FdSet {
-    let mut result = FdSet::new();
-    for child in plan.children() {
-        result.add_from(&child.extract_fd_with_context(context));
-    }
-    result
-}
-
-fn add_not_null_facts(ctx: &dyn tidb_exprctx::Columns, fds: &mut FdSet, conditions: &[Expression]) {
-    let mut not_null = FastIntSet::default();
-    for condition in conditions {
-        for column in column_refs(condition) {
-            if tidb_planner_util::null_misc::is_null_rejected(ctx, condition, column.unique_id) {
-                not_null.insert(column.unique_id);
-            }
-        }
-    }
+/// Applies to `fds` what `conditions` prove, in the order the operators do:
+/// the NOT NULL columns, the constants, then the equivalences.
+pub(crate) fn add_condition_facts(ctx: &FdExtractionContext<'_>, fds: &mut FdSet, conditions: &[Expression]) {
+    let not_null = extract_not_null_from_conds(conditions, ctx.eval);
+    let constants = extract_constant_cols(conditions, ctx.column_ids, fds);
+    let equivalences = extract_equivalence_cols(conditions, ctx.column_ids, fds);
     fds.make_not_null(not_null);
-}
-
-fn add_constant_facts(
-    context: &mut FdExtractionContext<'_>,
-    fds: &mut FdSet,
-    conditions: &[Expression],
-) {
-    let mut constants = FastIntSet::default();
-    for expression in
-        tidb_expr::expr_util::extract_constant_eq_columns_or_scalar(Vec::new(), conditions)
-    {
-        if let Some(id) = fd_object_id(context, fds, &expression) {
-            constants.insert(id);
-        }
-    }
     fds.add_constants(constants);
-}
-
-fn add_equivalence_facts(
-    context: &mut FdExtractionContext<'_>,
-    fds: &mut FdSet,
-    conditions: &[Expression],
-) -> Vec<(FastIntSet, FastIntSet)> {
-    let mut equivalences = Vec::new();
-    for [left, right] in tidb_expr::expr_util::extract_equivalence_columns(Vec::new(), conditions) {
-        if let (Some(left), Some(right)) = (
-            fd_object_id(context, fds, &left),
-            fd_object_id(context, fds, &right),
-        ) {
-            let left = FastIntSet::new([left]);
-            let right = FastIntSet::new([right]);
-            fds.add_equivalence(left.clone(), right.clone());
-            equivalences.push((left, right));
-        }
+    for [left, right] in equivalences {
+        fds.add_equivalence(left, right);
     }
-    equivalences
 }
 
-fn add_condition_facts(
-    context: &mut FdExtractionContext<'_>,
-    fds: &mut FdSet,
-    conditions: &[Expression],
-) -> Vec<(FastIntSet, FastIntSet)> {
-    add_not_null_facts(context.eval, fds, conditions);
-    add_constant_facts(context, fds, conditions);
-    add_equivalence_facts(context, fds, conditions)
+/// The columns, correlated ones included, that determine an expression.
+pub(crate) fn expression_determinants(expression: &Expression) -> FastIntSet {
+    let columns = column_refs(expression).into_iter().map(|column| column.unique_id);
+    let correlated = extract_cor_columns(expression).into_iter().map(|column| column.column.unique_id);
+    FastIntSet::new(columns.chain(correlated))
 }
 
-fn expression_columns(expressions: &[Expression]) -> FastIntSet {
-    FastIntSet::new(
-        expressions
-            .iter()
-            .flat_map(column_refs)
-            .map(|column| column.unique_id),
-    )
-}
-
-fn expression_determinants(expression: &Expression) -> FastIntSet {
-    FastIntSet::new(
-        column_refs(expression)
-            .into_iter()
-            .map(|column| column.unique_id)
-            .chain(
-                extract_cor_columns(expression)
-                    .into_iter()
-                    .map(|column| column.column.unique_id),
-            ),
-    )
-}
-
-fn expression_is_null_rejected_by_schema(
-    ctx: &dyn tidb_exprctx::Columns,
-    expression: &Expression,
-    schema: Option<&Schema>,
-) -> bool {
+/// Go `util.IsNullRejected(p.SCtx(), p.Schema(), x)`.
+pub(crate) fn is_null_rejected_by_schema(ctx: &FdExtractionContext<'_>, expression: &Expression, schema: Option<&Schema>) -> bool {
     schema.is_some_and(|schema| {
-        let columns = schema
-            .columns
-            .iter()
-            .map(|column| column.unique_id)
-            .collect::<Vec<_>>();
-        tidb_planner_util::null_misc::is_null_rejected_by(ctx, expression, &columns)
+        let columns = schema.columns.iter().map(|column| column.unique_id).collect::<Vec<_>>();
+        tidb_planner_util::null_misc::is_null_rejected_by(ctx.eval, expression, &columns)
     })
 }
 
-fn literal_is_false(expression: &Expression) -> bool {
-    let Expression::Constant(constant) = expression else {
-        return false;
-    };
-    constant.deferred_expr.is_none()
-        && constant.param_marker.is_none()
-        && constant.value.to_bool().is_ok_and(|value| value.value == 0)
+impl BaseLogicalPlan {
+    /// Go `BaseLogicalPlan.ExtractFD` (`base_logical_plan.go`): the
+    /// children's dependencies together.
+    pub(crate) fn extract_fd(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
+        let mut fds = FdSet::new();
+        for child in self.children() {
+            fds.add_from(&child.extract_fd_with_context(ctx));
+        }
+        fds
+    }
 }
 
 impl LogicalPlan {
@@ -206,463 +110,18 @@ impl LogicalPlan {
         self.extract_fd_with_context(&mut context)
     }
 
-    fn extract_fd_with_context(&self, context: &mut FdExtractionContext<'_>) -> FdSet {
+    /// Go's interface call `p.ExtractFD()`.
+    pub(crate) fn extract_fd_with_context(&self, ctx: &mut FdExtractionContext<'_>) -> FdSet {
         match self {
-            Self::DataSource(source) => {
-                let mut fds = FdSet::new();
-                // The table's columns carry their own flags: `source.columns`
-                // is shorter once unused columns are pruned.
-                let has_flag = |column: &tidb_expr::column::Column, flag| {
-                    column.get_static_type().is_some_and(|field_type| field_type.has_flag(flag))
-                };
-                let all_columns =
-                    FastIntSet::new(source.table_columns.iter().map(|column| column.unique_id));
-                if source.pk_is_handle() {
-                    let primary = source
-                        .table_columns
-                        .iter()
-                        .filter(|column| has_flag(column, tidb_datatype::FieldTypeFlags::PRI_KEY))
-                        .map(|column| column.unique_id)
-                        .collect::<Vec<_>>();
-                    if !primary.is_empty() {
-                        let primary = FastIntSet::new(primary);
-                        fds.add_strict_functional_dependency(primary.clone(), all_columns.clone());
-                        fds.make_not_null(primary);
-                    }
-                }
-                if source.fd_latest_index_lookup_failed {
-                    return fds;
-                }
-                if let Some(schema) = self.schema() {
-                    let (strict_keys, lax_keys) = source.index_keys(schema);
-                    for key in strict_keys {
-                        let key = FastIntSet::new(key.iter().map(|column| column.unique_id));
-                        fds.add_strict_functional_dependency(key.clone(), all_columns.clone());
-                        fds.make_not_null(key);
-                    }
-                    for key in lax_keys {
-                        fds.add_lax_functional_dependency(
-                            FastIntSet::new(key.iter().map(|column| column.unique_id)),
-                            all_columns.clone(),
-                        );
-                    }
-                }
-                add_condition_facts(context, &mut fds, &source.all_conds);
-                let mut declared_not_null = FastIntSet::default();
-                for column in source.table_columns.iter() {
-                    if has_flag(column, tidb_datatype::FieldTypeFlags::NOT_NULL) {
-                        declared_not_null.insert(column.unique_id);
-                    }
-                    if let Some(generated) = column.virtual_expr.as_deref() {
-                        fds.add_strict_functional_dependency(
-                            FastIntSet::new(
-                                column_refs(generated).iter().map(|base| base.unique_id),
-                            ),
-                            FastIntSet::new([column.unique_id]),
-                        );
-                    }
-                }
-                fds.make_not_null(declared_not_null);
-                fds
-            }
-            Self::Selection(selection) => {
-                let mut fds = base_dependencies(self, context);
-                // Go indexes `p.Children()[0]` before asserting the Join type
-                // (`logical_selection.go:284`).
-                let schema = match &self.children()[0] {
-                    Self::Join(join) => join.full_schema.as_ref().or_else(|| self.schema()),
-                    _ => self.schema(),
-                };
-                add_condition_facts(context, &mut fds, &selection.conditions);
-                fds.project_cols(&schema_columns(schema));
-                fds
-            }
-            Self::Projection(projection) => {
-                let mut fds = base_dependencies(self, context);
-                let Some(schema) = self.schema() else {
-                    return fds;
-                };
-                let mut projected = schema_columns(Some(schema));
-                let mut expression_not_null = FastIntSet::default();
-                for (expression, output) in projection.exprs.iter().zip(&schema.columns) {
-                    match expression {
-                        Expression::Column(input) if input.unique_id != output.unique_id => {
-                            fds.add_equivalence(
-                                FastIntSet::new([input.unique_id]),
-                                FastIntSet::new([output.unique_id]),
-                            );
-                        }
-                        Expression::CorrelatedColumn(_) => {}
-                        Expression::Constant(_) => {
-                            let mut expression = expression.clone();
-                            let hash = expression.hash_code().to_vec();
-                            let id = fds.is_hash_code_registered(&hash).unwrap_or(output.unique_id);
-                            fds.register_unique_id(hash, id);
-                            fds.add_constants(FastIntSet::new([id]));
-                        }
-                        Expression::ScalarFunction(_) => {
-                            let mut expression = expression.clone();
-                            let hash = expression.hash_code().to_vec();
-                            if tidb_expr::expr_util::check_non_deterministic(&expression) {
-                                if fds.is_hash_code_registered(&hash).is_none() {
-                                    fds.register_unique_id(hash, 0);
-                                }
-                                continue;
-                            }
-                            let id = fds.is_hash_code_registered(&hash).unwrap_or(output.unique_id);
-                            fds.register_unique_id(hash, id);
-                            let determinants = expression_determinants(&expression);
-                            projected.union_with(&determinants);
-                            if expression_is_null_rejected_by_schema(context.eval, &expression, self.schema())
-                                || determinants.subset_of(&fds.not_null_cols)
-                            {
-                                expression_not_null.insert(id);
-                            }
-                            fds.add_strict_functional_dependency(determinants, FastIntSet::new([id]));
-                            if id != output.unique_id {
-                                fds.add_equivalence(
-                                    FastIntSet::new([id]),
-                                    FastIntSet::new([output.unique_id]),
-                                );
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                fds.make_not_null(expression_not_null);
-                projected.union_with(&fds.group_by_cols);
-                fds.project_cols(&projected);
-                if projection.fd_group_check_complete && fds.has_agg_built {
-                    if fds.group_by_cols.equals(&FastIntSet::new([0])) {
-                        fds.max_one_row(schema_columns(Some(schema)));
-                    }
-                    fds.has_agg_built = false;
-                }
-                fds
-            }
-            Self::Join(join) => {
-                // Go's ExtractFD switch answers join types other than inner,
-                // left/right outer, and semi with an empty FDSet before any
-                // child access; the handled types index both children.
-                match join.join_type {
-                    LogicalJoinType::Inner
-                    | LogicalJoinType::LeftOuter
-                    | LogicalJoinType::RightOuter
-                    | LogicalJoinType::Semi => {}
-                    _ => return FdSet::new(),
-                }
-                let left = &self.children()[0];
-                let right = &self.children()[1];
-                let mut left_fd = left.extract_fd_with_context(context);
-                let right_fd = right.extract_fd_with_context(context);
-                let mut conditions = join
-                    .equal_conditions
-                    .iter()
-                    .cloned()
-                    .map(Expression::ScalarFunction)
-                    .collect::<Vec<_>>();
-                conditions.extend(join.other_conditions.iter().cloned());
-                match join.join_type {
-                    LogicalJoinType::Inner => {
-                        left_fd.make_cartesian_product(&right_fd);
-                        add_condition_facts(context, &mut left_fd, &conditions);
-                        left_fd.not_null_cols.union_with(&right_fd.not_null_cols);
-                        for (hash, id) in right_fd.hash_code_to_unique_id {
-                            left_fd.hash_code_to_unique_id.entry(hash).or_insert(id);
-                        }
-                        left_fd.group_by_cols.union_with(&right_fd.group_by_cols);
-                        left_fd.has_agg_built |= right_fd.has_agg_built;
-                        left_fd
-                    }
-                    LogicalJoinType::Semi => {
-                        add_not_null_facts(context.eval, &mut left_fd, &conditions);
-                        add_constant_facts(context, &mut left_fd, &join.left_conditions);
-                        left_fd
-                    }
-                    LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => {
-                        let (
-                            mut outer_fd,
-                            inner_fd,
-                            outer,
-                            inner,
-                            outer_conditions,
-                            inner_conditions,
-                        ) = if join.join_type == LogicalJoinType::LeftOuter {
-                            (
-                                left_fd,
-                                right_fd,
-                                left,
-                                right,
-                                &join.left_conditions,
-                                &join.right_conditions,
-                            )
-                        } else {
-                            (
-                                right_fd,
-                                left_fd,
-                                right,
-                                left,
-                                &join.right_conditions,
-                                &join.left_conditions,
-                            )
-                        };
-                        let outer_cols = schema_columns(outer.schema());
-                        let inner_cols = schema_columns(inner.schema());
-                        let mut all_conditions = conditions;
-                        all_conditions.extend(inner_conditions.iter().cloned());
-                        all_conditions.extend(outer_conditions.iter().cloned());
-                        let mut filter_fd = FdSet::new();
-                        let equivalences =
-                            add_condition_facts(context, &mut filter_fd, &all_conditions);
-
-                        let mut across = 0usize;
-                        let mut outer_equivalent = FastIntSet::default();
-                        for (left, right) in equivalences {
-                            if left.subset_of(&outer_cols) && right.subset_of(&inner_cols) {
-                                across += 1;
-                                outer_equivalent.union_with(&left);
-                            } else if left.subset_of(&inner_cols) && right.subset_of(&outer_cols) {
-                                across += 1;
-                                outer_equivalent.union_with(&right);
-                            }
-                        }
-                        let mut options = tidb_funcdep::OuterJoinOptions::default();
-                        options.skip_rule_331 = across == 0
-                            || expression_columns(outer_conditions)
-                                .union(&expression_columns(&join.other_conditions))
-                                .intersects(&outer_cols.difference(&outer_equivalent));
-                        options.only_inner_filter = join.equal_conditions.is_empty()
-                            && outer_conditions.is_empty()
-                            && join.other_conditions.is_empty();
-                        options.inner_is_false = options.only_inner_filter
-                            && inner_conditions.iter().any(literal_is_false);
-                        outer_fd.make_outer_join(
-                            &inner_fd,
-                            &filter_fd,
-                            &outer_cols,
-                            &inner_cols,
-                            options,
-                        );
-                        outer_fd
-                    }
-                    _ => FdSet::new(),
-                }
-            }
-            Self::Apply(apply) => {
-                // Go indexes `la.Children()[1]` (and reads its schema) before
-                // the join-type switch, so a malformed apply panics even for
-                // the default join types.
-                let left = &self.children()[0];
-                let right = &self.children()[1];
-                let mut left_fd = left.extract_fd_with_context(context);
-                let right_fd = right.extract_fd_with_context(context);
-                let mut conditions = apply
-                    .join
-                    .equal_conditions
-                    .iter()
-                    .cloned()
-                    .map(Expression::ScalarFunction)
-                    .collect::<Vec<_>>();
-                conditions.extend(apply.join.other_conditions.iter().cloned());
-                let correlated_equivalences = right
-                    .schema()
-                    .into_iter()
-                    .flat_map(|schema| &schema.columns)
-                    .filter(|column| column.correlated_col_unique_id != 0)
-                    .map(|column| (column.correlated_col_unique_id, column.unique_id))
-                    .collect::<Vec<_>>();
-                match apply.join.join_type {
-                    LogicalJoinType::Inner => {
-                        left_fd.make_cartesian_product(&right_fd);
-                        add_condition_facts(context, &mut left_fd, &conditions);
-                        for (outer, inner) in correlated_equivalences {
-                            left_fd.add_equivalence(FastIntSet::new([outer]), FastIntSet::new([inner]));
-                        }
-                        left_fd.not_null_cols.union_with(&right_fd.not_null_cols);
-                        for (hash, id) in right_fd.hash_code_to_unique_id {
-                            left_fd.hash_code_to_unique_id.entry(hash).or_insert(id);
-                        }
-                        left_fd.group_by_cols.union_with(&right_fd.group_by_cols);
-                        left_fd.has_agg_built |= right_fd.has_agg_built;
-                        left_fd
-                    }
-                    LogicalJoinType::Semi => {
-                        add_not_null_facts(context.eval, &mut left_fd, &conditions);
-                        add_constant_facts(context, &mut left_fd, &apply.join.left_conditions);
-                        for (outer, inner) in correlated_equivalences {
-                            left_fd.add_equivalence(FastIntSet::new([outer]), FastIntSet::new([inner]));
-                        }
-                        left_fd
-                    }
-                    LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter => {
-                        let (
-                            mut outer_fd,
-                            inner_fd,
-                            outer,
-                            inner,
-                            outer_conditions,
-                            inner_conditions,
-                        ) = if apply.join.join_type == LogicalJoinType::LeftOuter {
-                            (
-                                left_fd,
-                                right_fd,
-                                left,
-                                right,
-                                &apply.join.left_conditions,
-                                &apply.join.right_conditions,
-                            )
-                        } else {
-                            (
-                                right_fd,
-                                left_fd,
-                                right,
-                                left,
-                                &apply.join.right_conditions,
-                                &apply.join.left_conditions,
-                            )
-                        };
-                        let outer_cols = schema_columns(outer.schema());
-                        let inner_cols = schema_columns(inner.schema());
-                        conditions.extend(inner_conditions.iter().cloned());
-                        conditions.extend(outer_conditions.iter().cloned());
-                        let mut filter_fd = FdSet::new();
-                        let mut equivalences =
-                            add_condition_facts(context, &mut filter_fd, &conditions);
-                        for (outer, inner) in correlated_equivalences {
-                            let outer = FastIntSet::new([outer]);
-                            let inner = FastIntSet::new([inner]);
-                            filter_fd.add_equivalence(outer.clone(), inner.clone());
-                            equivalences.push((outer, inner));
-                        }
-
-                        let mut across = 0usize;
-                        let mut outer_equivalent = FastIntSet::default();
-                        for (left, right) in equivalences {
-                            if left.subset_of(&outer_cols) && right.subset_of(&inner_cols) {
-                                across += 1;
-                                outer_equivalent.union_with(&left);
-                            } else if left.subset_of(&inner_cols) && right.subset_of(&outer_cols) {
-                                across += 1;
-                                outer_equivalent.union_with(&right);
-                            }
-                        }
-                        let mut options = tidb_funcdep::OuterJoinOptions::default();
-                        options.skip_rule_331 = across == 0
-                            || expression_columns(outer_conditions)
-                                .union(&expression_columns(&apply.join.other_conditions))
-                                .intersects(&outer_cols.difference(&outer_equivalent));
-                        options.only_inner_filter = apply.join.equal_conditions.is_empty()
-                            && outer_conditions.is_empty()
-                            && apply.join.other_conditions.is_empty();
-                        options.inner_is_false = options.only_inner_filter
-                            && inner_conditions.iter().any(literal_is_false);
-                        outer_fd.make_outer_join(
-                            &inner_fd,
-                            &filter_fd,
-                            &outer_cols,
-                            &inner_cols,
-                            options,
-                        );
-                        outer_fd
-                    }
-                    // "Only an uncorrelated, condition-free outer semi apply
-                    // (i.e. an uncorrelated EXISTS/NOT EXISTS) appends a
-                    // boolean column whose value is constant for the whole
-                    // statement. Conditional outer semi applies (for example
-                    // scalarized IN/NOT IN) depend on the current outer row."
-                    LogicalJoinType::LeftOuterSemi | LogicalJoinType::AntiLeftOuterSemi
-                        if apply.cor_cols.is_empty()
-                            && crate::correlated_misc::extract_correlated_cols_4_logical_plan(right).is_empty()
-                            && apply.join.equal_conditions.is_empty()
-                            && apply.join.na_eq_conditions.is_empty()
-                            && apply.join.left_conditions.is_empty()
-                            && apply.join.right_conditions.is_empty()
-                            && apply.join.other_conditions.is_empty() =>
-                    {
-                        if let Some(result) = self.schema().and_then(|schema| schema.columns.last()) {
-                            left_fd.add_constants(FastIntSet::new([result.unique_id]));
-                        }
-                        left_fd
-                    }
-                    _ => FdSet::new(),
-                }
-            }
-            Self::Aggregation(aggregation) => {
-                let mut fds = base_dependencies(self, context);
-                let mut group_by = FastIntSet::default();
-                let mut group_by_outputs = FastIntSet::default();
-                let mut expression_not_null = FastIntSet::default();
-                for expression in &aggregation.group_by_items {
-                    match expression {
-                        Expression::Column(column) => group_by.insert(column.unique_id),
-                        Expression::ScalarFunction(_) => {
-                            let mut expression_for_hash = expression.clone();
-                            let hash = expression_for_hash.hash_code().to_vec();
-                            let id = if let Some(id) = fds.is_hash_code_registered(&hash) {
-                                id
-                            } else if let Some(id) =
-                                context.projected_expression_ids.get(&hash).copied()
-                            {
-                                fds.register_unique_id(hash, id);
-                                id
-                            } else {
-                                fd_object_id(context, &mut fds, expression)
-                                    .expect("a scalar group-by expression has an extended column")
-                            };
-                            group_by.insert(id);
-                            let determinants = expression_determinants(expression);
-                            group_by_outputs.union_with(&determinants);
-                            if expression_is_null_rejected_by_schema(context.eval, expression, self.schema())
-                                || determinants.subset_of(&fds.not_null_cols)
-                            {
-                                expression_not_null.insert(id);
-                            }
-                            fds.add_strict_functional_dependency(determinants, FastIntSet::new([id]));
-                        }
-                        _ => {}
-                    }
-                }
-                if aggregation.group_by_items.is_empty() {
-                    group_by.insert(0);
-                }
-                if let Some(schema) = self.schema() {
-                    for (function, output) in aggregation.agg_funcs.iter().zip(&schema.columns) {
-                        if function.name() != AGG_FUNC_FIRST_ROW {
-                            fds.add_strict_functional_dependency(group_by.clone(), FastIntSet::new([output.unique_id]));
-                        }
-                    }
-                    if !aggregation.group_by_items.is_empty() {
-                        fds.project_cols(
-                            &schema_columns(Some(schema))
-                                .union(&group_by_outputs)
-                                .union(&group_by),
-                        );
-                        fds.make_not_null(expression_not_null);
-                    }
-                }
-                fds.group_by_cols = group_by;
-                fds.has_agg_built = true;
-                fds
-            }
-            Self::UnionAll(_) | Self::PartitionUnionAll(_) => {
-                let child_fds = self
-                    .children()
-                    .iter()
-                    .map(|child| child.extract_fd_with_context(context))
-                    .collect::<Vec<_>>();
-                let refs = child_fds.iter().collect::<Vec<_>>();
-                let mut result = FdSet::new();
-                let mut not_null = schema_columns(self.schema());
-                for child in &child_fds {
-                    not_null.intersection_with(&child.not_null_cols);
-                }
-                result.make_not_null(not_null);
-                for class in tidb_funcdep::find_common_equiv_classes(&refs) {
-                    result.add_equivalence_union(class);
-                }
-                result
-            }
-            _ => base_dependencies(self, context),
+            Self::DataSource(source) => source.extract_fd(ctx),
+            Self::Selection(selection) => selection.extract_fd(ctx),
+            Self::Projection(projection) => projection.extract_fd(ctx),
+            Self::Join(join) => join.extract_fd(ctx),
+            Self::Apply(apply) => apply.extract_fd(ctx),
+            Self::Aggregation(aggregation) => aggregation.extract_fd(ctx),
+            Self::UnionAll(union_all) => union_all.extract_fd(ctx),
+            Self::PartitionUnionAll(partition_union) => partition_union.union_all.extract_fd(ctx),
+            _ => self.base().extract_fd(ctx),
         }
     }
 }
@@ -684,6 +143,7 @@ mod tests {
     }
 
     use super::*;
+    use tidb_planner_core_base::LogicalJoinType;
     use crate::aggregation::LogicalAggregation;
     use crate::apply::LogicalApply;
     use crate::data_source::{DataSource};
@@ -905,11 +365,12 @@ mod tests {
         ).into());
         let schema = schema(&[1, 2]);
 
-        assert!(expression_is_null_rejected_by_schema(
-            &tidb_exprctx::NoColumns,
-            &expression,
-            Some(&schema)
-        ));
+        let context = FdExtractionContext {
+            eval: &tidb_exprctx::NoColumns,
+            column_ids: &column_ids(),
+            projected_expression_ids: hashbrown::HashMap::new(),
+        };
+        assert!(is_null_rejected_by_schema(&context, &expression, Some(&schema)));
         assert!(!tidb_planner_util::null_misc::is_null_rejected(&tidb_exprctx::NoColumns, &expression, 1));
         assert!(!tidb_planner_util::null_misc::is_null_rejected(&tidb_exprctx::NoColumns, &expression, 2));
     }
@@ -958,6 +419,21 @@ mod tests {
         source.columns.truncate(1);
         let fds = plan.extract_fd(&tidb_exprctx::NoColumns, &column_ids());
         assert!(fds.not_null_cols().has(3) && !fds.not_null_cols().has(1));
+    }
+
+    /// Go walks `ds.TableInfo.Indices` over `ds.TblCols`, so a key outlives
+    /// the pruning of one of its columns.
+    #[test]
+    fn a_unique_key_survives_the_pruning_of_its_column() {
+        let mut plan = nullable_unique_source(false);
+        let LogicalPlan::DataSource(source) = &mut plan else {
+            unreachable!("helper returns a data source")
+        };
+        let kept = source.columns[2].clone();
+        source.columns = vec![kept].into();
+        source.base.base.set_schema(Some(schema(&[3])));
+        let fds = plan.extract_fd(&tidb_exprctx::NoColumns, &column_ids());
+        assert!(fds.closure_of_lax(&FastIntSet::new([2, 3])).has(1));
     }
 
     #[test]
@@ -1017,12 +493,12 @@ mod tests {
             ).into()),
         ];
 
-        let mut context = FdExtractionContext {
+        let context = FdExtractionContext {
             eval: &tidb_exprctx::NoColumns,
             column_ids: &column_ids(),
             projected_expression_ids: hashbrown::HashMap::new(),
         };
-        add_condition_facts(&mut context, &mut fds, &conditions);
+        add_condition_facts(&context, &mut fds, &conditions);
 
         assert!(fds.constant_cols().has(1));
         assert!(fds.constant_cols().has(2));
@@ -1030,7 +506,7 @@ mod tests {
 
         let mut constant_filter = FdSet::new();
         add_condition_facts(
-            &mut context,
+            &context,
             &mut constant_filter,
             &[Expression::Constant(Constant::new_zero())],
         );

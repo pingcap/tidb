@@ -46,8 +46,8 @@ fn in_decimal_across_scales_compares_numerically() {
             let digits = "123456789".repeat(3);
             let base = format!("{quotient}.{}", &digits[..frac_width as usize]);
             let padded = format!("{base}00");
-            let d0 = Decimal::parse_mysql(&base).0;
-            let d1 = Decimal::parse_mysql(&padded).0;
+            let d0 = Decimal::from_string(&base).0;
+            let d1 = Decimal::from_string(&padded).0;
             // Precondition Go asserts per row: the scales differ...
             assert_ne!(
                 d0.precision_and_frac().1,

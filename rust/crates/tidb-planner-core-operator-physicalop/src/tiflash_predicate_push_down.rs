@@ -287,6 +287,11 @@ pub fn handle_tiflash_predicate_push_down(
     // When the table is small, there is no need to push down the conditions,
     // unless a hint forces their late materialization.
     let small_table = realtime_count <= TIFLASH_DATA_PACK_SIZE as i64;
+    if small_table && !forced_column_ids.is_empty() {
+        // The hint only bypasses the small-table heuristic when late
+        // materialization is enabled.
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_LATE_MATERIALIZATION);
+    }
     let forced_late_materialization = enable_late_materialization && !forced_column_ids.is_empty();
     if (small_table && !forced_late_materialization) || ts.keep_order || ts.filter_condition.is_empty() {
         return;
@@ -398,6 +403,9 @@ pub fn handle_tiflash_predicate_push_down(
     }
 
     // if EnableLateMaterialization is set, try to push down some predicates to table scan
+    if ts.filter_condition.len() > selected_conditions.len() {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_ENABLE_LATE_MATERIALIZATION);
+    }
     if ts.filter_condition.len() > selected_conditions.len() && enable_late_materialization {
         let remaining: Vec<Expression> = ts
             .filter_condition

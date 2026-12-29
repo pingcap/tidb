@@ -26,14 +26,14 @@
 //! keys are ignored, `null` leaves a field at its zero value, and a mistyped
 //! value errors the whole line (the caller then skips it).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io::{BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use chrono::{DateTime, TimeZone, Utc};
+use chrono::TimeZone;
 use tidb_goruntime::chan::{Receiver, Sender, bounded, never};
 use tidb_goruntime::select_biased;
 use tidb_datatype::Datum;
@@ -44,7 +44,6 @@ use tidb_parser::auth::UserIdentity;
 
 use crate::v2::column::{make_column_factories, ColumnFactory, ColumnInfoSource};
 use crate::v2::record::StmtRecord;
-use tidb_execdetails::exec_details::duration_from_i64_nanos;
 use crate::v2::stmtsummary::{time_now, LockedStmtRecord, StmtSummary, StmtWindow};
 
 /// Go `logFileTimeFormat`: depends on lumberjack's `backupTimeFormat`.
@@ -210,7 +209,8 @@ fn send_with_cancel<T>(sender: &Sender<T>, value: T, token: &CancelToken) {
 }
 
 /// Go `stmtTinyRecord`.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct StmtTinyRecord {
     pub(crate) begin: i64,
     pub(crate) end: i64,
@@ -218,374 +218,21 @@ pub(crate) struct StmtTinyRecord {
 
 /// Go `stmtPersistedRecord`: a `StmtRecord` plus the `evicted` flag, exactly
 /// the line shape `StmtLogStorage` writes.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
 pub(crate) struct StmtPersistedRecord {
+    #[serde(flatten)]
     pub(crate) record: StmtRecord,
     pub(crate) evicted: bool,
 }
 
-fn type_error(field: &str, kind: &str) -> String {
-    format!("json: cannot unmarshal {kind} into StmtRecord field {field}")
-}
-
-/// Reads an `i64`, mirroring `encoding/json`: absent or `null` keeps the zero
-/// value; a JSON number is required otherwise.
-fn as_i64(field: &str, value: Option<&serde_json::Value>) -> Result<i64, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(0),
-        Some(serde_json::Value::Number(n)) => n.as_i64().ok_or_else(|| type_error(field, "number")),
-        Some(_) => Err(type_error(field, "non-number value")),
-    }
-}
-
-/// Reads a `u64` like Go's unsigned integer fields.
-fn as_u64(field: &str, value: Option<&serde_json::Value>) -> Result<u64, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(0),
-        Some(serde_json::Value::Number(n)) => n.as_u64().ok_or_else(|| type_error(field, "number")),
-        Some(_) => Err(type_error(field, "non-number value")),
-    }
-}
-
-fn as_i32(field: &str, value: Option<&serde_json::Value>) -> Result<i32, String> {
-    let raw = as_i64(field, value)?;
-    i32::try_from(raw).map_err(|_| type_error(field, "number out of int32 range"))
-}
-
-fn as_u32(field: &str, value: Option<&serde_json::Value>) -> Result<u32, String> {
-    let raw = as_u64(field, value)?;
-    u32::try_from(raw).map_err(|_| type_error(field, "number out of uint32 range"))
-}
-
-fn as_f64(field: &str, value: Option<&serde_json::Value>) -> Result<f64, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(0.0),
-        Some(serde_json::Value::Number(n)) => n.as_f64().ok_or_else(|| type_error(field, "number")),
-        Some(_) => Err(type_error(field, "non-number value")),
-    }
-}
-
-fn as_bool(field: &str, value: Option<&serde_json::Value>) -> Result<bool, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(false),
-        Some(serde_json::Value::Bool(b)) => Ok(*b),
-        Some(_) => Err(type_error(field, "non-bool value")),
-    }
-}
-
-fn as_string(field: &str, value: Option<&serde_json::Value>) -> Result<String, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(String::new()),
-        Some(serde_json::Value::String(s)) => Ok(s.clone()),
-        Some(_) => Err(type_error(field, "non-string value")),
-    }
-}
-
-fn as_string_vec(field: &str, value: Option<&serde_json::Value>) -> Result<Vec<String>, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(Vec::new()),
-        Some(serde_json::Value::Array(items)) => {
-            let mut out = Vec::with_capacity(items.len());
-            for item in items {
-                match item {
-                    serde_json::Value::String(s) => out.push(s.clone()),
-                    serde_json::Value::Null => out.push(String::new()),
-                    _ => return Err(type_error(field, "non-string element")),
-                }
-            }
-            Ok(out)
-        }
-        Some(_) => Err(type_error(field, "non-array value")),
-    }
-}
-
-fn as_string_set(
-    field: &str,
-    value: Option<&serde_json::Value>,
-) -> Result<HashSet<String>, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(HashSet::new()),
-        Some(serde_json::Value::Object(members)) => Ok(members.keys().cloned().collect()),
-        Some(_) => Err(type_error(field, "non-object value")),
-    }
-}
-
-fn as_i64_map(
-    field: &str,
-    value: Option<&serde_json::Value>,
-) -> Result<HashMap<String, i64>, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(HashMap::new()),
-        Some(serde_json::Value::Object(members)) => {
-            let mut out = HashMap::with_capacity(members.len());
-            for (key, item) in members {
-                out.insert(key.clone(), as_i64(field, Some(item))?);
-            }
-            Ok(out)
-        }
-        Some(_) => Err(type_error(field, "non-object value")),
-    }
-}
-
-/// Go's `time.Time` unmarshalling: a quoted RFC 3339 document, `null` as a
-/// no-op.
-fn as_utc_datetime(
-    field: &str,
-    value: Option<&serde_json::Value>,
-) -> Result<DateTime<Utc>, String> {
-    match value {
-        None | Some(serde_json::Value::Null) => Ok(DateTime::<Utc>::default()),
-        Some(serde_json::Value::String(s)) => tidb_go_time_layout::parse_rfc3339(s).map(|t| t.with_timezone(&Utc)),
-        Some(_) => Err(type_error(field, "non-string value")),
-    }
-}
-
-/// Applies one JSON member to the record field it names. Unknown keys are
-/// ignored, exactly like `encoding/json`.
-#[allow(clippy::too_many_lines)]
-fn apply_record_field(
-    record: &mut StmtRecord,
-    key: &str,
-    value: &serde_json::Value,
-) -> Result<(), String> {
-    let member = Some(value);
-    match key {
-        "begin" => record.begin = as_i64(key, member)?,
-        "end" => record.end = as_i64(key, member)?,
-        "schema_name" => record.schema_name = as_string(key, member)?,
-        "digest" => record.digest = as_string(key, member)?,
-        "plan_digest" => record.plan_digest = as_string(key, member)?,
-        "stmt_type" => record.stmt_type = as_string(key, member)?,
-        "normalized_sql" => record.normalized_sql = as_string(key, member)?,
-        "table_names" => record.table_names = as_string(key, member)?,
-        "is_internal" => record.is_internal = as_bool(key, member)?,
-        "binding_sql" => record.binding_sql = as_string(key, member)?,
-        "binding_digest" => record.binding_digest = as_string(key, member)?,
-        "sample_sql" => record.sample_sql = as_string(key, member)?,
-        "charset" => record.charset = as_string(key, member)?,
-        "collation" => record.collation = as_string(key, member)?,
-        "prev_sql" => record.prev_sql = as_string(key, member)?,
-        "sample_plan" => record.sample_plan = as_string(key, member)?,
-        "sample_binary_plan" => record.sample_binary_plan = as_string(key, member)?,
-        "plan_hint" => record.plan_hint = as_string(key, member)?,
-        "index_names" => record.index_names = as_string_vec(key, member)?,
-        "exec_count" => record.exec_count = as_i64(key, member)?,
-        "sum_errors" => record.sum_errors = as_i64(key, member)?,
-        "sum_warnings" => record.sum_warnings = as_i64(key, member)?,
-        "sum_latency" => record.sum_latency = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_latency" => record.max_latency = duration_from_i64_nanos(as_i64(key, member)?),
-        "min_latency" => record.min_latency = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_parse_latency" => record.sum_parse_latency = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_parse_latency" => record.max_parse_latency = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_compile_latency" => {
-            record.sum_compile_latency = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "max_compile_latency" => {
-            record.max_compile_latency = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "sum_num_cop_tasks" => record.sum_num_cop_tasks = as_i64(key, member)?,
-        "max_cop_process_time" => {
-            record.max_cop_process_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "max_cop_process_address" => record.max_cop_process_address = as_string(key, member)?,
-        "max_cop_wait_time" => record.max_cop_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_cop_wait_address" => record.max_cop_wait_address = as_string(key, member)?,
-        "sum_process_time" => record.sum_process_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_process_time" => record.max_process_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_wait_time" => record.sum_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_wait_time" => record.max_wait_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_backoff_time" => record.sum_backoff_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_backoff_time" => record.max_backoff_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_total_keys" => record.sum_total_keys = as_i64(key, member)?,
-        "max_total_keys" => record.max_total_keys = as_i64(key, member)?,
-        "sum_processed_keys" => record.sum_processed_keys = as_i64(key, member)?,
-        "max_processed_keys" => record.max_processed_keys = as_i64(key, member)?,
-        "sum_rocksdb_delete_skipped_count" => {
-            record.sum_rocksdb_delete_skipped_count = as_u64(key, member)?;
-        }
-        "max_rocksdb_delete_skipped_count" => {
-            record.max_rocksdb_delete_skipped_count = as_u64(key, member)?;
-        }
-        "sum_rocksdb_key_skipped_count" => {
-            record.sum_rocksdb_key_skipped_count = as_u64(key, member)?;
-        }
-        "max_rocksdb_key_skipped_count" => {
-            record.max_rocksdb_key_skipped_count = as_u64(key, member)?;
-        }
-        "sum_rocksdb_block_cache_hit_count" => {
-            record.sum_rocksdb_block_cache_hit_count = as_u64(key, member)?;
-        }
-        "max_rocksdb_block_cache_hit_count" => {
-            record.max_rocksdb_block_cache_hit_count = as_u64(key, member)?;
-        }
-        "sum_rocksdb_block_read_count" => {
-            record.sum_rocksdb_block_read_count = as_u64(key, member)?;
-        }
-        "max_rocksdb_block_read_count" => {
-            record.max_rocksdb_block_read_count = as_u64(key, member)?;
-        }
-        "sum_rocksdb_block_read_byte" => {
-            record.sum_rocksdb_block_read_byte = as_u64(key, member)?;
-        }
-        "max_rocksdb_block_read_byte" => {
-            record.max_rocksdb_block_read_byte = as_u64(key, member)?;
-        }
-        "ia_exec_count" => record.ia_exec_count = as_i64(key, member)?,
-        "sum_ia_remote_read_segment_count" => {
-            record.sum_ia_remote_read_segment_count = as_u64(key, member)?;
-        }
-        "max_ia_remote_read_segment_count" => {
-            record.max_ia_remote_read_segment_count = as_u64(key, member)?;
-        }
-        "sum_ia_remote_read_segment_size" => {
-            record.sum_ia_remote_read_segment_size = as_u64(key, member)?;
-        }
-        "max_ia_remote_read_segment_size" => {
-            record.max_ia_remote_read_segment_size = as_u64(key, member)?;
-        }
-        "sum_ia_remote_read_segment_wait_time" => {
-            record.sum_ia_remote_read_segment_wait_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "max_ia_remote_read_segment_wait_time" => {
-            record.max_ia_remote_read_segment_wait_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "commit_count" => record.commit_count = as_i64(key, member)?,
-        "sum_get_commit_ts_time" => {
-            record.sum_get_commit_ts_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "max_get_commit_ts_time" => {
-            record.max_get_commit_ts_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "sum_prewrite_time" => record.sum_prewrite_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_prewrite_time" => record.max_prewrite_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_commit_time" => record.sum_commit_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "max_commit_time" => record.max_commit_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_local_latch_time" => {
-            record.sum_local_latch_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "max_local_latch_time" => {
-            record.max_local_latch_time = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "sum_commit_backoff_time" => record.sum_commit_backoff_time = as_i64(key, member)?,
-        "max_commit_backoff_time" => record.max_commit_backoff_time = as_i64(key, member)?,
-        "sum_resolve_lock_time" => record.sum_resolve_lock_time = as_i64(key, member)?,
-        "max_resolve_lock_time" => record.max_resolve_lock_time = as_i64(key, member)?,
-        "sum_write_keys" => record.sum_write_keys = as_i64(key, member)?,
-        "max_write_keys" => record.max_write_keys = as_i64(key, member)?,
-        "sum_write_size" => record.sum_write_size = as_i64(key, member)?,
-        "max_write_size" => record.max_write_size = as_i64(key, member)?,
-        "sum_prewrite_region_num" => record.sum_prewrite_region_num = as_i64(key, member)?,
-        "max_prewrite_region_num" => record.max_prewrite_region_num = as_i32(key, member)?,
-        "sum_txn_retry" => record.sum_txn_retry = as_i64(key, member)?,
-        "max_txn_retry" => record.max_txn_retry = as_i64(key, member)?,
-        "sum_backoff_times" => record.sum_backoff_times = as_i64(key, member)?,
-        "backoff_types" => record.backoff_types = as_i64_map(key, member)?,
-        "auth_users" => record.auth_users = as_string_set(key, member)?,
-        "sum_mem" => record.sum_mem = as_i64(key, member)?,
-        "max_mem" => record.max_mem = as_i64(key, member)?,
-        "sum_disk" => record.sum_disk = as_i64(key, member)?,
-        "max_disk" => record.max_disk = as_i64(key, member)?,
-        "sum_affected_rows" => record.sum_affected_rows = as_u64(key, member)?,
-        "sum_kv_total" => record.sum_kv_total = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_pd_total" => record.sum_pd_total = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_backoff_total" => record.sum_backoff_total = duration_from_i64_nanos(as_i64(key, member)?),
-        "sum_write_sql_resp_total" => {
-            record.sum_write_sql_resp_total = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "sum_tidb_cpu" => record.sum_tidb_cpu = as_i64(key, member)?,
-        "sum_tikv_cpu" => record.sum_tikv_cpu = as_i64(key, member)?,
-        "sum_result_rows" => record.sum_result_rows = as_i64(key, member)?,
-        "max_result_rows" => record.max_result_rows = as_i64(key, member)?,
-        "min_result_rows" => record.min_result_rows = as_i64(key, member)?,
-        "prepared" => record.prepared = as_bool(key, member)?,
-        "first_seen" => record.first_seen = as_utc_datetime(key, member)?,
-        "last_seen" => record.last_seen = as_utc_datetime(key, member)?,
-        "plan_in_cache" => record.plan_in_cache = as_bool(key, member)?,
-        "plan_cache_hits" => record.plan_cache_hits = as_i64(key, member)?,
-        "plan_in_binding" => record.plan_in_binding = as_bool(key, member)?,
-        "exec_retry_count" => record.exec_retry_count = as_u64(key, member)?,
-        "exec_retry_time" => record.exec_retry_time = duration_from_i64_nanos(as_i64(key, member)?),
-        "keyspace_name" => record.keyspace_name = as_string(key, member)?,
-        "keyspace_id" => record.keyspace_id = as_u32(key, member)?,
-        "resource_group_name" => record.resource_group_name = as_string(key, member)?,
-        "sum_rru" => record.ru.sum_rru = as_f64(key, member)?,
-        "sum_wru" => record.ru.sum_wru = as_f64(key, member)?,
-        "sum_ru_wait_duration" => {
-            record.ru.sum_ru_wait_duration = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "max_rru" => record.ru.max_rru = as_f64(key, member)?,
-        "max_wru" => record.ru.max_wru = as_f64(key, member)?,
-        "max_ru_wait_duration" => {
-            record.ru.max_ru_wait_duration = duration_from_i64_nanos(as_i64(key, member)?);
-        }
-        "plan_cache_unqualified_count" => {
-            record.plan_cache_unqualified_count = as_i64(key, member)?;
-        }
-        "plan_cache_unqualified_last_reason" => {
-            record.plan_cache_unqualified_last_reason = as_string(key, member)?;
-        }
-        "sum_mem_arbitration" => record.sum_mem_arbitration = as_f64(key, member)?,
-        "max_mem_arbitration" => record.max_mem_arbitration = as_f64(key, member)?,
-        "unpacked_bytes_send_tikv_total" => {
-            record.network.unpacked_bytes_sent_tikv_total = as_i64(key, member)?;
-        }
-        "unpacked_bytes_received_tikv_total" => {
-            record.network.unpacked_bytes_received_tikv_total = as_i64(key, member)?;
-        }
-        "unpacked_bytes_send_tikv_cross_zone" => {
-            record.network.unpacked_bytes_sent_tikv_cross_zone = as_i64(key, member)?;
-        }
-        "unpacked_bytes_received_tikv_cross_zone" => {
-            record.network.unpacked_bytes_received_tikv_cross_zone = as_i64(key, member)?;
-        }
-        "unpacked_bytes_send_tiflash_total" => {
-            record.network.unpacked_bytes_sent_tiflash_total = as_i64(key, member)?;
-        }
-        "unpacked_bytes_received_tiflash_total" => {
-            record.network.unpacked_bytes_received_tiflash_total = as_i64(key, member)?;
-        }
-        "unpacked_bytes_send_tiflash_cross_zone" => {
-            record.network.unpacked_bytes_sent_tiflash_cross_zone = as_i64(key, member)?;
-        }
-        "unpacked_bytes_received_tiflash_cross_zone" => {
-            record.network.unpacked_bytes_received_tiflash_cross_zone = as_i64(key, member)?;
-        }
-        "storage_kv" => record.storage_kv = as_bool(key, member)?,
-        "storage_mpp" => record.storage_mpp = as_bool(key, member)?,
-        _ => {}
-    }
-    Ok(())
-}
-
-/// Go `json.Unmarshal(line, &stmtTinyRecord)`.
-pub(crate) fn unmarshal_tiny_record(raw: &[u8]) -> Result<StmtTinyRecord, String> {
-    let value: serde_json::Value =
+/// Go `json.Unmarshal(line, &record)`: a `null` member keeps the field's zero
+/// value.
+fn unmarshal<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    let mut members: serde_json::Map<String, serde_json::Value> =
         serde_json::from_slice(raw).map_err(|error| error.to_string())?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "json: cannot unmarshal into stmtTinyRecord".to_owned())?;
-    Ok(StmtTinyRecord {
-        begin: as_i64("begin", object.get("begin"))?,
-        end: as_i64("end", object.get("end"))?,
-    })
-}
-
-/// Go `json.Unmarshal(line, &stmtPersistedRecord)`.
-pub(crate) fn unmarshal_persisted_record(raw: &[u8]) -> Result<StmtPersistedRecord, String> {
-    let value: serde_json::Value =
-        serde_json::from_slice(raw).map_err(|error| error.to_string())?;
-    let object = value
-        .as_object()
-        .ok_or_else(|| "json: cannot unmarshal into stmtPersistedRecord".to_owned())?;
-    let mut out = StmtPersistedRecord::default();
-    for (key, member) in object {
-        if key == "evicted" {
-            out.evicted = as_bool(key, Some(member))?;
-        } else {
-            apply_record_field(&mut out.record, key, member)?;
-        }
-    }
-    Ok(out)
+    members.retain(|_, member| !member.is_null());
+    serde_json::from_value(serde_json::Value::Object(members)).map_err(|error| error.to_string())
 }
 
 /// Go `stmtFile`: one persisted log file plus its parsed `[begin, end)` span.
@@ -637,7 +284,7 @@ fn parse_begin_ts_and_reseek(file: &mut std::fs::File) -> Result<i64, String> {
             Err(error) if error == "EOF" => return Err(error),
             Err(error) => return Err(error),
         };
-        match unmarshal_tiny_record(&line) {
+        match unmarshal::<StmtTinyRecord>(&line) {
             Ok(parsed) => break parsed,
             Err(_) => continue,
         }
@@ -1018,7 +665,7 @@ impl StmtScanWorker {
     }
 
     fn parse(&self, raw: &[u8]) -> Result<StmtTinyRecord, String> {
-        unmarshal_tiny_record(raw)
+        unmarshal(raw)
     }
 
     fn need_stop(&self, record: StmtTinyRecord) -> bool {
@@ -1070,7 +717,7 @@ impl StmtParseWorker {
 
         let mut rows: Vec<Vec<Datum>> = Vec::with_capacity(lines.len());
         for line in &lines {
-            let record = match unmarshal_persisted_record(line) {
+            let record = match unmarshal::<StmtPersistedRecord>(line) {
                 Ok(record) => record,
                 Err(_) => continue, // ignore invalid lines
             };
@@ -1647,6 +1294,24 @@ pub(crate) mod tests {
     }
 
     /// Go `TestTimeRangeOverlap`.
+    /// The line Go's `marshalStmtRecord` writes for its own
+    /// `GenerateStmtExecInfo4Test` record, read back and written again.
+    #[test]
+    fn a_line_written_by_go_reads_back_as_the_same_record() {
+        let line = include_str!("../../testdata/stmt_record_go.json").trim_end();
+        let StmtPersistedRecord { mut record, evicted } = unmarshal(line.as_bytes()).unwrap();
+        assert!(!evicted);
+        let written = crate::v2::record::marshal_stmt_record(&record).unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), line);
+
+        record.index_names.clear();
+        let written = crate::v2::record::marshal_evicted_stmt_record(&record).unwrap();
+        assert!(String::from_utf8_lossy(&written).contains(r#""index_names":null,"#));
+        let read: StmtPersistedRecord = unmarshal(&written).unwrap();
+        assert!(read.evicted);
+        assert_eq!(read.record, record);
+    }
+
     #[test]
     fn test_time_range_overlap() {
         assert!(!time_range_overlap(1, 2, 3, 4));

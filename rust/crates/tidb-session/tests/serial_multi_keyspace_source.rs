@@ -754,6 +754,14 @@ impl CountingAffinity {
 }
 
 impl tidb_domain_affinity::PdAffinityClient for CountingAffinity {
+    fn get_region_label_rules_by_ids(
+        &self,
+        _ids: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, tidb_domain_affinity::PdHttpError> {
+        self.count();
+        Ok(Vec::new())
+    }
+
     fn create_affinity_groups(
         &self,
         groups: &tidb_domain_affinity::AffinityGroups,
@@ -2747,5 +2755,33 @@ fn each_keyspace_has_its_own_fast_create_table() {
             "select count(*) from information_schema.ddl_jobs where job_type = 'create tables' and table_name like '%t1%'",
         ));
         assert_eq!(merged, [[if setting == "on" { "1" } else { "0" }]], "{keyspace}");
+    }
+}
+
+/// New global hooks must write to the issuing tenant, including when both
+/// tenants have already finished bootstrap.
+#[test]
+fn affinity_and_auto_analyze_settings_belong_to_the_issuing_tenant() {
+    use std::sync::atomic::Ordering::SeqCst;
+    use tidb_session::domain::mock_store::MockTenant;
+
+    if !tidb_config_kerneltype::is_next_gen() {
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let system = MockStoreDomain::create_for_keyspace(tidb_keyspace::SYSTEM).unwrap();
+    let a = MockTenant::open("ks_a", &system, None).unwrap();
+    let b = MockTenant::open("ks_b", &system, None).unwrap();
+    let _node = SharedNode::start();
+    let mut sa = a.new_session().unwrap();
+    let mut sb = b.new_session().unwrap();
+    for (session, limit, dispatch) in [(&mut sa, 17001, "ON"), (&mut sb, 17002, "OFF")] {
+        session.run(&format!("set global tidb_affinity_table_group_max_global_id = {limit}")).unwrap();
+        session.run(&format!("set global tidb_enable_dist_task_auto_analyze = {dispatch}")).unwrap();
+    }
+    for (store, limit, dispatch) in [(&a, 17001, true), (&b, 17002, false)] {
+        let vars = store.scope();
+        assert_eq!(vars.affinity_table_group_max_global_id().load(SeqCst), limit);
+        assert_eq!(vars.enable_dist_task_auto_analyze().load(SeqCst), dispatch);
     }
 }

@@ -60,7 +60,7 @@ pub fn default_field_display_name(
     // `(a)` rewrites to `a`, and `unaryOpToExpression`'s `opcode.Plus` arm
     // returns without touching the stack ("expression (+ a) is equal to a").
     // So `select (a)` and `select +a` are named `a`, like `select a`.
-    if let tidb_ast::Expr::Column(path) = inner_field_expr(expr) {
+    if let tidb_ast::Expr::Column(path) = super::only_full_group_by::get_inner_from_parentheses_and_unary_plus(expr) {
         return path.last().map(ToString::to_string).unwrap_or_default();
     }
     build_projection_field_name_from_expressions(fields, index, expr)
@@ -77,7 +77,7 @@ pub fn build_projection_field_name_from_expressions(
     index: usize,
     expr: &tidb_ast::Expr,
 ) -> String {
-    let inner = inner_field_expr(expr);
+    let inner = super::only_full_group_by::get_inner_from_parentheses_and_unary_plus(expr);
     // `Text()` keeps the client's bytes outside string literals; a byte that
     // is not UTF-8 travels as its `raw_bytes` escape.
     let text = || {
@@ -192,17 +192,6 @@ fn trim_leading_non_graphic(value: &str) -> &str {
     value.trim_start_matches(|c: char| {
         !tidb_mysql::is_range_graph(c) && !tidb_hack::raw_bytes::is_escape(c)
     })
-}
-
-/// Go `getInnerFromParenthesesAndUnaryPlus`: strips enclosing parentheses and
-/// leading unary `+` to reach the expression that decides the column name.
-fn inner_field_expr(expr: &tidb_ast::Expr) -> &tidb_ast::Expr {
-    match expr {
-        tidb_ast::Expr::Paren(inner) | tidb_ast::Expr::Unary(tidb_ast::UnaryOp::Plus, inner) => {
-            inner_field_expr(inner)
-        }
-        other => other,
-    }
 }
 
 /// Go `SpecFieldPattern.ReplaceAllStringFunc(text, TrimComment)`: removes each

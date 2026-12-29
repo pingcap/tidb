@@ -179,7 +179,7 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
                 let interval_start = parser.peek().offset;
                 parser.bump();
                 parser.expect_op("(")?;
-                let expr = parser.parse_expr(prec::BIT_OR)?;
+                let expr = parser.parse_expression(prec::BIT_OR)?;
                 let unit = if !parser.is_op(")") {
                     Some(parser.parse_time_unit()?)
                 } else {
@@ -230,7 +230,7 @@ fn parse_partition_method(parser: &mut Parser, subpartition: bool) -> PResult<Pa
         PartitionType::SYSTEM_TIME => {
             if parser.is_kw(kw::INTERVAL) {
                 parser.bump();
-                method.expr = Some(parser.parse_expr(prec::NONE)?);
+                method.expr = Some(parser.parse_expression(prec::NONE)?);
                 method.unit = Some(parser.parse_time_unit()?);
             } else if parser.is_kw(kw::LIMIT) {
                 parser.bump();
@@ -253,7 +253,7 @@ fn parse_partition_expr(parser: &mut Parser) -> PResult<Expr> {
     if parser.is_op(")") {
         return Err(parser.err_here("invalid empty partition expression"));
     }
-    let expr = parser.parse_expr(prec::BIT_OR)?;
+    let expr = parser.parse_expression(prec::BIT_OR)?;
     parser.expect_op(")")?;
     Ok(expr)
 }
@@ -296,16 +296,13 @@ fn parse_partition_less_than_bound(parser: &mut Parser, position: &str) -> PResu
     parse_parenthesized_partition_bound(parser)
 }
 
-fn parse_partition_less_than_bound_with_source(
+/// A partition bound and its source text from `start`.
+fn parse_bound_with_source(
     parser: &mut Parser,
-    position: &str,
     start: usize,
+    parse_bound: impl FnOnce(&mut Parser) -> PResult<Expr>,
 ) -> PResult<NodeBox<Expr>> {
-    parser.expect_kw(position)?;
-    parser.expect_kw(kw::PARTITION)?;
-    parser.expect_kw(kw::LESS)?;
-    parser.expect_kw(kw::THAN)?;
-    let expr = parse_parenthesized_partition_bound(parser)?;
+    let expr = parse_bound(parser)?;
     let end = parser.peek().offset;
     let mut bound = NodeBox::new(expr);
     if end > start && end <= parser.source.len() {
@@ -317,314 +314,280 @@ fn parse_partition_less_than_bound_with_source(
 
 fn parse_parenthesized_partition_bound(parser: &mut Parser) -> PResult<Expr> {
     parser.expect_op("(")?;
-    let expr = parser.parse_expr(prec::BIT_OR)?;
+    let expr = parser.parse_expression(prec::BIT_OR)?;
     parser.expect_op(")")?;
     Ok(expr)
 }
 
-/// Recognizes every partition-owned `ALTER TABLE` action before consuming a
-/// token. `None` is therefore a strict no-op for the outer DDL dispatcher.
+/// Go `parseAlterPartitionAction`, with the partition forms of Go's
+/// `parseAlterAdd`, `parseAlterDrop` and `parseAlterPartition`. `None` consumes
+/// nothing.
 pub(super) fn parse_alter_partition_action(
     parser: &mut Parser,
 ) -> PResult<Option<AlterPartitionAction>> {
-    if let Some(action) = super::alter::repartition::parse(parser)? {
-        return Ok(Some(action));
-    }
-    if parser.is_kw(kw::FIRST) {
-        let start = parser.peek().offset;
-        let expr = parse_partition_less_than_bound_with_source(parser, "FIRST", start)?;
-        let if_exists = if parser.is_kw(kw::IF) {
+    let next = |word| parser.is_kw_at(1, word);
+    match parser.peek().keyword {
+        kw::PARTITION if next(kw::BY) => return super::alter::repartition::parse(parser),
+        kw::PARTITION => parse_alter_partition(parser),
+        kw::ADD if next(kw::PARTITION) => parse_alter_add_partition(parser),
+        kw::DROP if next(kw::PARTITION) => parse_alter_drop_partition(parser),
+        kw::FIRST => parse_first_partition(parser),
+        kw::LAST => parse_last_partition(parser),
+        kw::MERGE if next(kw::FIRST) => parse_merge_first_partition(parser),
+        kw::EXCHANGE => parse_exchange_partition(parser),
+        kw::REORGANIZE => parse_alter_reorganize(parser),
+        kw::COALESCE => parse_coalesce_partition(parser),
+        kw::TRUNCATE => {
             parser.bump();
-            parser.expect_kw(kw::EXISTS)?;
-            true
-        } else {
-            false
-        };
-        return Ok(Some(AlterPartitionAction::FirstPartitionLessThan {
-            expr,
-            if_exists,
-        }));
-    }
-    if parser.is_kw(kw::LAST) {
-        let start = parser.peek().offset;
-        let expr = parse_partition_less_than_bound_with_source(parser, "LAST", start)?;
-        let no_write_to_binlog = parse_no_write_to_binlog(parser);
-        warn_no_write_to_binlog(parser, no_write_to_binlog);
-        return Ok(Some(AlterPartitionAction::LastPartitionLessThan {
-            expr,
-            no_write_to_binlog,
-        }));
-    }
-    if parser.is_kw(kw::MERGE) && parser.is_kw_at(1, kw::FIRST) {
-        let start = parser.peek().offset;
-        parser.bump();
-        let expr = parse_partition_less_than_bound_with_source(parser, "FIRST", start)?;
-        return Ok(Some(AlterPartitionAction::MergeFirstPartitionLessThan {
-            expr,
-        }));
-    }
-    if parser.is_kw(kw::PARTITION) {
-        parser.bump();
-        let partition = parser.parse_identifier()?;
-        if parser.peek().kind == TokenKind::Ident {
-            return Ok(Some(AlterPartitionAction::SetAffinityPolicy {
-                partition,
-                policy: parser.parse_affinity_policy_literal()?,
-                no_backslash_escapes: parser.no_backslash_escapes,
-            }));
+            parser.expect_kw(kw::PARTITION)?;
+            let (all, names) = parse_all_or_partition_name_list(parser)?;
+            Ok(AlterPartitionAction::Truncate { all, names })
         }
-        if parser.is_kw(kw::ATTRIBUTES) {
+        kw::CHECK => {
             parser.bump();
-            if parser.is_op("=") {
-                parser.bump();
-            }
-            let attributes = if parser.is_kw(kw::DEFAULT) {
-                parser.bump();
-                None
-            } else {
-                let token = parser.peek().clone();
-                if token.kind != TokenKind::Str {
-                    return Err(
-                        parser.err_here("expected partition ATTRIBUTES string literal or DEFAULT")
-                    );
-                }
-                parser.bump();
-                Some(parser.decode_string(&token.text))
-            };
-            return Ok(Some(AlterPartitionAction::SetAttributes {
-                partition,
-                attributes,
-            }));
+            parser.expect_kw(kw::PARTITION)?;
+            let (all, names) = parse_all_or_partition_name_list(parser)?;
+            parser.warn_near_next("The CHECK PARTITIONING clause is parsed but not implement yet.");
+            Ok(AlterPartitionAction::Check { all, names })
         }
-        let mut options = Vec::new();
-        while let Some(option) = parser.parse_part_def_option()? {
-            options.push(option);
+        kw::IMPORT if next(kw::PARTITION) => {
+            let (all, names) = parse_partition_tablespace(parser)?;
+            parser.warn_near_next(
+                "The IMPORT PARTITION TABLESPACE clause is parsed but ignored by all storage engines.",
+            );
+            Ok(AlterPartitionAction::ImportTablespace { all, names })
         }
-        return Ok(Some(AlterPartitionAction::SetOptions {
+        kw::DISCARD if next(kw::PARTITION) => {
+            let (all, names) = parse_partition_tablespace(parser)?;
+            parser.warn_near_next(
+                "The DISCARD PARTITION TABLESPACE clause is parsed but ignored by all storage engines.",
+            );
+            Ok(AlterPartitionAction::DiscardTablespace { all, names })
+        }
+        // `SPLIT PRIMARY KEY|INDEX ...` splits regions, not partitions.
+        kw::SPLIT if next(kw::MAXVALUE) => parse_split_max_value_partition(parser),
+        kw::REMOVE if next(kw::PARTITIONING) => {
+            parser.bump();
+            parser.bump();
+            Ok(AlterPartitionAction::RemovePartitioning)
+        }
+        kw::REBUILD => parse_partition_maintenance(parser, PartitionMaintenanceOp::Rebuild),
+        kw::OPTIMIZE => parse_partition_maintenance(parser, PartitionMaintenanceOp::Optimize),
+        kw::REPAIR => parse_partition_maintenance(parser, PartitionMaintenanceOp::Repair),
+        _ => return Ok(None),
+    }
+    .map(Some)
+}
+
+/// `ALL` or the named partitions.
+fn parse_all_or_partition_name_list(parser: &mut Parser) -> PResult<(bool, Vec<String>)> {
+    if parser.is_kw(kw::ALL) {
+        parser.bump();
+        return Ok((true, Vec::new()));
+    }
+    Ok((false, parse_partition_name_list(parser)?))
+}
+
+fn parse_partition_tablespace(parser: &mut Parser) -> PResult<(bool, Vec<String>)> {
+    parser.bump();
+    parser.expect_kw(kw::PARTITION)?;
+    let partitions = parse_all_or_partition_name_list(parser)?;
+    parser.expect_kw(kw::TABLESPACE)?;
+    Ok(partitions)
+}
+
+fn parse_partition_maintenance(
+    parser: &mut Parser,
+    operation: PartitionMaintenanceOp,
+) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.expect_kw(kw::PARTITION)?;
+    let no_write_to_binlog = parser.accept_no_write_to_binlog();
+    let (all, names) = parse_all_or_partition_name_list(parser)?;
+    Ok(AlterPartitionAction::Maintain {
+        operation,
+        no_write_to_binlog,
+        all,
+        names,
+    })
+}
+
+/// Go `parseAlterPartition`, but for `PARTITION BY`.
+fn parse_alter_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    let partition = parser.parse_identifier()?;
+    if parser.peek().kind == TokenKind::Ident {
+        return Ok(AlterPartitionAction::SetAffinityPolicy {
             partition,
-            options,
-        }));
+            policy: parser.parse_affinity_policy_literal()?,
+            no_backslash_escapes: parser.no_backslash_escapes,
+        });
     }
-    if parser.is_kw(kw::ADD) && parser.is_kw_at(1, kw::PARTITION) {
+    if parser.is_kw(kw::ATTRIBUTES) {
         parser.bump();
-        parser.bump();
-        let if_not_exists = if parser.is_kw(kw::IF) {
-            parser.bump();
-            parser.expect_kw(kw::NOT)?;
-            parser.expect_kw(kw::EXISTS)?;
-            true
-        } else {
-            false
-        };
-        let no_write_to_binlog = parse_no_write_to_binlog(parser);
-        let spec = if parser.is_kw(kw::PARTITIONS) {
-            parser.bump();
-            AddPartitionSpec::Count(parser.parse_length_num()?)
-        } else if parser.is_op("(") {
-            parser.bump();
-            let mut definitions = vec![parse_partition_definition(parser)?];
-            while parser.is_op(",") {
-                parser.bump();
-                definitions.push(parse_partition_definition(parser)?);
-            }
-            parser.expect_op(")")?;
-            AddPartitionSpec::Definitions(definitions)
-        } else {
-            // Go's `parseAlterAdd` accepts the empty payload.  It leaves both
-            // `Num` and `PartDefinitions` at their zero values, and the AST
-            // restore consequently emits the bare `ADD PARTITION` action.
-            AddPartitionSpec::Count(0)
-        };
-        warn_no_write_to_binlog(parser, no_write_to_binlog);
-        return Ok(Some(AlterPartitionAction::Add {
-            if_not_exists,
-            no_write_to_binlog,
-            spec,
-        }));
-    }
-    if parser.is_kw(kw::DROP) && parser.is_kw_at(1, kw::PARTITION) {
-        parser.bump();
-        parser.bump();
-        let if_exists = if parser.is_kw(kw::IF) {
-            parser.bump();
-            parser.expect_kw(kw::EXISTS)?;
-            true
-        } else {
-            false
-        };
-        return Ok(Some(AlterPartitionAction::Drop {
-            if_exists,
-            names: parse_partition_name_list(parser)?,
-        }));
-    }
-    if parser.is_kw(kw::EXCHANGE) {
-        parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let partition = parser.parse_identifier()?;
-        parser.expect_kw(kw::WITH)?;
-        parser.expect_kw(kw::TABLE)?;
-        let table = parser.parse_table_name()?;
-        let with_validation = if parser.is_kw(kw::WITHOUT) {
-            parser.bump();
-            parser.expect_kw(kw::VALIDATION)?;
-            false
-        } else {
-            if parser.is_kw(kw::WITH) {
-                parser.bump();
-                parser.expect_kw(kw::VALIDATION)?;
-            }
-            true
-        };
-        return Ok(Some(AlterPartitionAction::Exchange {
+        let attributes =
+            parser.parse_eq_default_or_string("expected partition ATTRIBUTES string literal or DEFAULT")?;
+        return Ok(AlterPartitionAction::SetAttributes {
             partition,
-            table,
-            with_validation,
-        }));
+            attributes,
+        });
     }
-    if parser.is_kw(kw::REORGANIZE) {
+    let mut options = Vec::new();
+    while let Some(option) = parser.parse_part_def_option()? {
+        options.push(option);
+    }
+    Ok(AlterPartitionAction::SetOptions {
+        partition,
+        options,
+    })
+}
+
+fn parse_alter_add_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.bump();
+    let if_not_exists = parser.parse_if_not_exists()?;
+    let no_write_to_binlog = parser.accept_no_write_to_binlog();
+    let spec = if parser.is_kw(kw::PARTITIONS) {
         parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let no_write_to_binlog = parse_no_write_to_binlog(parser);
-        if is_action_end(parser) {
-            return Ok(Some(AlterPartitionAction::Reorganize {
-                no_write_to_binlog,
-                names: Vec::new(),
-                definitions: Vec::new(),
-            }));
-        }
-        let names = parse_partition_name_list(parser)?;
-        parser.expect_kw(kw::INTO)?;
-        parser.expect_op("(")?;
+        AddPartitionSpec::Count(parser.parse_length_num()?)
+    } else if parser.is_op("(") {
+        parser.bump();
         let mut definitions = vec![parse_partition_definition(parser)?];
         while parser.is_op(",") {
             parser.bump();
             definitions.push(parse_partition_definition(parser)?);
         }
         parser.expect_op(")")?;
-        return Ok(Some(AlterPartitionAction::Reorganize {
-            no_write_to_binlog,
-            names,
-            definitions,
-        }));
-    }
-    if parser.is_kw(kw::COALESCE) {
+        AddPartitionSpec::Definitions(definitions)
+    } else {
+        // Go's `parseAlterAdd` accepts the empty payload.  It leaves both
+        // `Num` and `PartDefinitions` at their zero values, and the AST
+        // restore consequently emits the bare `ADD PARTITION` action.
+        AddPartitionSpec::Count(0)
+    };
+    warn_no_write_to_binlog(parser, no_write_to_binlog);
+    Ok(AlterPartitionAction::Add {
+        if_not_exists,
+        no_write_to_binlog,
+        spec,
+    })
+}
+
+fn parse_alter_drop_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.bump();
+    let if_exists = parser.parse_if_exists()?;
+    Ok(AlterPartitionAction::Drop {
+        if_exists,
+        names: parse_partition_name_list(parser)?,
+    })
+}
+
+fn parse_first_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    let start = parser.peek().offset;
+    let expr = parse_bound_with_source(parser, start, |parser| parse_partition_less_than_bound(parser, "FIRST"))?;
+    let if_exists = parser.parse_if_exists()?;
+    Ok(AlterPartitionAction::FirstPartitionLessThan {
+        expr,
+        if_exists,
+    })
+}
+
+fn parse_last_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    let start = parser.peek().offset;
+    let expr = parse_bound_with_source(parser, start, |parser| parse_partition_less_than_bound(parser, "LAST"))?;
+    let no_write_to_binlog = parser.accept_no_write_to_binlog();
+    warn_no_write_to_binlog(parser, no_write_to_binlog);
+    Ok(AlterPartitionAction::LastPartitionLessThan {
+        expr,
+        no_write_to_binlog,
+    })
+}
+
+/// Go `parseMergeFirstPartition`.
+fn parse_merge_first_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    let start = parser.peek().offset;
+    parser.bump();
+    let expr = parse_bound_with_source(parser, start, |parser| parse_partition_less_than_bound(parser, "FIRST"))?;
+    Ok(AlterPartitionAction::MergeFirstPartitionLessThan {
+        expr,
+    })
+}
+
+fn parse_exchange_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.expect_kw(kw::PARTITION)?;
+    let partition = parser.parse_identifier()?;
+    parser.expect_kw(kw::WITH)?;
+    parser.expect_kw(kw::TABLE)?;
+    let table = parser.parse_table_name()?;
+    let with_validation = if parser.is_kw(kw::WITHOUT) {
         parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let no_write_to_binlog = parse_no_write_to_binlog(parser);
-        let count = parser.parse_length_num()?;
-        warn_no_write_to_binlog(parser, no_write_to_binlog);
-        return Ok(Some(AlterPartitionAction::Coalesce {
-            no_write_to_binlog,
-            count,
-        }));
-    }
-    if parser.is_kw(kw::TRUNCATE) {
-        parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let all = parser.is_kw(kw::ALL);
-        let names = if all {
+        parser.expect_kw(kw::VALIDATION)?;
+        false
+    } else {
+        if parser.is_kw(kw::WITH) {
             parser.bump();
-            Vec::new()
-        } else {
-            parse_partition_name_list(parser)?
-        };
-        return Ok(Some(AlterPartitionAction::Truncate { all, names }));
-    }
-    if parser.is_kw(kw::CHECK) {
-        parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let all = parser.is_kw(kw::ALL);
-        let names = if all {
-            parser.bump();
-            Vec::new()
-        } else {
-            parse_partition_name_list(parser)?
-        };
-        parser.warn_near_next("The CHECK PARTITIONING clause is parsed but not implement yet.");
-        return Ok(Some(AlterPartitionAction::Check { all, names }));
-    }
-    if parser.is_kw(kw::IMPORT) && parser.is_kw_at(1, kw::PARTITION) {
-        parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let all = parser.is_kw(kw::ALL);
-        let names = if all {
-            parser.bump();
-            Vec::new()
-        } else {
-            parse_partition_name_list(parser)?
-        };
-        parser.expect_kw(kw::TABLESPACE)?;
-        parser.warn_near_next(
-            "The IMPORT PARTITION TABLESPACE clause is parsed but ignored by all storage engines.",
-        );
-        return Ok(Some(AlterPartitionAction::ImportTablespace { all, names }));
-    }
-    if parser.is_kw(kw::DISCARD) && parser.is_kw_at(1, kw::PARTITION) {
-        parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let all = parser.is_kw(kw::ALL);
-        let names = if all {
-            parser.bump();
-            Vec::new()
-        } else {
-            parse_partition_name_list(parser)?
-        };
-        parser.expect_kw(kw::TABLESPACE)?;
-        parser.warn_near_next(
-            "The DISCARD PARTITION TABLESPACE clause is parsed but ignored by all storage engines.",
-        );
-        return Ok(Some(AlterPartitionAction::DiscardTablespace { all, names }));
-    }
-    // `SPLIT PRIMARY KEY|INDEX ...` belongs to the region-splitting parser
-    // outside this partition-action envelope. Claim only the Go
-    // `SPLIT MAXVALUE PARTITION` production here; consuming every `SPLIT`
-    // token would steal those unrelated ALTER statements.
-    if parser.is_kw(kw::SPLIT) && parser.is_kw_at(1, kw::MAXVALUE) {
-        parser.bump();
-        parser.expect_kw(kw::MAXVALUE)?;
-        let start = parser.peek().offset;
-        parser.expect_kw(kw::PARTITION)?;
-        parser.expect_kw(kw::LESS)?;
-        parser.expect_kw(kw::THAN)?;
-        let mut expr = NodeBox::new(parse_partition_expr(parser)?);
-        let end = parser.peek().offset;
-        if end > start && end <= parser.source.len() {
-            expr.set_text(None, &parser.source.as_bytes()[start..end]);
+            parser.expect_kw(kw::VALIDATION)?;
         }
-        expr.set_origin_text_position(start);
-        return Ok(Some(AlterPartitionAction::SplitMaxValuePartition { expr }));
-    }
-    if parser.is_kw(kw::REMOVE) && parser.is_kw_at(1, kw::PARTITIONING) {
-        parser.bump();
-        parser.expect_kw(kw::PARTITIONING)?;
-        return Ok(Some(AlterPartitionAction::RemovePartitioning));
-    }
-    if parser.is_kw(kw::REBUILD) || parser.is_kw(kw::OPTIMIZE) || parser.is_kw(kw::REPAIR) {
-        let operation = if parser.is_kw(kw::REBUILD) {
-            PartitionMaintenanceOp::Rebuild
-        } else if parser.is_kw(kw::OPTIMIZE) {
-            PartitionMaintenanceOp::Optimize
-        } else {
-            PartitionMaintenanceOp::Repair
-        };
-        parser.bump();
-        parser.expect_kw(kw::PARTITION)?;
-        let no_write_to_binlog = parse_no_write_to_binlog(parser);
-        let all = parser.is_kw(kw::ALL);
-        let names = if all {
-            parser.bump();
-            Vec::new()
-        } else {
-            parse_partition_name_list(parser)?
-        };
-        return Ok(Some(AlterPartitionAction::Maintain {
-            operation,
+        true
+    };
+    Ok(AlterPartitionAction::Exchange {
+        partition,
+        table,
+        with_validation,
+    })
+}
+
+/// Go `parseAlterReorganize`.
+fn parse_alter_reorganize(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.expect_kw(kw::PARTITION)?;
+    let no_write_to_binlog = parser.accept_no_write_to_binlog();
+    if is_action_end(parser) {
+        return Ok(AlterPartitionAction::Reorganize {
             no_write_to_binlog,
-            all,
-            names,
-        }));
+            names: Vec::new(),
+            definitions: Vec::new(),
+        });
     }
-    Ok(None)
+    let names = parse_partition_name_list(parser)?;
+    parser.expect_kw(kw::INTO)?;
+    parser.expect_op("(")?;
+    let mut definitions = vec![parse_partition_definition(parser)?];
+    while parser.is_op(",") {
+        parser.bump();
+        definitions.push(parse_partition_definition(parser)?);
+    }
+    parser.expect_op(")")?;
+    Ok(AlterPartitionAction::Reorganize {
+        no_write_to_binlog,
+        names,
+        definitions,
+    })
+}
+
+fn parse_coalesce_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.expect_kw(kw::PARTITION)?;
+    let no_write_to_binlog = parser.accept_no_write_to_binlog();
+    let count = parser.parse_length_num()?;
+    warn_no_write_to_binlog(parser, no_write_to_binlog);
+    Ok(AlterPartitionAction::Coalesce {
+        no_write_to_binlog,
+        count,
+    })
+}
+
+fn parse_split_max_value_partition(parser: &mut Parser) -> PResult<AlterPartitionAction> {
+    parser.bump();
+    parser.expect_kw(kw::MAXVALUE)?;
+    let start = parser.peek().offset;
+    parser.expect_kw(kw::PARTITION)?;
+    parser.expect_kw(kw::LESS)?;
+    parser.expect_kw(kw::THAN)?;
+    let expr = parse_bound_with_source(parser, start, parse_partition_expr)?;
+    Ok(AlterPartitionAction::SplitMaxValuePartition { expr })
 }
 
 fn parse_partition_definition(parser: &mut Parser) -> PResult<PartitionDefinition> {
@@ -713,7 +676,7 @@ fn parse_partition_less_than_value(parser: &mut Parser) -> PResult<PartitionValu
         parser.bump();
         return Ok(PartitionValue::MaxValue);
     }
-    Ok(PartitionValue::Expr(parser.parse_expr(prec::BIT_OR)?))
+    Ok(PartitionValue::Expr(parser.parse_expression(prec::BIT_OR)?))
 }
 
 /// Go `DefaultOrExpression`, where a row expression is a tuple of values.
@@ -727,7 +690,7 @@ fn parse_partition_value(parser: &mut Parser) -> PResult<PartitionValue> {
     if parser.is_kw(kw::MAXVALUE) {
         return Err(parser.err_here("MAXVALUE is not valid in VALUES IN"));
     }
-    Ok(match parser.parse_expr(prec::BIT_OR)? {
+    Ok(match parser.parse_expression(prec::BIT_OR)? {
         Expr::Row(values) => PartitionValue::Tuple(values),
         expr => PartitionValue::Expr(expr),
     })
@@ -735,15 +698,6 @@ fn parse_partition_value(parser: &mut Parser) -> PResult<PartitionValue> {
 
 pub(super) fn parse_partition_name_list(parser: &mut Parser) -> PResult<Vec<String>> {
     parser.parse_identifier_list()
-}
-
-pub(super) fn parse_no_write_to_binlog(parser: &mut Parser) -> bool {
-    if parser.is_kw(kw::NO_WRITE_TO_BINLOG) || parser.is_kw(kw::LOCAL) {
-        parser.bump();
-        true
-    } else {
-        false
-    }
 }
 
 fn warn_no_write_to_binlog(parser: &mut Parser, present: bool) {

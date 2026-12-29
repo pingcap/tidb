@@ -359,6 +359,20 @@ impl TxnManager {
         &mut self.events
     }
 
+    /// Go `finishStmt`'s `StmtCommit`, or `StmtRollback` for a failed
+    /// statement, of a valid transaction: a read-only statement has neither.
+    pub(crate) fn record_finish_stmt(&mut self, read_only: bool, failed: bool) {
+        let valid = self.current().and_then(|txn| txn.start_ts_if_active()).is_some();
+        if read_only || !valid {
+            return;
+        }
+        if failed {
+            self.events.on_stmt_rollback();
+        } else {
+            self.events.on_stmt_commit();
+        }
+    }
+
     /// Go `txnManager`'s slow transaction log events.
     #[cfg(test)]
     pub(crate) fn events(&self) -> &TxnEvents {
@@ -789,14 +803,8 @@ impl TxnManager {
     /// the statement ctx the transaction's requests report through.
     #[must_use]
     pub fn statement_transaction_options(session: &Session) -> SessionTransactionOptions {
-        session.txn_options_from_vars()
-            .with_statement_kv_context(session.statement_kv_context_cell())
-            .with_temporary_tables(session.temporary_table_ids())
-            .with_guarantee_linearizability(session.guarantee_linearizability())
+        Self::implicit_statement_options(session)
             .with_low_resolution_tso(session.vars().use_low_resolution_tso())
-            .with_kill_signal(session.kv_kill_signal())
-            .with_lifecycle_hooks(session.commit_lifecycle_hooks())
-            .with_commit_hook(session.commit_hook())
     }
 
     /// Go `PrepareTxnCtx` for `autocommit = 0`: enters the transaction when the
@@ -1163,6 +1171,20 @@ impl TxnManager {
         record_abort_txn_duration(session, pessimistic, created);
     }
 
+    /// Rolls back an autocommit transaction refused before its commit.
+    fn abandon_autocommit_txn(&mut self, session: &mut Session, transaction: Box<dyn OpenClusterTransaction>) {
+        self.pin = None;
+        self.buffer
+            .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
+        let _ = transaction.rollback();
+        self.buffer.reset();
+        session.clear_txn_writes();
+        session.reset_txn_fair_locking();
+        if let Some(observer) = session.transaction_observer() {
+            observer.finished();
+        }
+    }
+
     /// Go `CommitTxn` of an autocommit statement's transaction.
     fn commit_autocommit_txn(
         &mut self,
@@ -1177,6 +1199,11 @@ impl TxnManager {
             .filter(|transaction| transaction.start_ts_if_active().is_some() || !self.buffer.is_empty());
         // Go's autocommit `CommitTxn`, which a failed commit has run too.
         session.set_txn_isolation_level_one_shot_state_for_next_txn();
+        let runaway = session.statement_runaway.write_checker();
+        let nothing_written = |runaway: Option<Arc<dyn tidb_kv::WriteRunawayChecker>>| {
+            runaway.map_or(Ok(()), |runaway| runaway.before_commit(Default::default()))
+                .map_err(|error| tidb_terror::MysqlError::from_terror(&error))
+        };
         let Some(mut transaction) = transaction else {
             // Go `doCommitWithRetry` returns for a transaction that is not
             // valid: a statement that entered none staged nothing (a write
@@ -1184,7 +1211,7 @@ impl TxnManager {
             debug_assert!(self.buffer.is_empty(), "writes staged outside a transaction");
             self.autocommit_txn_bytes = 0;
             session.finish_txn_fair_locking(true);
-            return Ok(());
+            return nothing_written(runaway);
         };
         let write_details = self.buffer_write_details();
         self.autocommit_txn_bytes = write_details.0.unsigned_abs();
@@ -1198,7 +1225,15 @@ impl TxnManager {
             self.buffer.reset();
             session.publish_table_delta();
             session.finish_txn_fair_locking(true);
-            return Ok(());
+            return nothing_written(runaway);
+        }
+        // Go `doCommit` under `WriteChecker.CommitContext`: the execution was
+        // cancelled after its last request.
+        if let Some(runaway) = runaway.filter(|runaway| runaway.execution().is_cancelled()) {
+            self.abandon_autocommit_txn(session, transaction);
+            return Err(crate::statement_lifecycle::handle_pending_sql_killer_signal(session)
+                .or_else(|| runaway.execution_error().err().map(|error| MysqlError::from_terror(&error)))
+                .unwrap_or_else(|| MysqlError::unknown("context canceled")));
         }
         // Go `autoCommitAfterStmt` -> `LazyTxn.Commit`: the transaction is
         // committing from here on.
@@ -1210,16 +1245,7 @@ impl TxnManager {
         // Go `session.CommitTxn` (`pkg/session/session.go:544-554`): re-check
         // read-only mode before committing a non-read-only autocommit txn.
         if self.has_pending_writes() && session.is_restricted_by_read_only_mode() {
-            self.pin = None;
-            self.buffer
-                .set_memory_footprint_change_hook(std::sync::Arc::new(|_: u64| {}));
-            let _ = transaction.rollback();
-            self.buffer.reset();
-            session.clear_txn_writes();
-            session.reset_txn_fair_locking();
-            if let Some(observer) = session.transaction_observer() {
-                observer.finished();
-            }
+            self.abandon_autocommit_txn(session, transaction);
             return Err(
                 tidb_terror::MysqlError::from_terror(&tidb_plannererrors::ERR_SQLIN_READ_ONLY_MODE),
             );
@@ -1666,6 +1692,9 @@ pub(crate) struct TxnEvents {
     /// a statement once in `ExecuteStmt`, where a query here starts its
     /// provider again when it opens.
     stmt_started: bool,
+    /// A plan is built outside a statement's execution (a PREPARE's), which
+    /// Go's `finishStmt` does not end.
+    building: bool,
 }
 
 /// A transaction event's text: a fixed name, or a statement's SQL shared
@@ -1839,14 +1868,23 @@ impl TxnEvents {
         self.record_event("stmt end".into());
     }
 
+    /// Marks the start or the end of a build no `finishStmt` follows.
+    pub(crate) fn set_building(&mut self, building: bool) {
+        self.building = building;
+    }
+
     /// Go `OnStmtCommit`'s event.
     pub(crate) fn on_stmt_commit(&mut self) {
-        self.record_event("stmt commit".into());
+        if !self.building {
+            self.record_event("stmt commit".into());
+        }
     }
 
     /// Go `OnStmtRollback`'s event.
     pub(crate) fn on_stmt_rollback(&mut self) {
-        self.record_event("stmt rollback".into());
+        if !self.building {
+            self.record_event("stmt rollback".into());
+        }
     }
 
     /// Go `OnTxnEnd`'s events: a transaction that took at least

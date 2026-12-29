@@ -30,14 +30,13 @@
 //!
 //! # What this owns, and what it does not
 //!
-//! Sampling is [`crate::row_sample_collector`]'s. Persistence -- the
+//! Sampling is [`crate::row_sampler`]'s. Persistence -- the
 //! per-bucket count *delta* `mysql.stats_buckets` stores, the blob a bound is
 //! converted to -- belongs to the writer, because it is a property of the
 //! table, not of the histogram. [`crate::histogram::Bucket::count`] below is
 //! cumulative, exactly as Go's in-memory `Bucket.Count` is.
 
 use std::borrow::{Borrow, Cow};
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use tidb_chunk::column::VAR_ELEM_LEN;
@@ -46,9 +45,10 @@ use tidb_charset::Collation;
 use tidb_generic::BoundedMinHeap;
 use tidb_memory::Tracker;
 
+use crate::analyze::HistogramOptions;
 use crate::cmsketch::TopN;
 use crate::correlation::calc_correlation;
-use crate::go_stable_sort::go_stable_sort_by;
+use tidb_goruntime::go_pdqsort::go_sort_stable_func_by;
 use crate::histogram::Histogram;
 use crate::histogram_allocation::bound_type_size;
 
@@ -220,57 +220,6 @@ impl Drop for BuilderMemoryBuffer {
     }
 }
 
-/// The knobs `ANALYZE ... WITH n BUCKETS, m TOPN` sets.
-#[derive(Clone, Copy, Debug)]
-pub struct BuildOptions {
-    /// `WITH n BUCKETS`, or the session default.
-    pub num_buckets: isize,
-    /// `WITH m TOPN`, or the session default.
-    pub num_topn: isize,
-    /// Go `vardef.AnalyzeDefaultNumBuckets` / `AnalyzeDefaultNumTopN` of the
-    /// keyspace the statistics are built for (multi-keyspace design §6.3):
-    /// a size equal to its default keeps the pruning heuristics on.
-    pub defaults: AnalyzeDefaults,
-}
-
-/// A keyspace's `tidb_analyze_default_num_buckets` / `_topn`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnalyzeDefaults {
-    /// Go `vardef.AnalyzeDefaultNumBuckets`.
-    pub num_buckets: u64,
-    /// Go `vardef.AnalyzeDefaultNumTopN`.
-    pub num_topn: u64,
-}
-
-impl AnalyzeDefaults {
-    /// The values of the keyspace the thread works for
-    /// ([`tidb_vardef::snapshot::current`]).
-    #[must_use]
-    pub fn current() -> Self {
-        Self::of(&tidb_vardef::snapshot::current())
-    }
-
-    /// The values of `vardef`'s keyspace.
-    #[must_use]
-    pub fn of(vardef: &tidb_vardef::VardefSnapshot) -> Self {
-        Self {
-            num_buckets: vardef.analyze_default_num_buckets().load(Ordering::SeqCst),
-            num_topn: vardef.analyze_default_num_top_n().load(Ordering::SeqCst),
-        }
-    }
-}
-
-impl Default for BuildOptions {
-    fn default() -> Self {
-        let defaults = AnalyzeDefaults::current();
-        Self {
-            num_buckets: defaults.num_buckets as isize,
-            num_topn: defaults.num_topn as isize,
-            defaults,
-        }
-    }
-}
-
 /// Go `TopNWithRange`: a TopN candidate plus the run of the sorted sample
 /// array it occupies, so the histogram pass can skip exactly those rows
 /// without searching for them.
@@ -333,11 +282,6 @@ impl SequentialRangeChecker {
             None => false,
         }
     }
-}
-
-/// Go `isAnalyzeDefaultValue`.
-const fn is_analyze_default_value(value: isize, default_value: u64) -> bool {
-    value >= 0 && value as u64 == default_value
 }
 
 /// What `processTopNValue` weighs a candidate against: the size asked for,
@@ -434,7 +378,7 @@ fn prune_topn_item(
 pub fn build_hist_and_topn(
     id: i64,
     collector: &SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
 ) -> HistogramAndTopN {
     let mut samples: Vec<_> = collector.samples.iter().collect();
@@ -458,7 +402,7 @@ pub fn build_hist_and_topn(
 pub fn try_build_hist_and_topn<E>(
     id: i64,
     collector: &SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     mut compared_bytes: impl FnMut(&SampleItem, bool) -> Result<Vec<u8>, E>,
 ) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
@@ -481,7 +425,7 @@ pub fn try_build_hist_and_topn<E>(
 pub fn build_hist_and_top_n<E>(
     id: i64,
     collector: &mut SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     compared_bytes: impl FnMut(&SampleItem, bool) -> ComparedBytesResult<E>,
 ) -> Result<HistogramAndTopN, HistogramBuildError<E>> {
@@ -492,7 +436,7 @@ pub fn build_hist_and_top_n<E>(
 pub fn try_build_hist_and_topn_tracked<E>(
     id: i64,
     collector: &mut SampleCollector,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     tracker: Option<Arc<Tracker>>,
     mut compared_bytes: impl FnMut(&SampleItem, bool) -> ComparedBytesResult<E>,
@@ -551,7 +495,7 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     mut histogram: Histogram,
     samples: &mut [S],
     count: i64,
-    options: BuildOptions,
+    options: HistogramOptions,
     is_column: bool,
     tracker: Option<Arc<Tracker>>,
     mut compared_bytes: impl for<'a> FnMut(&'a SampleItem, bool) -> SampleEncoding<'a, E>,
@@ -572,19 +516,14 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     // `numBuckets`, so a negative value cannot reach Go's later `<= 0`
     // return. Only zero reaches that branch.
     sort_builder_samples(samples).map_err(HistogramBuildError::Compare)?;
-    assert!(
-        options.num_buckets >= 0,
-        "histogram bucket count cannot be negative"
-    );
-    histogram = new_built_histogram(&histogram, samples, is_column, options.num_buckets as usize);
+    // Go `numBuckets, numTopN := int(opts.NumBuckets), int(opts.NumTopN)`.
+    let (num_buckets, num_topn) = (options.num_buckets as isize, options.num_top_n as isize);
+    assert!(num_buckets >= 0, "histogram bucket count cannot be negative");
+    histogram = new_built_histogram(&histogram, samples, is_column, num_buckets as usize);
 
     let sample_num = samples.len() as i64;
     let sample_factor = count as f64 / sample_num as f64;
-    let num_topn = options.num_topn;
-    let allow_pruning = is_analyze_default_value(
-        num_topn,
-        options.defaults.num_topn,
-    );
+    let allow_pruning = options.allow_top_n_pruning;
     let policy = TopNPolicy {
         num_topn,
         allow_pruning,
@@ -684,7 +623,7 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
         topn.append_owned(std::mem::take(&mut item.encoded).into_owned(), scaled);
     }
 
-    if have_all_ndv || options.num_buckets == 0 {
+    if have_all_ndv || num_buckets == 0 {
         return Ok(HistogramAndTopN {
             histogram,
             topn: Some(topn),
@@ -695,16 +634,11 @@ fn build_hist_and_topn_from_samples<S: Borrow<SampleItem>, E>(
     let samples_excluding_topn = sample_num - topn_sample_count;
     if samples_excluding_topn > 0 {
         let remaining_ndv = ndv - len_topn;
-        let mut num_buckets = options.num_buckets as i64;
+        let mut num_buckets = num_buckets as i64;
         // Nothing was pruned away, so there is no skew left for the buckets
         // to describe, and asking for 256 of them would only split a smooth
         // distribution into noise.
-        if len_topn < num_topn as i64
-            && is_analyze_default_value(
-                options.num_buckets,
-                options.defaults.num_buckets,
-            )
-        {
+        if len_topn < num_topn as i64 && options.allow_bucket_reduction {
             num_buckets = (remaining_ndv / BUCKET_NDV_DIVISOR).max(1).min(num_buckets);
         }
         let mut checker = SequentialRangeChecker::new(&pruned);
@@ -958,7 +892,7 @@ fn compare_sample_values(left: &Datum, right: &Datum) -> Result<std::cmp::Orderi
 fn sort_builder_samples<S: Borrow<SampleItem>>(samples: &mut [S]) -> Result<(), DatumValueError> {
     // Go `sortSampleItems` keeps the first compare error.
     let mut error = None;
-    go_stable_sort_by(samples, |left, right| {
+    go_sort_stable_func_by(samples, |left, right| {
         match compare_sample_values(&left.borrow().value, &right.borrow().value) {
             Ok(ordering) => ordering,
             Err(found) => {

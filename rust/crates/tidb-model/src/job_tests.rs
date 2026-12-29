@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::serde_helpers::GoJsonMerge;
 use super::*;
 
 use crate::go_any::ColumnDefaultValue;
@@ -168,21 +169,11 @@ fn timezone_cache_has_pointer_identity_and_receiver_decode_keeps_it() {
 fn runtime_slices_and_job_wrapper_are_source_shallow() {
     let mut multi = MultiSchemaInfo::default();
     assert!(!multi.sub_jobs.is_allocated());
-    assert!(!multi.add_columns.is_allocated());
 
-    multi.add_columns = GoSharedSlice::from_vec_with_capacity(vec![CiString::new("a")], 3);
+    multi.sub_jobs = GoSharedPointerSlice::from_handles(vec![Some(GoShared::new(SubJob::default()))]);
     let copied = multi.clone();
-    assert!(multi.add_columns.backing_ptr_eq(&copied.add_columns));
-    assert_eq!(copied.add_columns.capacity(), 3);
-    multi.add_columns.set(0, CiString::new("changed"));
-    assert_eq!(copied.add_columns.get(0).original(), "changed");
-
-    let foreign = AddForeignKeyInfo {
-        name: CiString::new("fk"),
-        columns: GoSharedSlice::from_vec_with_capacity(vec![CiString::new("a")], 2),
-    };
-    let foreign_copy = foreign.clone();
-    assert!(foreign.columns.backing_ptr_eq(&foreign_copy.columns));
+    multi.sub_jobs.get(0).unwrap().write().schema_version = 7;
+    assert_eq!(copied.sub_jobs.get(0).unwrap().read().schema_version, 7);
 
     let job = GoShared::new(Job {
         id: 7,
@@ -551,6 +542,10 @@ fn involving_schema_alias_normalization_and_validation_are_source_shaped() {
                 policy: GoString::from("PolicyName"),
                 ..Default::default()
             },
+            InvolvingSchemaInfo {
+                affinity_table_group: GoString::from("GroupName"),
+                ..Default::default()
+            },
         ],
         4,
     );
@@ -565,20 +560,24 @@ fn involving_schema_alias_normalization_and_validation_are_source_shaped() {
     assert_eq!(returned.get(0).database, "testdb");
     assert_eq!(returned.get(0).table, "t1");
     assert_eq!(returned.get(1).policy, "policyname");
+    assert_eq!(returned.get(2).affinity_table_group, "groupname");
     assert!(job.check_involving_schema_info().is_ok());
 
-    let invalid = Job {
-        involving_schema_info: GoSharedSlice::from_vec(vec![InvolvingSchemaInfo {
-            policy: GoString::from("p"),
-            resource_group: GoString::from("r"),
+    for (policy, affinity_table_group) in [("p", ""), ("", "g")] {
+        let invalid = Job {
+            involving_schema_info: GoSharedSlice::from_vec(vec![InvolvingSchemaInfo {
+                policy: GoString::from(policy),
+                resource_group: GoString::from("r"),
+                affinity_table_group: GoString::from(affinity_table_group),
+                ..Default::default()
+            }]),
             ..Default::default()
-        }]),
-        ..Default::default()
-    };
-    assert!(invalid
-        .check_involving_schema_info()
-        .unwrap_err()
-        .contains("only one type"));
+        };
+        assert!(invalid
+            .check_involving_schema_info()
+            .unwrap_err()
+            .contains("must involve only one type of object"));
+    }
 
     let fallback = Job {
         schema_name: GoString::from("db"),
@@ -649,4 +648,20 @@ fn arbitrary_job_strings_and_signed_sql_mode_round_trip() {
     assert!(encoded.contains(r#""query":"a\ufffd\u003c""#));
     assert!(encoded.contains(r#""bdr_role":"\ufffd""#));
     assert!(encoded.contains(r#""sql_mode":-9223372036854775808"#));
+}
+
+/// Go `Job.String` prints the start time with `%s` of a `time.Time`: the
+/// zone by its offset and its name.
+#[test]
+fn a_job_prints_its_start_time_as_go_does() {
+    // The zone is resolved once; nextest runs each test in its own process.
+    std::env::set_var("TZ", "Asia/Shanghai");
+    for (millis, time) in [
+        (0, "1970-01-01 08:00:00 +0800 CST"),
+        (1_792_512_051_740, "2026-10-21 00:00:51.74 +0800 CST"),
+    ] {
+        let job = Job { start_ts: millis << 18, ..Default::default() };
+        let printed = job.to_string();
+        assert!(printed.contains(&format!(", start time: {time}, Err:<nil>, ")), "{printed}");
+    }
 }

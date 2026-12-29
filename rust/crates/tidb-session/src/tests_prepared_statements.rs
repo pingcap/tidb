@@ -1127,6 +1127,35 @@ fn a_cached_update_walks_its_statement_once() {
     tk.must_query("select id, k from t order by id").check(["1 21", "2 102", "3 1003"]);
 }
 
+/// Go `adjustCachedPlan` counts one hit for a cached plan whatever its
+/// ranges evaluate: a function of parameters is no miss.
+#[test]
+fn a_cached_range_over_a_function_of_parameters_counts_one_hit() {
+    use tidb_param::PreparedValue::SignedLongLong;
+    let mut tk = crate::testkit::TestKit::new();
+    tk.must_exec("create table t (a int, b int, primary key (a, b))");
+    tk.must_exec("insert into t values (1, 1), (1, 2), (1, 3), (1, 4)");
+    let (id, _, _, err) = tk.prepare_stmt("select b from t where a = ? and b < ? and b >= ? - ?");
+    assert!(err.is_none());
+    let run = |tk: &mut crate::testkit::TestKit, below: i64, rows: &[&str]| {
+        let (result, err) = tk.execute_prepared_stmt(
+            id,
+            &[SignedLongLong(1), SignedLongLong(below), SignedLongLong(below), SignedLongLong(2)],
+        );
+        assert!(err.is_none());
+        result.sort().check(rows);
+    };
+    run(&mut tk, 3, &["1", "2"]);
+    for (below, rows) in [(4, ["2", "3"]), (5, ["3", "4"]), (3, ["1", "2"])] {
+        let hits = tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get();
+        let misses = tidb_planner_core_metrics::plan_cache_miss_counter(false).get();
+        run(&mut tk, below, &rows);
+        assert_eq!(tidb_planner_core_metrics::get_plan_cache_hit_counter(false).get() - hits, 1.0);
+        assert_eq!(tidb_planner_core_metrics::plan_cache_miss_counter(false).get() - misses, 0.0);
+        tk.must_query("select @@last_plan_from_cache").check(["1"]);
+    }
+}
+
 #[test]
 fn a_repeated_point_update_with_a_cast_assignment_hits_the_plan_cache() {
     use tidb_param::PreparedValue::{SignedLongLong, String as Text};

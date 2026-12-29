@@ -841,17 +841,6 @@ impl MemTableReader {
         self.decoder.decode_record(&self.ctx, key_bytes(key), value).map(|(_, row)| row)
     }
 
-    /// Go `expression.EvalBool(m.ctx.GetExprCtx().GetEvalCtx(),
-    /// m.conditions, mutableRow.ToRow())`.
-    fn admits(&self, row: &[Datum]) -> Result<bool, MemReaderError> {
-        if self.conditions.is_empty() {
-            return Ok(true);
-        }
-        let mutable_row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(row);
-        let (matched, _) = tidb_executor_join::joiner::eval_bool(&self.ctx, &self.conditions, mutable_row.to_row())?;
-        Ok(matched)
-    }
-
     /// Go `memTableReader.getMemRows` (:434).
     pub fn get_mem_rows<S: MemBufferSource>(
         &mut self,
@@ -862,7 +851,7 @@ impl MemTableReader {
         let this = &*self;
         iter_txn_mem_buffer(source, &self.kv_ranges, self.desc, |key, value| {
             let row = this.decoder.decode_record(&this.ctx, key_bytes(key), value).map(|(_, row)| row)?;
-            if !this.admits(&row)? {
+            if !admits(&this.ctx, &this.conditions, &row)? {
                 return Ok(());
             }
             added_rows.push(row);
@@ -926,7 +915,7 @@ impl<S: MemBufferSource> MemRowsIter for MemRowsIterForTable<'_, S> {
                 continue;
             }
             let row = self.reader.decode_record(&key, &value)?;
-            if !self.reader.admits(&row)? {
+            if !admits(&self.reader.ctx, &self.reader.conditions, &row)? {
                 continue;
             }
             return Ok(Some(row));
@@ -1128,17 +1117,6 @@ impl MemIndexReader {
         Ok(row)
     }
 
-    /// Go `expression.EvalBool(m.ctx.GetExprCtx().GetEvalCtx(),
-    /// m.conditions, mutableRow.ToRow())`.
-    fn admits(&self, row: &[Datum]) -> Result<bool, MemReaderError> {
-        if self.conditions.is_empty() {
-            return Ok(true);
-        }
-        let mutable_row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(row);
-        let (matched, _) = tidb_executor_join::joiner::eval_bool(&self.ctx, &self.conditions, mutable_row.to_row())?;
-        Ok(matched)
-    }
-
     /// Whether a GLOBAL index entry belongs to a partition this read wants:
     /// Go `memRowsIterForIndex.Next` (:995).
     fn global_entry_is_wanted(&self, value: &[u8]) -> Result<bool, MemReaderError> {
@@ -1174,7 +1152,7 @@ impl MemIndexReader {
                 Ok(())
             })?;
             for row in collected {
-                if self.admits(&row)? {
+                if admits(&self.ctx, &self.conditions, &row)? {
                     added_rows.push(row);
                 }
             }
@@ -1263,7 +1241,7 @@ impl<S: MemBufferSource> MemRowsIter for MemRowsIterForIndex<'_, S> {
                 continue;
             }
             let row = self.reader.decode_index_key_value(&key, &value)?;
-            if !self.reader.admits(&row)? {
+            if !admits(&self.reader.ctx, &self.reader.conditions, &row)? {
                 continue;
             }
             return Ok(Some(row));
@@ -1497,6 +1475,17 @@ impl MemIndexMergeReader {
             "getMemRowsHandle has not been implemented for memIndexMergeReader",
         ))
     }
+}
+
+/// Go `expression.EvalBool(m.ctx.GetExprCtx().GetEvalCtx(),
+/// m.conditions, mutableRow.ToRow())`.
+fn admits(ctx: &crate::StmtContext, conditions: &[tidb_expr::expression::Expression], row: &[Datum]) -> Result<bool, MemReaderError> {
+    if conditions.is_empty() {
+        return Ok(true);
+    }
+    let mutable_row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(row);
+    let (matched, _) = tidb_executor_join::joiner::eval_bool(ctx, conditions, mutable_row.to_row())?;
+    Ok(matched)
 }
 
 /// Go's `slices.SortFunc(m.addedRows, m.compare)` calls (:177, :459, :1133).

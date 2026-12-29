@@ -988,7 +988,7 @@ pub fn check_column_attributes(field_type: &FieldType) -> Result<(), ColumnAttri
             tidb_datatype::check_vector_dim_valid(dimensions)
                 .map_err(|error| ColumnAttributeError::InvalidVectorDimension(error.to_string()))?;
         }
-        FieldTypeCode::Geometry => return Err(ColumnAttributeError::Geometry),
+        FieldTypeCode::Geometry if !tidb_datatype::geometry_enabled() => return Err(ColumnAttributeError::Geometry),
         _ => {}
     }
     Ok(())

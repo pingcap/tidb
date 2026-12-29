@@ -272,13 +272,13 @@ impl Refresher {
     /// Go `ProcessDMLChangesForTest`'s production operation.
     pub fn process_dml_changes(&self) {
         if self.jobs.is_initialized() {
-            let _ = self.jobs.process_dml_changes();
+            self.jobs.process_dml_changes();
         }
     }
 
     /// Go `RequeueMustRetryJobsForTest`'s production operation.
     pub fn requeue_must_retry_jobs(&self) {
-        let _ = self.jobs.requeue_must_retry_jobs();
+        self.jobs.requeue_must_retry_jobs();
     }
 
     /// Go `IsQueueInitializedForTest`.
@@ -315,11 +315,13 @@ mod tests {
     use tidb_goruntime::chan as mpsc;
     use std::time::Duration;
     use tidb_stats_handle_autoanalyze_priorityqueue::{
-        AnalysisJobContext, PriorityQueueSource, QueueInventory, TableLookup,
+        AnalysisJobContext, PriorityQueueSource, QueueSession, TableLookup,
     };
+    use tidb_model::{GoShared, TableInfo};
+    use tidb_stats::Table;
 
     struct EmptySource {
-        inventory_reads: AtomicUsize,
+        session_reads: AtomicUsize,
         version: AtomicU64,
     }
 
@@ -350,6 +352,7 @@ mod tests {
             &self,
             _stats_version: i32,
             _need_version_rewrite_warning: bool,
+            _table_id: i64,
             _sql: &str,
             _arguments: &[String],
         ) -> bool {
@@ -362,21 +365,47 @@ mod tests {
     }
 
     impl PriorityQueueSource for EmptySource {
-        fn next_check_version_with_offset(&self) -> u64 {
+        fn get_next_check_version_with_offset(&self) -> u64 {
             self.version.fetch_add(1, Ordering::SeqCst)
         }
 
-        fn queue_inventory(&self) -> Result<QueueInventory, String> {
-            self.inventory_reads.fetch_add(1, Ordering::SeqCst);
-            Ok(QueueInventory {
-                tables: Vec::new(),
-                locked_table_ids: HashSet::new(),
+        fn queue_session(&self) -> Result<QueueSession, String> {
+            self.session_reads.fetch_add(1, Ordering::SeqCst);
+            Ok(QueueSession {
+                locked_tables: HashSet::new(),
                 prune_mode: PartitionPruneMode::Dynamic,
                 auto_analyze_ratio: 0.5,
-                requested_version: 2,
+                analyze_version: 2,
                 current_ts: 0,
-                auto_analyze_min_count: 0,
             })
+        }
+
+        fn get_start_ts(&self) -> Result<u64, String> {
+            Ok(0)
+        }
+
+        fn iter_user_tables(
+            &self,
+            _current_ts: u64,
+            _visit: &mut (dyn FnMut(&TableInfo) + Send),
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn stats_cache_values(&self) -> Vec<Arc<Table>> {
+            Vec::new()
+        }
+
+        fn stats_cache_get(&self, _table_id: i64) -> Option<Arc<Table>> {
+            None
+        }
+
+        fn get_non_pseudo_physical_table_stats(&self, _physical_id: i64) -> Option<Arc<Table>> {
+            None
+        }
+
+        fn table_info_by_id(&self, _physical_id: i64) -> Option<GoShared<TableInfo>> {
+            None
         }
     }
 
@@ -502,7 +531,7 @@ mod tests {
     #[test]
     fn source_refresher_initializes_before_window_and_rebuilds_on_settings_change() {
         let source = Arc::new(EmptySource {
-            inventory_reads: AtomicUsize::new(0),
+            session_reads: AtomicUsize::new(0),
             version: AtomicU64::new(1),
         });
         let queue = AnalysisPriorityQueue::new(source.clone());
@@ -514,13 +543,13 @@ mod tests {
         outside.end_time = outside.start_time.clone();
         assert!(!refresher.analyze_highest_priority_tables(&outside));
         assert!(refresher.is_queue_initialized_for_test());
-        assert_eq!(source.inventory_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(source.session_reads.load(Ordering::SeqCst), 1);
 
         let mut changed = parameters();
         changed.auto_analyze_ratio = "0.2".to_owned();
         changed.prune_mode = PartitionPruneMode::Static;
         assert!(!refresher.analyze_highest_priority_tables(&changed));
-        assert_eq!(source.inventory_reads.load(Ordering::SeqCst), 2);
+        assert_eq!(source.session_reads.load(Ordering::SeqCst), 2);
         assert_eq!(refresher.len(), 0);
         refresher.close();
     }
@@ -528,7 +557,7 @@ mod tests {
     #[test]
     fn source_refresher_rejects_invalid_window_after_initializing() {
         let source = Arc::new(EmptySource {
-            inventory_reads: AtomicUsize::new(0),
+            session_reads: AtomicUsize::new(0),
             version: AtomicU64::new(1),
         });
         let queue = AnalysisPriorityQueue::new(source);

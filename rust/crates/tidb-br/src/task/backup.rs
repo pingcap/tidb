@@ -258,39 +258,21 @@ fn mw(m: &mut Arc<MetaWriter>) -> &mut MetaWriter {
     Arc::get_mut(m).expect("no backup step holds the meta writer")
 }
 
-/// The cleanups Go defers in `RunBackup`, run in reverse order.
-#[derive(Default)]
-struct Defers(Vec<Box<dyn FnOnce()>>);
-
-impl Defers {
-    fn push(&mut self, f: impl FnOnce() + 'static) {
-        self.0.push(Box::new(f));
-    }
-}
-
-impl Drop for Defers {
-    fn drop(&mut self) {
-        while let Some(f) = self.0.pop() {
-            f();
-        }
-    }
-}
-
 /// Go `RunBackup`: a snapshot backup of the tables `cfg`'s filter matches
 /// to `cfg.storage`, inside the calling thread.
 ///
 /// # Errors
 /// Any step's error; the backup is not usable then.
+#[allow(clippy::too_many_lines)]
 pub fn run_backup(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupConfig) -> Result<()> {
     cfg.adjust();
-    let res = run_backup_inner(c, g, cmd_name, cfg);
-    crate::summary::summary(cmd_name);
-    res
-}
-
-#[allow(clippy::too_many_lines)]
-fn run_backup_inner(c: &Context, g: &dyn Glue, cmd_name: &str, cfg: &mut BackupConfig) -> Result<()> {
-    let mut defers = Defers::default();
+    let keyspace = cfg.config.keyspace_name.clone();
+    tidb_config::config_tree::config::update_global(|conf| conf.keyspace_name = keyspace);
+    let mut defers = super::common::Defers::default();
+    {
+        let cmd_name = cmd_name.to_owned();
+        defers.push(move || crate::summary::summary(&cmd_name));
+    }
     let (ctx, cancel) = Context::with_cancel_cause(c);
     {
         let cancel = cancel.clone();

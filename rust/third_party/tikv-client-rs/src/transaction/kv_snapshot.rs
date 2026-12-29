@@ -14,7 +14,7 @@ use crate::pd::{PdClient, PdRpcClient};
 use crate::proto::kvrpcpb;
 use crate::proto::pdpb::Timestamp;
 use crate::request::{EncodeKeyspace, KeyMode, Keyspace, TruncateKeyspace};
-use crate::resource_control::ResourceGroupControllerHandle;
+use crate::resource_control::{ResourceControlContextProvider, ResourceGroup, ResourceGroupControllerHandle};
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::{snapshot_cache_entry_size, SNAPSHOT_CACHE_SIZE_LIMIT};
 use crate::transaction::transaction::{
@@ -91,6 +91,7 @@ struct KvSnapshotMu {
     variables: Arc<Variables>,
     resource_group_name: Option<String>,
     snapshot_resource_group_name: Option<String>,
+    resource_context: Option<ResourceControlContextProvider>,
     resource_control: Option<ResourceGroupControllerHandle>,
     ru_details: Option<Arc<crate::RuDetails>>,
     exec_details: Option<Arc<crate::util::ExecDetails>>,
@@ -116,6 +117,13 @@ struct KvSnapshotMu {
 }
 
 impl KvSnapshotMu {
+    fn resource_group(&self) -> ResourceGroup<'_> {
+        ResourceGroup {
+            name: self.snapshot_resource_group_name.as_deref().or(self.resource_group_name.as_deref()),
+            provider: self.resource_context.as_ref(),
+        }
+    }
+
     /// Drops the cached chains so the next read builds them from the
     /// current settings.
     fn refresh_read_interceptors(&mut self) {
@@ -328,6 +336,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 variables: crate::kv::default_variables(),
                 resource_group_name: None,
                 snapshot_resource_group_name: None,
+                resource_context: None,
                 resource_control: None,
                 ru_details: None,
                 exec_details: None,
@@ -401,6 +410,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 variables: crate::kv::default_variables(),
                 resource_group_name: None,
                 snapshot_resource_group_name: None,
+                resource_context: None,
                 resource_control: None,
                 ru_details: None,
                 exec_details: None,
@@ -492,10 +502,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                     mu.caller_context.as_ref(),
                     mu.timestamp.version(),
                 );
-                let rg_name = mu
-                    .snapshot_resource_group_name
-                    .as_deref()
-                    .or(mu.resource_group_name.as_deref());
+                let resource_group = mu.resource_group();
                 // `UpdateSnapshotCache` needs the key the request takes; a
                 // read at `MaxUint64` reads the latest data and is not cached.
                 let cache_key = (mu.timestamp.version() != u64::MAX).then(|| key.clone());
@@ -509,7 +516,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         Some(mu.get_interceptors_ref()),
                         mu.runtime_stats.as_ref(),
                         &mu.variables,
-                        rg_name,
+                        resource_group,
                         mu.resource_control.as_ref(),
                         mu.ru_details.as_ref(),
                         mu.priority,
@@ -645,10 +652,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                 // constructing/moving an owned 800B+ `PointGet` or cloning strings
                 // when no user-supplied callbacks or client-span scopes are active.
                 let replica_read_config = mu.replica_read_config.clone();
-                let rg_name = mu
-                    .snapshot_resource_group_name
-                    .as_deref()
-                    .or(mu.resource_group_name.as_deref());
+                let resource_group = mu.resource_group();
                 let build_run_entry = || {
                     PointGet::run_entry_borrowed(
                         self.store.rpc.clone(),
@@ -659,7 +663,7 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
                         Some(mu.get_interceptors_ref()),
                         mu.runtime_stats.as_ref(),
                         &mu.variables,
-                        rg_name,
+                        resource_group,
                         mu.resource_control.as_ref(),
                         mu.ru_details.as_ref(),
                         mu.priority,
@@ -1019,11 +1023,8 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
             rpc_interceptor: Some(mu.get_interceptors()),
             runtime_stats: mu.runtime_stats.clone(),
             variables: mu.variables.clone(),
-            resource_group_name: mu
-                .snapshot_resource_group_name
-                .as_deref()
-                .or(mu.resource_group_name.as_deref())
-                .map(str::to_owned),
+            resource_group_name: mu.resource_group().name.map(str::to_owned),
+            resource_context: mu.resource_context.clone(),
             resource_control: mu.resource_control.clone(),
             ru_details: mu.ru_details.clone(),
             priority: mu.priority,
@@ -1259,6 +1260,12 @@ impl<PdC: PdClient> KvSnapshot<PdC> {
     pub fn set_snapshot_resource_group_name(&self, name: Option<String>) {
         let mut mu = self.write_mu();
         mu.snapshot_resource_group_name = name;
+    }
+
+    /// client-go `KVSnapshot.SetResourceControlContextProvider`: asked before
+    /// a read batch is admitted.
+    pub fn set_resource_control_context_provider(&self, provider: Option<ResourceControlContextProvider>) {
+        self.write_mu().resource_context = provider;
     }
 
     /// See [`crate::Transaction::set_resource_group_name`].

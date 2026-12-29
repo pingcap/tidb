@@ -138,7 +138,7 @@ pub fn validate_snapshot_with_gc_safe_point(
 ) -> Result<(), Error> {
     if safe_point_ts > snapshot_ts {
         return Err(Error::SnapshotTooOld {
-            safe_point_time: format_tso_in_process_location(safe_point_ts),
+            safe_point_time: tidb_model::ts_convert_2_time(safe_point_ts).to_string(),
         });
     }
     Ok(())
@@ -172,12 +172,6 @@ pub fn get_gc_safe_point<C: Context>(ctx: &mut C) -> Result<u64, Error<C::Error>
 
 fn go_time_to_ts(value: chrono::DateTime<chrono::FixedOffset>) -> u64 {
     tikv_client::oracle::go_time_to_ts(std::time::SystemTime::from(value))
-}
-
-/// Go `model.TSConvert2Time(tso).String()`: the TSO's physical milliseconds
-/// as a `time.Local` value, printed by `time.Time.String()`.
-fn format_tso_in_process_location(tso: u64) -> String {
-    tidb_go_time_layout::go_unix_milli_string(tidb_model::GoTime::from_tso(tso).unix_milli())
 }
 
 #[cfg(test)]

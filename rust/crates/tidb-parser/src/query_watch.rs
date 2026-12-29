@@ -24,7 +24,7 @@ use tidb_lexer::kw;
 use crate::{prec, PResult, Parser};
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_query_watch(&mut self) -> PResult<tidb_ast::AdminStmt> {
+    pub(crate) fn parse_query_watch_stmt(&mut self) -> PResult<tidb_ast::AdminStmt> {
         self.expect_kw(kw::QUERY)?;
         self.expect_kw(kw::WATCH)?;
         if self.is_kw(kw::ADD) {
@@ -45,7 +45,7 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::RESOURCE)?;
             self.expect_kw(kw::GROUP)?;
             if self.at_user_variable() {
-                QueryWatchRemoveTarget::ResourceGroupExpr(self.parse_prefix(prec::UNARY)?)
+                QueryWatchRemoveTarget::ResourceGroupExpr(self.parse_prefix_expr(prec::UNARY)?)
             } else {
                 QueryWatchRemoveTarget::ResourceGroup(self.parse_resource_group_name()?)
             }
@@ -60,7 +60,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.expect_kw(kw::GROUP)?;
             let option = if self.at_user_variable() {
-                QueryWatchOption::ResourceGroupExpr(self.parse_prefix(prec::UNARY)?)
+                QueryWatchOption::ResourceGroupExpr(self.parse_prefix_expr(prec::UNARY)?)
             } else {
                 QueryWatchOption::ResourceGroup(self.parse_resource_group_name()?)
             };
@@ -91,7 +91,7 @@ impl<'sql> Parser<'sql> {
         };
         Ok(QueryWatchOption::Text(QueryWatchTextOption {
             watch_type,
-            pattern: self.parse_expr(prec::UNARY)?,
+            pattern: self.parse_expression(prec::UNARY)?,
             type_specified,
         }))
     }

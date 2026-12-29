@@ -771,20 +771,17 @@ impl Ver2Coster {
         let (Some(left_stats), Some(right_stats)) = (left.stats_info(), right.stats_info()) else {
             return self.get_cardinality(left) * self.get_cardinality(right);
         };
-        let skew = self.session.group_ndv_skew_ratio;
-        let estimate = tidb_planner_cardinality::join::join_key_estimate;
         let (left_na_keys, right_na_keys) = tidb_planner_core_operator_logicalop::join::get_na_join_keys(na_conditions);
         tidb_planner_cardinality::join::estimate_full_join_row_count(
-            &tidb_planner_cardinality::join::FullJoinRowCountInput {
-                left_row_count: left_stats.row_count(),
-                right_row_count: right_stats.row_count(),
-                is_cartesian: false,
-                left_join_keys: estimate(left_keys, left_stats, skew),
-                right_join_keys: estimate(right_keys, right_stats, skew),
-                left_non_equi_keys: estimate(&left_na_keys, left_stats, skew),
-                right_non_equi_keys: estimate(&right_na_keys, right_stats, skew),
-                join_reorder_threshold: self.session.join_reorder_threshold,
-            },
+            false,
+            left_stats,
+            right_stats,
+            left_keys,
+            right_keys,
+            &left_na_keys,
+            &right_na_keys,
+            self.session.group_ndv_skew_ratio,
+            self.session.join_reorder_threshold,
         )
     }
 }

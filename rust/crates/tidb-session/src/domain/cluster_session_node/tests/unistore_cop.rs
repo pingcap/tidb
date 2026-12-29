@@ -48,6 +48,8 @@ mod aggregates;
 mod add_unique_index_duplicates;
 mod alter_table_answers;
 mod analyzetest;
+mod autoanalyze_cross_keyspace;
+mod autoanalyze_dispatch;
 mod batch_dml;
 mod chunk_allocator;
 mod column_defaults;
@@ -108,6 +110,39 @@ mod fix_a32;
 mod fix_a33;
 mod fix_a34;
 mod fix_a35;
+mod fix_a36;
+mod fix_a37;
+mod fix_a38;
+mod fix_a39;
+mod fix_a40;
+mod fix_a41;
+mod fix_a42;
+mod fix_a43;
+mod fix_a44;
+mod fix_a45;
+mod fix_a46;
+mod fix_a47;
+mod fix_a48;
+mod fix_a49;
+mod fix_a50;
+mod fix_a51;
+mod fix_a52;
+mod fix_a53;
+mod fix_a54;
+mod fix_a55;
+mod fix_a56;
+mod fix_a57;
+mod fix_a58;
+mod fix_a59;
+mod fix_a60;
+mod fix_a61;
+mod fix_a62;
+mod fix_a63;
+mod fix_a64;
+mod fix_a65;
+mod fix_a66;
+mod fix_a67;
+mod fix_a68;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;
@@ -149,6 +184,7 @@ mod predicate_pushdown;
 mod prepared_answers;
 mod prepared_params;
 mod prepared_values;
+mod priorityqueue;
 mod query_results;
 mod primary_keys;
 mod repair_table;
@@ -159,6 +195,7 @@ mod plan_answers;
 mod plan_costs;
 mod plan_enumeration;
 mod planner_core_tests;
+mod privileges_test;
 mod query_answers;
 mod select_answers;
 mod server_answers;
@@ -178,6 +215,7 @@ mod tiflash_attach;
 mod tiflash_partition;
 mod trace_events;
 mod transaction_tests;
+mod db_integration_test;
 mod starter_bootstrap_file;
 mod statement_edges;
 mod statement_locks;
@@ -221,6 +259,10 @@ pub(super) fn cop_backed_stack_with_config(
     f: impl FnOnce(&mut tidb_domain_core::node_config::NodeConfig),
 ) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>) {
     update_config_for_nextgen();
+    // The statement summary's interval starts with the test: at a half hour of
+    // the wall clock the current interval's rows would leave it.
+    tidb_stmtsummary::statement_summary::STMT_SUMMARY_BY_DIGEST_MAP
+        .set_begin_time_for_cur_interval(tidb_goruntime::time::unix_now());
     crate::domain::mock_store::shorten_waits_for_test();
     let mut config = tidb_domain_core::node_config::NodeConfig::with_defaults(
         |config| {
@@ -231,6 +273,13 @@ pub(super) fn cop_backed_stack_with_config(
     )
     .expect("node config");
     f(&mut config);
+    // The statistics refresh looks back five leases for tables saved out of
+    // the order of their versions (`GetNextCheckVersionWithOffset`): with a
+    // zero lease its tick during an ANALYZE of partitions loses those saved
+    // after it with an older version. Such tests refresh when they ask to.
+    let _no_tick = (config.stats_lease == tidb_domain_core::node_config::StatsLease::Zero).then(|| {
+        tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/domain/skipPeriodicStatsRefresh", "return(true)")
+    });
     let users = Arc::new(
         ConfiguredUserStore::parse(&format!("root\t%\tmysql_native_password\t{ABC_HASH}\n"))
             .expect("configured user store"),
@@ -267,6 +316,14 @@ pub(super) fn update_config_for_nextgen() {
 /// resources from the DXF nodes (`initJobReorgMetaFromVariables`).
 pub(super) fn start_dist_task_loop_on_next_gen(stack: &mut UnistoreClusterStack) {
     if tidb_config_kerneltype::is_next_gen() {
+        start_dist_task_loop(stack);
+    }
+}
+
+/// Go `testkit.CreateMockStoreAndDomain`, whose domain runs the DXF loop on
+/// both kernels: auto analyze runs its statements as DXF tasks.
+pub(super) fn start_dist_task_loop(stack: &mut UnistoreClusterStack) {
+    if stack.dist_task_loop.is_none() {
         stack.dist_task_loop = Some(stack.factory.init_dist_task_loop().expect("dist task loop"));
     }
 }
@@ -1147,6 +1204,36 @@ impl tidb_executor::cluster_analyze_seam::ClusterAnalyze for KillingSystemAnalyz
     }
 }
 
+/// The domain's tracker, which records that `process_id` came and went.
+struct ObservedTracker {
+    inner: Arc<dyn tidb_sqlexec::Tracker>,
+    process_id: u64,
+    tracked: Arc<AtomicBool>,
+    untracked: Arc<AtomicBool>,
+}
+
+impl tidb_sqlexec::Tracker for ObservedTracker {
+    fn track(&self, id: u64, process: Arc<dyn tidb_sqlexec::TrackProc>) -> Result<(), tidb_sqlexec::SqlExecError> {
+        assert_eq!(id, self.process_id);
+        assert!(
+            !(&*process as &dyn std::any::Any).is::<()>(),
+            "restricted ANALYZE must hand the tracker its live session"
+        );
+        self.tracked.store(true, Ordering::SeqCst);
+        self.inner.track(id, process)
+    }
+
+    fn un_track(&self, id: u64) {
+        assert_eq!(id, self.process_id);
+        self.untracked.store(true, Ordering::SeqCst);
+        self.inner.un_track(id);
+    }
+
+    fn kill_sys_process(&self, id: u64) {
+        self.inner.kill_sys_process(id);
+    }
+}
+
 fn run_tracked_auto_analyze(kill: Option<bool>) {
     let (stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
@@ -1205,32 +1292,22 @@ fn run_tracked_auto_analyze(kill: Option<bool>) {
                     Ok(())
                 })
                 .unwrap();
-            let (register, unregister) = tidb_domain_core::sys_session::system_process_trackers(factory.processes());
             let released_by_generator = Arc::clone(&released);
             let generator = tidb_stats_handle_util::Generator::new(
                 move || process_id,
                 move |id| released_by_generator.store(id, Ordering::SeqCst),
             );
-            let tracked_by_callback = Arc::clone(&tracked);
-            let track: tidb_sqlexec::TrackSysProc = Arc::new(move |id, process| {
-                assert_eq!(id, process_id);
-                assert!(
-                    !(&*process as &dyn std::any::Any).is::<()>(),
-                    "restricted ANALYZE must hand the tracker its live session"
-                );
-                tracked_by_callback.store(true, Ordering::SeqCst);
-                register(id, process)
+            let tracker: Arc<dyn tidb_sqlexec::Tracker> = Arc::new(ObservedTracker {
+                inner: factory.sys_proc_tracker(),
+                process_id,
+                tracked: Arc::clone(&tracked),
+                untracked: Arc::clone(&untracked),
             });
-            let untracked_by_callback = Arc::clone(&untracked);
-            let untrack: tidb_sqlexec::UnTrackSysProc = Arc::new(move |id| {
-                assert_eq!(id, process_id);
-                untracked_by_callback.store(true, Ordering::SeqCst);
-                unregister(id);
-            });
-            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
+            analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, &tracker, None).auto_analyze(
                 context,
                 2,
                 false,
+                table_id,
                 "analyze table %n.%n",
                 &[
                     tidb_sqlescape::SqlArg::from("test"),
@@ -1655,7 +1732,7 @@ fn non_serving_tidb_rpc_nodes_are_skipped() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(7304)).expect("session opens");
     rows(&mut session, "use test");
-    let _br = tidb_failpoint::enable_for_test(
+    let br = tidb_failpoint::enable_for_test(
         "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
         r#"return(`{"br":{"ddl_id":"br","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","disable_rpc":true}}`)"#,
     );
@@ -1664,6 +1741,15 @@ fn non_serving_tidb_rpc_nodes_are_skipped() {
     assert!(slow.is_empty());
     // cluster_info is the address source for config/log/metrics fanout.
     assert!(displayed(rows(&mut session, "select instance from information_schema.cluster_info where type = 'tidb'")).is_empty());
+    drop(br);
+    // The entry of a cross keyspace runtime names a node of another keyspace,
+    // which would run the request there (Go 178446fa89).
+    let _assumed = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/domain/serverinfo/mockGetAllServerInfo",
+        r#"return(`{"other":{"ddl_id":"other","ip":"","listening_port":4000,"status_port":10080,"version":"8.0.11-TiDB-v8.5.0","assumed_keyspace":"SYSTEM"}}`)"#,
+    );
+    assert!(rows(&mut session, "select * from information_schema.cluster_slow_query").is_empty());
+    assert!(displayed(rows(&mut session, "show warnings")).is_empty());
 }
 
 #[test]
@@ -6491,12 +6577,7 @@ fn accelerate_user_creation_update_loads_users_as_they_log_in_like_go() {
     let (stack, users) = cop_backed_stack();
     let mut tk = stack.factory.open_session(session_context(307)).unwrap();
     let select = |user: &str| {
-        users.accounts().has_matching_global_or_schema_priv(
-            user,
-            "%",
-            "test",
-            tidb_privilege::PrivilegeTypeExt::mask(tidb_mysql::SelectPriv),
-        )
+        users.accounts().has_table_priv(user, "%", "test", "", tidb_mysql::SelectPriv)
     };
     // 1. check the default variable value
     assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_accelerate_user_creation_update")), [["0"]]);

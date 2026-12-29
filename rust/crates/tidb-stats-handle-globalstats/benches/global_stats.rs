@@ -106,9 +106,15 @@ fn main() {
             let (topns, hists, field_type) = prepare(partitions);
             let topn_refs = topns.iter().map(Some).collect::<Vec<_>>();
             let hist_refs = hists.iter().map(Some).collect::<Vec<_>>();
+            let opts = tidb_stats::analyze::HistogramOptions {
+                num_top_n: 100,
+                num_buckets: 256,
+                allow_top_n_pruning: true,
+                ..Default::default()
+            };
             let started = Instant::now();
             black_box(
-                merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &topn_refs, &hist_refs, &field_type, 100, 256, false)
+                merge_part_top_n_and_hist_to_global(Some(&Utc), &killer, &topn_refs, &hist_refs, &field_type, opts, false)
                     .expect("global stats merge"),
             );
             println!("{name}/Size{partitions}: {:?}", started.elapsed());

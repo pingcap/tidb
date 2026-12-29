@@ -20,7 +20,6 @@
 //! and translates the aggregation property back to stable relation-qualified
 //! column identities understood by the executor's physical source builder.
 
-pub(crate) use tidb_planner::dml_optimize::update_target_columns;
 pub(crate) use tidb_planner::statement_plan::*;
 use tidb_planner::stmt_ctx::PlannerStmtCtx as _;
 
@@ -79,7 +78,6 @@ pub(crate) fn partition_pruning(
     .map(|used| used.indices)
 }
 
-pub(super) use tidb_planner::point_get_plan::is_cte;
 
 /// Go `PlanBuilder.buildAdminCheckTable` over the statement's catalog.
 pub(crate) fn admin_check_table_plan(
@@ -175,7 +173,7 @@ fn default_evaluator_using<'a>(
                 format!("Table '{database}.{table}' doesn't exist"),
             ))
         })?;
-        let meta = super::dml::column_metadata(entry)
+        let meta = super::dml::stored_column_metadata(entry)
             .into_iter()
             .find(|meta| meta.name.original().go_lower_eq(column))
             .ok_or_else(|| {

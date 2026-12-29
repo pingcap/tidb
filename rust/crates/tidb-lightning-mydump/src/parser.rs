@@ -607,7 +607,7 @@ impl Parser for ChunkParser {
 
 impl Parser for crate::CsvParser {
     fn read_row(&mut self) -> Result<(), CsvError> {
-        self.read_next_row(None)
+        self.read_next_row()
     }
     fn last_row(&self) -> &Row {
         &self.last_row

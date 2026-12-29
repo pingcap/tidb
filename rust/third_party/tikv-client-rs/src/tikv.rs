@@ -31,6 +31,11 @@ use crate::{Error, Result, SecurityManager};
 use crate::{Key, Timestamp, TimestampExt};
 
 mod split_region;
+mod store_cache_refresh;
+pub(crate) use store_cache_refresh::StoreCacheRefresher;
+pub use store_cache_refresh::{
+    RefreshedStore, StoreCacheRefresh, StoreCacheRefreshBusy, StoreCacheRefreshResult, StoreCacheStatus,
+};
 pub(crate) use split_region::{wait_scatter_region_finish, RegionSplitter};
 
 pub use crate::async_util::Pool;
@@ -657,6 +662,7 @@ pub(crate) struct StoreRuntime<PdC: PdClient = PdRpcClient> {
     compatible_loader: AsyncMutex<Option<Arc<dyn SafePointKv>>>,
     compatible_mode: AtomicBool,
     cancellation: Cancellation,
+    refresh_tasks: Arc<store_cache_refresh::RefreshTasks>,
     tasks: AsyncMutex<Vec<crate::go::Task<()>>>,
     closed: AtomicBool,
     endpoints: Vec<String>,
@@ -689,6 +695,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             compatible_loader: AsyncMutex::new(None),
             compatible_mode: AtomicBool::new(false),
             cancellation: Cancellation::default(),
+            refresh_tasks: Arc::default(),
             tasks: AsyncMutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             endpoints,
@@ -726,6 +733,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             compatible_loader: AsyncMutex::new(Some(safe_point_kv)),
             compatible_mode: AtomicBool::new(false),
             cancellation: Cancellation::default(),
+            refresh_tasks: Arc::default(),
             tasks: AsyncMutex::new(Vec::new()),
             closed: AtomicBool::new(false),
             endpoints: Vec::new(),
@@ -895,6 +903,7 @@ impl<PdC: PdClient> StoreRuntime<PdC> {
             return;
         }
         self.cancellation.cancel();
+        self.refresh_tasks.stop().await;
         for task in self.tasks.lock().await.drain(..) {
             let _ = task.await;
         }

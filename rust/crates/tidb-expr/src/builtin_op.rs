@@ -324,9 +324,9 @@ pub(crate) struct UnaryMinusFunctionClass;
 impl UnaryMinusFunctionClass {
     /// Go `handleIntOverflow`: whether negating the integer constant leaves
     /// `BIGINT`.
-    fn handle_int_overflow(arg: &crate::constant::Constant, unsigned: bool) -> bool {
+    fn handle_int_overflow(arg: &Datum, unsigned: bool) -> bool {
         // Go reads the datum's integer bits by the type's sign.
-        let bits = match arg.value {
+        let bits = match *arg {
             Datum::Int(value) => value,
             Datum::UInt(value) => value.cast_signed(),
             _ => return false,
@@ -342,14 +342,11 @@ impl UnaryMinusFunctionClass {
 
     /// Go `typeInfer`'s overflow answer: an integer constant whose negation
     /// overflows is negated as a decimal.
-    fn type_infer_overflow(arg_expr: &Expression) -> bool {
+    fn type_infer_overflow(ctx: &dyn BuildContext, arg_expr: &Expression) -> bool {
         let tp = type_of(arg_expr);
-        match arg_expr {
-            Expression::Constant(arg) if tp.eval_type() == EvalType::Int => {
-                Self::handle_int_overflow(arg, tp.is_unsigned())
-            }
-            _ => false,
-        }
+        tp.eval_type() == EvalType::Int
+            && crate::builtin_math::folded_constant(ctx, arg_expr)
+                .is_some_and(|arg| Self::handle_int_overflow(&arg, tp.is_unsigned()))
     }
 }
 
@@ -361,7 +358,7 @@ impl FunctionClass for UnaryMinusFunctionClass {
     ) -> Result<BaseBuiltinFunc, EvalError> {
         const FUNC_NAME: &str = "unaryminus";
         let arg_expr_tp = type_of(&args[0]).clone();
-        let int_overflow = Self::type_infer_overflow(&args[0]);
+        let int_overflow = Self::type_infer_overflow(ctx, &args[0]);
         let is_column = matches!(
             args[0],
             Expression::Column(_) | Expression::CorrelatedColumn(_)

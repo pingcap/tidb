@@ -585,23 +585,14 @@ impl CsvParser {
         })
     }
 
-    /// Go `NewCSVParser` over a whole in-memory file, as LOAD DATA reads
-    /// its client file, with Go's default read block size and no header.
+    /// [`Self::new`] over a whole in-memory file, with Go's default read
+    /// block size and no header.
     pub fn from_bytes(
         config: &CsvConfig,
         source: Vec<u8>,
         charset_convertor: Option<CharsetConvertor>,
     ) -> Result<Self, CsvError> {
-        Self::from_reader(config, Box::new(std::io::Cursor::new(source)), charset_convertor)
-    }
-
-    /// [`Self::new`] as LOAD DATA builds it: no header, Go's block size.
-    pub fn from_reader(
-        config: &CsvConfig,
-        reader: Box<dyn ReadSeek>,
-        charset_convertor: Option<CharsetConvertor>,
-    ) -> Result<Self, CsvError> {
-        Self::new(config, reader, READ_BLOCK_SIZE, false, charset_convertor)
+        Self::new(config, Box::new(std::io::Cursor::new(source)), READ_BLOCK_SIZE, false, charset_convertor)
     }
 
     /// Go `blockParser.SetPos`.
@@ -1027,16 +1018,7 @@ impl CsvParser {
         Some(decoded)
     }
 
-    /// Reads the next record as byte datums for LOAD DATA, while filling the
-    /// typed last row used by the parser trait. A NULL marker yields
-    /// `Datum::Null`. `Err(CsvError::Eof)` ends the source.
-    pub fn read_row(&mut self) -> Result<Vec<Datum>, CsvError> {
-        let mut raw = Vec::new();
-        self.read_next_row(Some(&mut raw))?;
-        Ok(raw)
-    }
-
-    fn read_next_row(&mut self, mut raw: Option<&mut Vec<Datum>>) -> Result<(), CsvError> {
+    fn read_next_row(&mut self) -> Result<(), CsvError> {
         self.last_row.length = 0;
         self.last_row.row_id += 1;
         if self.should_parse_header {
@@ -1061,16 +1043,10 @@ impl CsvParser {
         let mut row = std::mem::take(&mut self.last_row.row);
         row.clear();
         row.reserve(count);
-        if let Some(raw) = raw.as_deref_mut() {
-            raw.reserve(count);
-        }
         // Borrowed fields share one owned copy of the completed record.
         let mut record = None;
         for (range, quoted) in self.record_fields(count) {
             let value = self.decode_field(&self.record_buffer[range.clone()], quoted);
-            if let Some(raw) = raw.as_deref_mut() {
-                raw.push(value.as_ref().map_or(Datum::Null, |v| Datum::Bytes(v.to_vec())));
-            }
             row.push(match value {
                 Some(Cow::Borrowed(_)) => {
                     let backing = record.get_or_insert_with(|| {
@@ -1179,7 +1155,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn csv_fields_survive_record_reuse_and_raw_rows_keep_their_own_bytes() {
+    fn csv_fields_survive_record_reuse() {
         let mut config = load_data_config(",", "\"");
         config.lines_terminated_by = b"\r\n".to_vec();
         let source = std::io::Cursor::new(b"alpha,beta\r\ngamma,delta\r\n".to_vec());
@@ -1192,13 +1168,7 @@ mod tests {
         };
         assert_eq!(left.bytes().as_ptr_range().end, right.bytes().as_ptr());
 
-        let mut raw = parser.read_row().unwrap();
-        let [Datum::Bytes(raw_left), Datum::Bytes(raw_right)] = raw.as_mut_slice() else {
-            panic!("LOAD DATA should return byte datums");
-        };
-        assert_eq!(raw_left, b"gamma");
-        assert_eq!(raw_right, b"delta");
-        raw_left[0] = b'x';
+        Parser::read_row(&mut parser).unwrap();
         assert_eq!(
             Parser::last_row(&parser).row[0],
             Datum::new_string_datum(b"gamma".to_vec())
@@ -1230,10 +1200,13 @@ mod tests {
         let mut out = Vec::new();
         loop {
             match parser.read_row() {
-                Ok(row) => out.push(
-                    row.into_iter()
+                Ok(()) => out.push(
+                    parser
+                        .last_row()
+                        .row
+                        .iter()
                         .map(|datum| match datum {
-                            Datum::Bytes(bytes) => Some(String::from_utf8(bytes).unwrap()),
+                            Datum::String(text) => Some(String::from_utf8(text.bytes().to_vec()).unwrap()),
                             _ => None,
                         })
                         .collect(),

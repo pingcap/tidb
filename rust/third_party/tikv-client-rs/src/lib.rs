@@ -396,7 +396,7 @@ pub use crate::request::RetryOptions;
 #[doc(inline)]
 pub use crate::resource_control::{
     disable_resource_control, enable_resource_control, resource_control_enabled, set_resource_control_interceptor,
-    unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo,
+    unset_resource_control_interceptor, RequestInfo as ResourceControlRequestInfo, ResourceControlContextProvider,
     RequestWaitResult, ResourceGroupController, ResourceGroupControllerHandle,
     ResponseInfo as ResourceControlResponseInfo, ResponseWaitResult, StoreResourceControl,
 };
@@ -415,7 +415,7 @@ pub use crate::transaction::CheckLevel;
 #[doc(inline)]
 pub use crate::transaction::Client as TransactionClient;
 #[doc(inline)]
-pub use crate::transaction::{KvSnapshot, ScanContext};
+pub use crate::transaction::{CommitCost, KvSnapshot, ScanContext};
 #[doc(inline)]
 pub use crate::transaction::Priority;
 #[doc(inline)]

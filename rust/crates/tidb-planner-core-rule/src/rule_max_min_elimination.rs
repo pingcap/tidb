@@ -39,26 +39,15 @@ fn check_column_can_use_index(
             opt_prefix_index_single_scan: ctx.opt_prefix_index_single_scan,
             ..ctx.estimator_options.ranger_options()
         };
-        if let Some(handler) = ctx.range_fallback_handler {
-            tidb_ranger::detacher::detach_index_range_with_fallback_handler_in(
-                &conditions,
-                columns,
-                lengths,
-                ctx.range_max_size,
-                handler,
-                &tidb_ranger::points::evaluate_static,
-                options,
-            )
-        } else {
-            tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
-                &conditions,
-                columns,
-                lengths,
-                ctx.range_max_size,
-                &tidb_ranger::points::evaluate_static,
-                options,
-            )
-        }
+        tidb_ranger::detacher::detach_cond_and_build_range_for_index_in(
+            &conditions,
+            columns,
+            lengths,
+            ctx.range_max_size,
+            ctx.range_fallback_handler,
+            &tidb_ranger::points::evaluate_static,
+            options,
+        )
     };
     match plan {
         LogicalPlan::Selection(selection) => {

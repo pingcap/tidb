@@ -449,8 +449,8 @@ fn decimal_bucket(lower: &str, upper: &str, count: i64, repeat: i64, ndv: i64) -
         count,
         repeat,
         ndv,
-        lower_bound: Datum::new_decimal(tidb_datatype::Decimal::from_signed_literal(lower)),
-        upper_bound: Datum::new_decimal(tidb_datatype::Decimal::from_signed_literal(upper)),
+        lower_bound: Datum::new_decimal(tidb_datatype::Decimal::from_literal(lower)),
+        upper_bound: Datum::new_decimal(tidb_datatype::Decimal::from_literal(upper)),
     }
 }
 
@@ -485,7 +485,7 @@ fn source_decimal_histogram_probes() {
         ("200.00", 0.0, false, 22.0, 0.0),
     ];
     for &(probe, equal, matched, less, greater) in cases {
-        let value = Datum::new_decimal(tidb_datatype::Decimal::from_signed_literal(probe));
+        let value = Datum::new_decimal(tidb_datatype::Decimal::from_literal(probe));
         let (eq, m) = hist.equal_row_count(&value, true, Collation::Binary);
         assert_close(eq, equal, &format!("dec-equal({probe})"));
         assert_eq!(m, matched, "dec-matched({probe})");

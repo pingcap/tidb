@@ -120,45 +120,8 @@ impl Expr {
                 str.format_into(out);
                 out.push(')');
             }
-            Self::WeightString { expr, as_type, .. } => {
-                out.push_str("weight_string(");
-                expr.format_into(out);
-                if let Some((ty, len)) = as_type {
-                    out.push_str(", ");
-                    format_double_quoted_string(
-                        match ty {
-                            WeightStringType::Char => "CHAR",
-                            WeightStringType::Binary => "BINARY",
-                        },
-                        out,
-                    );
-                    out.push_str(", ");
-                    out.push_str(&(*len as i64).to_string());
-                }
-                out.push(')');
-            }
-            Self::Trim {
-                expr,
-                remstr,
-                direction,
-                ..
-            } => {
-                out.push_str("trim(");
-                expr.format_into(out);
-                if let Some(remstr) = remstr {
-                    out.push_str(", ");
-                    remstr.format_into(out);
-                }
-                if let Some(direction) = direction {
-                    out.push_str(", ");
-                    out.push_str(match direction {
-                        TrimDirection::Both => "BOTH",
-                        TrimDirection::Leading => "LEADING",
-                        TrimDirection::Trailing => "TRAILING",
-                    });
-                }
-                out.push(')');
-            }
+            Self::WeightString { expr, as_type, .. } => format_weight_string(expr, *as_type, out),
+            Self::Trim { expr, remstr, direction, .. } => format_trim(expr, remstr.as_deref(), *direction, out),
             Self::TimestampAdd {
                 unit,
                 interval,
@@ -211,28 +174,8 @@ impl Expr {
                 out.push_str(" AND ");
                 high.format_into(out);
             }
-            Self::Like {
-                expr,
-                pattern,
-                not,
-                ilike,
-                escape,
-            } => {
-                expr.format_into(out);
-                out.push_str(match (*not, *ilike) {
-                    (true, true) => " NOT ILIKE ",
-                    (true, false) => " NOT LIKE ",
-                    (false, true) => " ILIKE ",
-                    (false, false) => " LIKE ",
-                });
-                pattern.format_into(out);
-                if let Some(escape) = escape {
-                    out.push_str(" ESCAPE '");
-                    if *escape != 0 {
-                        out.push(*escape as char);
-                    }
-                    out.push('\'');
-                }
+            Self::Like { expr, pattern, not, ilike, escape } => {
+                format_pattern_like_or_ilike_expr((expr, pattern), *not, *ilike, *escape, out);
             }
             Self::Regexp { expr, pattern, not } => {
                 expr.format_into(out);
@@ -255,27 +198,8 @@ impl Expr {
             | Self::CompareSubquery { .. } => {
                 panic!("Format is not implemented for subquery expressions")
             }
-            Self::Case {
-                value,
-                when_clauses,
-                else_clause,
-            } => {
-                out.push_str("CASE");
-                if let Some(value) = value {
-                    out.push(' ');
-                    value.format_into(out);
-                }
-                for (condition, result) in when_clauses {
-                    out.push_str(" WHEN ");
-                    condition.format_into(out);
-                    out.push_str(" THEN ");
-                    result.format_into(out);
-                }
-                if let Some(expr) = else_clause {
-                    out.push_str(" ELSE ");
-                    expr.format_into(out);
-                }
-                out.push_str(" END");
+            Self::Case { value, when_clauses, else_clause } => {
+                format_case_expr(value.as_deref(), when_clauses, else_clause.as_deref(), out);
             }
             Self::Cast(cast) => format_cast(cast, out),
             Self::ConvertUsing { expr, charset, .. } => {
@@ -294,32 +218,7 @@ impl Expr {
                 out.push_str(" COLLATE ");
                 out.push_str(collation);
             }
-            Self::MatchAgainst {
-                columns,
-                against,
-                modifier,
-            } => {
-                out.push_str("MATCH(");
-                for (index, column) in columns.iter().enumerate() {
-                    if index > 0 {
-                        out.push(',');
-                    }
-                    for (part_index, part) in column.iter().enumerate() {
-                        if part_index > 0 {
-                            out.push('.');
-                        }
-                        out.push_str(&identifier_to_lower(part));
-                    }
-                }
-                out.push_str(") AGAINST(");
-                against.format_into(out);
-                match modifier {
-                    MatchModifier::None => {}
-                    MatchModifier::BooleanMode => out.push_str(" IN BOOLEAN MODE"),
-                    MatchModifier::QueryExpansion => out.push_str(" WITH QUERY EXPANSION"),
-                }
-                out.push(')');
-            }
+            Self::MatchAgainst { columns, against, modifier } => format_match_against(columns, against, *modifier, out),
             Self::MemberOf { expr, array } => {
                 // Go's specialFormatArgs intentionally leaves two spaces
                 // before the opening parenthesis (`" MEMBER OF "` followed
@@ -388,59 +287,17 @@ impl Expr {
             Expr::Int(s) => out.push_str(&normalize_int(s)),
             Expr::Decimal(s) => out.push_str(&normalize_decimal(s)),
             Expr::Float(f) => out.push_str(&format_go_float(*f)),
-            Expr::Hex(h) => {
-                out.push_str("x'");
-                out.push_str(h);
-                out.push('\'');
+            Expr::Hex(digits) => {
+                out.push('x');
+                restore_string(digits, out);
             }
-            Expr::Bit(b) => {
-                out.push_str("b'");
-                out.push_str(&b.restored_digits());
-                out.push('\'');
+            Expr::Bit(bits) => {
+                out.push('b');
+                restore_string(&bits.restored_digits(), out);
             }
-            Expr::String(v) => {
-                // Go `ValueExpr.Restore`: no introducer under
-                // `RestoreStringWithoutCharset`, nor for the default charset
-                // under `RestoreStringWithoutDefaultCharset`.
-                if context.flags().has_string_without_charset()
-                    || (context.flags().has_string_without_default_charset()
-                        && context.string_charset() == "utf8mb4")
-                {
-                    out.push('\'');
-                    out.push_str(&escape_string_literal(v));
-                    out.push('\'');
-                } else {
-                    // Go writes the introducer's charset name through
-                    // `ctx.WriteKeyWord` (`pkg/types/parser_driver/value_expr.go`),
-                    // so its case follows the keyword flag: `_UTF8MB4` under the
-                    // default uppercase flags, and `_utf8mb4` under the lowercase
-                    // flags `pkg/ddl/add_column.go` restores a generated column's
-                    // expression with -- which is the spelling `SHOW CREATE TABLE`
-                    // prints.
-                    out.push('_');
-                    restore_charset_name(out, context.string_charset(), context);
-                    out.push('\'');
-                    out.push_str(&escape_string_literal(v));
-                    out.push('\'');
-                }
-            }
-            Expr::RawString(v) => {
-                out.push('\'');
-                out.push_str(&escape_string_literal(v));
-                out.push('\'');
-            }
-            Expr::CharsetString { charset, value } => {
-                let omit_charset = context.flags().has_string_without_charset()
-                    || (context.flags().has_string_without_default_charset()
-                        && charset.eq_ignore_ascii_case("utf8mb4"));
-                if !omit_charset {
-                    out.push('_');
-                    restore_charset_name(out, charset, context);
-                }
-                out.push('\'');
-                out.push_str(&escape_string_literal(value));
-                out.push('\'');
-            }
+            Expr::String(v) => restore_charset_string(context.string_charset(), v, out, context),
+            Expr::RawString(v) => restore_string(v, out),
+            Expr::CharsetString { charset, value } => restore_charset_string(charset, value, out, context),
             // Go `ValueExpr.Restore` writes a binary literal without its
             // introducer.
             Expr::CharsetBinary { value, .. } => value.restore_into_with_context(out, context),
@@ -448,6 +305,7 @@ impl Expr {
             Expr::Value(value) => out.push_str(&value.restored),
             Expr::Bool(true) => restore_keyword(out, "TRUE", context),
             Expr::Bool(false) => restore_keyword(out, "FALSE", context),
+            // Go `DefaultExpr.Restore`.
             Expr::Default(column) => {
                 restore_keyword(out, "DEFAULT", context);
                 if let Some(path) = column {
@@ -456,6 +314,7 @@ impl Expr {
                     out.push(')');
                 }
             }
+            // Go `VariableExpr.Restore`.
             Expr::UserVar(name) => {
                 out.push('@');
                 out.push_str(&back_quote(name));
@@ -476,220 +335,23 @@ impl Expr {
                 out.push_str(":=");
                 value.restore_into_with_context(out, context);
             }
+            // Go `UnaryOperationExpr.Restore`.
             Expr::Unary(op, e) => {
                 restore_keyword(out, op.restore(), context);
                 e.restore_into_with_context(out, &context.restore_expr_with_unary_op_parent());
             }
-            Expr::Binary(op, l, r) => {
-                let bracket = context.flags().has_bracket_around_binary_operation();
-                if bracket {
-                    out.push('(');
-                }
-                let parent = RestoreParentOp::Binary(*op);
-                restore_binary_operand(
-                    out,
-                    l,
-                    context,
-                    bracket,
-                    parent,
-                    RestoreParentSide::Left,
-                );
-                restore_binary_op(out, *op, context);
-                restore_binary_operand(
-                    out,
-                    r,
-                    context,
-                    bracket,
-                    parent,
-                    RestoreParentSide::Right,
-                );
-                if bracket {
-                    out.push(')');
-                }
-            }
-            Expr::Paren(e) => {
-                // Go `ParentheseExpr.Restore`.
-                if context.flags().has_skip_redundant_parentheses()
-                    && context.can_restore_without_parentheses(
-                        restore_parent_op_of(e),
-                        matches!(**e, Expr::Unary(..)),
-                    )
-                {
-                    e.restore_into_with_context(out, context);
-                    return;
-                }
-                out.push('(');
-                e.restore_into_with_context(out, &context.restore_with_reset_parent_context());
-                out.push(')');
-            }
+            Expr::Binary(op, l, r) => restore_binary_operation_expr(*op, l, r, out, context),
+            Expr::Paren(e) => restore_parentheses_expr(e, out, context),
+            // Go `RowExpr.Restore`.
             Expr::Row(values) => {
                 restore_keyword(out, "ROW", context);
                 out.push('(');
-                for (i, v) in values.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    v.restore_into_with_context(out, context);
-                }
+                restore_list(values, ",", out, context);
                 out.push(')');
             }
-            Expr::Func { name, args, .. } => {
-                if name.eq_ignore_ascii_case("JSON_MEMBEROF") && args.len() != 2 {
-                    crate::format::note_restore_error(JSON_MEMBEROF_PARAMETER_COUNT);
-                }
-                if name.eq_ignore_ascii_case("JSON_MEMBEROF") && args.len() == 2 {
-                    args[0].restore_into_with_context(
-                        out,
-                        &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Left),
-                    );
-                    restore_keyword(out, " MEMBER OF (", context);
-                    args[1].restore_into_with_context(
-                        out,
-                        &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Right),
-                    );
-                    out.push(')');
-                    return;
-                }
-                // Go `FuncCallExpr.Restore`: `WriteKeyWord(FnName.O)`, which
-                // changes the case only under a keyword-case flag. "The
-                // keyword syntax [of SETVAL] requires a table name and a
-                // numeric literal. Generic calls must stay quoted when
-                // restoring view definitions."
-                if name.eq_ignore_ascii_case("setval") && !matches!(args.first(), None | Some(Expr::TableName(_))) {
-                    out.push_str(&back_quote(name));
-                } else {
-                    out.push_str(&write_key_word(context, name));
-                }
-                out.push('(');
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    a.restore_into_with_context(out, context);
-                }
-                out.push(')');
-            }
-            Expr::GenericFuncCall {
-                schema, name, args, ..
-            } => {
-                if !schema.is_empty() {
-                    out.push_str(&back_quote(schema));
-                    out.push('.');
-                }
-                // Go `isInTokenMap`: a keyword in upper case is no name.
-                if !name.contains(|c: char| c.is_ascii_lowercase()) && tidb_lexer::keyword_lookup(name).is_general() {
-                    restore_keyword(out, name, context);
-                } else {
-                    out.push_str(&back_quote(name));
-                }
-                out.push('(');
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    a.restore_into_with_context(out, context);
-                }
-                out.push(')');
-            }
-            Expr::Aggregate {
-                name,
-                written,
-                distinct,
-                args,
-            } => {
-                // Go `AggregateFuncExpr.Restore` writes \`F\` with \`WriteKeyWord\`:
-                // as written unless a keyword-case flag is set.
-                if context.flags().has_keyword_uppercase() {
-                    out.push_str(name);
-                } else {
-                    out.push_str(&write_key_word(context, written.as_deref().unwrap_or(name)));
-                }
-                out.push('(');
-                if *distinct {
-                    restore_keyword(out, "DISTINCT ", context);
-                }
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    a.restore_into_with_context(out, context);
-                }
-                out.push(')');
-            }
-            Expr::GroupConcat {
-                written,
-                distinct,
-                args,
-                order_by,
-                separator,
-            } => {
-                out.push_str(&write_key_word(
-                    context,
-                    written.as_deref().unwrap_or("GROUP_CONCAT"),
-                ));
-                out.push('(');
-                if *distinct {
-                    restore_keyword(out, "DISTINCT ", context);
-                }
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    a.restore_into_with_context(out, context);
-                }
-                if !order_by.is_empty() {
-                    restore_keyword(out, " ORDER BY ", context);
-                    for (i, item) in order_by.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        item.restore_into_with_context(out, context);
-                    }
-                }
-                restore_keyword(out, " SEPARATOR '", context);
-                out.push_str(&escape_string_literal(separator));
-                out.push_str("')");
-            }
-            Expr::Window {
-                name,
-                args,
-                distinct,
-                ignore_nulls,
-                from_last,
-                over,
-            } => {
-                // Go `WindowFuncExpr.Restore` writes the name with
-                // `WriteKeyWord`; the AST keeps it as written.
-                out.push_str(&write_key_word(context, name));
-                out.push('(');
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    } else if *distinct {
-                        restore_keyword(out, "DISTINCT ", context);
-                    }
-                    a.restore_into_with_context(out, context);
-                }
-                out.push(')');
-                if *from_last {
-                    restore_keyword(out, " FROM LAST", context);
-                }
-                if *ignore_nulls {
-                    restore_keyword(out, " IGNORE NULLS", context);
-                }
-                restore_keyword(out, " OVER ", context);
-                match over {
-                    // A bare name has NO enclosing parentheses at all —
-                    // confirmed via `godump restore` this restores
-                    // DIFFERENTLY from `OVER (name)`, even though both are
-                    // semantically identical.
-                    WindowOver::Name(name) => out.push_str(&back_quote(name)),
-                    WindowOver::Def(def) => {
-                        out.push('(');
-                        restore_window_def(def, out, context);
-                        out.push(')');
-                    }
-                }
+            Expr::Func { name, args, .. } => restore_func_call_expr(name, args, out, context),
+            Expr::GenericFuncCall { schema, name, args, .. } => {
+                restore_generic_func_call(schema, name, args, out, context);
             }
             Expr::Interval { value, unit } => {
                 restore_keyword(out, "INTERVAL ", context);
@@ -697,339 +359,590 @@ impl Expr {
                 out.push(' ');
                 restore_keyword(out, unit, context);
             }
-            Expr::Extract { name, unit, value } => {
-                restore_keyword(out, name, context);
-                out.push('(');
+            Expr::Extract { name, unit, value } => restore_special_form(name, out, context, |out| {
                 restore_keyword(out, unit, context);
                 restore_keyword(out, " FROM ", context);
                 value.restore_into_with_context(out, context);
-                out.push(')');
-            }
-            Expr::Position { name, substr, str } => {
-                restore_keyword(out, name, context);
-                out.push('(');
+            }),
+            Expr::Position { name, substr, str } => restore_special_form(name, out, context, |out| {
                 substr.restore_into_with_context(out, context);
                 restore_keyword(out, " IN ", context);
                 str.restore_into_with_context(out, context);
-                out.push(')');
+            }),
+            Expr::WeightString { name, expr, as_type } => restore_special_form(name, out, context, |out| {
+                restore_weight_string_args(expr, *as_type, out, context);
+            }),
+            Expr::Trim { name, expr, remstr, direction } => restore_special_form(name, out, context, |out| {
+                restore_trim_args(expr, remstr.as_deref(), *direction, out, context);
+            }),
+            Expr::TimestampAdd { name, unit, interval: first, expr: second }
+            | Expr::TimestampDiff { name, unit, expr1: first, expr2: second } => {
+                restore_special_form(name, out, context, |out| {
+                    restore_keyword(out, unit, context);
+                    out.push_str(", ");
+                    first.restore_into_with_context(out, context);
+                    out.push_str(", ");
+                    second.restore_into_with_context(out, context);
+                });
             }
-            Expr::WeightString { name, expr, as_type } => {
-                restore_keyword(out, name, context);
-                out.push('(');
-                expr.restore_into_with_context(out, context);
-                if let Some((ty, len)) = as_type {
-                    restore_keyword(out, " AS ", context);
-                    restore_keyword(out, match ty {
-                        WeightStringType::Char => "CHAR",
-                        WeightStringType::Binary => "BINARY",
-                    }, context);
-                    out.push('(');
-                    // Go keeps the length as an `int`.
-                    out.push_str(&(*len as i64).to_string());
-                    out.push(')');
-                }
-                out.push(')');
-            }
-            Expr::Trim {
-                name,
-                expr,
-                remstr,
-                direction,
-            } => {
-                restore_keyword(out, name, context);
-                out.push('(');
-                if let Some(d) = direction {
-                    restore_keyword(out, match d {
-                        TrimDirection::Both => "BOTH ",
-                        TrimDirection::Leading => "LEADING ",
-                        TrimDirection::Trailing => "TRAILING ",
-                    }, context);
-                }
-                if let Some(r) = remstr {
-                    r.restore_into_with_context(out, context);
-                    out.push(' ');
-                    restore_keyword(out, "FROM ", context);
-                }
-                expr.restore_into_with_context(out, context);
-                out.push(')');
-            }
-            Expr::TimestampAdd {
-                name,
-                unit,
-                interval,
-                expr,
-            } => {
-                restore_keyword(out, name, context);
-                out.push('(');
-                restore_keyword(out, unit, context);
-                out.push_str(", ");
-                interval.restore_into_with_context(out, context);
-                out.push_str(", ");
-                expr.restore_into_with_context(out, context);
-                out.push(')');
-            }
-            Expr::TimestampDiff { name, unit, expr1, expr2 } => {
-                restore_keyword(out, name, context);
-                out.push('(');
-                restore_keyword(out, unit, context);
-                out.push_str(", ");
-                expr1.restore_into_with_context(out, context);
-                out.push_str(", ");
-                expr2.restore_into_with_context(out, context);
-                out.push(')');
-            }
-            Expr::GetFormat { name, selector, expr } => {
-                restore_keyword(out, name, context);
-                out.push('(');
-                restore_keyword(out, match selector {
+            Expr::GetFormat { name, selector, expr } => restore_special_form(name, out, context, |out| {
+                let selector = match selector {
                     GetFormatSelector::Date => "DATE",
                     GetFormatSelector::Time => "TIME",
                     GetFormatSelector::Datetime => "DATETIME",
-                }, context);
+                };
+                restore_keyword(out, selector, context);
                 out.push_str(", ");
                 expr.restore_into_with_context(out, context);
-                out.push(')');
-            }
-            Expr::In { expr, list, not } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::In, RestoreParentSide::Left),
-                );
-                restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
-                for (i, e) in list.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    e.restore_into_with_context(out, context);
-                }
-                out.push(')');
-            }
-            Expr::Between {
-                expr,
-                low,
-                high,
-                not,
-            } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Between, RestoreParentSide::Left),
-                );
-                restore_keyword(out, if *not { " NOT BETWEEN " } else { " BETWEEN " }, context);
-                let right = context.restore_expr_with_binary_op_parent(RestoreParentOp::Between, RestoreParentSide::Right);
-                low.restore_into_with_context(out, &right);
-                restore_keyword(out, " AND ", context);
-                high.restore_into_with_context(out, &right);
-            }
-            Expr::Like {
-                expr,
-                pattern,
-                not,
-                ilike,
-                escape,
-            } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Like, RestoreParentSide::Left),
-                );
-                restore_keyword(out, match (*not, *ilike) {
-                    (true, true) => " NOT ILIKE ",
-                    (true, false) => " NOT LIKE ",
-                    (false, true) => " ILIKE ",
-                    (false, false) => " LIKE ",
-                }, context);
-                pattern.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Like, RestoreParentSide::Right),
-                );
-                // Go restores an explicit `ESCAPE '\'` as if it were
-                // omitted -- see this variant's own doc.
-                if let Some(esc) = escape.filter(|esc| *esc != b'\\') {
-                    restore_keyword(out, " ESCAPE '", context);
-                    if esc != 0 {
-                        out.push_str(&escape_string_literal(&(esc as char).to_string()));
-                    }
-                    out.push('\'');
-                }
-            }
-            Expr::Regexp { expr, pattern, not } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Regexp, RestoreParentSide::Left),
-                );
-                restore_keyword(out, if *not { " NOT REGEXP " } else { " REGEXP " }, context);
-                pattern.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Regexp, RestoreParentSide::Right),
-                );
-            }
-            Expr::Is { expr, target, not } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(is_parent_op(*target), RestoreParentSide::Left),
-                );
-                restore_keyword(out, " IS ", context);
-                if *not {
-                    restore_keyword(out, "NOT ", context);
-                }
-                restore_keyword(out, match target {
-                    IsTarget::Null => "NULL",
-                    IsTarget::True => "TRUE",
-                    IsTarget::False => "FALSE",
-                    IsTarget::Unknown => "UNKNOWN",
-                }, context);
-            }
-            Expr::Subquery(s) => {
-                out.push('(');
-                s.restore_into_with_context(out, &context.restore_with_reset_parent_context());
-                out.push(')');
-            }
-            Expr::Exists { subquery, not } => {
-                if *not {
-                    restore_keyword(out, "NOT ", context);
-                }
-                restore_keyword(out, "EXISTS (", context);
-                subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
-                out.push(')');
-            }
-            Expr::InSubquery {
-                expr,
-                subquery,
-                not,
-            } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::In, RestoreParentSide::Left),
-                );
-                restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
-                subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
-                out.push(')');
-            }
-            Expr::CompareSubquery {
-                op,
-                left,
-                all,
-                subquery,
-            } => {
-                left.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Binary(*op), RestoreParentSide::Left),
-                );
-                restore_binary_op(out, *op, context);
-                restore_keyword(out, if *all { "ALL (" } else { "ANY (" }, context);
-                subquery.restore_into_with_context(out, &context.restore_with_reset_parent_context());
-                out.push(')');
-            }
-            Expr::Case {
-                value,
-                when_clauses,
-                else_clause,
-            } => {
-                restore_keyword(out, "CASE", context);
-                if let Some(v) = value {
-                    out.push(' ');
-                    v.restore_into_with_context(out, context);
-                }
-                for (cond, result) in when_clauses {
-                    restore_keyword(out, " WHEN ", context);
-                    cond.restore_into_with_context(out, context);
-                    restore_keyword(out, " THEN ", context);
-                    result.restore_into_with_context(out, context);
-                }
-                if let Some(e) = else_clause {
-                    restore_keyword(out, " ELSE ", context);
-                    e.restore_into_with_context(out, context);
-                }
-                restore_keyword(out, " END", context);
-            }
-            Expr::Cast(cast) => match cast.style {
-                CastStyle::Cast => {
-                    // Go `RestoreKeyWordLowercase` (`pkg/ddl/add_column.go`'s
-                    // generated-column restore) prints the CAST keywords lower
-                    // case; every other caller keeps the default upper case.
-                    let lowercase = context.flags().has_keyword_lowercase();
-                    restore_keyword(out, "CAST(", context);
-                    cast.expr.restore_into_with_context(out, context);
-                    restore_keyword(out, " AS ", context);
-                    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
-                    out.push(')');
-                }
-                CastStyle::Convert => {
-                    let lowercase = context.flags().has_keyword_lowercase();
-                    restore_keyword(out, "CONVERT(", context);
-                    cast.expr.restore_into_with_context(out, context);
-                    out.push_str(", ");
-                    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
-                    out.push(')');
-                }
-                CastStyle::BinaryOperator => {
-                    restore_keyword(out, "BINARY ", context);
-                    cast.expr
-                        .restore_into_with_context(out, &context.restore_expr_with_unary_op_parent());
-                }
-                CastStyle::DateLiteral => restore_typed_literal("DATE", &cast.expr, out),
-                CastStyle::TimeLiteral => restore_typed_literal("TIME", &cast.expr, out),
-                CastStyle::TimestampLiteral => restore_typed_literal("TIMESTAMP", &cast.expr, out),
-                CastStyle::JsonSumCrc32 => {
-                    let lowercase = context.flags().has_keyword_lowercase();
-                    restore_keyword(out, "JSON_SUM_CRC32(", context);
-                    cast.expr.restore_into_with_context(out, context);
-                    restore_keyword(out, " AS ", context);
-                    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, lowercase, out);
-                    out.push(')');
-                }
-            },
-            Expr::ConvertUsing { name, expr, charset } => {
-                restore_keyword(out, name, context);
-                out.push('(');
+            }),
+            Expr::ConvertUsing { name, expr, charset } => restore_special_form(name, out, context, |out| {
                 expr.restore_into_with_context(out, context);
-                out.push(' ');
-                restore_keyword(out, "USING", context);
-                out.push_str(" '");
-                out.push_str(&escape_string_literal(charset));
-                out.push_str("')");
+                restore_keyword(out, " USING ", context);
+                restore_string(charset, out);
+            }),
+            Expr::MemberOf { expr, array } => restore_member_of(expr, array, out, context),
+            Expr::Aggregate { name, written, distinct, args } => {
+                // Go `AggregateFuncExpr.Restore` writes `F` with `WriteKeyWord`:
+                // as written unless a keyword-case flag is set.
+                if context.flags().has_keyword_uppercase() {
+                    out.push_str(name);
+                } else {
+                    out.push_str(&write_key_word(context, written.as_deref().unwrap_or(name)));
+                }
+                out.push('(');
+                restore_aggregate_args(*distinct, args, out, context);
+                out.push(')');
             }
+            Expr::GroupConcat { written, distinct, args, order_by, separator } => {
+                out.push_str(&write_key_word(context, written.as_deref().unwrap_or("GROUP_CONCAT")));
+                restore_group_concat_args(*distinct, args, order_by, separator, out, context);
+            }
+            Expr::Window { name, args, distinct, ignore_nulls, from_last, over } => {
+                restore_window_func_expr(name, args, [*distinct, *from_last, *ignore_nulls], over, out, context);
+            }
+            // Go `PatternInExpr.Restore`.
+            Expr::In { expr, list, not } => {
+                restore_operand(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
+                restore_keyword(out, if *not { " NOT IN (" } else { " IN (" }, context);
+                restore_list(list, ",", out, context);
+                out.push(')');
+            }
+            Expr::InSubquery { expr, subquery, not } => {
+                restore_operand(expr, RestoreParentOp::In, RestoreParentSide::Left, out, context);
+                restore_keyword(out, if *not { " NOT IN " } else { " IN " }, context);
+                restore_subquery_expr(subquery, out, context);
+            }
+            // Go `BetweenExpr.Restore`.
+            Expr::Between { expr, low, high, not } => {
+                restore_operand(expr, RestoreParentOp::Between, RestoreParentSide::Left, out, context);
+                restore_keyword(out, if *not { " NOT BETWEEN " } else { " BETWEEN " }, context);
+                restore_operand(low, RestoreParentOp::Between, RestoreParentSide::Right, out, context);
+                restore_keyword(out, " AND ", context);
+                restore_operand(high, RestoreParentOp::Between, RestoreParentSide::Right, out, context);
+            }
+            Expr::Like { expr, pattern, not, ilike, escape } => {
+                restore_pattern_like_or_ilike_expr((expr, pattern), *not, *ilike, *escape, out, context);
+            }
+            // Go `PatternRegexpExpr.Restore`.
+            Expr::Regexp { expr, pattern, not } => {
+                restore_operand(expr, RestoreParentOp::Regexp, RestoreParentSide::Left, out, context);
+                restore_keyword(out, if *not { " NOT REGEXP " } else { " REGEXP " }, context);
+                restore_operand(pattern, RestoreParentOp::Regexp, RestoreParentSide::Right, out, context);
+            }
+            Expr::Is { expr, target, not } => restore_is_expr(expr, *target, *not, out, context),
+            Expr::Subquery(query) => restore_subquery_expr(query, out, context),
+            // Go `ExistsSubqueryExpr.Restore`.
+            Expr::Exists { subquery, not } => {
+                restore_keyword(out, if *not { "NOT EXISTS " } else { "EXISTS " }, context);
+                restore_subquery_expr(subquery, out, context);
+            }
+            // Go `CompareSubqueryExpr.Restore`.
+            Expr::CompareSubquery { op, left, all, subquery } => {
+                restore_operand(left, RestoreParentOp::Binary(*op), RestoreParentSide::Left, out, context);
+                restore_binary_op(out, *op, context);
+                restore_keyword(out, if *all { "ALL " } else { "ANY " }, context);
+                restore_subquery_expr(subquery, out, context);
+            }
+            Expr::Case { value, when_clauses, else_clause } => {
+                restore_case_expr(value.as_deref(), when_clauses, else_clause.as_deref(), out, context);
+            }
+            Expr::Cast(cast) => restore_func_cast_expr(cast, out, context),
+            // Go `SetCollationExpr.Restore`.
             Expr::Collate { expr, collation } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::Collate, RestoreParentSide::Left),
-                );
+                restore_operand(expr, RestoreParentOp::Collate, RestoreParentSide::Left, out, context);
                 restore_keyword(out, " COLLATE ", context);
                 out.push_str(collation);
             }
-            Expr::MatchAgainst {
-                columns,
-                against,
-                modifier,
-            } => {
-                restore_keyword(out, "MATCH (", context);
-                for (i, path) in columns.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    restore_path_with_context(path, out, context);
-                }
-                restore_keyword(out, ") AGAINST (", context);
-                against.restore_into_with_context(out, context);
-                match modifier {
-                    MatchModifier::None => {}
-                    MatchModifier::BooleanMode => out.push_str(" IN BOOLEAN MODE"),
-                    MatchModifier::QueryExpansion => out.push_str(" WITH QUERY EXPANSION"),
-                }
-                out.push(')');
-            }
-            Expr::MemberOf { expr, array } => {
-                expr.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Left),
-                );
-                restore_keyword(out, " MEMBER OF (", context);
-                array.restore_into_with_context(
-                    out,
-                    &context.restore_expr_with_binary_op_parent(RestoreParentOp::MemberOf, RestoreParentSide::Right),
-                );
-                out.push(')');
+            Expr::MatchAgainst { columns, against, modifier } => {
+                restore_match_against(columns, against, *modifier, out, context);
             }
         }
+    }
+}
+
+/// `text` as a string literal.
+fn restore_string(text: &str, out: &mut String) {
+    out.push('\'');
+    out.push_str(&escape_string_literal(text));
+    out.push('\'');
+}
+
+fn restore_list(exprs: &[Expr], separator: &str, out: &mut String, context: &RestoreContext) {
+    for (i, expr) in exprs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(separator);
+        }
+        expr.restore_into_with_context(out, context);
+    }
+}
+
+/// Go `restoreExprWithBinaryOpParent`.
+fn restore_operand(
+    expr: &Expr,
+    parent: RestoreParentOp,
+    side: RestoreParentSide,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    expr.restore_into_with_context(out, &context.restore_expr_with_binary_op_parent(parent, side));
+}
+
+/// Go `ValueExpr.Restore` of a string: no introducer under
+/// `RestoreStringWithoutCharset`, nor for the default charset under
+/// `RestoreStringWithoutDefaultCharset`.
+fn restore_charset_string(charset: &str, value: &str, out: &mut String, context: &RestoreContext) {
+    let omit_charset = context.flags().has_string_without_charset()
+        || (context.flags().has_string_without_default_charset() && charset.eq_ignore_ascii_case("utf8mb4"));
+    if !omit_charset {
+        // Go writes the introducer's charset name through `ctx.WriteKeyWord`,
+        // so its case follows the keyword flag: `_UTF8MB4` under the default
+        // uppercase flags, and `_utf8mb4` under the lowercase flags
+        // `pkg/ddl/add_column.go` restores a generated column's expression
+        // with -- which is the spelling `SHOW CREATE TABLE` prints.
+        out.push('_');
+        restore_charset_name(out, charset, context);
+    }
+    restore_string(value, out);
+}
+
+/// Go `BinaryOperationExpr.Restore`.
+fn restore_binary_operation_expr(
+    op: crate::BinaryOp,
+    left: &Expr,
+    right: &Expr,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    let bracket = context.flags().has_bracket_around_binary_operation();
+    if bracket {
+        out.push('(');
+    }
+    let parent = RestoreParentOp::Binary(op);
+    restore_binary_operand(out, left, context, bracket, parent, RestoreParentSide::Left);
+    restore_binary_op(out, op, context);
+    restore_binary_operand(out, right, context, bracket, parent, RestoreParentSide::Right);
+    if bracket {
+        out.push(')');
+    }
+}
+
+/// Go `ParenthesesExpr.Restore`.
+fn restore_parentheses_expr(expr: &Expr, out: &mut String, context: &RestoreContext) {
+    if context.flags().has_skip_redundant_parentheses()
+        && context.can_restore_without_parentheses(restore_parent_op_of(expr), matches!(expr, Expr::Unary(..)))
+    {
+        expr.restore_into_with_context(out, context);
+        return;
+    }
+    out.push('(');
+    expr.restore_into_with_context(out, &context.restore_with_reset_parent_context());
+    out.push(')');
+}
+
+/// Go `SubqueryExpr.Restore`.
+fn restore_subquery_expr(query: &QueryStmt, out: &mut String, context: &RestoreContext) {
+    out.push('(');
+    query.restore_into_with_context(out, &context.restore_with_reset_parent_context());
+    out.push(')');
+}
+
+/// Go `FuncCallExpr.Restore` of a call without an arm of its own there:
+/// `WriteKeyWord(FnName.O)`, which changes the case only under a keyword-case
+/// flag.
+fn restore_func_call_expr(name: &str, args: &[Expr], out: &mut String, context: &RestoreContext) {
+    if name.eq_ignore_ascii_case("JSON_MEMBEROF") {
+        if let [expr, array] = args {
+            restore_member_of(expr, array, out, context);
+            return;
+        }
+        crate::format::note_restore_error(JSON_MEMBEROF_PARAMETER_COUNT);
+    }
+    // "The keyword syntax [of SETVAL] requires a table name and a numeric
+    // literal. Generic calls must stay quoted when restoring view
+    // definitions."
+    if name.eq_ignore_ascii_case("setval") && !matches!(args.first(), None | Some(Expr::TableName(_))) {
+        out.push_str(&back_quote(name));
+    } else {
+        out.push_str(&write_key_word(context, name));
+    }
+    out.push('(');
+    restore_list(args, ", ", out, context);
+    out.push(')');
+}
+
+/// Go `FuncCallExpr.Restore` of a `FuncCallExprTypeGeneric` call.
+fn restore_generic_func_call(schema: &str, name: &str, args: &[Expr], out: &mut String, context: &RestoreContext) {
+    if !schema.is_empty() {
+        out.push_str(&back_quote(schema));
+        out.push('.');
+    }
+    // Go `isInTokenMap`: a keyword in upper case is no name.
+    if !name.contains(|c: char| c.is_ascii_lowercase()) && tidb_lexer::keyword_lookup(name).is_general() {
+        restore_keyword(out, name, context);
+    } else {
+        out.push_str(&back_quote(name));
+    }
+    out.push('(');
+    restore_list(args, ", ", out, context);
+    out.push(')');
+}
+
+/// Go `FuncCallExpr.Restore` of a call whose arguments `args` writes in a
+/// syntax of their own.
+fn restore_special_form(name: &str, out: &mut String, context: &RestoreContext, args: impl FnOnce(&mut String)) {
+    restore_keyword(out, name, context);
+    out.push('(');
+    args(out);
+    out.push(')');
+}
+
+fn restore_weight_string_args(
+    expr: &Expr,
+    as_type: Option<(WeightStringType, u64)>,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    expr.restore_into_with_context(out, context);
+    if let Some((ty, len)) = as_type {
+        let ty = match ty {
+            WeightStringType::Char => " AS CHAR",
+            WeightStringType::Binary => " AS BINARY",
+        };
+        restore_keyword(out, ty, context);
+        // Go keeps the length as an `int`.
+        out.push_str(&format!("({})", len as i64));
+    }
+}
+
+fn restore_trim_args(
+    expr: &Expr,
+    remstr: Option<&Expr>,
+    direction: Option<TrimDirection>,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    if let Some(direction) = direction {
+        let direction = match direction {
+            TrimDirection::Both => "BOTH ",
+            TrimDirection::Leading => "LEADING ",
+            TrimDirection::Trailing => "TRAILING ",
+        };
+        restore_keyword(out, direction, context);
+    }
+    if let Some(remstr) = remstr {
+        remstr.restore_into_with_context(out, context);
+        restore_keyword(out, " FROM ", context);
+    }
+    expr.restore_into_with_context(out, context);
+}
+
+/// Go `FuncCallExpr.customRestore`'s `x MEMBER OF (y)`.
+fn restore_member_of(expr: &Expr, array: &Expr, out: &mut String, context: &RestoreContext) {
+    restore_operand(expr, RestoreParentOp::MemberOf, RestoreParentSide::Left, out, context);
+    restore_keyword(out, " MEMBER OF (", context);
+    restore_operand(array, RestoreParentOp::MemberOf, RestoreParentSide::Right, out, context);
+    out.push(')');
+}
+
+fn restore_aggregate_args(distinct: bool, args: &[Expr], out: &mut String, context: &RestoreContext) {
+    if distinct {
+        restore_keyword(out, "DISTINCT ", context);
+    }
+    restore_list(args, ", ", out, context);
+}
+
+/// Go `CaseExpr.Restore`.
+fn restore_case_expr(
+    value: Option<&Expr>,
+    when_clauses: &[(Expr, Expr)],
+    else_clause: Option<&Expr>,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    restore_keyword(out, "CASE", context);
+    if let Some(value) = value {
+        out.push(' ');
+        value.restore_into_with_context(out, context);
+    }
+    for (condition, result) in when_clauses {
+        restore_keyword(out, " WHEN ", context);
+        condition.restore_into_with_context(out, context);
+        restore_keyword(out, " THEN ", context);
+        result.restore_into_with_context(out, context);
+    }
+    if let Some(else_clause) = else_clause {
+        restore_keyword(out, " ELSE ", context);
+        else_clause.restore_into_with_context(out, context);
+    }
+    restore_keyword(out, " END", context);
+}
+
+/// Go `FuncCastExpr.Restore`, `JSONSumCrc32Expr.Restore` and
+/// `FuncCallExpr.customRestore`'s typed literals.
+fn restore_func_cast_expr(cast: &super::cast::CastExpr, out: &mut String, context: &RestoreContext) {
+    let (open, separator) = match cast.style {
+        CastStyle::Cast => ("CAST(", " AS "),
+        CastStyle::Convert => ("CONVERT(", ", "),
+        CastStyle::JsonSumCrc32 => ("JSON_SUM_CRC32(", " AS "),
+        CastStyle::BinaryOperator => {
+            restore_keyword(out, "BINARY ", context);
+            cast.expr.restore_into_with_context(out, &context.restore_expr_with_unary_op_parent());
+            return;
+        }
+        CastStyle::DateLiteral => return restore_typed_literal("DATE", &cast.expr, out),
+        CastStyle::TimeLiteral => return restore_typed_literal("TIME", &cast.expr, out),
+        CastStyle::TimestampLiteral => return restore_typed_literal("TIMESTAMP", &cast.expr, out),
+    };
+    restore_keyword(out, open, context);
+    cast.expr.restore_into_with_context(out, context);
+    restore_keyword(out, separator, context);
+    // Go `RestoreKeyWordLowercase` (`pkg/ddl/add_column.go`'s
+    // generated-column restore) prints the keywords lower case; every other
+    // caller keeps the default upper case.
+    super::cast::restore_cast_type_kw(&cast.cast_type, cast.array, context.flags().has_keyword_lowercase(), out);
+    out.push(')');
+}
+
+/// Go `MatchAgainst.Restore`.
+fn restore_match_against(
+    columns: &[crate::NamePath],
+    against: &Expr,
+    modifier: MatchModifier,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    restore_keyword(out, "MATCH (", context);
+    for (i, path) in columns.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        restore_path_with_context(path, out, context);
+    }
+    restore_keyword(out, ") AGAINST (", context);
+    against.restore_into_with_context(out, context);
+    out.push_str(match modifier {
+        MatchModifier::None => ")",
+        MatchModifier::BooleanMode => " IN BOOLEAN MODE)",
+        MatchModifier::QueryExpansion => " WITH QUERY EXPANSION)",
+    });
+}
+
+/// Go `WindowFuncExpr.Restore`.
+fn restore_window_func_expr(
+    name: &str,
+    args: &[Expr],
+    [distinct, from_last, ignore_nulls]: [bool; 3],
+    over: &WindowOver,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    // Go `WindowFuncExpr.Restore` writes the name with
+    // `WriteKeyWord`; the AST keeps it as written.
+    out.push_str(&write_key_word(context, name));
+    out.push('(');
+    restore_aggregate_args(distinct && !args.is_empty(), args, out, context);
+    out.push(')');
+    if from_last {
+        restore_keyword(out, " FROM LAST", context);
+    }
+    if ignore_nulls {
+        restore_keyword(out, " IGNORE NULLS", context);
+    }
+    restore_keyword(out, " OVER ", context);
+    match over {
+        // Go restores a bare name without parentheses, so not as
+        // `OVER (name)`.
+        WindowOver::Name(name) => out.push_str(&back_quote(name)),
+        WindowOver::Def(def) => {
+            out.push('(');
+            restore_window_def(def, out, context);
+            out.push(')');
+        }
+    }
+}
+
+/// Go `AggregateFuncExpr.Restore`'s `group_concat` arm.
+fn restore_group_concat_args(
+    distinct: bool,
+    args: &[Expr],
+    order_by: &[OrderItem],
+    separator: &str,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    out.push('(');
+    restore_aggregate_args(distinct, args, out, context);
+    for (i, item) in order_by.iter().enumerate() {
+        restore_keyword(out, if i == 0 { " ORDER BY " } else { "," }, context);
+        item.restore_into_with_context(out, context);
+    }
+    restore_keyword(out, " SEPARATOR ", context);
+    restore_string(separator, out);
+    out.push(')');
+}
+
+/// Go `PatternLikeOrIlikeExpr.Restore`.
+fn restore_pattern_like_or_ilike_expr(
+    (expr, pattern): (&Expr, &Expr),
+    not: bool,
+    ilike: bool,
+    escape: Option<u8>,
+    out: &mut String,
+    context: &RestoreContext,
+) {
+    restore_operand(expr, RestoreParentOp::Like, RestoreParentSide::Left, out, context);
+    restore_keyword(out, if not { " NOT" } else { "" }, context);
+    restore_keyword(out, if ilike { " ILIKE " } else { " LIKE " }, context);
+    restore_operand(pattern, RestoreParentOp::Like, RestoreParentSide::Right, out, context);
+    // Go restores an explicit `ESCAPE '\'` as if it were
+    // omitted -- see this variant's own doc.
+    if let Some(esc) = escape.filter(|esc| *esc != b'\\') {
+        restore_keyword(out, " ESCAPE ", context);
+        let text = if esc == 0 { String::new() } else { (esc as char).to_string() };
+        restore_string(&text, out);
+    }
+}
+
+/// Go `IsNullExpr.Restore` and `IsTruthExpr.Restore`.
+fn restore_is_expr(expr: &Expr, target: IsTarget, not: bool, out: &mut String, context: &RestoreContext) {
+    restore_operand(expr, is_parent_op(target), RestoreParentSide::Left, out, context);
+    restore_keyword(out, if not { " IS NOT " } else { " IS " }, context);
+    let target = match target {
+        IsTarget::Null => "NULL",
+        IsTarget::True => "TRUE",
+        IsTarget::False => "FALSE",
+        IsTarget::Unknown => "UNKNOWN",
+    };
+    restore_keyword(out, target, context);
+}
+
+fn format_weight_string(expr: &Expr, as_type: Option<(WeightStringType, u64)>, out: &mut String) {
+    out.push_str("weight_string(");
+    expr.format_into(out);
+    if let Some((ty, len)) = as_type {
+        out.push_str(", ");
+        format_double_quoted_string(
+            match ty {
+                WeightStringType::Char => "CHAR",
+                WeightStringType::Binary => "BINARY",
+            },
+            out,
+        );
+        out.push_str(", ");
+        out.push_str(&(len as i64).to_string());
+    }
+    out.push(')');
+}
+
+fn format_trim(expr: &Expr, remstr: Option<&Expr>, direction: Option<TrimDirection>, out: &mut String) {
+    out.push_str("trim(");
+    expr.format_into(out);
+    if let Some(remstr) = remstr {
+        out.push_str(", ");
+        remstr.format_into(out);
+    }
+    if let Some(direction) = direction {
+        out.push_str(", ");
+        out.push_str(match direction {
+            TrimDirection::Both => "BOTH",
+            TrimDirection::Leading => "LEADING",
+            TrimDirection::Trailing => "TRAILING",
+        });
+    }
+    out.push(')');
+}
+
+/// Go `CaseExpr.Format`.
+fn format_case_expr(
+    value: Option<&Expr>,
+    when_clauses: &[(Expr, Expr)],
+    else_clause: Option<&Expr>,
+    out: &mut String,
+) {
+    out.push_str("CASE");
+    if let Some(value) = value {
+        out.push(' ');
+        value.format_into(out);
+    }
+    for (condition, result) in when_clauses {
+        out.push_str(" WHEN ");
+        condition.format_into(out);
+        out.push_str(" THEN ");
+        result.format_into(out);
+    }
+    if let Some(expr) = else_clause {
+        out.push_str(" ELSE ");
+        expr.format_into(out);
+    }
+    out.push_str(" END");
+}
+
+/// Go `MatchAgainst.Format`.
+fn format_match_against(columns: &[crate::NamePath], against: &Expr, modifier: MatchModifier, out: &mut String) {
+    out.push_str("MATCH(");
+    for (index, column) in columns.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        for (part_index, part) in column.iter().enumerate() {
+            if part_index > 0 {
+                out.push('.');
+            }
+            out.push_str(&identifier_to_lower(part));
+        }
+    }
+    out.push_str(") AGAINST(");
+    against.format_into(out);
+    match modifier {
+        MatchModifier::None => {}
+        MatchModifier::BooleanMode => out.push_str(" IN BOOLEAN MODE"),
+        MatchModifier::QueryExpansion => out.push_str(" WITH QUERY EXPANSION"),
+    }
+    out.push(')');
+}
+
+/// Go `PatternLikeOrIlikeExpr.Format`.
+fn format_pattern_like_or_ilike_expr(
+    (expr, pattern): (&Expr, &Expr),
+    not: bool,
+    ilike: bool,
+    escape: Option<u8>,
+    out: &mut String,
+) {
+    expr.format_into(out);
+    out.push_str(match (not, ilike) {
+        (true, true) => " NOT ILIKE ",
+        (true, false) => " NOT LIKE ",
+        (false, true) => " ILIKE ",
+        (false, false) => " LIKE ",
+    });
+    pattern.format_into(out);
+    if let Some(escape) = escape {
+        out.push_str(" ESCAPE '");
+        if escape != 0 {
+            out.push(escape as char);
+        }
+        out.push('\'');
     }
 }
 

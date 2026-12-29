@@ -30,6 +30,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use tidb_privilege::connection_verification::VerificationError;
 use tidb_privilege::{AccountLockout, PrivilegeRegistry};
 use crate::GlobalSysvars;
 
@@ -122,6 +123,16 @@ pub enum AuthenticationFailure {
     Storage(tidb_terror::MysqlError),
 }
 
+impl From<VerificationError> for AuthenticationFailure {
+    fn from(error: VerificationError) -> Self {
+        match error {
+            VerificationError::AccessDenied => Self::AccessDenied,
+            VerificationError::AccountLocked => Self::AccountLocked,
+            VerificationError::PasswordExpired => Self::PasswordExpired,
+        }
+    }
+}
+
 impl AuthenticatedIdentity {
     /// Identity used by Domain's internal system-session pool. Go's
     /// `SysSessionPool` runs restricted internal SQL without a client login.
@@ -173,6 +184,12 @@ impl AuthenticatedIdentity {
         self.in_sandbox_mode
     }
 
+    /// The same account, whose session starts outside the sandbox.
+    #[must_use]
+    pub fn out_of_sandbox(self) -> Self {
+        Self { in_sandbox_mode: false, ..self }
+    }
+
     /// Whether startup enabled TiDB's process-wide skip-grant-table policy
     /// for this login. Both privilege-enforcing front-end session factories
     /// (pipeline and cluster) carry this admission fact into the statement
@@ -213,6 +230,14 @@ pub trait LoginPolicyStorage: Send + Sync {
         host: &str,
         action: tidb_privilege::LoginPolicyAction,
     ) -> Result<(), AuthenticationFailure>;
+
+    /// The committed `Password_locking` of `user`@`host`, read without
+    /// locking the row; `None` when the account or its attributes are gone.
+    fn password_locking(
+        &self,
+        user: &str,
+        host: &str,
+    ) -> Result<Option<tidb_privilege::PasswordLocking>, tidb_terror::MysqlError>;
 }
 
 impl ConfiguredUserStore {
@@ -222,6 +247,13 @@ impl ConfiguredUserStore {
             .login_storage
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(storage);
+    }
+
+    fn login_storage(&self) -> Option<Arc<dyn LoginPolicyStorage>> {
+        self.login_storage
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn apply_login_policy(
@@ -234,16 +266,11 @@ impl ConfiguredUserStore {
         let Some(mut cached) = self
             .accounts
             .password_locking(user, host)
-            .filter(|policy| policy.tracking_enabled())
+            .filter(|policy| policy.auto_lock_enabled())
         else {
             return Ok(());
         };
-        let storage = self
-            .login_storage
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone();
-        if let Some(storage) = storage {
+        if let Some(storage) = self.login_storage() {
             // Go consults the cache before opening the unlock transaction. The
             // post-password operations always read the authoritative locked row.
             if action == LoginPolicyAction::Verify {
@@ -429,17 +456,69 @@ impl ConfiguredUserStore {
         self.accounts.match_identity(username, remote_host, self.skip_name_resolve(), lookup_addr)
     }
 
-    /// Go `session.AuthWithoutVerification`: the identity a reset connection
-    /// runs as, the account its login matches now, `None` when none does.
-    #[must_use]
-    pub fn match_again(
+    /// Go `UserPrivileges.VerifyResetConnectionAccount`: checks the locks and
+    /// the password expiration of the exact account authenticated at login,
+    /// since COM_RESET_CONNECTION supplies no password. Matching the client's
+    /// host again could select a different account.
+    ///
+    /// # Errors
+    ///
+    /// The account is gone or locked, or its password expired.
+    pub fn verify_reset_connection_account(
         &self,
         current: &AuthenticatedIdentity,
-        username: &str,
-        remote_host: &str,
-    ) -> Option<AuthenticatedIdentity> {
-        let (username, host) = self.match_identity_account(username, remote_host)?;
-        Some(AuthenticatedIdentity { username, host, ..current.clone() })
+    ) -> Result<AuthenticatedIdentity, AuthenticationFailure> {
+        if self.skip_with_grant {
+            return Ok(current.clone());
+        }
+        let (user, host) = (current.username(), current.host());
+        self.accounts.ensure_active_user(user).map_err(AuthenticationFailure::Storage)?;
+        if self.accounts.plugin(user, host).is_none() {
+            return Err(AuthenticationFailure::AccessDenied);
+        }
+        let (info, checked) = self.privilege_manager().check_account(user, host, self.default_password_lifetime(), true);
+        checked?;
+        let auto_lock_enabled =
+            self.accounts.password_locking(user, host).is_some_and(|locking| locking.auto_lock_enabled());
+        if auto_lock_enabled {
+            // The cache can lag behind failed logins. Read the committed
+            // state without locking the row (the old session may hold it) or
+            // changing login counters.
+            let locking = match self.login_storage() {
+                Some(storage) => storage.password_locking(user, host).map_err(AuthenticationFailure::Storage)?,
+                None => self.accounts.password_locking(user, host),
+            }
+            .ok_or(AuthenticationFailure::AccessDenied)?;
+            // An expired lock permits reset. Leave the lock and failure count
+            // for login to clear.
+            locking
+                .check_auto_lock(user, host, self.accounts.clock().now_unix())
+                .map_err(AuthenticationFailure::AutoLocked)?;
+        }
+        Ok(AuthenticatedIdentity { in_sandbox_mode: info.in_sandbox_mode, ..current.clone() })
+    }
+
+    /// Go reads the global `default_password_lifetime` for an account whose
+    /// own `Password_lifetime` is NULL. The variable is an integer, so an
+    /// admitted value always parses; any other is 0, "no cluster-wide
+    /// expiry".
+    fn default_password_lifetime(&self) -> i64 {
+        self.global_vars
+            .get("default_password_lifetime")
+            .ok()
+            .and_then(|value| value.parse::<i64>().ok())
+            .unwrap_or(0)
+    }
+
+    /// Go's `privilege.Manager` before it has a user.
+    fn privilege_manager(&self) -> tidb_privilege::UserPrivileges<'_> {
+        tidb_privilege::UserPrivileges {
+            user: "",
+            host: "",
+            handle: &self.accounts,
+            auth_plugin: None,
+            extension_access_check_funcs: &[],
+        }
     }
 
     /// Go `MatchIdentity` + `AuthPluginForUser` (`GetAuthPluginForConnection`),
@@ -665,27 +744,8 @@ impl ConfiguredUserStore {
         // auto-unlocks an account whose `PASSWORD_LOCK_TIME` has run out, so
         // the very next correct password works.
         self.apply_login_policy(&user, &host, tidb_privilege::LoginPolicyAction::Verify)?;
-        // Go reads the global `default_password_lifetime` for an account
-        // whose own `Password_lifetime` is NULL. `default_password_lifetime`
-        // is TypeInt (see `sysvar.rs`), so a value the registry's own
-        // validation admitted always parses; anything that somehow does not
-        // falls back to 0 -- "no cluster-wide expiry" -- rather than
-        // panicking the login path.
-        let default_password_lifetime = self
-            .global_vars
-            .get("default_password_lifetime")
-            .ok()
-            .and_then(|value| value.parse::<i64>().ok())
-            .unwrap_or(0);
         // Go `pm.ConnectionVerification(user, authUser, authHost, ...)`.
-        let pm = tidb_privilege::UserPrivileges {
-            user: "",
-            host: "",
-            handle: &self.accounts,
-            auth_plugin: None,
-            extension_access_check_funcs: &[],
-        };
-        let (info, verified) = pm.connection_verification(
+        let (info, verified) = self.privilege_manager().connection_verification(
             tidb_privilege::connection_verification::VerificationRequest {
                 username,
                 auth_user: &user,
@@ -697,7 +757,7 @@ impl ConfiguredUserStore {
                 verified_client_certificate: admission.verified_client_certificate,
                 tls_peer: admission.tls_peer.as_ref(),
                 conn_state,
-                default_password_lifetime,
+                default_password_lifetime: self.default_password_lifetime(),
             },
             auth_conn,
         );
@@ -709,12 +769,7 @@ impl ConfiguredUserStore {
             if info.failed_due_to_wrong_password {
                 self.apply_login_policy(&user, &host, tidb_privilege::LoginPolicyAction::Failure)?;
             }
-            use tidb_privilege::connection_verification::VerificationError;
-            return Err(match error {
-                VerificationError::AccessDenied => AuthenticationFailure::AccessDenied,
-                VerificationError::AccountLocked => AuthenticationFailure::AccountLocked,
-                VerificationError::PasswordExpired => AuthenticationFailure::PasswordExpired,
-            });
+            return Err(error.into());
         }
         let in_sandbox_mode = info.in_sandbox_mode;
         let plugin = self.accounts.plugin(&user, &host).unwrap_or_default();
@@ -798,7 +853,8 @@ impl std::error::Error for ConfiguredUserStoreError {}
 
 /// Go `matchIdentity`'s `net.LookupAddr`: the names of a host, none after a
 /// lookup that fails.
-fn lookup_addr(host: &str) -> Vec<String> {
+#[must_use]
+pub fn lookup_addr(host: &str) -> Vec<String> {
     match tidb_goruntime::proc::block_on(tidb_goruntime::proc::lookup_addr(host)) {
         Ok(names) => names,
         Err(error) => {

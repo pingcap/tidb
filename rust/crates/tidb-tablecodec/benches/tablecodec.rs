@@ -23,7 +23,7 @@ use std::time::Instant;
 use tidb_datatype::{BinaryLiteral, Datum, Decimal};
 use tidb_tablecodec::table_key::{decode_row_key, encode_row_key_with_handle, RecordHandle};
 use tidb_tablecodec::{
-    decode_handle_in_index_value, encode_handle_in_unique_index_value, encode_table_value,
+    decode_handle_in_index_value, encode_handle_in_unique_index_value, encode_value,
     is_record_key, COMMON_HANDLE_FLAG, INDEX_VERSION_FLAG,
 };
 use tidb_kv::{IntHandle, Key};
@@ -91,7 +91,7 @@ fn main() {
     // Source: `tablecodec_test.go::BenchmarkEncodeValue`.
     let values = [
         Datum::Int(100),
-        Datum::new_bytes(b"abc"),
+        Datum::new_bytes_datum(b"abc"),
         Datum::Decimal(Decimal::from_literal("1")),
         Datum::Int(0),
         Datum::UInt(0),
@@ -100,7 +100,7 @@ fn main() {
     ];
     measure("BenchmarkEncodeValue", || {
         for value in &values {
-            black_box(encode_table_value(None, value).unwrap());
+            black_box(encode_value(None, value).unwrap());
         }
     });
 

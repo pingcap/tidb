@@ -392,6 +392,24 @@ impl BasePlan {
         self.output_names = (!names.is_empty()).then(|| Arc::new(names));
     }
 
+    /// Deletes the names of pruned columns, which Go does in lockstep with
+    /// the schema (`p.SetOutputNames(slices.Delete(p.OutputNames(), i, i+1))`).
+    /// `pruned` holds the positions in descending order.
+    pub fn delete_output_names(&mut self, pruned: &[usize]) {
+        let Some(names) = self.output_names.as_mut().filter(|_| !pruned.is_empty()) else {
+            return;
+        };
+        let names = Arc::make_mut(names);
+        for &position in pruned {
+            if position < names.len() {
+                names.remove(position);
+            }
+        }
+        if names.is_empty() {
+            self.output_names = None;
+        }
+    }
+
     /// Sets the output names to a slice already shared with another plan.
     pub fn set_output_names_shared(&mut self, names: Option<Arc<Vec<FieldName>>>) {
         self.output_names = names.filter(|names| !names.is_empty());

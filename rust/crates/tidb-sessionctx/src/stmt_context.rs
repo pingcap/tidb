@@ -31,7 +31,6 @@ use tidb_kv::ReplicaReadType;
 use tidb_context::SqlWarn;
 use tidb_exprctx::Columns;
 use tidb_exprctx::CurrentTso;
-use tidb_exprctx::ErrorLevel;
 use tidb_mathutil::MysqlRng;
 
 const MAX_WARNING_COUNT: usize = u16::MAX as usize;
@@ -42,7 +41,7 @@ const DEFAULT_DIST_SQL_SCAN_CONCURRENCY: u64 =
 
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
-use crate::statement_pushdown::{push_down_flags, PushDownFlagsInput, StatementKind};
+use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, push_down_flags, PushDownFlagsInput, StatementKind};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_spill_storage::SpillStorage;
 
@@ -74,10 +73,9 @@ use tidb_variable::session_vars::DdlReorgVars;
 
 /// Go `privilege.Manager.RequestVerificationWithUser`, as the planner asks it
 /// for a `SQL SECURITY DEFINER` view's definer: may this definer hold this
-/// privilege on this object, `(user, host, database, table, column,
-/// privilege)`.
+/// privilege on this object, `(database, table, column, privilege, user)`.
 pub type ViewDefinerPrivilegeCheck = Arc<
-    dyn Fn(&str, &str, &str, &str, &str, tidb_mysql::PrivilegeType) -> bool + Send + Sync,
+    dyn Fn(&str, &str, &str, tidb_mysql::PrivilegeType, &tidb_parser::auth::UserIdentity) -> bool + Send + Sync,
 >;
 
 /// Go `privilege.Manager.RequestVerification(activeRoles, ...)`: does this
@@ -111,6 +109,14 @@ pub enum StatementClass {
     Select,
     /// `*ast.LoadDataStmt`.
     LoadData,
+}
+
+impl StatementClass {
+    /// Go `InInsertStmt || InUpdateStmt || InDeleteStmt`.
+    #[must_use]
+    pub fn is_dml(self) -> bool {
+        matches!(self, Self::Insert | Self::Update | Self::Delete)
+    }
 }
 
 /// Go `retryInfoAutoIDs`: the ids the statement's attempts gave their rows,
@@ -411,6 +417,9 @@ pub struct DmlTimeoutExempt {
     pub batch_insert: bool,
     /// Deprecated batch DELETE outside a transaction.
     pub batch_delete: bool,
+    /// Go `supportsWriteRunaway`'s session half: a client's autocommit
+    /// statement outside a transaction, no part of a non-transactional DML.
+    pub autocommit: bool,
 }
 
 /// Go `session.PrepareTSFuture`'s session half, which a transaction's
@@ -430,6 +439,17 @@ pub trait SessionTxnFuture: Send + Sync + std::fmt::Debug {
         &self,
         ctx: &StmtContext,
         is: &dyn std::any::Any,
+    ) -> Option<tikv_client::PipelinedTxnOptions> {
+        self.use_pipelined_dml(ctx, is, true)
+    }
+
+    /// Go `usePipelinedDML`: [`Self::use_pipelined_dml_or_warn`], appending
+    /// its warnings only when `warn` is set.
+    fn use_pipelined_dml(
+        &self,
+        ctx: &StmtContext,
+        is: &dyn std::any::Any,
+        warn: bool,
     ) -> Option<tikv_client::PipelinedTxnOptions>;
 }
 
@@ -639,8 +659,8 @@ impl CachedStmtCtx {
         session: StmtContextSessionState,
     ) -> StmtContext {
         self.acquire(
-            ErrorLevel::Warn,
-            ErrorLevel::Warn,
+            Level::Warn,
+            Level::Warn,
             true,
             false,
             true,
@@ -665,16 +685,16 @@ impl CachedStmtCtx {
         let strict_sql_mode = strict;
         let strict = strict_sql_mode && !ignore_err;
         let level = if !error_for_division_by_zero {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         let truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         self.acquire(
             level,
@@ -691,8 +711,8 @@ impl CachedStmtCtx {
     #[allow(clippy::too_many_arguments)]
     fn acquire(
         &self,
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         strict_sql_mode: bool,
@@ -740,8 +760,8 @@ impl CachedStmtCtx {
 
     #[allow(clippy::too_many_arguments)]
     fn build_fresh(
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         strict_sql_mode: bool,
@@ -1124,8 +1144,22 @@ impl StmtCells {
 /// The statement's shared data and its handles into the session's observation
 /// of it. Every executor keeps a context, so it is two pointers and a copy
 /// counts two references, however much a statement carries.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct StmtContext(Shared<StmtContextData>, Option<Arc<StatementHandles>>);
+
+impl Default for StmtContext {
+    /// Go `NewStmtCtx`'s error levels, over zero values.
+    fn default() -> Self {
+        let levels = tidb_stmtctx::DEFAULT_STMT_ERR_LEVELS;
+        let data = StmtContextData {
+            division_by_zero: levels.get(ErrGroup::DividedByZero),
+            bad_null: levels.get(ErrGroup::BadNull),
+            truncate: levels.get(ErrGroup::Truncate),
+            ..StmtContextData::default()
+        };
+        Self(Shared::new(data), None)
+    }
+}
 
 /// The statement's handles into the session's observation of it (Go keeps
 /// them on `StmtCtx`). They are beside the data, not in it: a context kept
@@ -1214,6 +1248,7 @@ impl std::ops::DerefMut for StmtContext {
 /// planDigest, startTime)`'s manager and the inputs the session binds when
 /// the statement starts; the group and the plan digest come once it is
 /// planned.
+#[derive(Clone)]
 pub struct RunawayDeriver {
     /// Go `ResourceGroupRunawayManager`, which derives the statement's checker.
     pub manager: Arc<dyn tidb_kv::RunawayCheckerDeriver>,
@@ -1261,28 +1296,100 @@ pub struct StatementRunaway {
     /// `None` when resource control is off or the node has no runaway
     /// manager (Go's `EnableResourceControl && rm != nil`).
     deriver: Option<RunawayDeriver>,
-    /// Set only for a statement that has one: most have none.
-    checker: std::sync::OnceLock<Arc<dyn tidb_kv::RunawayChecker>>,
+    /// What the failed attempt the server repeats had used.
+    prior: Option<WriteRetryUsage>,
+    /// Written on the statement's goroutine before it builds its executors.
+    current: tidb_hack::go_plain::GoPlain<CurrentRunaway>,
     switch_group: std::sync::OnceLock<String>,
 }
 
+/// Go `StmtCtx.RunawayChecker` and `ExecStmt.writeRunaway`.
+#[derive(Default)]
+struct CurrentRunaway {
+    checker: CurrentRunawayChecker,
+    /// This attempt's `ExecStmt.Exec` ran `prepareRunaway`: the retries of a
+    /// pessimistic lock error rebuild only its executor.
+    prepared: bool,
+}
+
+/// What Go `StmtCtx.RunawayChecker` holds.
+#[derive(Default)]
+enum CurrentRunawayChecker {
+    #[default]
+    None,
+    /// Go `subqueryKeyCounter`, set by `EvalSubqueryFirstRow` while the
+    /// statement is planned.
+    SubqueryKeys(Arc<dyn tidb_kv::RunawayChecker>),
+    Checker(Arc<dyn tidb_kv::RunawayChecker>),
+    /// Go `ExecStmt.writeRunaway`, and the statement whose requests run under
+    /// its execution scope until it finishes.
+    Write(Arc<dyn tidb_kv::WriteRunawayChecker>, Option<Arc<tidb_variable::mem_quota::StatementLifetime>>),
+}
+
+/// Go `writeRetryUsage`: the work of a statement's failed attempt, counted by
+/// the next one if its plan and effective DML mode qualify for write checks.
+#[derive(Clone, Debug)]
+pub struct WriteRetryUsage {
+    /// The request units of the attempt.
+    pub ru: Arc<tikv_client::RuDetails>,
+    /// The keys its readers scanned.
+    pub keys: i64,
+}
+
 impl StatementRunaway {
-    /// The statement of `source`, whose checker `deriver` derives.
+    /// The statement of `source`, whose checker `deriver` derives. `prior` is
+    /// Go `WithWriteRetryUsage`'s value.
     #[must_use]
-    pub fn new(source: Arc<StatementSource>, deriver: Option<RunawayDeriver>) -> Self {
-        Self {
-            source: Some(source),
-            plan_digest: std::sync::OnceLock::new(),
-            deriver,
-            checker: std::sync::OnceLock::new(),
-            switch_group: std::sync::OnceLock::new(),
-        }
+    pub fn new(source: Arc<StatementSource>, deriver: Option<RunawayDeriver>, prior: Option<WriteRetryUsage>) -> Self {
+        Self { source: Some(source), deriver, prior, ..Self::default() }
     }
 
-    /// The derived checker, if any.
+    /// The same statement once an EXECUTE is known to run the prepared
+    /// statement of `source`.
+    #[must_use]
+    pub fn retarget(&self, source: Arc<StatementSource>) -> Self {
+        Self::new(source, self.deriver.clone(), self.prior.clone())
+    }
+
+    /// The statement's checker, if any.
     #[must_use]
     pub fn checker(&self) -> Option<Arc<dyn tidb_kv::RunawayChecker>> {
-        self.checker.get().cloned()
+        self.current.with(|current| {
+            Some(match &current.checker {
+                CurrentRunawayChecker::None => return None,
+                CurrentRunawayChecker::SubqueryKeys(checker) | CurrentRunawayChecker::Checker(checker) => {
+                    Arc::clone(checker)
+                }
+                CurrentRunawayChecker::Write(checker, _) => Arc::clone(checker) as _,
+            })
+        })
+    }
+
+    /// Go `StmtCtx.RunawayChecker.(kv.WriteRunawayPolicy)`.
+    #[must_use]
+    pub fn write_checker(&self) -> Option<Arc<dyn tidb_kv::WriteRunawayChecker>> {
+        self.current.with(|current| match &current.checker {
+            CurrentRunawayChecker::Write(checker, _) => Some(Arc::clone(checker)),
+            _ => None,
+        })
+    }
+
+    /// Go `session.retry` runs the statement's `Exec` again.
+    pub fn begin_replay(&self) {
+        self.current.with_mut(|current| current.prepared = false);
+    }
+
+    /// Go `ExecStmt.FinishWriteRunaway`: detaches this attempt from the
+    /// connection before it can run another statement.
+    pub fn finish_write_runaway(&self) {
+        let running = self.current.with_mut(|current| match &mut current.checker {
+            CurrentRunawayChecker::Write(checker, running) => running.take().map(|running| (Arc::clone(checker), running)),
+            _ => None,
+        });
+        if let Some((checker, running)) = running {
+            checker.finish();
+            running.set_execution(None);
+        }
     }
 }
 
@@ -2645,10 +2752,10 @@ pub struct StmtContextData {
     /// Go `StmtCtx.RunawayChecker` and the group its `BeforeExecutor`
     /// switched the statement to.
     runaway: Arc<StatementRunaway>,
-    division_by_zero: ErrorLevel,
+    division_by_zero: Level,
     /// Go `ErrGroupBadNull`, used by SLEEP's NULL/negative argument alias and
     /// by the same statement-level policy as column NOT NULL failures.
-    bad_null: ErrorLevel,
+    bad_null: Level,
     /// Go `SessionVars.EnableStrictNotNullCheck`
     /// (`tidb_enable_strict_not_null_check`), which an INSERT's bad-NULL level
     /// also requires.
@@ -2657,7 +2764,7 @@ pub struct StmtContextData {
     /// collapsed to the level `types.Context.HandleTruncate` acts on. It is
     /// NOT derivable from `strict`: a SELECT warns in every mode, while a
     /// strict write fails, and both statement classes build this struct.
-    truncate: ErrorLevel,
+    truncate: Level,
     strict: bool,
     /// Go `ast.InsertStmt/UpdateStmt/DeleteStmt.IgnoreErr`, the statement's
     /// own `IGNORE` modifier.
@@ -2674,6 +2781,9 @@ pub struct StmtContextData {
     string_type_flags: tidb_datatype::ConversionFlags,
     /// DDL workers use reorganization flags independently of statement class.
     reorg: bool,
+    /// The type flags of a request another node sent
+    /// ([`StmtContext::init_from_pb_flag_and_tz`]).
+    pb_type_flags: Option<tidb_datatype::ConversionFlags>,
     current_db: Option<Arc<str>>,
     /// Go `SessionVars.User`.
     user: Option<Arc<tidb_parser::auth::UserIdentity>>,
@@ -2985,6 +3095,7 @@ pub struct StmtContextData {
     enable_correlate_subquery: bool,
     /// Go `SessionVars.GetAllowInSubqToJoinAndAgg()`.
     allow_in_subq_to_join_and_agg: bool,
+    has_allow_in_subq_to_join_and_agg_hint: bool,
     /// Go `SessionVars.GetMaxExecutionTime()`, in milliseconds.
     max_execution_time_ms: u64,
     /// Go `SessionVars.DMLMaxExecutionTime` for this statement; zero
@@ -3135,8 +3246,8 @@ impl StmtContextData {
     #[allow(clippy::too_many_arguments)]
     fn reset_for_reuse(
         &mut self,
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         strict_sql_mode: bool,
@@ -3420,10 +3531,12 @@ context_configuration! {
         self
     }
 
-    /// Sets Go `SessionVars.GetAllowInSubqToJoinAndAgg()` for this statement.
+    /// Sets Go `SessionVars.GetAllowInSubqToJoinAndAgg()` for this statement
+    /// and `HasAllowInSubqToJoinAndAggHint`, whether a USE_TOJA hint gave it.
     #[must_use]
-    pub fn with_allow_in_subq_to_join_and_agg(mut self, allow: bool) -> Self {
+    pub fn with_allow_in_subq_to_join_and_agg(mut self, allow: bool, hinted: bool) -> Self {
         self.allow_in_subq_to_join_and_agg = allow;
+        self.has_allow_in_subq_to_join_and_agg_hint = hinted;
         self
     }
 
@@ -4129,20 +4242,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets the session inputs of Go's `handleFineGrainedShuffle`.
-    #[must_use]
-    pub fn with_tiflash_fine_grained_shuffle(mut self, session: TiFlashFineGrainedShuffleSession) -> Self {
-        self.tiflash_fine_grained_shuffle = session;
-        self
-    }
-
-    /// Sets `@@tidb_stats_load_sync_wait` for this statement.
-    #[must_use]
-    pub fn with_stats_load_sync_wait_ms(mut self, wait_ms: u64) -> Self {
-        self.stats_load_sync_wait_ms = wait_ms;
-        self
-    }
-
     /// Sets `@@foreign_key_checks` for this statement.
     #[must_use]
     pub fn with_foreign_key_checks(mut self, foreign_key_checks: bool) -> Self {
@@ -4158,46 +4257,11 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Captures the session's expression execution setting for this statement.
-    pub fn with_enable_vectorized_expression(mut self, enabled: bool) -> Self {
-        self.enable_vectorized_expression = enabled;
-        self
-    }
-
     /// Attaches the statement-time implicit `LIKE` escape selected by the
     /// session's SQL mode and `tidb_enable_no_backslash_escapes_in_like`.
     #[must_use]
     pub fn with_like_default_escape(mut self, escape: u8) -> Self {
         self.like_default_escape = escape;
-        self
-    }
-
-    /// Attaches the session's general predicate selectivity factor.
-    #[must_use]
-    pub fn with_selectivity_factor(mut self, value: f64) -> Self {
-        self.selectivity_factor = value;
-        self
-    }
-
-    /// Sets skyline pruning's equality/IN range-count threshold; zero
-    /// disables it.
-    #[must_use]
-    pub fn with_range_max_count(mut self, count: i64) -> Self {
-        self.range_max_count = count;
-        self
-    }
-
-    /// Sets `@@tidb_opt_index_prune_threshold` for this statement.
-    #[must_use]
-    pub fn with_opt_index_prune_threshold(mut self, threshold: i32) -> Self {
-        self.opt_index_prune_threshold = threshold;
-        self
-    }
-
-    /// Sets `@@tidb_opt_prefix_index_single_scan` for this statement.
-    #[must_use]
-    pub fn with_opt_prefix_index_single_scan(mut self, enabled: bool) -> Self {
-        self.opt_prefix_index_single_scan = enabled;
         self
     }
 
@@ -4215,49 +4279,8 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_skew_distinct_agg` for this statement.
-    #[must_use]
-    pub fn with_enable_skew_distinct_agg(mut self, enable: bool) -> Self {
-        self.enable_skew_distinct_agg = enable;
-        self
-    }
-
-    /// Sets Go `SessionVars.IsPlanReplayerCaptureEnabled()` for this statement.
-    #[must_use]
-    pub fn with_plan_replayer_capture(mut self, enabled: bool) -> Self {
-        self.plan_replayer_capture_enabled = enabled;
-        self
-    }
-
-    /// Sets the session's `max_allowed_packet`.
-    ///
-    /// Go `EvalContext.GetMaxAllowedPacket` is what every result-sizing string
-    /// builtin captures at build time (`builtinSpaceSig.maxAllowedPacket` and
-    /// friends). Without this the trait default -- `DefMaxAllowedPacket`, 64
-    /// MiB -- stood for every statement, so `SET GLOBAL max_allowed_packet`
-    /// moved the wire limit and left `SPACE`/`REPEAT`/`RPAD` sizing results
-    /// against the shipped default.
-    #[must_use]
-    pub fn with_max_allowed_packet(mut self, max_allowed_packet: u64) -> Self {
-        self.max_allowed_packet = max_allowed_packet;
-        self
-    }
     /// Go EnableParallelApply, captured at statement start.
     pub fn with_parallel_apply(mut self, enabled: bool) -> Self { self.enable_parallel_apply = enabled; self }
-    /// Go `SessionVars.EnableChunkRPC`, captured at statement start.
-    #[must_use]
-    pub fn with_enable_chunk_rpc(mut self, enabled: bool) -> Self {
-        self.enable_chunk_rpc = enabled;
-        self
-    }
-
-    /// Sets the statement snapshot of `@@tidb_mem_quota_apply_cache`.
-    #[must_use]
-    pub fn with_apply_cache_capacity(mut self, capacity: i64) -> Self {
-        self.apply_cache_capacity = capacity;
-        self
-    }
-
     /// Sets the session's `default_week_format` and `div_precision_increment`.
     #[must_use]
     pub fn with_week_and_division_scale(
@@ -4267,48 +4290,6 @@ stmt_vars_configuration! {
     ) -> Self {
         self.default_week_format = default_week_format;
         self.div_precision_increment = div_precision_increment;
-        self
-    }
-
-    /// Sets Go's normal versus pipelined window execution choice.
-    #[must_use]
-    pub fn with_pipelined_window_exec(mut self, enabled: bool) -> Self {
-        self.enable_pipelined_window_exec = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_opt_index_join_max_scan_rows_ratio` for this statement.
-    #[must_use]
-    pub fn with_index_join_max_scan_rows_ratio(mut self, ratio: f64) -> Self {
-        self.index_join_max_scan_rows_ratio = ratio;
-        self
-    }
-
-    /// Sets `@@tidb_opt_ordering_index_selectivity_ratio` for this statement.
-    #[must_use]
-    pub fn with_ordering_index_selectivity_ratio(mut self, ratio: f64) -> Self {
-        self.ordering_index_selectivity_ratio = ratio;
-        self
-    }
-
-    /// Sets `@@tidb_opt_ordering_index_selectivity_threshold` for this statement.
-    #[must_use]
-    pub fn with_ordering_index_selectivity_threshold(mut self, threshold: f64) -> Self {
-        self.ordering_index_selectivity_threshold = threshold;
-        self
-    }
-
-    /// Sets `@@tidb_opt_projection_push_down` for this statement.
-    #[must_use]
-    pub fn with_projection_push_down(mut self, allow: bool) -> Self {
-        self.allow_projection_push_down = allow;
-        self
-    }
-
-    /// Sets `@@tidb_opt_distinct_agg_push_down` for this statement.
-    #[must_use]
-    pub fn with_distinct_agg_push_down(mut self, allow: bool) -> Self {
-        self.allow_distinct_agg_push_down = allow;
         self
     }
 
@@ -4333,13 +4314,6 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets `@@tidb_opt_limit_push_down_threshold` for this statement.
-    #[must_use]
-    pub fn with_limit_push_down_threshold(mut self, threshold: u64) -> Self {
-        self.limit_push_down_threshold = threshold;
-        self
-    }
-
     /// Attaches the validated statement snapshot of
     /// `@@tidb_opt_fix_control`.
     #[must_use]
@@ -4351,48 +4325,12 @@ stmt_vars_configuration! {
         self
     }
 
-    /// Sets Go `SessionVars.Enable3StageDistinctAgg` for this statement.
-    #[must_use]
-    pub fn with_enable_3_stage_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_3_stage_distinct_agg = enabled;
-        self
-    }
-
-    /// Sets Go `SessionVars.Enable3StageMultiDistinctAgg` for this statement.
-    #[must_use]
-    pub fn with_enable_3_stage_multi_distinct_agg(mut self, enabled: bool) -> Self {
-        self.enable_3_stage_multi_distinct_agg = enabled;
-        self
-    }
-
     /// Sets Go `SessionVars.TiFlashPreAggMode` for this statement.
     #[must_use]
     pub fn with_tiflash_pre_agg_mode(mut self, mode: impl AsRef<str>) -> Self {
         use tidb_vardef::tidb_vars::{AUTO_STR, FORCE_PRE_AGG_STR, FORCE_STREAMING_STR};
         self.tiflash_pre_agg_mode =
             static_or_owned(mode.as_ref(), &[FORCE_PRE_AGG_STR, FORCE_STREAMING_STR, AUTO_STR]);
-        self
-    }
-
-    /// Sets Go's `tidb_opt_partial_ordered_index_for_topn` planning gate.
-    #[must_use]
-    pub fn with_partial_ordered_index_for_topn(mut self, enabled: bool) -> Self {
-        self.partial_ordered_index_for_topn = enabled;
-        self
-    }
-
-    /// Sets `@@tidb_partition_prune_mode` for this statement, as the one bit
-    /// the planner reads off it.
-    #[must_use]
-    pub fn with_static_partition_prune(mut self, static_prune: bool) -> Self {
-        self.static_partition_prune = static_prune;
-        self
-    }
-
-    /// Sets Go `SessionVars.DistSQLScanConcurrency()` for this statement.
-    #[must_use]
-    pub fn with_dist_sql_scan_concurrency(mut self, concurrency: u64) -> Self {
-        self.dist_sql_scan_concurrency = concurrency;
         self
     }
 
@@ -4464,8 +4402,8 @@ macro_rules! statement_context_fields {
         impl StmtContext {
             fn build_data(
                 $cells: ReusableStmtCells,
-                $division_by_zero: ErrorLevel,
-                $truncate: ErrorLevel,
+                $division_by_zero: Level,
+                $truncate: Level,
                 $strict: bool,
                 $ignore_err: bool,
                 $memory: StatementMemory,
@@ -4485,8 +4423,8 @@ macro_rules! statement_context_fields {
             /// place.
             fn reset_fields(
                 &mut self,
-                $division_by_zero: ErrorLevel,
-                $truncate: ErrorLevel,
+                $division_by_zero: Level,
+                $truncate: Level,
                 $strict: bool,
                 $ignore_err: bool,
                 $memory: StatementMemory,
@@ -4552,9 +4490,9 @@ statement_context_fields! {
             runaway: session.runaway,
             division_by_zero: division_by_zero,
             bad_null: if strict {
-                ErrorLevel::Error
+                Level::Error
             } else {
-                ErrorLevel::Warn
+                Level::Warn
             },
             strict_not_null_check: true,
             truncate: truncate,
@@ -4562,6 +4500,7 @@ statement_context_fields! {
             ignore_err: ignore_err,
             string_type_flags: tidb_datatype::ConversionFlags::default(),
             reorg: false,
+            pb_type_flags: None,
             current_db: None,
             table_lock_context: None,
             connection_id: None,
@@ -4646,6 +4585,7 @@ statement_context_fields! {
             skip_cte_consumer_counts: false,
             enable_correlate_subquery: false,
             allow_in_subq_to_join_and_agg: true,
+            has_allow_in_subq_to_join_and_agg_hint: false,
             max_execution_time_ms: 0,
             dml_max_execution_time_ms: 0,
             dml_timeout_exempt: DmlTimeoutExempt::default(),
@@ -4716,8 +4656,8 @@ impl StmtContext {
     /// Initializes common state once. Query/DML constructors resolve error
     /// policy, and callers supply the statement's memory-lifetime owner.
     fn new(
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         memory: StatementMemory,
@@ -4743,6 +4683,11 @@ impl StmtContext {
     #[must_use]
     pub fn with_statement_class(mut self, class: StatementClass) -> Self {
         self.statement_class = class;
+        if class == StatementClass::LoadData {
+            // Only the INSERT, UPDATE and DELETE arms take the level of the
+            // SQL mode; every other statement warns.
+            self.division_by_zero = Level::Warn;
+        }
         self
     }
 
@@ -4750,6 +4695,13 @@ impl StmtContext {
     #[must_use]
     pub fn with_in_explain_stmt(mut self, enabled: bool) -> Self {
         self.in_explain_stmt = enabled;
+        self
+    }
+
+    /// Turns the optimizer fix `key` on for this statement.
+    #[must_use]
+    pub fn with_optimizer_fix_on(mut self, key: u64) -> Self {
+        Arc::make_mut(&mut self.vars).optimizer_fix_control.set(key, "on");
         self
     }
 
@@ -4904,9 +4856,9 @@ impl StmtContext {
             && enable_strict_not_null_check
             && !self.ignore_err;
         self.bad_null = if error {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         self.strict_not_null_check = enable_strict_not_null_check;
         self
@@ -5051,15 +5003,11 @@ impl StmtContext {
         // map with those three written is the whole input rather than an
         // approximation of one.
         let type_flags = tidb_datatype::ConversionFlags::default()
-            .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-            .with_truncate_as_warning(self.truncate == ErrorLevel::Warn)
+            .with_ignore_truncate_err(self.truncate == Level::Ignore)
+            .with_truncate_as_warning(self.truncate == Level::Warn)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date());
         let mut err_levels = LevelMap::strict();
-        err_levels[ErrGroup::DividedByZero] = match self.division_by_zero {
-            ErrorLevel::Error => Level::Error,
-            ErrorLevel::Warn => Level::Warn,
-            ErrorLevel::Ignore => Level::Ignore,
-        };
+        err_levels[ErrGroup::DividedByZero] = self.division_by_zero;
         push_down_flags(PushDownFlagsInput {
             type_flags,
             err_levels,
@@ -5541,6 +5489,11 @@ impl StmtContext {
     /// Returns Go `SessionVars.GetAllowInSubqToJoinAndAgg()`.
     pub fn allow_in_subq_to_join_and_agg(&self) -> bool {
         self.allow_in_subq_to_join_and_agg
+    }
+
+    /// Returns Go `StmtHints.HasAllowInSubqToJoinAndAggHint`.
+    pub fn has_allow_in_subq_to_join_and_agg_hint(&self) -> bool {
+        self.has_allow_in_subq_to_join_and_agg_hint
     }
 
     /// Returns `@@tidb_opt_enable_no_decorrelate_in_select`.
@@ -6163,8 +6116,8 @@ impl StmtContext {
         session: StmtContextSessionState,
     ) -> Self {
         Self::new(
-            ErrorLevel::Warn,
-            ErrorLevel::Warn,
+            Level::Warn,
+            Level::Warn,
             true,
             false,
             memory,
@@ -7385,6 +7338,29 @@ impl StmtContext {
         self
     }
 
+    /// Go `StatementContext.InitFromPBFlagAndTz`: the statement kind, error
+    /// levels, type flags and zone of the request another node sent.
+    #[must_use]
+    pub fn init_from_pb_flag_and_tz(mut self, flags: u64, time_zone: tidb_datatype::SessionTimeZone) -> Self {
+        let statement = init_from_pb_flags(flags, LevelMap::strict());
+        self.statement_class = match statement.statement_kind() {
+            StatementKind::Insert => StatementClass::Insert,
+            StatementKind::UpdateOrDelete => StatementClass::Delete,
+            StatementKind::Select => StatementClass::Select,
+            StatementKind::None => StatementClass::Other,
+        };
+        self.division_by_zero = statement.err_levels[ErrGroup::DividedByZero];
+        self.truncate = if statement.type_flags.ignore_truncate_err() {
+            Level::Ignore
+        } else if statement.type_flags.truncate_as_warning() {
+            Level::Warn
+        } else {
+            Level::Error
+        };
+        self.pb_type_flags = Some(statement.type_flags);
+        self.with_time_zone(time_zone)
+    }
+
     /// The session's observation of this statement, which the statement's
     /// executors register with Top SQL through
     /// ([`StatementHooks::register_top_profiling`]).
@@ -7556,38 +7532,114 @@ impl StmtContext {
             .unwrap_or("")
     }
 
-    /// Go `ExecStmt.Exec`'s runaway step once the plan digest is known:
-    /// `DeriveChecker` over the statement's group, then `BeforeExecutor`,
-    /// whose switch group the statement's later requests carry.
+    /// Go `EvalSubqueryFirstRow`: shares one `counter` across the subqueries
+    /// evaluated before [`Self::prepare_runaway`] installs the write checker.
+    /// Keeps an existing execution checker intact.
+    pub fn count_subquery_keys(&self, counter: impl FnOnce() -> Arc<dyn tidb_kv::RunawayChecker>) {
+        if self.statement_class.is_dml() && self.dml_timeout_exempt.autocommit && self.runaway.deriver.is_some() {
+            self.runaway.current.with_mut(|current| {
+                if matches!(current.checker, CurrentRunawayChecker::None) {
+                    current.checker = CurrentRunawayChecker::SubqueryKeys(counter());
+                }
+            });
+        }
+    }
+
+    /// How the session commits a DML; see [`DmlTimeoutExempt`].
+    #[must_use]
+    pub fn dml_timeout_exempt(&self) -> DmlTimeoutExempt {
+        self.dml_timeout_exempt
+    }
+
+    /// Go `ExecStmt.prepareRunaway`, once the plan digest is known: derives
+    /// the statement's checker over its group, then runs `BeforeExecutor`,
+    /// whose switch group the statement's later requests carry. `supported`
+    /// is Go `supportsWriteRunaway`: whether the checker guards the
+    /// statement's commit too.
     ///
     /// # Errors
-    /// The quarantine error of a KILL watch.
-    pub fn check_runaway_before_executor(&self, plan_digest: &Arc<str>) -> Result<(), tidb_terror::TerrorError> {
+    /// The quarantine error of a KILL watch, or a KILL rule's error when the
+    /// statement's earlier work already exceeds a threshold.
+    pub fn prepare_runaway(
+        &self,
+        plan_digest: &Arc<str>,
+        supported: impl FnOnce() -> bool,
+    ) -> Result<(), tidb_terror::TerrorError> {
         let Some(deriver) = &self.runaway.deriver else {
             return Ok(());
         };
+        if self.runaway.current.with(|current| current.prepared) {
+            return Ok(());
+        }
         // A cached plan has set the same digest already.
         if self.plan_digest().is_empty() {
             let _ = self.runaway.plan_digest.set(Arc::clone(plan_digest));
         }
-        let checker = match self.runaway.checker.get() {
-            Some(checker) => checker,
-            None => {
-                let Some(derived) = deriver.manager.derive_checker(
-                    &self.scope.resource_group_name,
-                    self.runaway.source.as_ref().map_or("", |source| &source.text),
-                    self.sql_digest(),
-                    plan_digest,
-                    deriver.start_time,
-                ) else {
-                    return Ok(());
-                };
-                self.runaway.checker.get_or_init(|| derived)
-            }
+        // The background monitor runs in a separate goroutine, so it cannot
+        // return an error to the executor. Cancelling the execution alone
+        // won't interrupt SLEEP(), which polls the killer.
+        let cancel = |memory: &StatementMemory| {
+            let killer = Arc::clone(memory.sql_killer());
+            Box::new(move || killer.send_kill_signal(tidb_sqlkiller::KillSignal::RunawayQueryExceeded))
         };
-        let switch_group_name = checker.before_executor()?;
-        if !switch_group_name.is_empty() {
-            let _ = self.runaway.switch_group.set(switch_group_name);
+        let memory;
+        let mut keys = 0;
+        let write = if let Some(previous) = self.runaway.write_checker() {
+            // A replay of the transaction reuses the checker and the RU.
+            self.runaway.finish_write_runaway();
+            memory = self.statement_memory();
+            previous.replay(memory.dispatch(), cancel(&memory))
+        } else {
+            let supported = supported();
+            let source = self.runaway.source.as_ref();
+            let (text, normalized) = source.map_or(("", ""), |source| (&*source.text, &*source.normalized));
+            let (group, digest, start) = (self.resource_group_name(), self.sql_digest(), deriver.start_time);
+            let (dml, checker) = if self.statement_class.is_dml() {
+                let dml =
+                    deriver.manager.derive_write_checker(group, text, normalized, digest, plan_digest, start, supported);
+                let checker = dml.clone().map(|checker| checker as Arc<dyn tidb_kv::RunawayChecker>);
+                (dml, checker)
+            } else {
+                (None, deriver.manager.derive_checker(group, text, digest, plan_digest, start))
+            };
+            let switch_group = checker.as_ref().map_or(Ok(String::new()), |checker| checker.before_executor())?;
+            if !switch_group.is_empty() {
+                let _ = self.runaway.switch_group.set(switch_group.clone());
+            }
+            let Some(dml) = dml.filter(|_| supported) else {
+                self.runaway.current.set(CurrentRunaway {
+                    checker: checker.map_or(CurrentRunawayChecker::None, CurrentRunawayChecker::Checker),
+                    prepared: true,
+                });
+                return Ok(());
+            };
+            let ru = self.ru_details().unwrap_or_default();
+            if let Some(prior) = &self.runaway.prior {
+                keys = prior.keys;
+                if !Arc::ptr_eq(&prior.ru, &ru) {
+                    dml.set_prior_write_ru(&prior.ru);
+                }
+            }
+            memory = self.statement_memory();
+            dml.new_write_checker(memory.dispatch(), ru, cancel(&memory), switch_group)
+        };
+        memory.lifetime.set_execution(Some(Arc::clone(write.execution())));
+        if let Some(cell) = &self.handles.statement_kv_context {
+            cell.update(|context| context.write_runaway = Some(tidb_kv::WriteRunawayPolicy::new(Arc::clone(&write))));
+        }
+        // Replacing the counter transfers planning work once, even on a retry.
+        let pending = self.runaway.current.replace(CurrentRunaway {
+            checker: CurrentRunawayChecker::Write(Arc::clone(&write), Some(Arc::clone(&memory.lifetime))),
+            prepared: true,
+        });
+        let pending = match &pending.checker {
+            CurrentRunawayChecker::SubqueryKeys(counter) => counter.processed_keys(),
+            _ => None,
+        };
+        if pending.is_some() || keys > 0 {
+            if let Some(error) = tidb_kv::RunawayChecker::check_thresholds(&*write, None, keys + pending.unwrap_or(0), None) {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -7822,16 +7874,16 @@ impl StmtContext {
         let strict_sql_mode = strict;
         let strict = strict_sql_mode && !ignore_err;
         let level = if !error_for_division_by_zero {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         let truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         let mut context = Self::new(level, truncate, strict, ignore_err, memory, session);
         context.0.set_strict_sql_mode(strict_sql_mode);
@@ -7901,7 +7953,7 @@ impl StmtContext {
     /// Sets how a truncation is reported, Go's `errctx.ErrGroupTruncate`
     /// entry in the level map.
     #[must_use]
-    pub fn with_truncate_level(mut self, truncate: ErrorLevel) -> Self {
+    pub fn with_truncate_level(mut self, truncate: Level) -> Self {
         self.truncate = truncate;
         self
     }
@@ -7952,8 +8004,8 @@ impl StmtContext {
         tidb_util::misc::get_type_flags_for_insert(
             self.statement_string_flags(tidb_datatype::DEFAULT_STATEMENT_FLAGS)
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-                .with_truncate_as_warning(self.truncate == ErrorLevel::Warn),
+                .with_ignore_truncate_err(self.truncate == Level::Ignore)
+                .with_truncate_as_warning(self.truncate == Level::Warn),
             self.type_flag_date_modes(),
             self.strict,
         )
@@ -7989,53 +8041,36 @@ impl StmtContext {
         context.strict = strict;
         context.ignore_err = false;
         context.truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         context.bad_null = context.truncate;
         context.division_by_zero = if !mode.has_error_for_division_by_zero_mode() {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else {
             context.truncate
         };
         context
     }
 
-    /// Go `ddl.reorgTypeFlagsWithSQLMode`: the type flags used while a DDL
-    /// reorg decodes old rows and materializes their origin defaults.
-    ///
-    /// This is deliberately separate from [`Self::ddl_default_conversion_flags`].
-    /// CREATE/ALTER default admission derives both zero-date bits from the
-    /// session modes and makes truncation fatal; reorg starts from
-    /// `StrictFlags`, warns on truncation only outside strict mode, ignores
-    /// invalid/zero-in dates only when the reorg SQL mode says so, and uses
-    /// the source time-to-YEAR concatenation rule.
+    /// [`tidb_util::misc::reorg_type_flags_with_sql_mode`] of this statement's
+    /// SQL mode.
     #[must_use]
     pub fn reorg_type_flags_with_sql_mode(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::STRICT_FLAGS
-            .with_truncate_as_warning(!self.strict)
-            .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
-            .with_ignore_zero_in_date_err(!self.strict || self.date_modes().allow_invalid_dates)
-            .with_cast_time_to_year_through_concat(true)
+        tidb_util::misc::reorg_type_flags_with_sql_mode(self.date_modes(), self.strict)
     }
 
     /// Go `ResetContextOfStmt`'s `SELECT` flags for reading a stored default.
     #[must_use]
     pub fn query_default_conversion_flags(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_truncate_as_warning(true)
-            .with_ignore_zero_in_date_err(true)
-            .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
+        tidb_util::misc::query_type_flags(self.date_modes())
     }
 
     /// Go `ResetContextOfStmt`'s `SHOW` flags for reading a stored default.
     #[must_use]
     pub fn show_default_conversion_flags(&self) -> tidb_datatype::ConversionFlags {
-        tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_ignore_truncate_err(true)
-            .with_ignore_zero_in_date_err(true)
-            .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
+        tidb_util::misc::show_type_flags(self.date_modes())
     }
 
     /// Records a warning the driver rendered itself.
@@ -9105,15 +9140,15 @@ impl Columns for StmtContext {
         self.vars.windowing_use_high_precision
     }
 
-    fn division_by_zero_level(&self) -> ErrorLevel {
+    fn division_by_zero_level(&self) -> Level {
         self.division_by_zero
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
+    fn truncate_level(&self) -> Level {
         self.truncate
     }
 
-    fn bad_null_level(&self) -> ErrorLevel {
+    fn bad_null_level(&self) -> Level {
         self.bad_null
     }
 
@@ -9126,6 +9161,9 @@ impl Columns for StmtContext {
     }
 
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
+        if let Some(flags) = self.pb_type_flags {
+            return flags;
+        }
         if self.reorg {
             return self.reorg_type_flags_with_sql_mode();
         }
@@ -9134,8 +9172,8 @@ impl Columns for StmtContext {
         // the expression context's base.
         self.string_type_flags
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-            .with_truncate_as_warning(self.truncate == ErrorLevel::Warn)
+            .with_ignore_truncate_err(self.truncate == Level::Ignore)
+            .with_truncate_as_warning(self.truncate == Level::Warn)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date())
             .with_allow_negative_to_unsigned(matches!(
@@ -9343,6 +9381,19 @@ mod tests {
                     self.derived.lock().unwrap().push((group.to_owned(), plan_digest.to_owned()));
                     self.answer.lock().unwrap().take().map(|answer| Arc::new(Switching(answer)) as Arc<dyn tidb_kv::RunawayChecker>)
                 }
+
+                fn derive_write_checker(
+                    &self,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: &str,
+                    _: std::time::SystemTime,
+                    _: bool,
+                ) -> Option<Arc<dyn tidb_kv::DmlRunawayChecker>> {
+                    unreachable!("a query")
+                }
             }
             let deriver = RunawayDeriver {
                 manager: Arc::new(Deriving { derived, answer }),
@@ -9352,7 +9403,7 @@ mod tests {
                 StatementMemory::default(),
                 StmtContextSessionState {
                     scope: Arc::new(StmtSessionScope { resource_group_name: "rg1".into(), ..Default::default() }),
-                    runaway: Arc::new(StatementRunaway::new(test_source(), Some(deriver))),
+                    runaway: Arc::new(StatementRunaway::new(test_source(), Some(deriver), None)),
                     ..StmtContextSessionState::default()
                 },
             )
@@ -9361,13 +9412,13 @@ mod tests {
         assert_eq!(ctx.resource_group_name(), "rg1");
         // Go `StatementContext.GetPlanDigest` before `ExecStmt.Exec` computed it.
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", ""));
-        ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
+        ctx.prepare_runaway(&Arc::from("pd"), || false).unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", "pd"));
         assert_eq!(ctx.resource_group_name(), "rg2");
         assert!(ctx.runaway_checker().is_some());
         assert_eq!(*derived.lock().unwrap(), [("rg1".to_owned(), "pd".to_owned())]);
         let ctx = context(Err(tidb_exeerrors::ERR_RESOURCE_GROUP_QUERY_RUNAWAY_QUARANTINE.clone()));
-        assert!(ctx.check_runaway_before_executor(&Arc::from("pd")).is_err());
+        assert!(ctx.prepare_runaway(&Arc::from("pd"), || false).is_err());
         assert_eq!(ctx.resource_group_name(), "rg1");
 
         // Without a checker (resource control off, or no runaway manager) Go
@@ -9376,13 +9427,13 @@ mod tests {
             StmtContext::for_query_with_session(
                 StatementMemory::default(),
                 StmtContextSessionState {
-                    runaway: Arc::new(StatementRunaway::new(test_source(), None)),
+                    runaway: Arc::new(StatementRunaway::new(test_source(), None, None)),
                     ..StmtContextSessionState::default()
                 },
             )
         };
         let ctx = no_checker();
-        ctx.check_runaway_before_executor(&Arc::from("pd")).unwrap();
+        ctx.prepare_runaway(&Arc::from("pd"), || false).unwrap();
         assert_eq!((ctx.sql_digest(), ctx.plan_digest()), ("5d", ""));
         let cached = Arc::new(std::sync::OnceLock::new());
         let ctx = no_checker().with_cached_plan_digest(Arc::clone(&cached));
@@ -9501,7 +9552,7 @@ mod tests {
 
     #[test]
     fn stats_load_wait_is_capped_and_failure_state_is_shared_by_clones() {
-        let ctx = StmtContext::for_query().with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(7);
+        let ctx = StmtContext::for_query().with_vars(|vars| vars.stats_load_sync_wait_ms = 100).with_max_execution_time_ms(7);
         let clone = ctx.clone().configure(|config| {
             let _ = config
                 .with_max_execution_time_ms(11)
@@ -9575,7 +9626,7 @@ mod tests {
         );
         assert!(default.take_warnings().is_empty());
 
-        let narrow = StmtContext::for_query().with_max_allowed_packet(1024);
+        let narrow = StmtContext::for_query().with_vars(|vars| vars.max_allowed_packet = 1024);
         assert_eq!(space_2000(&narrow), Datum::Null);
         let warnings = narrow.take_warnings();
         assert_eq!(warnings.len(), 1);
@@ -9591,7 +9642,7 @@ mod tests {
     fn a_strict_write_raises_the_packet_overflow_as_an_error() {
         
         // `for_dml(error_for_division_by_zero, strict, ignore_err)`.
-        let strict = StmtContext::for_dml(true, true, false).with_max_allowed_packet(1024);
+        let strict = StmtContext::for_dml(true, true, false).with_vars(|vars| vars.max_allowed_packet = 1024);
         let error = tidb_expr::expression_errors::handle_allowed_packet_overflowed(&strict, "space")
             .expect_err("a strict write must fail rather than warn");
         let wire =
@@ -9608,7 +9659,7 @@ mod tests {
 
         // Non-strict, and every read: the warning spelling, and the caller's
         // NULL stands.
-        let lenient = StmtContext::for_dml(true, false, false).with_max_allowed_packet(1024);
+        let lenient = StmtContext::for_dml(true, false, false).with_vars(|vars| vars.max_allowed_packet = 1024);
         tidb_expr::expression_errors::handle_allowed_packet_overflowed(&lenient, "space")
             .expect("a non-strict write warns");
         let warnings = lenient.take_warnings();

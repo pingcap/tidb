@@ -30,9 +30,6 @@
 use tidb_datatype::CollationCollator;
 use std::cmp::Ordering;
 
-use tidb_ast::BinaryOp;
-
-use crate::ops::eval_binary;
 use crate::{Datum, EvalError};
 
 /// Total order over two same-typed scalar datums, matching Go
@@ -48,7 +45,7 @@ use crate::{Datum, EvalError};
 /// Real via `f64`); string-vs-numeric compares as MySQL real coercion.
 /// Errors surface for operand kinds the evaluator does not order.
 pub fn compare_datums(l: &Datum, r: &Datum) -> Result<Ordering, EvalError> {
-    compare_datums_with_collation(l, r, crate::ops::DERIVATION_FREE_COLLATION)
+    compare_datums_with_collation(l, r, crate::collation_derive::DERIVATION_FREE_COLLATION)
 }
 
 /// [`compare_datums`] under an explicitly derived collation.
@@ -72,20 +69,8 @@ pub fn compare_datums_with_collation(
     if let (Some(a), Some(b)) = (l.as_raw_bytes(), r.as_raw_bytes()) {
         return Ok(collation.compare(a, b));
     }
-    match eval_binary(BinaryOp::Eq, l.clone(), r.clone())? {
-        Datum::Int(1) => return Ok(Ordering::Equal),
-        Datum::Int(0) => {}
-        Datum::Null => return Err(EvalError::Unsupported("unordered scalar comparison")),
-        _ => unreachable!("eval_binary(Eq, ...) only ever returns Int or Null"),
-    }
-    match eval_binary(BinaryOp::Lt, l.clone(), r.clone())? {
-        Datum::Int(1) => Ok(Ordering::Less),
-        Datum::Int(0) => Ok(Ordering::Greater),
-        Datum::Null => Err(EvalError::Unsupported("unordered scalar comparison")),
-        _ => unreachable!("eval_binary(Lt, ...) only ever returns Int or Null"),
-    }
+    l.compare(r, collation).map_err(|error| EvalError::Raw(error.to_string()))
 }
-
 
 #[cfg(test)]
 mod tests {

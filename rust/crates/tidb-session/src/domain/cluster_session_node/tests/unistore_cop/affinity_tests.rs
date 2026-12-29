@@ -203,6 +203,14 @@ impl PdAffinityClient for TruncateAffinityPdClient {
         self.get_affinity_groups(&ids)
     }
 
+    /// Go's embedded nil `pdhttp.Client`: never called.
+    fn get_region_label_rules_by_ids(
+        &self,
+        _: &[String],
+    ) -> Result<Vec<tidb_domain_affinity::RegionLabelRule>, PdHttpError> {
+        unreachable!("GetRegionLabelRulesByIDs")
+    }
+
     /// Go `truncateAffinityPDClient.UpdateAffinityGroupPolicies`: the mock
     /// manager's update, or a 500 after the first `policy_chunk_size` groups.
     fn update_affinity_group_policies(&self, ids: &[String], policy: &str) -> Result<AffinityGroupStates, PdHttpError> {
@@ -1339,7 +1347,8 @@ fn affinity_policy_job(stack: &UnistoreClusterStack, table: &str, policy: &str, 
 }
 
 /// Go `ExecutorForTest.DoDDLJobWrapper`.
-fn deliver_job(tk: &mut crate::testkit::TestKit, job: tidb_ddl::JobWrapper) -> Result<(), String> {
+fn deliver_job(tk: &mut crate::testkit::TestKit, mut job: tidb_ddl::JobWrapper) -> Result<(), String> {
+    job.job.query = "skip".into();
     let session = tk.session();
     let ddl = Arc::clone(&session.domain_services().unwrap().ddl);
     ddl.do_ddl_job_wrapper(&session.ddl_statement_context(), job).map(|_| ()).map_err(|error| error.to_string())
@@ -1839,6 +1848,8 @@ fn test_affinity_mixed_version_cluster_fallback() {
     const MIXED: &str = r#"return(`{"new":{"gc_affinity_groups":true},"old":{}}`)"#;
     let missing = |ids: &[String]| affinity_policies(ids).iter().all(|policy| policy == "missing");
     let present = |ids: &[String]| affinity_policies(ids).iter().all(|policy| policy != "missing");
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
     let mut s = new_affinity_ddl_test();
     let mixed = tidb_failpoint::enable_for_test(SERVERS, MIXED);
 

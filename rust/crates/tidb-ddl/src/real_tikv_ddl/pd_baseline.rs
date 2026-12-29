@@ -157,41 +157,13 @@ pub(crate) fn catalog_tables<S: MetaSnapshot>(
     Ok(None)
 }
 
-/// What a fresh keyspace's bootstrap commits with its catalog: the record of
-/// the default resource group as the bootstrap leaves it (`default_group`,
-/// when a bootstrap job wrote it to the resource manager), so a crash before
-/// the resource manager hears of it is repaired by the reconciler, and the
-/// keyspace's cutover, since none of its PD objects exists yet. Go master's
-/// bootstrap (32438d055a8) no longer alters the default group, so
-/// `default_group` is usually `None`; the cutover is written either way.
-/// `snapshot` is the bootstrap transaction's.
-///
-/// # Errors
-/// The journal could not be read, or a mutation not built.
-pub fn bootstrap_journal<S: MetaSnapshot>(
-    snapshot: &mut S,
-    default_group: Option<&tidb_proto::resource_manager::ResourceGroup>,
-) -> Result<Vec<tidb_kv::transaction::BufferMutation>, String> {
-    let at_ms = snapshot.start_ts() >> 18;
-    let mut reader = SnapshotRead(snapshot);
-    let mut mutations = Vec::new();
-    if let Some(default_group) = default_group {
-        let key = ObjectKey::resource_group(&default_group.name);
-        let previous = tidb_ddl_pdjournal::journal::read_record(&mut reader, &key)?;
-        let record = tidb_ddl_pdjournal::Record {
-            generation: previous.map_or(1, |record| record.generation + 1),
-            op_id: "bootstrap".to_owned(),
-            value: Some(tidb_ddl_pdjournal::pd::resource_group_value(default_group)),
-            at_ms,
-            key,
-        };
-        mutations.push(tidb_ddl_pdjournal::journal::record_mutation(&record));
+/// Mark a fresh keyspace as having no pre-existing PD objects, in the
+/// transaction that creates its DDL tables. Bootstrap leaves PD's default
+/// group alone. An existing keyspace must keep the operator cutover path.
+pub fn bootstrap_journal(txn: &mut dyn tidb_meta::transaction::MetaTransaction) -> Result<(), tidb_meta::MetaError> {
+    let (key, value) = tidb_ddl_pdjournal::journal::bootstrap_cutover_mutation(txn.start_ts() >> 18);
+    if txn.get(&key)?.is_none() {
+        txn.set(key, value)?;
     }
-    if tidb_ddl_pdjournal::journal::read_cutover(&mut reader)?.is_none() {
-        mutations.push(tidb_ddl_pdjournal::journal::bootstrap_cutover_mutation(at_ms));
-    }
-    mutations
-        .into_iter()
-        .map(|(key, value)| tidb_kv::transaction::BufferMutation::set(key, value).map_err(|error| error.to_string()))
-        .collect()
+    Ok(())
 }

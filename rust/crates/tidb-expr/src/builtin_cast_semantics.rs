@@ -44,8 +44,8 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> crate::ErrorLevel {
-                crate::ErrorLevel::Error
+            fn truncate_level(&self) -> crate::Level {
+                crate::Level::Error
             }
         }
         enum Want {
@@ -334,7 +334,7 @@ mod tests {
             negative
                 .eval(&warnings, tidb_chunk::row::Row::empty())
                 .expect("negative string UNION decimal cast evaluates"),
-            Datum::Decimal(tidb_datatype::Decimal::parse_mysql("0").0)
+            Datum::Decimal(tidb_datatype::Decimal::from_string("0").0)
         );
         assert!(warnings.0.borrow().is_empty());
 

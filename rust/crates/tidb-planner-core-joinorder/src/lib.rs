@@ -117,6 +117,7 @@ fn make_single_group(plan: Rc<LogicalPlan>) -> JoinGroup {
 
 fn extract_join_group(context: &RuleContext<'_>, plan: Rc<LogicalPlan>) -> JoinGroup {
     if let LogicalPlan::Selection(selection) = plan.as_ref() {
+        tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THROUGH_SEL);
         if context.join_reorder_through_sel
             && !selection.conditions.iter().any(is_mutable_effects_expr)
         {
@@ -1927,6 +1928,7 @@ fn optimize_join_group(
         .ok_or_else(|| PlanError::internal("join group root has no schema"))?;
     let original_names = group.root.output_names().to_vec();
     let mut detector = ConflictDetector::default();
+    tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_JOIN_REORDER_THRESHOLD);
     let greedy = i32::try_from(group.vertexes.len()).unwrap_or(i32::MAX) > context.join_reorder_threshold;
     // Go `joinOrderGreedy.optimize` costs its inputs by output rows alone in
     // the greedy-output-rows round; `joinOrderDP.optimize` always by

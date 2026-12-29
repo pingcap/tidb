@@ -199,7 +199,7 @@ pub fn schema_equals(left: Option<&Schema>, right: Option<&Schema>) -> bool {
                     .columns
                     .iter()
                     .zip(&right.columns)
-                    .all(|(a, b)| a.unique_id == b.unique_id && a.id == b.id && a.index == b.index)
+                    .all(|(a, b)| a.equals(b))
         }
         _ => false,
     }
@@ -229,9 +229,7 @@ pub fn expression_lists_equal(left: &[Expression], right: &[Expression]) -> bool
             .all(|(left, right)| expressions_equal(left, right))
 }
 
-/// Go `Column.Hash64` as the schema hash consumes it: the identity triple.
+/// Go `Column.Hash64(h)`.
 pub(crate) fn hash_column(hasher: &mut impl Hasher, column: &Column) {
-    hasher.hash_int64(column.id);
-    hasher.hash_int64(column.unique_id);
-    hasher.hash_int64(column.index);
+    hasher.hash_uint64(column.hash64());
 }

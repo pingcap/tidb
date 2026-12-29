@@ -1328,13 +1328,12 @@ fn a_silent_store_does_not_hold_the_advancer() {
     let runtime = Arc::new(
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap(),
     );
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = runtime.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let addr = listener.local_addr().unwrap();
-    drop(listener);
     runtime.spawn(
         tonic::transport::Server::builder()
             .add_service(tidb_proto::logbackup::log_backup_server::LogBackupServer::new(SilentStore))
-            .serve(addr),
+            .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener)),
     );
     let conn = loop {
         let endpoint = tonic::transport::Endpoint::from_shared(format!("http://{addr}")).unwrap();

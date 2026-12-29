@@ -33,6 +33,7 @@
 
 use tidb_ast::{Expr, WindowDef, WindowOver};
 use tidb_datatype::FieldName;
+use tidb_hack::GoToLower;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -58,10 +59,6 @@ pub(super) struct HavingWindowAndOrderbyExprResolver<'a> {
     in_agg: bool,
     /// Go `inWindowFunc || inWindowSpec`.
     in_window: bool,
-    /// Whether this walks a `WINDOW name AS (...)` definition.
-    in_named_spec: bool,
-    /// HAVING's aggregates, in the order of their markers.
-    having_aggs: Vec<Expr>,
 }
 
 impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
@@ -81,8 +78,6 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
             in_expr: false,
             in_agg: false,
             in_window: false,
-            in_named_spec: false,
-            having_aggs: Vec::new(),
         }
     }
 
@@ -126,12 +121,11 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
     }
 
     fn lift_aggregate(&mut self, node: &mut Expr) {
-        if self.clause == ClauseCode::Having {
-            let marker = PlanMarker::new(MarkerKind::Having, self.having_aggs.len());
-            self.having_aggs.push(marker::substitute(node, marker));
-            return;
-        }
-        let kind = if self.clause == ClauseCode::OrderBy { MarkerKind::OrderBy } else { MarkerKind::Column };
+        let kind = match self.clause {
+            ClauseCode::Having => MarkerKind::Having,
+            ClauseCode::OrderBy => MarkerKind::OrderBy,
+            _ => MarkerKind::Column,
+        };
         let index = self.fields.len();
         let aggregate = marker::substitute(node, PlanMarker::new(kind, index));
         self.append(aggregate, Some(format!("sel_agg_{index}")));
@@ -256,52 +250,9 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
         Ok(index)
     }
 
-    /// Go `resolveFromPlan`'s lookup: the source column `path` names. The
-    /// columns a USING/NATURAL join merged away are only in its `FullNames`;
-    /// one is read as the output column it was merged into.
+    /// [`resolve_from_plan`] in the block's source.
     fn source_name(&self, path: &[tidb_ast::Name]) -> Result<Option<&'a FieldName>, PlanError> {
-        let mut plan = self.plan;
-        loop {
-            let names = plan.output_names();
-            let join = match plan {
-                LogicalPlan::Join(join) => Some(&**join),
-                LogicalPlan::Apply(apply) => Some(&apply.join),
-                _ => None,
-            };
-            let (index, names, schema) = match find_name(names, path)? {
-                Some(index) => (index, names, plan.schema()),
-                None => match (plan, join) {
-                    (
-                        LogicalPlan::Limit(_)
-                        | LogicalPlan::Selection(_)
-                        | LogicalPlan::TopN(_)
-                        | LogicalPlan::Sort(_)
-                        | LogicalPlan::MaxOneRow(_),
-                        _,
-                    ) => {
-                        plan = &plan.children()[0];
-                        continue;
-                    }
-                    (_, Some(join)) => match find_name(&join.full_names, path)? {
-                        Some(index) => (index, join.full_names.as_slice(), join.full_schema.as_ref()),
-                        None => return Ok(None),
-                    },
-                    _ => return Ok(None),
-                },
-            };
-            let name = &names[index];
-            if !name.redundant || name.names.original_table.lower.is_empty() {
-                return Ok(Some(name));
-            }
-            let merged = join
-                .zip(schema)
-                .zip(plan.schema())
-                .and_then(|((join, schema), output)| {
-                    join.resolve_redundant_column(&schema.columns[index], output, plan.output_names())
-                })
-                .and_then(|(_, name)| name);
-            return Ok(Some(merged.unwrap_or(name)));
-        }
+        resolve_from_plan(self.plan, path, self.clause)
     }
 
     /// Go `resolveFromPlan`'s field: the one that is the source column
@@ -317,13 +268,76 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
         self.fields.push(ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: self.in_agg && alias.is_none(),
-            window_spec_column: self.in_named_spec && alias.is_none(),
+            auxiliary_col_in_order_by: !self.in_agg && self.clause == ClauseCode::OrderBy && alias.is_none(),
             column_reference: matches!(expr, Expr::Column(_)),
             expr,
             alias,
             text: None,
             hidden: true,
         });
+    }
+}
+
+/// Go `havingWindowAndOrderbyExprResolver.resolveFromPlan`'s lookup: the
+/// source column of `plan` that `path` names, read through the operators that
+/// keep their child's columns. The columns a USING/NATURAL join merged away
+/// are only in its `FullNames`; one is read as the output column it was
+/// merged into.
+///
+/// # Errors
+///
+/// 1052 for an ambiguous name and 1054 for a hidden column.
+pub(super) fn resolve_from_plan<'p>(
+    mut plan: &'p LogicalPlan,
+    path: &[tidb_ast::Name],
+    clause: ClauseCode,
+) -> Result<Option<&'p FieldName>, PlanError> {
+    loop {
+        let names = plan.output_names();
+        let join = match plan {
+            LogicalPlan::Join(join) => Some(&**join),
+            LogicalPlan::Apply(apply) => Some(&apply.join),
+            _ => None,
+        };
+        let (index, names, schema) = match find_name(names, path)? {
+            Some(index) => (index, names, plan.schema()),
+            None => match (plan, join) {
+                (
+                    LogicalPlan::Limit(_)
+                    | LogicalPlan::Selection(_)
+                    | LogicalPlan::TopN(_)
+                    | LogicalPlan::Sort(_)
+                    | LogicalPlan::MaxOneRow(_),
+                    _,
+                ) => {
+                    plan = &plan.children()[0];
+                    continue;
+                }
+                (_, Some(join)) => match find_name(&join.full_names, path)? {
+                    Some(index) => (index, join.full_names.as_slice(), join.full_schema.as_ref()),
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+        };
+        let column = schema.map(|schema| &schema.columns[index]);
+        if column.is_some_and(|column| column.is_hidden) {
+            // Go formats the `ast.ColumnName`, whose `String` is lower case.
+            let name = path.iter().map(|part| part.go_to_lower()).collect::<Vec<_>>().join(".");
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[name.into(), clause.message().into()]),
+            ));
+        }
+        let name = &names[index];
+        if !name.redundant || name.names.original_table.lower.is_empty() {
+            return Ok(Some(name));
+        }
+        let merged = join
+            .zip(column)
+            .zip(plan.schema())
+            .and_then(|((join, column), output)| join.resolve_redundant_column(column, output, plan.output_names()))
+            .and_then(|(_, name)| name);
+        return Ok(Some(merged.unwrap_or(name)));
     }
 }
 
@@ -344,8 +358,7 @@ pub(super) fn source_column(name: &FieldName) -> Expr {
 }
 
 impl<S: TableSource> PlanBuilder<'_, S> {
-    /// Go `resolveHavingAndOrderBy`'s HAVING half. Returns the aggregates
-    /// lifted out of it, which the block's aggregation computes.
+    /// Go `resolveHavingAndOrderBy`'s HAVING half.
     ///
     /// # Errors
     ///
@@ -357,16 +370,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         having: &mut Expr,
         fields: &mut Vec<ProjectionField>,
         gby_exprs: &[Expr],
-    ) -> Result<Vec<Expr>, PlanError> {
-        let mut resolver =
-            HavingWindowAndOrderbyExprResolver::new(plan, fields, gby_exprs, &self.outer_names, ClauseCode::Having);
-        resolver.resolve(having)?;
-        Ok(resolver.having_aggs)
+    ) -> Result<(), PlanError> {
+        HavingWindowAndOrderbyExprResolver::new(plan, fields, gby_exprs, &self.outer_names, ClauseCode::Having)
+            .resolve(having)
     }
 
-    /// Go `resolveHavingAndOrderBy`'s ORDER BY half, with the items
-    /// `resolveWindowFunction` resolves (the ones that hold a window
-    /// function).
+    /// Go `resolveHavingAndOrderBy`'s ORDER BY half.
     ///
     /// # Errors
     ///
@@ -374,30 +383,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub(super) fn resolve_order_by(
         &self,
         plan: &LogicalPlan,
-        items: &[tidb_ast::OrderItem],
+        items: &mut [tidb_ast::OrderItem],
         fields: &mut Vec<ProjectionField>,
-    ) -> Result<Vec<Expr>, PlanError> {
+    ) -> Result<(), PlanError> {
         let mut resolver =
             HavingWindowAndOrderbyExprResolver::new(plan, fields, &[], &self.outer_names, ClauseCode::OrderBy);
-        items
-            .iter()
-            .map(|item| {
-                let mut expr = item.expr.clone();
-                // A position is `build_sort`'s.
-                if item_position(&expr).is_none() {
-                    resolver.in_expr = false;
-                    resolver.resolve(&mut expr)?;
-                }
-                Ok(expr)
-            })
-            .collect()
+        for item in items {
+            // A position is `build_sort`'s.
+            if item_position(&item.expr).is_none() {
+                resolver.in_expr = false;
+                resolver.resolve(&mut item.expr)?;
+            }
+        }
+        Ok(())
     }
 
     /// Go `resolveWindowFunction`: the select fields that hold a window
-    /// function, then every `WINDOW` definition, used or not.
-    ///
-    /// Go runs this before `resolveHavingAndOrderBy`; only the order of the
-    /// hidden fields differs.
+    /// function, then every `WINDOW` definition, used or not, then the ORDER
+    /// BY items that hold one.
     ///
     /// # Errors
     ///
@@ -406,6 +409,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &self,
         plan: &LogicalPlan,
         windows: &mut [(String, WindowDef)],
+        order_by: &mut [tidb_ast::OrderItem],
         fields: &mut Vec<ProjectionField>,
     ) -> Result<(), PlanError> {
         let select_len = fields.len();
@@ -421,9 +425,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             resolver.fields[position].expr = expr;
         }
         resolver.in_window = true;
-        resolver.in_named_spec = true;
         for (_, def) in windows {
             resolver.resolve_window_spec(def)?;
+        }
+        resolver.in_window = false;
+        resolver.clause = ClauseCode::OrderBy;
+        for item in order_by.iter_mut().filter(|item| has_window_flag(&item.expr)) {
+            resolver.resolve(&mut item.expr)?;
         }
         Ok(())
     }

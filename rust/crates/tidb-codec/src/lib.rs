@@ -78,7 +78,7 @@ pub use package::{
 pub(crate) use package::{value_size_of_signed_int, value_size_of_unsigned_int};
 pub use temporal::{decode_packed_time, encode_packed_time};
 pub use value::{
-    decode_default_row, decode_default_rows, decode_value, RawValue, VALUE_BYTES_FLAG,
+    decode_value, RawValue, VALUE_BYTES_FLAG,
     VALUE_COMPACT_BYTES_FLAG, VALUE_DECIMAL_FLAG, VALUE_DURATION_FLAG, VALUE_FLOAT_FLAG,
     VALUE_INT_FLAG, VALUE_JSON_FLAG, VALUE_MAX_FLAG, VALUE_NIL_FLAG, VALUE_UINT_FLAG,
     VALUE_UVARINT_FLAG, VALUE_VARINT_FLAG, VALUE_VECTOR_FLOAT32_FLAG,

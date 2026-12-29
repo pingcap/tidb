@@ -54,7 +54,7 @@ fn append_unique(target: &mut Vec<Column>, columns: impl IntoIterator<Item = Col
     }
 }
 
-fn null_extended_projection(
+fn build_outer_join_null_extended_projection(
     context: &RuleContext<'_>,
     join: &LogicalJoin,
     outer: LogicalPlan,
@@ -142,7 +142,7 @@ fn is_col_eq_one(expression: &Expression, target: &Column) -> bool {
     matches(&function.args[0], &function.args[1]) || matches(&function.args[1], &function.args[0])
 }
 
-fn row_number_partition_is_unique(inner: &LogicalPlan, join_keys: &Schema) -> bool {
+fn is_selection_partitioned_row_number_window_one_unique(inner: &LogicalPlan, join_keys: &Schema) -> bool {
     let LogicalPlan::Selection(selection) = inner else {
         return false;
     };
@@ -184,12 +184,12 @@ fn row_number_partition_is_unique(inner: &LogicalPlan, join_keys: &Schema) -> bo
             .all(|column| join_keys.contains(column))
 }
 
-fn join_keys_contain_schema_key(
+fn is_inner_join_keys_contain_unique_key(
     inner: &LogicalPlan,
     join_keys: &Schema,
     null_eq: &HashSet<i64>,
 ) -> bool {
-    if row_number_partition_is_unique(inner, join_keys) {
+    if is_selection_partitioned_row_number_window_one_unique(inner, join_keys) {
         return true;
     }
     let Some(schema) = inner.schema() else {
@@ -213,7 +213,7 @@ fn join_keys_contain_schema_key(
 /// `IdxCols` are all join keys, none of them a nullable null-safe-equal key.
 /// `IdxCols` is filled by `fillIndexPath` / the table-path fill when
 /// statistics are derived; a path not filled yet has none and never matches.
-fn join_keys_contain_unique_index(
+fn is_inner_join_keys_contain_index(
     inner: &LogicalPlan,
     join_keys: &Schema,
     null_eq: &HashSet<i64>,
@@ -256,7 +256,7 @@ fn join_keys_contain_unique_index(
     })
 }
 
-fn try_eliminate(
+fn try_to_eliminate_outer_join(
     context: &RuleContext<'_>,
     mut join: LogicalJoin,
     agg_columns: &[Column],
@@ -276,7 +276,7 @@ fn try_eliminate(
     if matches!(inner, LogicalPlan::TableDual(dual) if dual.row_count == 0) {
         let mut children = join.base.take_children();
         let outer = children.swap_remove(outer_index);
-        return (null_extended_projection(context, &join, outer), true);
+        return (build_outer_join_null_extended_projection(context, &join, outer), true);
     }
     // Go touches the outer schema only under `len(parentCols) > 0` and the
     // inner schema under `len(aggCols) > 0`; a nil schema panics there.
@@ -304,8 +304,8 @@ fn try_eliminate(
         }
     }
     let (join_keys, null_eq) = extract_inner_join_keys(&join, inner_index);
-    if join_keys_contain_schema_key(inner, &join_keys, &null_eq)
-        || join_keys_contain_unique_index(inner, &join_keys, &null_eq)
+    if is_inner_join_keys_contain_unique_key(inner, &join_keys, &null_eq)
+        || is_inner_join_keys_contain_index(inner, &join_keys, &null_eq)
     {
         let mut children = join.base.take_children();
         return (children.swap_remove(outer_index), true);
@@ -313,7 +313,7 @@ fn try_eliminate(
     (LogicalPlan::Join(Box::new(join)), false)
 }
 
-fn duplicate_agnostic_columns(aggregation: &LogicalAggregation) -> Vec<Column> {
+fn get_dup_agnostic_agg_cols(aggregation: &LogicalAggregation) -> Vec<Column> {
     let mut columns = Vec::new();
     for function in &aggregation.agg_funcs {
         if !function.has_distinct
@@ -419,7 +419,7 @@ fn required_columns(
     }
 }
 
-fn optimize_recursive(
+fn do_optimize(
     context: &RuleContext<'_>,
     mut plan: LogicalPlan,
     agg_columns: Vec<Column>,
@@ -432,7 +432,7 @@ fn optimize_recursive(
         let LogicalPlan::Join(join) = plan else {
             break;
         };
-        let (rewritten, eliminated) = try_eliminate(context, *join, &agg_columns, &parent_columns);
+        let (rewritten, eliminated) = try_to_eliminate_outer_join(context, *join, &agg_columns, &parent_columns);
         plan = rewritten;
         if !eliminated {
             break;
@@ -441,7 +441,7 @@ fn optimize_recursive(
 
     let child_parent_columns = required_columns(context, &plan, &parent_columns);
     let child_agg_columns = match &plan {
-        LogicalPlan::Aggregation(aggregation) => duplicate_agnostic_columns(aggregation),
+        LogicalPlan::Aggregation(aggregation) => get_dup_agnostic_agg_cols(aggregation),
         _ => agg_columns,
     };
     let children = plan
@@ -449,7 +449,7 @@ fn optimize_recursive(
         .take_children()
         .into_iter()
         .map(|child| {
-            optimize_recursive(
+            do_optimize(
                 context,
                 child,
                 child_agg_columns.clone(),
@@ -468,7 +468,7 @@ impl LogicalOptRule for OuterJoinEliminator {
         plan: LogicalPlan,
     ) -> Result<(LogicalPlan, bool), (LogicalPlan, PlanError)> {
         Ok((
-            optimize_recursive(context, plan, Vec::new(), Vec::new()),
+            do_optimize(context, plan, Vec::new(), Vec::new()),
             false,
         ))
     }

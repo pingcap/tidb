@@ -30,6 +30,7 @@
 use tidb_expression_aggregation::{AggFuncDesc, ByItems};
 use tidb_expr::column::Column;
 use tidb_expr::expression::Expression;
+use tidb_expr::grouping_sets::GroupingSet;
 use tidb_size::{
     SIZE_OF_BOOL, SIZE_OF_FLOAT64, SIZE_OF_INT, SIZE_OF_INT32, SIZE_OF_INTERFACE, SIZE_OF_MAP,
     SIZE_OF_POINTER, SIZE_OF_SLICE, SIZE_OF_STRING, SIZE_OF_UINT64, SIZE_OF_UINT8,
@@ -37,7 +38,7 @@ use tidb_size::{
 
 use super::part_info::part_info_memory_usage;
 use super::{BasePhysicalPlan, PhysicalPlan, PhysicalTableScan};
-use tidb_planner_property::{ColumnSortItem, MppPartitionColumn, PhysicalProperty};
+use tidb_planner_property::{SortItem, MppPartitionColumn, PhysicalProperty};
 
 /// Go `emptyPhysicalTableScanSize`.
 pub const GO_EMPTY_PHYSICAL_TABLE_SCAN_SIZE: i64 = 712;
@@ -48,7 +49,7 @@ pub const GO_EMPTY_POINT_GET_PLAN_SIZE: i64 = 504;
 /// Go `emptyBatchPointGetPlanSize`.
 pub const GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE: i64 = 568;
 /// Go `model.EmptyColumnInfoSize`.
-pub const GO_EMPTY_COLUMN_INFO_SIZE: i64 = 344;
+pub const GO_EMPTY_COLUMN_INFO_SIZE: i64 = 352;
 /// Go `pushedDownLimitSize`.
 const GO_PUSHED_DOWN_LIMIT_SIZE: i64 = 16;
 /// Go `unsafe.Sizeof(ast.SelectLockInfo{})`.
@@ -74,7 +75,7 @@ fn columns_memory_usage(columns: &[Column]) -> i64 {
 }
 
 /// Go `property.SortItem.MemoryUsage`.
-fn sort_items_memory_usage(items: &[ColumnSortItem]) -> i64 {
+fn sort_items_memory_usage(items: &[SortItem]) -> i64 {
     items
         .iter()
         .map(|item| SIZE_OF_BOOL + item.col.memory_usage())
@@ -158,243 +159,475 @@ fn prop_memory_usage(prop: Option<&Box<PhysicalProperty>>) -> i64 {
     prop.map_or(0, |prop| prop.go_memory_usage())
 }
 
-fn table_scan_usage(scan: &PhysicalTableScan) -> i64 {
-    GO_EMPTY_PHYSICAL_TABLE_SCAN_SIZE
-        + scan.base.go_schema_producer_memory_usage()
-        + ci_str_memory_usage(&scan.db_name)
-        + part_info_memory_usage(scan.plan_part_info.as_ref())
-        + table_as_name_memory_usage(scan.table_as_name.as_deref())
-        + prop_memory_usage(scan.prop.as_ref())
-        + exprs_memory_usage(&scan.access_condition)
-        + exprs_memory_usage(&scan.filter_condition)
-        + exprs_memory_usage(&scan.late_materialization_filter_condition)
-        + scan.ranges.iter().map(|range| range.mem_usage()).sum::<i64>()
-        + columns_memory_usage(&scan.tbl_cols)
-}
-
-fn index_scan_usage(scan: &super::PhysicalIndexScan) -> i64 {
-    let (access_conditions, index_columns) =
-        (exprs_memory_usage(&scan.access_condition), columns_memory_usage(&scan.idx_cols));
-    GO_EMPTY_PHYSICAL_INDEX_SCAN_SIZE
-        + scan.base.go_schema_producer_memory_usage()
-        // `IdxColLens`.
-        + scan.idx_col_lens.len() as i64 * SIZE_OF_INT
-        + ci_str_memory_usage(&scan.db_name)
-        + scan.columns.len() as i64 * GO_EMPTY_COLUMN_INFO_SIZE
-        + table_as_name_memory_usage(scan.table_as_name.as_deref())
-        + scan.pk_is_handle_col.as_ref().map_or(0, Column::memory_usage)
-        + prop_memory_usage(scan.prop.as_ref())
-        + scan.data_source_schema.as_ref().map_or(0, |schema| schema.memory_usage())
-        + access_conditions
-        + index_columns
-        + scan.ranges.iter().map(|range| range.mem_usage()).sum::<i64>()
-}
-
-/// The node's own bytes under Go's `MemoryUsage`, children excluded (readers
-/// include the push-down plans they own because those are not `children`).
-pub(super) fn go_node_memory_usage(node: &PhysicalPlan) -> i64 {
+/// Go's interface call `plan.MemoryUsage()` for the node's own bytes: the
+/// methods below leave out the children, which [`PhysicalPlan::memory_usage`]
+/// walks, and count the pushed-down plans a reader owns. SHOW, a memory table
+/// and the other plans Go never caches count their schema producer alone.
+pub(super) fn node_memory_usage(node: &PhysicalPlan) -> i64 {
     match node {
-        PhysicalPlan::Selection(op) => {
-            op.base.go_memory_usage() + SIZE_OF_BOOL + exprs_memory_usage(&op.conditions)
-        }
-        PhysicalPlan::Projection(op) => {
-            op.base.go_memory_usage() + SIZE_OF_BOOL * 2 + exprs_memory_usage(&op.exprs)
-        }
-        PhysicalPlan::TableScan(op) => table_scan_usage(op),
-        PhysicalPlan::TableReader(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + SIZE_OF_UINT8 * 2
-                + SIZE_OF_BOOL
-                + part_info_memory_usage(op.plan_part_info.as_ref())
-                + optional_subtree_usage(op.table_plan.as_ref())
-                + mpp_scan_infos_usage(op.table_plan.as_ref())
-        }
-        PhysicalPlan::IndexScan(op) => index_scan_usage(op),
-        PhysicalPlan::IndexReader(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + part_info_memory_usage(op.plan_part_info.as_ref())
-                // Go computes `IndexPlan.MemoryUsage()` and drops the result.
-                + op.index_plan.as_ref().map_or(0, flat_usage)
-                + columns_memory_usage(&op.output_columns)
-        }
-        PhysicalPlan::IndexLookUpReader(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + SIZE_OF_BOOL * 3
-                + part_info_memory_usage(op.plan_part_info.as_ref())
-                + SIZE_OF_UINT64
-                + SIZE_OF_INT * op.index_plans().1.len() as i64
-                + optional_subtree_usage(op.index_plan.as_ref())
-                + optional_subtree_usage(op.table_plan.as_ref())
-                + op.pushed_limit.map_or(0, |_| GO_PUSHED_DOWN_LIMIT_SIZE)
-                + columns_memory_usage(&op.common_handle_cols)
-        }
-        PhysicalPlan::IndexMergeReader(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + part_info_memory_usage(op.plan_part_info.as_ref())
-                + optional_subtree_usage(op.table_plan.as_ref())
-                // `PartialPlans`, the flattened chains.
-                + op.partial_plans_raw.iter().map(flat_usage).sum::<i64>()
-                // `TablePlans`, the flattened table chain.
-                + op.table_plan.as_ref().map_or(0, flat_usage)
-                // `PartialPlansRaw`.
-                + op.partial_plans_raw.iter().map(subtree_usage).sum::<i64>()
-        }
-        // Go `PhysicalUnionScan.MemoryUsage`: the base, one slice, the handle
-        // columns and every condition.
-        PhysicalPlan::UnionScan(op) => {
-            op.base.go_memory_usage()
-                + SIZE_OF_SLICE
-                + columns_memory_usage(&op.handle_cols)
-                + exprs_memory_usage(&op.conditions)
-        }
-        PhysicalPlan::Sort(op) => sort_memory_usage(op),
-        PhysicalPlan::TopN(op) => {
-            op.base.go_memory_usage()
-                + SIZE_OF_SLICE
-                + op.by_items.len() as i64 * SIZE_OF_POINTER
-                + SIZE_OF_UINT64 * 2
-                + SIZE_OF_POINTER
-                + SIZE_OF_INT
-                + op.by_items.iter().map(ByItems::memory_usage).sum::<i64>()
-                + op.partition_by
-                    .iter()
-                    .map(|item| SIZE_OF_BOOL + item.col.memory_usage())
-                    .sum::<i64>()
-        }
-        PhysicalPlan::Limit(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + SIZE_OF_UINT64 * 2
-                + SIZE_OF_POINTER
-                + SIZE_OF_INT
-        }
-        PhysicalPlan::HashAgg(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + SIZE_OF_INT
-                + op.agg_funcs
-                    .iter()
-                    .map(AggFuncDesc::memory_usage)
-                    .sum::<i64>()
-                + exprs_memory_usage(&op.group_by_items)
-                + mpp_columns_memory_usage(&op.mpp_partition_cols)
-        }
-        PhysicalPlan::StreamAgg(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + SIZE_OF_INT
-                + op.agg_funcs
-                    .iter()
-                    .map(AggFuncDesc::memory_usage)
-                    .sum::<i64>()
-                + exprs_memory_usage(&op.group_by_items)
-        }
-        PhysicalPlan::UnionAll(op) => op.base.go_schema_producer_memory_usage() + SIZE_OF_BOOL,
-        PhysicalPlan::MaxOneRow(op) => op.base.go_memory_usage(),
-        PhysicalPlan::TableDual(op) => {
-            op.base.go_schema_producer_memory_usage() + SIZE_OF_INT + SIZE_OF_SLICE
-        }
-        PhysicalPlan::Lock(op) => {
-            op.base.go_memory_usage()
-                + SIZE_OF_POINTER
-                + SIZE_OF_MAP * 2
-                + GO_SELECT_LOCK_INFO_SIZE
-                + op.tbl_id2_handle
-                    .values()
-                    .map(|vals| {
-                        tidb_size::SIZE_OF_INT64
-                            + SIZE_OF_SLICE
-                            + vals.capacity() as i64 * SIZE_OF_INTERFACE
-                            + vals.iter().map(tidb_planner_util::handle_cols::HandleCols::memory_usage).sum::<i64>()
-                    })
-                    .sum::<i64>()
-                + op.tbl_id2_phys_tbl_id_col
-                    .values()
-                    .map(|col| {
-                        tidb_size::SIZE_OF_INT64 + SIZE_OF_POINTER + col.memory_usage()
-                    })
-                    .sum::<i64>()
-        }
-        PhysicalPlan::Window(op) => {
-            op.base.go_schema_producer_memory_usage()
-                + SIZE_OF_SLICE * 3
-                + op.window_func_descs.len() as i64 * SIZE_OF_POINTER
-                + SIZE_OF_UINT8
-                + op.window_func_descs
-                    .iter()
-                    .map(|desc| desc.base.memory_usage())
-                    .sum::<i64>()
-                + sort_items_memory_usage(&op.partition_by)
-                + sort_items_memory_usage(&op.order_by)
-        }
-        PhysicalPlan::PointGet(op) => {
-            // `PointGetPlan` embeds the plan, not a schema producer: it charges
-            // its schema and its output names itself.
-            GO_EMPTY_POINT_GET_PLAN_SIZE
-                + op.base.base.memory_usage()
-                + op.base
-                    .base
-                    .schema()
-                    .map_or(0, |schema| schema.memory_usage())
-                + point_plan_db_name_len(&op.base)
-                + (point_plan_name_count(&op.base) + 1) * SIZE_OF_POINTER
-                + names_memory_usage_without_slots(&op.base)
-                + point_plan_keys_usage(op.range_rebuild.as_ref(), op.index_id.is_none(), false)
-                + masking_exprs_memory_usage(op.masking_exprs.as_ref())
-        }
-        PhysicalPlan::BatchPointGet(op) => {
-            GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE
-                + op.base.go_simple_schema_producer_memory_usage()
-                + point_plan_db_name_len(&op.base)
-                + point_plan_keys_usage(op.range_rebuild.as_ref(), op.index_id.is_none(), true)
-                + masking_exprs_memory_usage(op.masking_exprs.as_ref())
-        }
-        PhysicalPlan::CTE(op) => {
-            op.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&op.cte_as_name)
-                + subtree_usage(&op.seed_plan)
-                + optional_subtree_usage(op.recur_plan.as_ref())
-                + op.cte.read().unwrap().memory_usage()
-        }
-        PhysicalPlan::CTEStorage(op) => {
-            op.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&op.cte_as_name)
-                + op.cte.read().unwrap().memory_usage()
-        }
-        PhysicalPlan::CTETable(op) => op.base.go_schema_producer_memory_usage() + SIZE_OF_INT,
-        PhysicalPlan::Dml(root) => {
-            root.base.go_memory_usage()
-                + (root.fk_triggers.capacity() * std::mem::size_of::<super::FkTriggerNode>()) as i64
-                + root
-                    .fk_triggers
-                    .iter()
-                    .map(|node| {
-                        (node.access.capacity()
-                            + node.info.capacity()
-                            + node.child_database.capacity()
-                            + node.child_table.capacity()
-                            + node.parent_database.capacity()
-                            + node.parent_table.capacity()
-                            + node.fk_string.capacity()
-                            + (node.child_offsets.capacity() + node.parent_offsets.capacity())
-                                * std::mem::size_of::<usize>()) as i64
-                    })
-                    .sum::<i64>()
-                + optional_subtree_usage(root.select_plan.as_ref())
-        }
-        PhysicalPlan::ShuffleReceiver(receiver) => {
-            receiver.base.go_schema_producer_memory_usage()
-                + SIZE_OF_POINTER + SIZE_OF_INTERFACE
-                + receiver.data_source.memory_usage()
-        }
-        PhysicalPlan::ExchangeReceiver(receiver) => {
-            receiver.base.go_memory_usage()
-                + SIZE_OF_SLICE * 2
-                + receiver.tasks.len() as i64 * SIZE_OF_POINTER
-        }
-        PhysicalPlan::Shuffle(shuffle) => shuffle_usage(shuffle),
-        PhysicalPlan::TableSample(sample) => sample.memory_usage(),
-        PhysicalPlan::HashJoin(join) => join.memory_usage(),
-        PhysicalPlan::MergeJoin(join) => join.memory_usage(),
-        PhysicalPlan::IndexJoin(join) => join.memory_usage(),
-        PhysicalPlan::IndexHashJoin(join) => join.memory_usage(),
-        PhysicalPlan::Apply(apply) => apply.memory_usage(),
+        PhysicalPlan::Selection(op) => op.memory_usage(),
+        PhysicalPlan::Projection(op) => op.memory_usage(),
+        PhysicalPlan::TableReader(op) => op.memory_usage(),
+        PhysicalPlan::IndexReader(op) => op.memory_usage(),
+        PhysicalPlan::IndexLookUpReader(op) => op.memory_usage(),
+        PhysicalPlan::IndexMergeReader(op) => op.memory_usage(),
+        PhysicalPlan::UnionScan(op) => op.memory_usage(),
+        PhysicalPlan::TopN(op) => op.memory_usage(),
+        PhysicalPlan::Limit(op) => op.memory_usage(),
+        PhysicalPlan::HashAgg(op) => op.memory_usage(),
+        PhysicalPlan::StreamAgg(op) => op.memory_usage(),
+        PhysicalPlan::UnionAll(op) => op.memory_usage(),
+        PhysicalPlan::MaxOneRow(op) => op.memory_usage(),
+        PhysicalPlan::TableDual(op) => op.memory_usage(),
+        PhysicalPlan::Lock(op) => op.memory_usage(),
+        PhysicalPlan::Window(op) => op.memory_usage(),
+        PhysicalPlan::PointGet(op) => op.memory_usage(),
+        PhysicalPlan::BatchPointGet(op) => op.memory_usage(),
+        PhysicalPlan::CTE(op) => op.memory_usage(),
+        PhysicalPlan::CTEStorage(op) => op.memory_usage(),
+        PhysicalPlan::CTETable(op) => op.memory_usage(),
+        PhysicalPlan::Dml(op) => op.memory_usage(),
+        PhysicalPlan::ShuffleReceiver(op) => op.memory_usage(),
+        PhysicalPlan::ExchangeReceiver(op) => op.memory_usage(),
+        PhysicalPlan::TableScan(op) => op.memory_usage(),
+        PhysicalPlan::IndexScan(op) => op.memory_usage(),
+        PhysicalPlan::Sort(op) => op.memory_usage(),
+        PhysicalPlan::Shuffle(op) => op.memory_usage(),
+        PhysicalPlan::TableSample(op) => op.memory_usage(),
+        PhysicalPlan::HashJoin(op) => op.memory_usage(),
+        PhysicalPlan::MergeJoin(op) => op.memory_usage(),
+        PhysicalPlan::IndexJoin(op) => op.memory_usage(),
+        PhysicalPlan::IndexHashJoin(op) => op.memory_usage(),
+        PhysicalPlan::Apply(op) => op.memory_usage(),
+        PhysicalPlan::NominalSort(op) => op.memory_usage(),
+        PhysicalPlan::ExchangeSender(op) => op.memory_usage(),
+        PhysicalPlan::Expand(op) => op.memory_usage(),
+        PhysicalPlan::CTESink(op) => op.memory_usage(),
+        PhysicalPlan::CTESource(op) => op.memory_usage(),
+        PhysicalPlan::LocalIndexLookUp(op) => op.memory_usage(),
+        PhysicalPlan::ShowDDLJobs(op) => op.memory_usage(),
         other => other.base().go_schema_producer_memory_usage(),
+    }
+}
+
+impl super::PhysicalSelection {
+    /// Go `PhysicalSelection.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage() + SIZE_OF_BOOL + exprs_memory_usage(&self.conditions)
+    }
+}
+
+impl super::PhysicalProjection {
+    /// Go `PhysicalProjection.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage() + SIZE_OF_BOOL * 2 + exprs_memory_usage(&self.exprs)
+    }
+}
+
+impl super::PhysicalTableReader {
+    /// Go `PhysicalTableReader.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_UINT8 * 2
+            + SIZE_OF_BOOL
+            + part_info_memory_usage(self.plan_part_info.as_ref())
+            + optional_subtree_usage(self.table_plan.as_ref())
+            + mpp_scan_infos_usage(self.table_plan.as_ref())
+    }
+}
+
+impl super::PhysicalIndexReader {
+    /// Go `PhysicalIndexReader.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + part_info_memory_usage(self.plan_part_info.as_ref())
+            // Go computes `IndexPlan.MemoryUsage()` and drops the result.
+            + self.index_plan.as_ref().map_or(0, flat_usage)
+            + columns_memory_usage(&self.output_columns)
+    }
+}
+
+impl super::PhysicalIndexLookUpReader {
+    /// Go `PhysicalIndexLookUpReader.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_BOOL * 3
+            + part_info_memory_usage(self.plan_part_info.as_ref())
+            + SIZE_OF_UINT64
+            + SIZE_OF_INT * self.index_plans().1.len() as i64
+            + optional_subtree_usage(self.index_plan.as_ref())
+            + optional_subtree_usage(self.table_plan.as_ref())
+            + self.extra_handle_col.as_ref().map_or(0, Column::memory_usage)
+            + self.pushed_limit.map_or(0, |_| GO_PUSHED_DOWN_LIMIT_SIZE)
+            + columns_memory_usage(&self.common_handle_cols)
+    }
+}
+
+impl super::PhysicalIndexMergeReader {
+    /// Go `PhysicalIndexMergeReader.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + part_info_memory_usage(self.plan_part_info.as_ref())
+            + optional_subtree_usage(self.table_plan.as_ref())
+            // `PartialPlans`, the flattened chains.
+            + self.partial_plans_raw.iter().map(flat_usage).sum::<i64>()
+            // `TablePlans`, the flattened table chain.
+            + self.table_plan.as_ref().map_or(0, flat_usage)
+            // `PartialPlansRaw`.
+            + self.partial_plans_raw.iter().map(subtree_usage).sum::<i64>()
+    }
+}
+
+impl super::PhysicalUnionScan {
+    /// Go `PhysicalUnionScan.MemoryUsage`: the base, one slice, the handle
+    /// columns and every condition.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_SLICE
+            + columns_memory_usage(&self.handle_cols)
+            + exprs_memory_usage(&self.conditions)
+    }
+}
+
+impl super::PhysicalTopN {
+    /// Go `PhysicalTopN.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_SLICE
+            + self.by_items.len() as i64 * SIZE_OF_POINTER
+            + SIZE_OF_UINT64 * 2
+            + SIZE_OF_POINTER
+            + SIZE_OF_INT
+            + self.by_items.iter().map(ByItems::memory_usage).sum::<i64>()
+            + self.partition_by
+                .iter()
+                .map(|item| SIZE_OF_BOOL + item.col.memory_usage())
+                .sum::<i64>()
+    }
+}
+
+impl super::PhysicalLimit {
+    /// Go `PhysicalLimit.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_UINT64 * 2
+            + SIZE_OF_POINTER
+            + SIZE_OF_INT
+    }
+}
+
+impl super::PhysicalHashAgg {
+    /// Go `PhysicalHashAgg.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_INT
+            + self.agg_funcs
+                .iter()
+                .map(AggFuncDesc::memory_usage)
+                .sum::<i64>()
+            + exprs_memory_usage(&self.group_by_items)
+            + mpp_columns_memory_usage(&self.mpp_partition_cols)
+    }
+}
+
+impl super::PhysicalStreamAgg {
+    /// Go `PhysicalStreamAgg.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_INT
+            + self.agg_funcs
+                .iter()
+                .map(AggFuncDesc::memory_usage)
+                .sum::<i64>()
+            + exprs_memory_usage(&self.group_by_items)
+    }
+}
+
+impl super::PhysicalUnionAll {
+    /// Go `PhysicalUnionAll.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + SIZE_OF_BOOL
+    }
+}
+
+impl super::PhysicalMaxOneRow {
+    /// Go `PhysicalMaxOneRow.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+    }
+}
+
+impl super::PhysicalTableDual {
+    /// Go `PhysicalTableDual.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + SIZE_OF_INT + SIZE_OF_SLICE
+            + names_memory_usage_with_slots(self.base.base.output_names())
+    }
+}
+
+impl super::PhysicalLock {
+    /// Go `PhysicalLock.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_POINTER
+            + SIZE_OF_MAP * 2
+            + GO_SELECT_LOCK_INFO_SIZE
+            + self.tbl_id2_handle
+                .values()
+                .map(|vals| {
+                    tidb_size::SIZE_OF_INT64
+                        + SIZE_OF_SLICE
+                        + vals.capacity() as i64 * SIZE_OF_INTERFACE
+                        + vals.iter().map(tidb_planner_util::handle_cols::HandleCols::memory_usage).sum::<i64>()
+                })
+                .sum::<i64>()
+            + self.tbl_id2_phys_tbl_id_col
+                .values()
+                .map(|col| {
+                    tidb_size::SIZE_OF_INT64 + SIZE_OF_POINTER + col.memory_usage()
+                })
+                .sum::<i64>()
+    }
+}
+
+impl super::PhysicalWindow {
+    /// Go `PhysicalWindow.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_SLICE * 3
+            + self.window_func_descs.len() as i64 * SIZE_OF_POINTER
+            + SIZE_OF_UINT8
+            + self.window_func_descs
+                .iter()
+                .map(|desc| desc.base.memory_usage())
+                .sum::<i64>()
+            + sort_items_memory_usage(&self.partition_by)
+            + sort_items_memory_usage(&self.order_by)
+    }
+}
+
+impl super::PointGetPlan {
+    /// Go `PointGetPlan.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        // `PointGetPlan` embeds the plan, not a schema producer: it charges
+        // its schema and its output names itself.
+        GO_EMPTY_POINT_GET_PLAN_SIZE
+            + self.base.base.memory_usage()
+            + self.base
+                .base
+                .schema()
+                .map_or(0, |schema| schema.memory_usage())
+            + point_plan_db_name_len(&self.base)
+            + (point_plan_name_count(&self.base) + 1) * SIZE_OF_POINTER
+            + names_memory_usage_without_slots(&self.base)
+            + point_plan_keys_usage(self.range_rebuild.as_ref(), self.index_id.is_none(), false)
+            + masking_exprs_memory_usage(self.masking_exprs.as_ref())
+    }
+}
+
+impl super::BatchPointGetPlan {
+    /// Go `BatchPointGetPlan.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        GO_EMPTY_BATCH_POINT_GET_PLAN_SIZE
+            + self.base.go_simple_schema_producer_memory_usage()
+            + point_plan_db_name_len(&self.base)
+            + point_plan_keys_usage(self.range_rebuild.as_ref(), self.index_id.is_none(), true)
+            + masking_exprs_memory_usage(self.masking_exprs.as_ref())
+    }
+}
+
+impl super::PhysicalCTE {
+    /// Go `PhysicalCTE.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&self.cte_as_name)
+            + subtree_usage(&self.seed_plan)
+            + optional_subtree_usage(self.recur_plan.as_ref())
+            + self.cte.read().unwrap().memory_usage()
+    }
+}
+
+impl super::PhysicalCTEStorage {
+    /// Go `PhysicalCTEStorage.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + ci_str_memory_usage(&self.cte_as_name)
+            + self.cte.read().unwrap().memory_usage()
+    }
+}
+
+impl super::PhysicalCTETable {
+    /// Go `PhysicalCTETable.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + SIZE_OF_INT
+    }
+}
+
+impl super::PhysicalDmlRoot {
+    /// Go `Insert` / `Update` / `Delete` `.MemoryUsage`, over what this one
+    /// root keeps of them.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + (self.fk_triggers.capacity() * std::mem::size_of::<super::FkTriggerNode>()) as i64
+            + self
+                .fk_triggers
+                .iter()
+                .map(|node| {
+                    (node.access.capacity()
+                        + node.info.capacity()
+                        + node.child_database.capacity()
+                        + node.child_table.capacity()
+                        + node.parent_database.capacity()
+                        + node.parent_table.capacity()
+                        + node.fk_string.capacity()
+                        + (node.child_offsets.capacity() + node.parent_offsets.capacity())
+                            * std::mem::size_of::<usize>()) as i64
+                })
+                .sum::<i64>()
+            + optional_subtree_usage(self.select_plan.as_ref())
+    }
+}
+
+impl super::shuffle::PhysicalShuffleReceiverStub {
+    /// Go `PhysicalShuffleReceiverStub.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_POINTER + SIZE_OF_INTERFACE
+            + self.data_source.memory_usage()
+    }
+}
+
+impl super::PhysicalExchangeReceiver {
+    /// Go `PhysicalExchangeReceiver.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_SLICE * 2
+            + self.tasks.len() as i64 * SIZE_OF_POINTER
+    }
+}
+
+impl PhysicalTableScan {
+    /// Go `PhysicalTableScan.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        GO_EMPTY_PHYSICAL_TABLE_SCAN_SIZE
+            + self.base.go_schema_producer_memory_usage()
+            + ci_str_memory_usage(&self.db_name)
+            + part_info_memory_usage(self.plan_part_info.as_ref())
+            + table_as_name_memory_usage(self.table_as_name.as_deref())
+            + prop_memory_usage(self.prop.as_ref())
+            + exprs_memory_usage(&self.access_condition)
+            + exprs_memory_usage(&self.filter_condition)
+            + exprs_memory_usage(&self.late_materialization_filter_condition)
+            + self.ranges.iter().map(|range| range.mem_usage()).sum::<i64>()
+            + columns_memory_usage(&self.tbl_cols)
+    }
+}
+
+impl super::PhysicalIndexScan {
+    /// Go `PhysicalIndexScan.MemoryUsage`, without `GenExprs`, which this
+    /// port does not keep on the scan.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        let (access_conditions, index_columns) =
+            (exprs_memory_usage(&self.access_condition), columns_memory_usage(&self.idx_cols));
+        GO_EMPTY_PHYSICAL_INDEX_SCAN_SIZE
+            + self.base.go_schema_producer_memory_usage()
+            // `IdxColLens`.
+            + self.idx_col_lens.len() as i64 * SIZE_OF_INT
+            + ci_str_memory_usage(&self.db_name)
+            + self.columns.len() as i64 * GO_EMPTY_COLUMN_INFO_SIZE
+            + table_as_name_memory_usage(self.table_as_name.as_deref())
+            + self.pk_is_handle_col.as_ref().map_or(0, Column::memory_usage)
+            + prop_memory_usage(self.prop.as_ref())
+            + self.data_source_schema.as_ref().map_or(0, |schema| schema.memory_usage())
+            + access_conditions
+            + index_columns
+            + self.ranges.iter().map(|range| range.mem_usage()).sum::<i64>()
+    }
+}
+
+impl super::shuffle::PhysicalShuffle {
+    /// Go `PhysicalShuffle.MemoryUsage`: the `Tails` and `DataSources` plans
+    /// are counted with their whole subtrees, on top of the child tree the
+    /// base walk already covers.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_INT * 2
+            + SIZE_OF_SLICE * (3 + self.by_item_arrays.len() as i64)
+            + (self.tails.len() + self.data_sources.len()) as i64 * SIZE_OF_INTERFACE
+            + self
+                .tails
+                .iter()
+                .chain(&self.data_sources)
+                .filter_map(|id| self.referenced_plan(*id).ok())
+                .map(subtree_usage)
+                .sum::<i64>()
+            + self
+                .by_item_arrays
+                .iter()
+                .map(|items| items.len() as i64 * SIZE_OF_INTERFACE + exprs_memory_usage(items))
+                .sum::<i64>()
+    }
+}
+
+impl super::NominalSort {
+    /// Go `NominalSort.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        sort_memory_usage(&self.base, &self.by_items)
+    }
+}
+
+impl super::PhysicalExchangeSender {
+    /// Go `PhysicalExchangeSender.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_SLICE * 3
+            + SIZE_OF_INT32
+            + (self.target_tasks.len() + self.hash_cols.len() + self.tasks.len()) as i64 * SIZE_OF_POINTER
+            + mpp_columns_memory_usage(&self.hash_cols)
+    }
+}
+
+impl super::expand::PhysicalExpand {
+    /// Go `PhysicalExpand.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_SLICE
+            + self.grouping_sets.len() as i64 * SIZE_OF_POINTER
+            + self.grouping_sets.iter().map(GroupingSet::memory_usage).sum::<i64>()
+            + self.grouping_id_col.as_ref().map_or(0, Column::memory_usage)
+    }
+}
+
+impl super::PhysicalCTESink {
+    /// Go `PhysicalCTESink.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_memory_usage()
+            + SIZE_OF_INT
+            + SIZE_OF_INT32 * 2
+            + SIZE_OF_SLICE * 2
+            + (self.target_tasks.len() + self.tasks.len()) as i64 * SIZE_OF_POINTER
+    }
+}
+
+impl super::PhysicalCTESource {
+    /// Go `PhysicalCTESource.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + SIZE_OF_INT + SIZE_OF_INT32 * 2
+    }
+}
+
+impl super::PhysicalLocalIndexLookUp {
+    /// Go `PhysicalLocalIndexLookUp.MemoryUsage`: its struct holds one slice
+    /// beside the schema producer.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage()
+            + SIZE_OF_SLICE
+            + self.index_handle_offsets.len() as i64 * SIZE_OF_INT32
+    }
+}
+
+impl super::PhysicalShowDDLJobs {
+    /// Go `PhysicalShowDDLJobs.MemoryUsage`.
+    pub(crate) fn memory_usage(&self) -> i64 {
+        self.base.go_schema_producer_memory_usage() + tidb_size::SIZE_OF_INT64
     }
 }
 
@@ -486,42 +719,24 @@ fn point_plan_name_count(base: &BasePhysicalPlan) -> i64 {
     point_plan_names(base).0
 }
 
+/// Go's `cap(names)*size.SizeOfPointer` and every name's bytes.
+fn names_memory_usage_with_slots(names: &[tidb_datatype::FieldName]) -> i64 {
+    names.len() as i64 * SIZE_OF_POINTER + names.iter().map(tidb_datatype::FieldName::memory_usage).sum::<i64>()
+}
+
 fn names_memory_usage(base: &BasePhysicalPlan) -> i64 {
     let (count, bytes, _) = point_plan_names(base);
     count * SIZE_OF_POINTER + bytes
 }
 
-/// Go `PhysicalShuffle.MemoryUsage` (`physical_shuffle.go:938`): the base, the
-/// slices, every `Tails` and `DataSources` plan (each counted with its whole
-/// subtree, on top of the child tree the base walk already covers) and the
-/// `ByItemArrays`.
-fn shuffle_usage(shuffle: &super::shuffle::PhysicalShuffle) -> i64 {
-    shuffle.base.go_memory_usage()
-        + SIZE_OF_INT * 2
-        + SIZE_OF_SLICE * (3 + shuffle.by_item_arrays.len() as i64)
-        + (shuffle.tails.len() + shuffle.data_sources.len()) as i64 * SIZE_OF_INTERFACE
-        + shuffle
-            .tails
-            .iter()
-            .chain(&shuffle.data_sources)
-            .filter_map(|id| shuffle.referenced_plan(*id).ok())
-            .map(subtree_usage)
-            .sum::<i64>()
-        + shuffle
-            .by_item_arrays
-            .iter()
-            .map(|items| items.len() as i64 * SIZE_OF_INTERFACE + exprs_memory_usage(items))
-            .sum::<i64>()
-}
-
-/// Go `PhysicalSort.MemoryUsage` (`physical_sort.go`): the physical base, the
-/// order items, and the partial-sort flag.
-pub(super) fn sort_memory_usage(op: &super::PhysicalSort) -> i64 {
-    op.base.go_memory_usage()
+/// The body Go's `PhysicalSort.MemoryUsage` and `NominalSort.MemoryUsage`
+/// have in common: the base, the order items and one flag.
+pub(super) fn sort_memory_usage(base: &BasePhysicalPlan, by_items: &[ByItems]) -> i64 {
+    base.go_memory_usage()
         + SIZE_OF_SLICE
-        + op.by_items.len() as i64 * SIZE_OF_POINTER
+        + by_items.len() as i64 * SIZE_OF_POINTER
         + SIZE_OF_BOOL
-        + op.by_items.iter().map(ByItems::memory_usage).sum::<i64>()
+        + by_items.iter().map(ByItems::memory_usage).sum::<i64>()
 }
 
 /// Go `collectPartitionInfosFromMPPPlan`: an MPP reader keeps a
@@ -530,7 +745,7 @@ pub(super) fn sort_memory_usage(op: &super::PhysicalSort) -> i64 {
 fn mpp_scan_infos_usage(table_plan: Option<&PhysicalPlan>) -> i64 {
     fn walk(node: &PhysicalPlan, total: &mut i64) {
         if let PhysicalPlan::TableScan(scan) = node {
-            *total += part_info_memory_usage(scan.plan_part_info.as_ref()) + table_scan_usage(scan);
+            *total += part_info_memory_usage(scan.plan_part_info.as_ref()) + scan.memory_usage();
             return;
         }
         for child in node.children() {
@@ -599,5 +814,70 @@ impl PhysicalPlan {
         let mut out = Vec::new();
         walk(self, 0, &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::*;
+    use tidb_datatype::{FieldType, FieldTypeCode};
+
+    fn column(id: i64) -> Column {
+        Column::new(id, FieldType::new(FieldTypeCode::LongLong))
+    }
+
+    fn cte_sink() -> PhysicalCTESink {
+        PhysicalCTESink {
+            base: BasePhysicalPlan::default(),
+            id_for_storage: 1,
+            target_tasks: Vec::new(),
+            tasks: Vec::new(),
+            compression_mode: tidb_vardef::modes::ExchangeCompressionMode::default(),
+        }
+    }
+
+    /// Each operator's own terms beyond its base, by Go's `MemoryUsage`.
+    #[test]
+    fn every_operator_counts_its_own_fields() {
+        let base = BasePhysicalPlan::default();
+        let (plain, schema) = (base.go_memory_usage(), base.go_schema_producer_memory_usage());
+        let col = column(1).memory_usage();
+
+        let sender = PhysicalExchangeSender {
+            hash_cols: vec![MppPartitionColumn { col: column(1), collate_id: 63 }],
+            ..Default::default()
+        };
+        assert_eq!(sender.memory_usage(), plain + 24 * 3 + 4 + 8 + (4 + col));
+
+        let sets: tidb_expr::grouping_sets::GroupingSets =
+            tidb_expr::grouping_sets::rollup_grouping_sets(&[Expression::Column(column(1))]);
+        let set_bytes: i64 = sets.iter().map(GroupingSet::memory_usage).sum();
+        let expand = expand::PhysicalExpand {
+            grouping_id_col: Some(column(2)),
+            grouping_sets: sets,
+            ..Default::default()
+        };
+        assert_eq!(expand.memory_usage(), schema + 24 + 2 * 8 + set_bytes + col);
+
+        assert_eq!(cte_sink().memory_usage(), plain + 8 + 4 * 2 + 24 * 2);
+        let source = PhysicalCTESource { base: BasePhysicalPlan::default(), id_for_storage: 1 };
+        assert_eq!(source.memory_usage(), schema + 8 + 4 * 2);
+        assert_eq!(PhysicalShowDDLJobs::default().memory_usage(), schema + 8);
+        assert_eq!(NominalSort::default().memory_usage(), plain + 24 + 1);
+        let local = PhysicalLocalIndexLookUp { index_handle_offsets: vec![0, 1], ..Default::default() };
+        assert_eq!(local.memory_usage(), schema + 24 + 4 * 2);
+
+        let look_up = PhysicalIndexLookUpReader::default();
+        let with_handle = PhysicalIndexLookUpReader { extra_handle_col: Some(column(1)), ..Default::default() };
+        assert_eq!(with_handle.memory_usage() - look_up.memory_usage(), col);
+    }
+
+    /// The plan walk asks the operator, not only its base.
+    #[test]
+    fn a_plan_counts_its_operators_own_bytes() {
+        let sink = cte_sink();
+        let own = sink.memory_usage();
+        assert_eq!(PhysicalPlan::CTESink(PlanBox::new(sink)).memory_usage(), own);
     }
 }

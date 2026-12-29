@@ -252,27 +252,22 @@ pub fn pb_to_expr_in(
         // derivation. Reject malformed untyped arguments at the Rust boundary.
         return Err("protobuf builtin argument has no field type".to_owned());
     }
-    let ret_type = if builtin.is_date_arithmetic() {
-        // Go getSignatureByPB delegates this family to addSubDateFunctionClass,
-        // deriving its result type from the arguments rather than the wire type.
-        let [_, _, unit] = args.as_slice() else {
-            return Err("protobuf date arithmetic arity".to_owned());
-        };
-        let value = unit
-            .eval(&crate::NoColumns, tidb_chunk::row::Row::empty())
-            .map_err(|error| format!("invalid date interval unit: {error:?}"))?;
-        let bytes = crate::arg_eval_type::eval_string(&value)
-            .map_err(|error| format!("invalid date interval unit: {error:?}"))?
-            .unwrap_or_default();
-        let unit = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
-        crate::result_type::date_arithmetic_return_type(unit, &args[..2])
-            .ok_or_else(|| "invalid date arithmetic argument types".to_owned())?
-    } else {
-        typed_or(expr, FieldTypeCode::Null)
-    };
+    let failed = |error: crate::EvalError| format!("protobuf function construction failed: {error:?}");
+    // Go `getSignatureByPB` builds this family with its function class: the
+    // type follows from the arguments and not from the wire.
+    if let Some(name) = builtin.date_arithmetic_name() {
+        crate::builtin_registry::verify_args_wrapper(name, args.len()).map_err(failed)?;
+        let f = crate::builtin::funcs(name)
+            .expect("a registered function")
+            .get_function(&crate::builtin::ColumnsBuildContext(&crate::NoColumns), args)
+            .map_err(failed)?;
+        let func_name = tidb_ast::CiString::new(format!("sig_{sig:?}"));
+        return Ok(ScalarFunction::from_builtin_func(func_name, f.get_ret_tp(), f).into());
+    }
+    let ret_type = typed_or(expr, FieldTypeCode::Null);
     ScalarFunction::from_pb(builtin, ret_type, args)
         .map(Expression::from)
-        .map_err(|error| format!("protobuf function construction failed: {error:?}"))
+        .map_err(failed)
 }
 
 #[cfg(test)]
@@ -1000,8 +995,8 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> crate::ErrorLevel {
-                crate::ErrorLevel::Error
+            fn truncate_level(&self) -> crate::Level {
+                crate::Level::Error
             }
         }
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);

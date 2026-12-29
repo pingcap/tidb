@@ -365,7 +365,7 @@ impl<'sql> Parser<'sql> {
     /// Go's `parseExpression` at a SET value, with Go's restore of a bare
     /// trailing-dot decimal (`1.`) as the integer spelling (`1`).
     fn parse_set_expr_value(&mut self) -> PResult<Expr> {
-        let expr = self.parse_expr(prec::NONE)?;
+        let expr = self.parse_expression(prec::NONE)?;
         Ok(match expr {
             Expr::Decimal(value) if value.ends_with('.') => {
                 Expr::Decimal(value.trim_end_matches('.').into())
@@ -419,7 +419,7 @@ impl<'sql> Parser<'sql> {
                     if self.is_kw(kw::AS_OF) {
                         self.advance();
                         self.expect_kw(kw::TIMESTAMP)?;
-                        ("tx_read_ts", self.parse_expr(prec::NONE)?)
+                        ("tx_read_ts", self.parse_expression(prec::NONE)?)
                     } else {
                         ("tx_read_only", Expr::String("1".to_owned()))
                     }

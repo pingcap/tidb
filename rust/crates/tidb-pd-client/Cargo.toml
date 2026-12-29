@@ -13,8 +13,8 @@ autotests = false
 workspace = true
 
 [dependencies]
+tidb-gocontext = { path = "../tidb-gocontext" }
 tidb-goruntime = { path = "../tidb-goruntime" }
-tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-logutil = { path = "../tidb-logutil" }
 futures.workspace = true
 tidb-grpc-transport = { path = "../tidb-grpc-transport" }

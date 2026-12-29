@@ -282,10 +282,11 @@ mod tests {
 }
 
 /// Go's process init: `RegisterMetrics` for the server families (with
-/// `dxfmetric.InitDistTaskMetrics`), then the dashboard series Go's
+/// `InitRUV2Metrics` and `dxfmetric.InitDistTaskMetrics`), then the dashboard series Go's
 /// subsystem startup writes.
 pub fn init() {
     tidb_metrics::server::register_metrics();
+    tidb_metrics::ru_v2::init_ruv2_metrics();
     tidb_dxf_dxfmetric::init_dist_task_metrics();
     init_dashboard_series();
 }
@@ -334,6 +335,10 @@ mod init_tests {
             "tidb_server_active_users",
             "tidb_topsql_report_data_total",
             "tidb_topsql_report_duration_seconds",
+            "tidb_ruv2_ttl_ru_total",
+            "tidb_ruv2_ru_total",
+            "tidb_ruv2_ru_by_sql_type_total",
+            "tidb_ruv2_ru_by_engine_total",
         ] {
             assert!(body.contains(family), "{family} missing");
         }

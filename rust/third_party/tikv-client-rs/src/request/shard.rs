@@ -709,6 +709,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
             }
         }
         self.decorated_shard_identity = identity;
+        self.apply_resource_context();
         self.refresh_snapshot_replica_read_adjustment();
     }
 
@@ -726,6 +727,7 @@ impl<Req: KvRequest + Shardable> Shardable for Dispatch<Req> {
                 decorate(&mut request);
             }
         }
+        self.env.apply_resource_context(&mut request);
         let mut dispatch = Dispatch {
             request,
             request_shard_identity: self.request_shard_identity.clone(),
@@ -1416,6 +1418,7 @@ mod test {
             read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
+            resource_context: None,
             request_preparer: None,
             request_timeout: None,
             round_timeouts: None,
@@ -1484,6 +1487,7 @@ mod test {
             read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
+            resource_context: None,
             request_preparer: None,
             request_timeout: None,
             round_timeouts: None,
@@ -1566,6 +1570,7 @@ mod test {
             read_source: Default::default(),
             env: std::sync::Arc::new(crate::request::plan::DispatchEnv {
             request_shard_decorator: None,
+            resource_context: None,
             request_preparer: None,
             request_timeout: None,
             round_timeouts: None,
@@ -1644,6 +1649,7 @@ mod test {
                     .get_or_insert_with(kvrpcpb::Context::default)
                     .resource_group_tag = vec![call as u8];
             })),
+            resource_context: None,
             request_preparer: None,
             request_timeout: None,
             round_timeouts: None,

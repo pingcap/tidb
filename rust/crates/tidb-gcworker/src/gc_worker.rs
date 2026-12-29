@@ -277,7 +277,7 @@ impl GcWorker {
     pub fn new(deps: GcWorkerDeps) -> GcResult<Self> {
         let version = deps.store.current_version()?;
         let host_name =
-            tidb_sem::operating_system_hostname().unwrap_or_else(|| "unknown".to_owned());
+            tidb_goruntime::go_os::hostname().unwrap_or_else(|_| "unknown".to_owned());
         let uuid = format!("{version:x}");
         let keyspace_id = deps
             .store
@@ -2390,7 +2390,7 @@ impl MockGcWorker {
     pub fn new(deps: GcWorkerDeps) -> GcResult<Self> {
         let version = deps.store.current_version()?;
         let host_name =
-            tidb_sem::operating_system_hostname().unwrap_or_else(|| "unknown".to_owned());
+            tidb_goruntime::go_os::hostname().unwrap_or_else(|_| "unknown".to_owned());
         let desc = format!(
             "host:{host_name}, pid:{}, start at {}",
             std::process::id(),

@@ -1978,17 +1978,21 @@ pub fn detach_cond_and_build_range_for_index(
         cols,
         lengths,
         range_max_size,
+        None,
         &crate::points::evaluate_static,
         RangerOptions::default(),
     )
 }
 
-/// Go's index detachment with the current execution's constant evaluator.
+/// [`detach_cond_and_build_range_for_index`] with what Go reads from its
+/// `RangerContext`: the statement's quota-fallback handler, the current
+/// execution's values and the session's options.
 pub fn detach_cond_and_build_range_for_index_in(
     conditions: &[Expression],
     cols: &[tidb_expr::column::Column],
     lengths: &[i64],
     range_max_size: i64,
+    fallback_handler: Option<&tidb_context::RangeFallbackHandler>,
     eval_expression: &ExpressionEvaluator<'_>,
     options: RangerOptions,
 ) -> Result<DetachRangeResult, super::points::PointBuilderError> {
@@ -2000,50 +2004,7 @@ pub fn detach_cond_and_build_range_for_index_in(
         true,
         true,
         eval_expression,
-        None,
-        options,
-    )
-    .map(DetachRangeResult::into_owned)
-}
-
-/// Builds index ranges with the statement's shared quota-fallback handler.
-pub fn detach_index_range_with_fallback_handler(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-    handler: &tidb_context::RangeFallbackHandler,
-) -> Result<DetachRangeResult, super::points::PointBuilderError> {
-    detach_index_range_with_fallback_handler_in(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        handler,
-        &super::points::evaluate_static,
-        RangerOptions::default(),
-    )
-}
-
-/// Builds ranges with the same execution values and quota owner as the planner.
-pub fn detach_index_range_with_fallback_handler_in(
-    conditions: &[Expression],
-    cols: &[tidb_expr::column::Column],
-    lengths: &[i64],
-    range_max_size: i64,
-    handler: &tidb_context::RangeFallbackHandler,
-    eval_expression: &ExpressionEvaluator<'_>,
-    options: RangerOptions,
-) -> Result<DetachRangeResult, super::points::PointBuilderError> {
-    detach_cond_and_build_range(
-        conditions,
-        cols,
-        lengths,
-        range_max_size,
-        true,
-        true,
-        eval_expression,
-        Some(handler),
+        fallback_handler,
         options,
     )
     .map(DetachRangeResult::into_owned)
@@ -2829,9 +2790,7 @@ pub fn extract_columns_from_expr(
             match arg {
                 Expression::ScalarFunction(inner) => walk(inner, fields),
                 Expression::Column(column) => {
-                    if !fields
-                        .iter()
-                        .any(|field| field.unique_id == column.unique_id)
+                    if !column.in_column_array(&fields)
                     {
                         fields.push(column.clone());
                     }

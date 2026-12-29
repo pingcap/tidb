@@ -71,7 +71,7 @@ impl LoadedUser {
     /// The attributes are not JSON.
     #[must_use]
     pub fn with_user_attributes(mut self, attributes: &str) -> Self {
-        self.password_locking = crate::account_policy::PasswordLocking::from_attributes(Some(attributes))
+        self.password_locking = crate::account_policy::PasswordLocking::parse_json(Some(attributes))
             .expect("User_attributes is JSON");
         self.user_attributes = Some(attributes.to_owned());
         self

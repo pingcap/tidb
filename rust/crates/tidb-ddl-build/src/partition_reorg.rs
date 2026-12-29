@@ -18,7 +18,7 @@
 //! `checkExchangePartitionRecordValidation` tests a row of the table being
 //! exchanged in against the partition's condition.
 
-use tidb_table::tables::{TableCommon, KvTableError, RowDecodeContext, TableHandle};
+use tidb_table::tables::{AddRecordOpt, KvTableError, RowDecodeContext, TableCommon, TableHandle};
 use tidb_kv::Key;
 
 use crate::backfilling::ReorgBatch;
@@ -57,7 +57,7 @@ impl KvTablePartitionReorg for TableCommon {
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<ReorgBatch, KvTableError> {
         let decode_context = RowDecodeContext::for_write(ctx);
-        let decoder = self.row_decoder(None, &decode_context)?;
+        let decoder = self.row_decoder_writable(&decode_context)?;
         // Go `fetchRowColVals`: the records with their raw values, and the key
         // each has in the new partition.
         let (records, mut batch) = crate::backfilling::iterate_snapshot_keys(
@@ -74,7 +74,6 @@ impl KvTablePartitionReorg for TableCommon {
                 Ok((handle, row, value.to_vec(), target))
             },
         )?;
-        let zone = ctx.session_zone();
         let new_key = |target: i64, handle: &TableHandle| {
             Key::from_bytes(tidb_tablecodec::table_key::encode_row_key_with_handle(target, &handle.record_handle()))
         };
@@ -99,19 +98,15 @@ impl KvTablePartitionReorg for TableCommon {
                 Some(_) => {
                     // Go `RemoveRecord` + `AddRecord` in the source
                     // partition, which gives the row a fresh handle.
-                    self.remove_record(store, physical_id, &row, &handle, &zone, ctx.connection_id())?;
-                    handle = self.handle_of_row(&row, &zone, 0, Some(ctx))?;
-                    self.add_partition_copy(
+                    self.physical_remove_record(store, physical_id, &handle, &row, ctx)?;
+                    handle = self.physical_add_record(
                         store,
                         physical_id,
                         &row,
-                        &handle,
-                        &zone,
-                        ctx.connection_id(),
-                        false,
-                        false,
-                        false,
-                        ctx.row_encoding_config(),
+                        None,
+                        AddRecordOpt::new(),
+                        ctx,
+                        Some(ctx),
                     )?;
                     key = new_key(target, &handle);
                 }

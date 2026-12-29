@@ -48,7 +48,7 @@ mod predicate;
 mod window;
 
 impl<'sql> Parser<'sql> {
-    pub(crate) fn parse_expr(&mut self, min_prec: u8) -> PResult<Expr> {
+    pub(crate) fn parse_expression(&mut self, min_prec: u8) -> PResult<Expr> {
         // Go's recursive parser runs on a growing goroutine stack. Keep the
         // same nesting limits on Rust's fixed-size caller stack.
         tidb_goruntime::proc::maybe_grow(256 * 1024, 4 * 1024 * 1024, || {
@@ -63,15 +63,15 @@ impl<'sql> Parser<'sql> {
         // predicate being no BitExpr. Under HIGH_NOT_PRECEDENCE, NOT is `!`, a
         // SimpleExpr.
         let (left, level) = match self.peek().keyword {
-            kw::NOT if !self.high_not_precedence => (self.parse_prefix(min_prec)?, prec::NOT),
-            kw::MATCH => (self.parse_prefix(min_prec)?, prec::NOT),
+            kw::NOT if !self.high_not_precedence => (self.parse_prefix_expr(min_prec)?, prec::NOT),
+            kw::MATCH => (self.parse_prefix_expr(min_prec)?, prec::NOT),
             kw::INTERVAL => match self.parse_interval(min_prec >= prec::UNARY)? {
                 Interval::Call(call) => (call, u8::MAX),
                 Interval::Value(interval) => (self.parse_interval_plus(interval)?, prec::ADD_SUB),
             },
             _ => {
                 let variable = self.peek().kind == TokenKind::UserVar;
-                let operand = self.parse_prefix(min_prec)?;
+                let operand = self.parse_prefix_expr(min_prec)?;
                 if variable && matches!(operand, Expr::Assign { .. }) {
                     // An Expression, which holds every operator that follows.
                     return Ok(operand);
@@ -79,11 +79,11 @@ impl<'sql> Parser<'sql> {
                 (operand, u8::MAX)
             }
         };
-        self.parse_operators(left, level, min_prec)
+        self.parse_infix_expr(left, level, min_prec)
     }
 
     /// The operators that follow `left`; `level` as in [`Self::parse_expr_inner`].
-    fn parse_operators(&mut self, mut left: Expr, mut level: u8, min_prec: u8) -> PResult<Expr> {
+    fn parse_infix_expr(&mut self, mut left: Expr, mut level: u8, min_prec: u8) -> PResult<Expr> {
         loop {
             // Keyword predicates: IN / LIKE / BETWEEN / IS, and NOT-prefixed
             // predicates, all at the predicate/comparison precedence levels.
@@ -220,7 +220,7 @@ impl<'sql> Parser<'sql> {
                 }
                 self.advance();
                 self.expect_op("(")?;
-                let array = self.parse_expr(prec::UNARY)?;
+                let array = self.parse_expression(prec::UNARY)?;
                 self.expect_op(")")?;
                 left = Expr::MemberOf {
                     expr: Box::new(left),
@@ -239,7 +239,7 @@ impl<'sql> Parser<'sql> {
                     break;
                 }
                 self.advance();
-                let right = self.parse_expr(prec::CONCAT + 1)?; // left-associative
+                let right = self.parse_expression(prec::CONCAT + 1)?; // left-associative
                 left = Expr::Func {
                     name: "concat".into(),
                     args: vec![left, right],
@@ -287,7 +287,7 @@ impl<'sql> Parser<'sql> {
                         level = prec::BIT_XOR;
                     }
                     Interval::Call(call) => {
-                        let right = self.parse_operators(call, u8::MAX, p + 1)?;
+                        let right = self.parse_infix_expr(call, u8::MAX, p + 1)?;
                         left = Expr::Binary(op, Box::new(left), Box::new(right));
                     }
                 }
@@ -298,9 +298,9 @@ impl<'sql> Parser<'sql> {
             let right = if p == prec::COMPARISON && self.peek().kind == TokenKind::UserVar {
                 let var = self.parse_user_var(Some(prec::PREDICATE))?;
                 let assigned = matches!(var, Expr::Assign { .. });
-                self.parse_operators(var, if assigned { prec::PREDICATE } else { u8::MAX }, prec::PREDICATE)?
+                self.parse_infix_expr(var, if assigned { prec::PREDICATE } else { u8::MAX }, prec::PREDICATE)?
             } else {
-                self.parse_expr(p + 1)? // left-associative
+                self.parse_expression(p + 1)? // left-associative
             };
             left = Expr::Binary(op, Box::new(left), Box::new(right));
         }
@@ -310,7 +310,7 @@ impl<'sql> Parser<'sql> {
     /// The rest of `"INTERVAL" Expression TimeUnit '+' BitExpr`.
     fn parse_interval_plus(&mut self, interval: Expr) -> PResult<Expr> {
         self.expect_op("+")?;
-        let date = self.parse_expr(prec::ADD_SUB + 1)?;
+        let date = self.parse_expression(prec::ADD_SUB + 1)?;
         Ok(date_arith(BinaryOp::Plus, date, interval))
     }
 
@@ -353,7 +353,7 @@ impl<'sql> Parser<'sql> {
         }
     }
 
-    pub(crate) fn parse_prefix(&mut self, min_prec: u8) -> PResult<Expr> {
+    pub(crate) fn parse_prefix_expr(&mut self, min_prec: u8) -> PResult<Expr> {
         let pos = self.pos;
         let t = &self.toks[pos];
         let offset = t.offset;
@@ -558,7 +558,7 @@ impl<'sql> Parser<'sql> {
                 self.advance();
                 Ok(Expr::Assign {
                     name,
-                    value: Box::new(self.parse_expr(min_prec)?),
+                    value: Box::new(self.parse_expression(min_prec)?),
                 })
             }
             (var, _) => Ok(var),
@@ -568,7 +568,7 @@ impl<'sql> Parser<'sql> {
     /// Unary `+ - ~ !` bind at `precUnary` (see `parseUnaryOp`).
     fn unary(&mut self, op: UnaryOp) -> PResult<Expr> {
         self.advance();
-        let e = self.parse_expr(prec::UNARY)?;
+        let e = self.parse_expression(prec::UNARY)?;
         Ok(Expr::Unary(op, Box::new(e)))
     }
 }

@@ -54,7 +54,6 @@ pub mod etcd_syncer;
 pub mod mem_syncer;
 
 use std::sync::Arc;
-use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_domain_serverinfo::serverinfo::ServerInfo;
@@ -129,65 +128,10 @@ impl std::fmt::Display for SyncSummary {
 pub type AllServerInfo = Arc<dyn Fn() -> Result<Vec<ServerInfo>, String> + Send + Sync>;
 
 pub use tidb_gocontext::{Context, CtxError};
-
-/// One etcd key change, the projection of `mvccpb.Event` both watchers need.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct WatchEvent {
-    /// The changed key.
-    pub key: String,
-    /// The value written; empty for a delete.
-    pub value: Vec<u8>,
-    /// Whether the key was deleted.
-    pub deleted: bool,
-}
-
-/// A receive end shared by any number of holders, like one Go channel passed
-/// to several goroutines. Cloning shares the SAME queue.
-#[derive(Debug)]
-pub struct SharedRecv<T>(Arc<Mutex<tidb_goruntime::chan::Receiver<T>>>);
-
-impl<T> Clone for SharedRecv<T> {
-    fn clone(&self) -> Self {
-        Self(Arc::clone(&self.0))
-    }
-}
-
-/// What a [`SharedRecv::recv_timeout`] answered.
-#[derive(Debug)]
-pub enum Recv<T> {
-    /// One item.
-    Item(T),
-    /// Every sender is gone; Go's closed-channel zero read.
-    Closed,
-    /// Nothing arrived within the budget.
-    Timeout,
-}
-
-impl<T> SharedRecv<T> {
-    /// Wraps one native receiver as a cloneable Go-channel equivalent.
-    pub fn new(receiver: tidb_goruntime::chan::Receiver<T>) -> Self {
-        Self(Arc::new(Mutex::new(receiver)))
-    }
-
-    /// `recv_timeout`, with Go's closed-channel case surfaced as [`Recv::Closed`].
-    pub fn recv_timeout(&self, wait: Duration) -> Recv<T> {
-        let receiver = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match receiver.recv_timeout(wait) {
-            Ok(item) => Recv::Item(item),
-            Err(tidb_goruntime::chan::RecvTimeoutError::Timeout) => Recv::Timeout,
-            Err(tidb_goruntime::chan::RecvTimeoutError::Disconnected) => Recv::Closed,
-        }
-    }
-}
-
-/// Go `clientv3.WatchChan` for the global schema version.
-pub type GlobalVerRx = SharedRecv<WatchEvent>;
+pub use tidb_pd_client::{WatchChan, WatchResponse};
 
 /// Go `Done() <-chan struct{}`.
-pub type DoneCh = SharedRecv<()>;
+pub type DoneCh = tidb_goruntime::chan::Receiver<()>;
 
 /// The shape both syncers implement, method for method Go `schemaver.Syncer`.
 ///
@@ -216,8 +160,9 @@ pub trait Syncer: Send + Sync {
     /// Etcd failures after unlimited retries, or the context stopping first.
     fn owner_update_global_version(&self, ctx: &Context, version: i64) -> Result<(), String>;
 
-    /// Go `GlobalVersionCh`: the channel global-version events arrive on.
-    fn global_version_ch(&self) -> GlobalVerRx;
+    /// Go `GlobalVersionCh`: the channel global-version events arrive on;
+    /// `None` is Go's nil channel.
+    fn global_version_ch(&self) -> Option<WatchChan>;
 
     /// Go `WatchGlobalSchemaVer`: (re)establish the watch feeding
     /// [`Syncer::global_version_ch`].
@@ -267,8 +212,8 @@ pub(crate) fn mdl_enabled() -> bool {
 /// `CHECK_VERS_FIRST_WAIT_TIME_NS`, which Go tests also share per process.
 #[doc(hidden)]
 pub(crate) fn globals_test_lock() -> tidb_goruntime::sync::MutexGuard<'static, ()> {
-    static LOCK: std::sync::OnceLock<Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+    static LOCK: std::sync::OnceLock<tidb_goruntime::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tidb_goruntime::sync::Mutex::new(()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

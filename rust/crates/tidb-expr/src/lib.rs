@@ -32,7 +32,6 @@ pub mod expression_errors;
 pub mod explain;
 pub mod wrap_cast;
 mod arg_eval_type;
-mod binary_literal;
 mod build;
 pub mod builtin;
 pub mod builtin_arithmetic;
@@ -105,12 +104,12 @@ mod like;
 mod math_fn;
 pub mod memory_usage;
 pub mod new_function;
+pub mod predicate_compatibility;
 pub use new_function::{
     new_function, new_function_base, new_function_impl, new_function_internal,
     new_function_try_fold, new_function_with_init, scalar_funcs_2_exprs, type_infer_for_null,
     ScalarFunctionCallBack,
 };
-mod ops;
 pub mod distsql_builtin;
 mod regexp;
 pub mod column_resolver;
@@ -135,7 +134,7 @@ pub use field_name::{
 
 pub use build::{BuildContext, BuiltStringLength, StringLengthFunction, StringLengthSignature};
 pub use coerce::{truthy_in, truthy_of};
-pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, ErrorLevel, EvalError, JsonError, NoColumns, SequenceEvalError};
+pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, Level, EvalError, JsonError, NoColumns, SequenceEvalError};
 #[cfg(test)]
 pub(crate) use tidb_exprctx::ZonedNoColumns;
 pub use grouping::{GroupingFunction, GroupingMetadata, GroupingMetadataError, GroupingMode};
@@ -147,10 +146,6 @@ use tidb_mathutil::MysqlRng;
 
 use tidb_ast::Expr;
 
-
-use ops::{
-    effective_div_precision_increment, eval_binary, eval_unary,
-};
 
 /// Evaluates a constant expression, or returns why it is out of scope.
 pub fn eval(expr: &Expr) -> Result<Datum, EvalError> {
@@ -193,111 +188,6 @@ pub fn is_valid_current_timestamp_expr(
         }
         Some(_) => false,
     }
-}
-
-/// The AST/value boundary for Go `expression.GetTimeValue`.
-///
-/// Go's helper is used while constructing temporal defaults, so it accepts
-/// both raw sentinel strings (`CURRENT_TIMESTAMP`/`CURRENT_DATE`) and parser
-/// value expressions. Rust represents the latter with [`Expr`]:
-/// `String`/`Int`/`Null` stand in for `driver.ValueExpr`, `RawString` is the
-/// untyped Go `string` case, `Func` is an AST function call, and `Unary` is
-/// the small arithmetic form the source helper evaluates before parsing.
-/// Unknown AST forms preserve Go's zero-value datum (`NULL`) rather than
-/// pretending to evaluate a wider build-context surface.
-pub fn get_time_value(
-    cols: &dyn Columns,
-    expr: &Expr,
-    kind: tidb_datatype::TimeType,
-    fsp: i64,
-    explicit_timezone: Option<&tidb_datatype::SessionTimeZone>,
-) -> Result<Datum, EvalError> {
-    let parse_zone = explicit_timezone
-        .cloned()
-        .unwrap_or_else(|| cols.time_zone());
-    let modes = cols.date_modes();
-
-    let parse_text = |text: &str| {
-        tidb_datatype::parse_time(
-            text,
-            kind,
-            fsp,
-            false,
-            !modes.no_zero_in_date,
-            modes.allow_invalid_dates,
-            &parse_zone,
-        )
-        .map(|parsed| parsed.time)
-        .map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))
-    };
-    let parse_number = |number: i64| {
-        tidb_datatype::parse_time_from_num(
-            number,
-            kind,
-            fsp,
-            !modes.no_zero_in_date,
-            modes.allow_invalid_dates,
-            number == 0 || !modes.no_zero_date,
-            &parse_zone,
-        )
-        .map(|parsed| parsed.time)
-        .map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))
-    };
-
-    let time = match expr {
-        // `GetTimeValue(ctx, string, ...)`: the two clock sentinels are
-        // interpreted before ordinary text parsing.
-        Expr::RawString(text) if is_clock_word(text.as_bytes()) => {
-            clock_word_value(text.as_bytes(), cols.now(), &cols.time_zone(), kind, fsp)?
-        }
-        Expr::RawString(text) if text == "0000-00-00 00:00:00" => {
-            // Go logs (rather than returns) the zero-date parse error here;
-            // the value remains the parser's zero temporal value.
-            tidb_datatype::parse_time_from_num(
-                0,
-                kind,
-                fsp,
-                !modes.no_zero_in_date,
-                modes.allow_invalid_dates,
-                true,
-                &parse_zone,
-            )
-            .map(|parsed| parsed.time)
-            .map_err(|error| EvalError::TruncatedWrongValue(error.to_string()))?
-        }
-        Expr::RawString(text) => parse_text(text)?,
-
-        // `*driver.ValueExpr` source cases.
-        Expr::String(text) => parse_text(text)?,
-        Expr::Int(digits) => {
-            let number = digits.parse::<i64>().map_err(|_| EvalError::IntOverflow)?;
-            parse_number(number)?
-        }
-        Expr::Null => return Ok(Datum::Null),
-
-        // `*ast.FuncCallExpr` returns a string marker, not a parsed temporal
-        // value; this is what DEFAULT-expression construction stores.
-        Expr::Func { name, .. }
-            if name.eq_ignore_ascii_case("CURRENT_TIMESTAMP")
-                || name.eq_ignore_ascii_case("CURRENT_DATE") =>
-        {
-            return Ok(Datum::new_string_datum(name.to_ascii_uppercase()));
-        }
-        Expr::Func { .. } => {
-            return Err(EvalError::Unsupported("default value expression"));
-        }
-
-        // `*ast.UnaryOperationExpr`: evaluate the simple expression and then
-        // feed its signed integer representation to ParseTimeFromNum.
-        Expr::Unary(_, _) => {
-            let value = eval_in(expr, cols)?;
-            parse_number(crate::cast::to_i64_signed(&value))?
-        }
-
-        // Go's type switch returns the zero datum for every other `any` value.
-        _ => return Ok(Datum::Null),
-    };
-    Ok(Datum::new_time(time))
 }
 
 /// The two texts Go `GetTimeValue` reads from the statement's clock.
@@ -359,93 +249,6 @@ pub fn eval_expression_once(
     dual.set_num_virtual_rows(1);
     expression.eval_datum(ctx, dual.get_row(0))
 }
-
-/// Applies a binary operator to already-evaluated operands. Exposed so callers
-/// that intercept some sub-expressions (e.g. aggregates during grouping) can
-/// still reuse the operator semantics.
-pub fn apply_binary(op: tidb_ast::BinaryOp, l: Datum, r: Datum) -> Result<Datum, EvalError> {
-    eval_binary(op, l, r)
-}
-
-/// Applies TiDB's byte-preserving `CONCAT` coercion to already-evaluated
-/// values without round-tripping them through literal AST nodes.
-pub fn concat_values(values: &[Datum]) -> Result<Datum, EvalError> {
-    string_fn::concat(values)
-}
-
-/// Applies a unary operator to an already-evaluated operand.
-pub fn apply_unary(
-    op: tidb_ast::UnaryOp,
-    v: Datum,
-    ctx: &dyn tidb_exprctx::context::Columns,
-) -> Result<Datum, EvalError> {
-    eval_unary(op, v, ops::Operand::Literal, ctx)
-}
-
-/// `AVG`'s `SUM / COUNT`, exposed so `tidb-exec` can compute it without
-/// reimplementing decimal division: an `Int` sum promotes to decimal (scale
-/// 0, MySQL's implicit rule, same as every other decimal op); the result
-/// scale grows by MySQL's `div_precision_increment` past the sum's own scale,
-/// and is ROUNDED to that scale (ties away from zero) via true division — unlike `DIV`/`MOD`,
-/// which truncate exactly and need no such growth. A `Float` sum instead
-/// divides via plain native `f64` division — MySQL's `div_precision_increment`
-/// scale growth is a `DECIMAL`-specific rule that doesn't apply to `AVG`
-/// over a real `FLOAT`/`DOUBLE` column (confirmed via `gorun`: `AVG` there
-/// is exactly `sum / count`, not assumed to match the `Decimal` rule).
-/// `count` must be positive (an empty group is the caller's job to turn
-/// into `NULL` before calling this, same as `SUM`).
-pub fn avg_of(sum: Datum, count: i64) -> Result<Datum, EvalError> {
-    avg_of_with_div_precision(sum, count, 4)
-}
-
-/// The session-aware form of [`avg_of`]. `AVG` uses the same
-/// `div_precision_increment` as scalar `/`, so callers with a SQL session
-/// must pass its current value explicitly.
-pub fn avg_of_with_div_precision(
-    sum: Datum,
-    count: i64,
-    div_precision_increment: u32,
-) -> Result<Datum, EvalError> {
-    let d = match sum {
-        Datum::Real(f) => return Ok(Datum::Real(f / count as f64)),
-        Datum::Float32(f) => return Ok(Datum::Float32(f / count as f64)),
-        Datum::Decimal(d) => d,
-        Datum::Int(i) => Decimal::from_int(i),
-        Datum::UInt(i) => Decimal::from_uint(i),
-        Datum::String(_) | Datum::Bytes(_) | Datum::Null | Datum::MinNotNull | Datum::MaxValue => {
-            return Err(EvalError::Unsupported("AVG of non-numeric"));
-        }
-        other => {
-            other
-                .to_decimal()
-                .map_err(|_| EvalError::Unsupported("AVG of non-numeric"))?
-                .value
-        }
-    };
-    let target_scale = d.scale() + effective_div_precision_increment(div_precision_increment);
-    Ok(Datum::Decimal(d.div_round(count, target_scale)))
-}
-
-/// Fits a value into a `DECIMAL(precision, scale)` column for storage:
-/// rounds a numeric value to `scale` and range-checks its integer part
-/// (see [`Decimal::fit_precision_scale`]). Returns the rounded value, or
-/// `None` when the integer part overflows (the caller turns that into a
-/// column-out-of-range error). `NULL` and any non-numeric value pass
-/// through unchanged — coercing those is outside this width-check's scope.
-/// Used by `tidb_exec`'s `INSERT`/`UPDATE` column-width validation.
-pub fn fit_decimal_column(value: Datum, precision: u32, scale: u32) -> Option<Datum> {
-    match value {
-        Datum::Decimal(d) => d.fit_precision_scale(precision, scale).map(Datum::Decimal),
-        Datum::Int(i) => Decimal::from_int(i)
-            .fit_precision_scale(precision, scale)
-            .map(Datum::Decimal),
-        Datum::UInt(i) => Decimal::from_uint(i)
-            .fit_precision_scale(precision, scale)
-            .map(Datum::Decimal),
-        other => Some(other),
-    }
-}
-
 /// Evaluates an expression, resolving column references via `cols`.
 pub fn eval_in(expr: &Expr, cols: &dyn Columns) -> Result<Datum, EvalError> {
     let built = column_resolver::rewrite_expr_resolved(expr, &column_resolver::ContextResolver(cols))?;

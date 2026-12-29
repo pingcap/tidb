@@ -15,6 +15,7 @@ use super::*;
 use crate::domain::configured_user_store::{
     AuthenticationFailure, ConfiguredUserStore, LoginPolicyStorage,
 };
+use tidb_privilege::account_policy::ParseJsonError;
 use tidb_privilege::{LoginPolicyAction, PasswordLocking};
 use tidb_sqlescape::SqlArg;
 
@@ -39,37 +40,67 @@ impl LoginPolicyStorage for LoginStorage {
         host: &str,
         action: LoginPolicyAction,
     ) -> Result<(), AuthenticationFailure> {
-        let factory = self.0.upgrade().ok_or_else(|| {
-            AuthenticationFailure::Storage(MysqlError::unknown(
-                "login storage session factory is stopped",
-            ))
-        })?;
-        apply_login_policy(&factory, user, host, action)
+        let domain = self.domain().map_err(AuthenticationFailure::Storage)?;
+        with_login_session(&domain, |session| {
+            let result = apply_login_policy_in_session(&domain, session, user, host, action);
+            let reusable = !matches!(result, Err(AuthenticationFailure::Storage(_)));
+            (result, reusable)
+        })
+        .map_err(AuthenticationFailure::Storage)?
+    }
+
+    fn password_locking(&self, user: &str, host: &str) -> Result<Option<PasswordLocking>, MysqlError> {
+        with_login_session(&self.domain()?, |session| {
+            let result = escaped(
+                "SELECT user_attributes FROM mysql.user WHERE User = %? AND Host = %?",
+                &[user.into(), host.into()],
+            )
+            .and_then(|select| session.execute_internal(&select));
+            let reusable = result.is_ok();
+            (result, reusable)
+        })??
+        .first()
+        .and_then(|row| match row.first() {
+            Some(tidb_datatype::Datum::Json(json)) => Some(json.to_string()),
+            _ => None,
+        })
+        .map(|attributes| {
+            PasswordLocking::parse_json(Some(&attributes)).map(Option::unwrap_or_default).map_err(|error| match error {
+                // Its text holds the raw value from `mysql.user`.
+                ParseJsonError::Time(_) => MysqlError::unknown("invalid password lock timestamp in mysql.user"),
+                ParseJsonError::Malformed(text) => MysqlError::unknown(text),
+            })
+        })
+        .transpose()
     }
 }
 
-fn apply_login_policy(
+impl LoginStorage {
+    fn domain(&self) -> Result<Arc<Domain>, MysqlError> {
+        self.0.upgrade().ok_or_else(|| MysqlError::unknown("login storage session factory is stopped"))
+    }
+}
+
+/// Runs `run` on one of the domain's internal sessions, which goes back to
+/// its pool when `run` says it is reusable.
+fn with_login_session<T>(
     domain: &Arc<Domain>,
-    user: &str,
-    host: &str,
-    action: LoginPolicyAction,
-) -> Result<(), AuthenticationFailure> {
+    run: impl FnOnce(&mut ClusterServerSession<'_>) -> (T, bool),
+) -> Result<T, MysqlError> {
     domain
         .advanced_sys_session_pool()
         .with_session(|lease| {
             lease.with_session_context(|context| {
-                let result = cluster_stats_session(context)
-                    .with_session(|session| Ok(apply_login_policy_in_session(domain, session, user, host, action)))
+                let (result, reusable) = cluster_stats_session(context)
+                    .with_session(|session| Ok(run(session)))
                     .map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))?;
-                if matches!(result, Err(AuthenticationFailure::Storage(_))) {
+                if !reusable {
                     lease.avoid_reuse();
                 }
                 Ok(result)
             })
         })
-        .map_err(|error| {
-            AuthenticationFailure::Storage(MysqlError::unknown(error.to_string()))
-        })?
+        .map_err(|error| MysqlError::unknown(error.to_string()))
 }
 
 fn apply_login_policy_in_session(
@@ -106,8 +137,8 @@ fn apply_login_policy_in_session(
                 }
             }
         };
-        let before = PasswordLocking::from_attributes(Some(&attributes))
-            .map_err(MysqlError::unknown)?
+        let before = PasswordLocking::parse_json(Some(&attributes))
+            .map_err(|error| MysqlError::unknown(error.to_string()))?
             .unwrap_or_default();
         let mut after = before;
         let admission = action.apply(&mut after, user, host, domain.privileges.clock().now_unix());
@@ -133,9 +164,7 @@ fn apply_login_policy_in_session(
     if before.auto_account_locked != after.auto_account_locked {
         // Go: "Notification auto (un)lock" -- `NotifyUpdatePrivilege`
         // reloads the privileges from the tables and announces the change.
-        domain.accounts.notify_update_privilege(&[user.to_owned()]).map_err(|error| {
-            AuthenticationFailure::Storage(MysqlError::unknown(error))
-        })?;
+        domain.accounts.notify_update_privilege(&[user.to_owned()]).map_err(AuthenticationFailure::Storage)?;
     }
     admission.map_err(AuthenticationFailure::AutoLocked)
 }

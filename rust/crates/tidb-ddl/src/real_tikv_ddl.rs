@@ -41,7 +41,7 @@ use tidb_store_driver_txn::transaction::StoreClient;
 use tidb_store_driver_txn::transaction::TikvStorage;
 
 use tidb_infoschema::cluster_catalog::{load_info_schema, MetaSnapshot};
-use crate::cluster_ddl::{transit_one_job_step, ExchangePartitionValidation, MdlInfoUpdate, PersistedDdlJobPlan};
+use crate::cluster_ddl::{transit_one_job_step, ExchangePartitionValidation, PersistedDdlJobPlan};
 use tidb_ddl_build::plan_error::DdlPlanError;
 
 use tidb_store_driver_txn::cluster_table_storage::{LockKeysOutcome, SessionTransaction};
@@ -286,7 +286,7 @@ pub trait SchemaVersionNotifier {
 
 impl SchemaVersionNotifier for tidb_pd_client::EtcdClient {
     fn notify(&self, version: i64) -> Result<(), String> {
-        self.put_global_schema_version(version)
+        self.put(tidb_ddl_util::DDL_GLOBAL_SCHEMA_VERSION.as_bytes(), version.to_string().as_bytes())
             .map_err(|error| error.to_string())
     }
 }
@@ -335,6 +335,9 @@ pub trait IndexBackfiller: Sync {
     /// Go `jobScheduler.seqAllocator`: the owner term's counter of finished
     /// jobs.
     fn seq_allocator(&self) -> Arc<std::sync::atomic::AtomicU64>;
+
+    /// Go `jobScheduler.unSyncedTracker` of the delivering owner term.
+    fn unsynced_jobs(&self) -> Arc<crate::ddl_job_scheduler::UnSyncedJobTracker>;
 
     /// Go `jobCtx.store`'s region cache and PD client. `None` for a worker
     /// without one.
@@ -432,9 +435,6 @@ pub trait IndexBackfiller: Sync {
     fn system_row_ids(&self) -> Arc<dyn tidb_table::table_from_meta::TableAutoIds>;
 }
 
-/// See [`IndexBackfiller::reorg_add_index`].
-/// See [`IndexBackfiller::reorg_add_index`].
-/// See [`IndexBackfiller::reorg_add_index`].
 /// See [`IndexBackfiller::reorg_add_index`].
 pub enum AddIndexReorgWork<'a> {
     /// Go `getTableRange` for one physical table.
@@ -558,9 +558,6 @@ fn foreign_key_check_unavailable() -> MysqlError {
         "this path cannot check a foreign key's existing rows",
     )
 }
-
-
-
 
 /// Owner-side synchronization between committed DDL schema phases.
 ///
@@ -741,17 +738,21 @@ pub fn choose_lease_time(t: Duration, max: Duration) -> Duration {
     }
 }
 
-/// One step of a persisted job, as Go's owner runs it.
-#[derive(Clone)]
-struct DdlPhase<'worker> {
-    ddl_job_id: i64,
-    check_owner: &'worker dyn Fn() -> Result<(), String>,
-    schema_state: crate::cluster_ddl::DdlJobSchemaState,
+/// What one step of a job left behind.
+enum DdlStepResult {
+    /// The job stays paused; the step wrote nothing.
+    Paused,
+    /// The job's next step needs a reorganization run first.
+    Reorg(Box<crate::cluster_ddl::add_index::AddIndexReorg>),
+    /// The step committed.
+    Committed(CommittedDdlStep),
 }
 
-struct CommittedDdlPhase {
-    report: ClusterDdlReport,
-    persisted_job_terminal: bool,
+struct CommittedDdlStep {
+    /// The schema version the step published; 0 for none.
+    schema_ver: i64,
+    /// Whether the job went to its history.
+    terminal: bool,
     run_error: Option<(DdlPlanError, i64)>,
     /// The job as the step left it.
     job: Box<tidb_model::Job>,
@@ -807,19 +808,6 @@ pub(crate) fn refresh_ddl_error_count_limit(
             .error("load DDL global variable failed", &[zap_error(error)]),
     }
     tidb_vardef::ddl_error_count_limit()
-}
-
-enum DdlPhaseOutcome {
-    Paused,
-    SchemaSync {
-        version: i64,
-        mdl_info: Option<MdlInfoUpdate>,
-        publish_version: bool,
-        job: Box<tidb_model::Job>,
-    },
-    Committed(CommittedDdlPhase),
-    /// The job's next step needs a reorganization run first.
-    Reorg(Box<crate::cluster_ddl::add_index::AddIndexReorg>),
 }
 
 /// The reason the shared persisted worker released its job to the scheduler.
@@ -972,6 +960,7 @@ fn run_delivered_job<S: StoreClient>(
         step_ctx: Default::default(),
         schema_ver: backfiller.schema_version_manager(),
         seq_allocator: backfiller.seq_allocator(),
+        unsynced_jobs: backfiller.unsynced_jobs(),
         advisory_locks: Default::default(),
     };
     let mut schema_state = crate::cluster_ddl::DdlJobSchemaState::new(
@@ -989,7 +978,7 @@ fn run_delivered_job<S: StoreClient>(
     // the scheduler.
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| loop {
         let result = transit_one_job_step_and_wait_sync(
-            &opener, &mut job_w, &mut schema_state, job_done, notifier,
+            &opener, &job_w, &mut schema_state, job_done, notifier,
             backfiller, schema_sync, check_owner, wait_retry, &reorg_slot,
         );
         let sync_failed = match result {
@@ -1068,14 +1057,10 @@ pub static MOCK_DDL_ERR_ONCE: std::sync::atomic::AtomicI64 = std::sync::atomic::
 /// Go `transitOneJobStepAndWaitSync`'s `mockDownBeforeUpdateGlobalVersion`:
 /// the owner "goes down" once right after a step committed, before waiting
 /// for its version.
-fn mock_down_before_update_global_version(report: &ClusterDdlReport) -> Result<(), ClusterDdlError> {
+fn mock_down_before_update_global_version(schema_ver: i64) -> Result<(), ClusterDdlError> {
     let mut down = false;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDownBeforeUpdateGlobalVersion", |val| {
         if val.bool() && MOCK_DDL_ERR_ONCE.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            let schema_ver = match report {
-                ClusterDdlReport::Applied { schema_version, .. } => *schema_version,
-                _ => 0,
-            };
             MOCK_DDL_ERR_ONCE.store(schema_ver, std::sync::atomic::Ordering::SeqCst);
             down = true;
         }
@@ -1106,42 +1091,39 @@ fn wait_before_retry(
     wait_retry(wait_time).map_err(ClusterDdlError::SchemaSync)
 }
 
-/// Go `worker.applyStepOutcome`: a panicked step waits before the next try
-/// even if it could not be saved, unless this server is no longer the owner.
-/// Answers the step's outcome and whether it panicked.
-fn apply_step_outcome(
-    schema_state: &crate::cluster_ddl::DdlJobSchemaState,
-    job_id: i64,
-    outcome: Result<DdlPhaseOutcome, ClusterDdlError>,
-    wait_retry: &dyn Fn(Duration) -> Result<(), String>,
-) -> Result<(DdlPhaseOutcome, bool), ClusterDdlError> {
-    let panicked = schema_state.step_panicked.swap(false, std::sync::atomic::Ordering::Relaxed);
-    if let Err(error) = &outcome {
-        if panicked && !matches!(error, ClusterDdlError::SchemaSync(_)) {
-            wait_before_retry(job_id, Some(error), true, wait_retry)?;
-        }
-    }
-    outcome.map(|outcome| (outcome, panicked))
-}
-
 /// Go `jobScheduler.cleanMDLInfo`: the statement on a pooled session, in its
-/// own transaction, best effort once the version is acknowledged. Only this
-/// owner run may reuse that success; a replacement recovers any retained row.
+/// own transaction, best effort; for a finished job also what the nodes wrote
+/// about its versions.
 fn clean_mdl_info(
     schema_state: &crate::cluster_ddl::DdlJobSchemaState,
-    mdl_info: &MdlInfoUpdate,
-    job_id: i64,
-    owner_id: &str,
+    schema_sync: &dyn DdlSchemaSync,
+    job: &tidb_model::Job,
 ) {
     let start = std::time::Instant::now();
-    let cleaned = schema_state.worker.sess_pool.open_sql_session().and_then(|se| {
-        tidb_ddl_build::session_pool::execute(&se, &mdl_info.clean_sql(job_id, owner_id), "delete-mdl-info", &[])
-    });
-    if let Err(error) = cleaned {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "unexpected error when clean mdl info",
-            &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)), zap_error(error)],
-        );
+    if let Some(mdl_info) = schema_state.mdl_info_update(job) {
+        let cleaned = schema_state.worker.sess_pool.open_sql_session().and_then(|se| {
+            tidb_ddl_build::session_pool::execute(
+                &se,
+                &mdl_info.clean_sql(job.id, schema_sync.owner_id()),
+                "delete-mdl-info",
+                &[],
+            )
+        });
+        match cleaned {
+            Err(error) => tidb_ddl_logutil::ddl_logger().warn(
+                "unexpected error when clean mdl info",
+                &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job.id)), zap_error(error)],
+            ),
+            Ok(_) if job.state == tidb_model::JobState::SYNCED => {
+                if let Err(error) = schema_sync.clean_job_versions(job.id) {
+                    tidb_ddl_logutil::ddl_logger().warn(
+                        "delete versions failed",
+                        &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job.id)), zap_error(error)],
+                    );
+                }
+            }
+            Ok(_) => {}
+        }
     }
     tidb_metrics::ddl::observe_ddl_worker_operation("clean_mdl_info", "*", "*", start);
 }
@@ -1211,8 +1193,6 @@ fn handle_job_done(
     job_done: Option<&JobDoneCh>,
     started: std::time::Instant,
 ) {
-    // Go `removeJobCtx`: the job context goes with the job.
-    crate::job_ctx::remove_job_ctx(schema_state.worker.job_key(job.id));
     if let Err(error) = add_index_reorg::clean_ddl_reorg_handles(schema_state.worker.sess_pool.as_ref(), job.id) {
         tidb_ddl_logutil::ddl_logger().warn(
             "Failed removing the DDL reorg entry in tidb_ddl_reorg",
@@ -1228,16 +1208,6 @@ fn handle_job_done(
     tidb_metrics::ddl::observe_ddl_worker_operation("handle_job_done", "*", "*", started);
 }
 
-/// Deletes what the nodes wrote about a finished job's versions.
-fn clean_job_versions(schema_sync: &dyn DdlSchemaSync, job_id: i64) {
-    if let Err(error) = schema_sync.clean_job_versions(job_id) {
-        tidb_ddl_logutil::ddl_logger().warn(
-            "delete versions failed",
-            &[tidb_log::Field::new("job ID", tidb_log::Value::I64(job_id)), zap_error(error)],
-        );
-    }
-}
-
 /// The line of a committed step that published no schema version; a
 /// reorganization still in progress has none.
 fn log_unchanged_schema_version(job: &tidb_model::Job) {
@@ -1249,12 +1219,118 @@ fn log_unchanged_schema_version(job: &tidb_model::Job) {
     }
 }
 
-/// Go `jobScheduler.transitOneJobStepAndWaitSync`: recover the previous
-/// version barrier, execute the delivered object, and wait for this step.
+/// Go `transitOneJobStepAndWaitSync`'s first part: "suppose we failed to sync
+/// version last time, we need to check and sync it before run to maintain the
+/// 2-version invariant. if owner not change, we need try to sync when it's
+/// un-synced. if owner changed, we need to try sync it if the job is not
+/// started by current owner."
+fn wait_previous_version_synced<S: StoreClient>(
+    opener: &Arc<TikvStorage<S>>,
+    schema_state: &crate::cluster_ddl::DdlJobSchemaState,
+    job: &tidb_model::Job,
+    notifier: Option<&dyn SchemaVersionNotifier>,
+    schema_sync: &dyn DdlSchemaSync,
+) -> Result<(), ClusterDdlError> {
+    let tracker = &schema_state.worker.unsynced_jobs;
+    if !tracker.is_unsynced(job.id) && (!job.started() || tracker.maybe_already_run_once(job.id)) {
+        return Ok(());
+    }
+    if schema_state.mdl_enabled {
+        if let Some(version) = crate::cluster_ddl::get_mdl_ver(&schema_state.worker, job.id)? {
+            log_job(
+                job,
+                "the job have schema version un-synced",
+                vec![tidb_log::Field::new("version", tidb_log::Value::I64(version))],
+            );
+            wait_version_synced(schema_sync, job, version)?;
+            clean_mdl_info(schema_state, schema_sync, job);
+        }
+    } else if job.last_schema_version > 0 {
+        wait_version_synced_without_mdl(opener, job, notifier, schema_sync)?;
+    }
+    tracker.set_already_run_once(job.id);
+    Ok(())
+}
+
+/// Go `waitVersionSyncedWithoutMDL`: the latest version of a fresh snapshot,
+/// not the job's possibly older `LastSchemaVersion`.
+fn wait_version_synced_without_mdl<S: StoreClient>(
+    opener: &Arc<TikvStorage<S>>,
+    job: &tidb_model::Job,
+    notifier: Option<&dyn SchemaVersionNotifier>,
+    schema_sync: &dyn DdlSchemaSync,
+) -> Result<(), ClusterDdlError> {
+    if !(job.is_running() || job.is_rollingback() || job.is_done() || job.is_rollback_done()) {
+        return Ok(());
+    }
+    let transaction = SessionTransaction::begin(Arc::clone(opener), ddl_transaction_options()).map_err(|error| {
+        let error = ClusterDdlError::from(error).to_string();
+        tidb_ddl_logutil::ddl_logger().warn(
+            "get current version failed",
+            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)), zap_error(&error)],
+        );
+        ClusterDdlError::SchemaSync(error)
+    })?;
+    let version = transaction.snapshot().map_err(ClusterDdlError::backfill_storage).and_then(|snapshot| {
+        tidb_infoschema_issyncer::catalog_reload::get_schema_version_with_non_empty_diff(&mut SnapshotMetaSnapshot::new(snapshot))
+            .map_err(|error| ClusterDdlError::from(DdlPlanError::from(error)))
+    });
+    let _ = transaction.rollback();
+    let version = version.map_err(|error| {
+        let error = error.to_string();
+        tidb_ddl_logutil::ddl_logger().warn(
+            "get global version failed",
+            &[tidb_log::Field::new("jobID", tidb_log::Value::I64(job.id)), zap_error(&error)],
+        );
+        // "caller will retry after one second again": the delivery waits
+        // after a failed synchronization.
+        ClusterDdlError::SchemaSync(error)
+    })?;
+    update_global_version_and_wait_synced(false, job, version, notifier, schema_sync)
+}
+
+/// Go `updateGlobalVersionAndWaitSynced`.
+fn update_global_version_and_wait_synced(
+    mdl_enabled: bool,
+    job: &tidb_model::Job,
+    latest_schema_version: i64,
+    notifier: Option<&dyn SchemaVersionNotifier>,
+    schema_sync: &dyn DdlSchemaSync,
+) -> Result<(), ClusterDdlError> {
+    if !(job.is_running()
+        || job.is_rollingback()
+        || job.is_done()
+        || job.is_rollback_done()
+        || (job.is_pausing_or_paused_by_system_for_kv_disk_full() && latest_schema_version != 0))
+    {
+        return Ok(());
+    }
+    if latest_schema_version == 0 {
+        log_unchanged_schema_version(job);
+        return Ok(());
+    }
+    if let Err(error) = owner_update_global_version(notifier, latest_schema_version) {
+        tidb_ddl_logutil::ddl_logger().info(
+            "update latest schema version failed",
+            &[
+                tidb_log::Field::new("ver", tidb_log::Value::I64(latest_schema_version)),
+                zap_error(&error),
+            ],
+        );
+        // Without metadata locks, the periodic reload advances the nodes' own
+        // versions even when the announcement failed.
+        if mdl_enabled {
+            return Err(ClusterDdlError::SchemaSync(error));
+        }
+    }
+    wait_version_synced(schema_sync, job, latest_schema_version)
+}
+
+/// Go `jobScheduler.transitOneJobStepAndWaitSync`.
 #[allow(clippy::too_many_arguments)]
 fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     opener: &Arc<TikvStorage<S>>,
-    job_w: &mut tidb_model::JobW,
+    job_w: &tidb_model::JobW,
     schema_state: &mut crate::cluster_ddl::DdlJobSchemaState,
     job_done: Option<&JobDoneCh>,
     notifier: Option<&dyn SchemaVersionNotifier>,
@@ -1265,166 +1341,126 @@ fn transit_one_job_step_and_wait_sync<S: StoreClient>(
     reorg_slot: &add_index_reorg::ReorgSlot,
 ) -> Result<(), ClusterDdlError> {
     tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStepAndWaitSync", &mut ());
-    let ddl_job_id = job_w.job.as_ref().unwrap().read().id;
-    let mut step_committed = false;
+    let job = tidb_model::GoShared::clone(job_w.job.as_ref().expect("a delivered job"));
+    schema_state.mdl_enabled = tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
+    schema_state.delivered_job = job_w.clone();
+    wait_previous_version_synced(opener, schema_state, &job.read(), notifier, schema_sync)?;
+
     // Go runs a reorganization inside the step that waits for it, so the step
     // starts before it.
     schema_state.step_started = std::time::Instant::now();
-    loop {
+    let done = {
+        let job = job.read();
+        job.is_done() || job.is_rollback_done() || job.is_cancelled()
+    };
+    let committed = loop {
         // Go `runOneJobStep`: a job that turned to its rollback while a
         // reorganization ran cancels the step context the reorganization
         // still holds.
-        if job_w.job.as_ref().unwrap().read().is_rollingback() {
+        if job.read().is_rollingback() {
             reorg_slot.cancel_step();
         }
-        schema_state.mdl_enabled =
-            tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen());
-        schema_state.delivered_job = job_w.clone();
-        let done = {
-            let job = job_w.job.as_ref().unwrap().read();
-            job.is_done() || job.is_rollback_done() || job.is_cancelled()
-        };
-        let outcome = commit_cluster_ddl_phase(
-            Arc::clone(&opener),
-            DdlPhase {
-                ddl_job_id,
-                check_owner,
-                schema_state: schema_state.clone(),
-            },
-            notifier,
-            backfiller,
-            schema_sync.owner_id(),
-        );
-        let started = schema_state.step_started;
-        if !matches!(outcome, Ok(DdlPhaseOutcome::Reorg(_))) {
-            schema_state.step_started = std::time::Instant::now();
-            if !done && !matches!(outcome, Ok(DdlPhaseOutcome::SchemaSync { .. })) {
-                tidb_metrics::ddl::observe_ddl_worker_operation("transit_one_step", "*", "*", started);
-            }
+        let result = run_step_transaction(opener, schema_state, backfiller, check_owner, schema_sync.owner_id());
+        if !done && !matches!(result, Ok(DdlStepResult::Reorg(_))) {
+            tidb_metrics::ddl::observe_ddl_worker_operation("transit_one_step", "*", "*", schema_state.step_started);
         }
-        if let Err(error) = &outcome {
-            log_job(&job_w.job.as_ref().unwrap().read(), "transit one job step failed", vec![zap_error(error.to_string())]);
-        }
-        let (outcome, panicked) = apply_step_outcome(schema_state, ddl_job_id, outcome, wait_retry)?;
-        match outcome {
-            DdlPhaseOutcome::Paused => {
-                let mut job = job_w.job.as_ref().unwrap().write();
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *job);
-                return Ok(());
-            }
-            DdlPhaseOutcome::Reorg(reorg) => {
+        let panicked = schema_state.step_panicked.swap(false, std::sync::atomic::Ordering::Relaxed);
+        match result {
+            Ok(DdlStepResult::Reorg(reorg)) => {
                 // Go `runReorgJob`: the owner reorganizes in its own
-                // transactions; the next step reads the outcome.
-                let outcome = add_index_reorg::run_add_index_reorg(
-                    &opener,
-                    backfiller,
-                    &reorg,
-                    check_owner,
-                    reorg_slot,
-                )?;
+                // transactions; the step then reads the outcome.
+                let outcome =
+                    add_index_reorg::run_add_index_reorg(opener, backfiller, &reorg, check_owner, reorg_slot)?;
                 schema_state.reorg.push(outcome);
             }
-            DdlPhaseOutcome::SchemaSync {
-                version,
-                mdl_info,
-                publish_version,
-                mut job,
-            } => {
-                check_owner().map_err(ClusterDdlError::SchemaSync)?;
-                if !step_committed && mdl_info.is_some() {
-                    log_job(
-                        &job,
-                        "the job have schema version un-synced",
-                        vec![tidb_log::Field::new("version", tidb_log::Value::I64(version))],
-                    );
-                }
-                // Go `transitOneJobStepAndWaitSync`'s `beforeWaitSchemaSynced`
-                // (job, schemaVer), as a snapshot the callback reads.
-                tidb_failpoint::inject_call(
-                    "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
-                    &mut ((*job).clone(), version),
-                );
-                if publish_version {
-                    // Non-MDL recovery republishes the latest nonempty diff;
-                    // MDL recovery only waits for its retained row.
-                    notify_schema_version(notifier, version);
-                }
-                wait_version_synced(schema_sync, &job, version)?;
-                check_owner().map_err(ClusterDdlError::SchemaSync)?;
-                schema_state.synced_version = Some(version);
-                schema_state.pending_version = None;
-                if let Some(mdl_info) = &mdl_info {
-                    clean_mdl_info(schema_state, mdl_info, ddl_job_id, schema_sync.owner_id());
-                }
-                if step_committed {
-                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *job);
-                    *job_w.job.as_ref().unwrap().write() = *job;
-                    return Ok(());
-                }
-            }
-            DdlPhaseOutcome::Committed(committed) if committed.persisted_job_terminal => {
-                handle_job_done(schema_state, &committed.job, job_done, started);
-                if schema_state.mdl_enabled {
-                    clean_job_versions(schema_sync, ddl_job_id);
-                }
-                let mut job = committed.job;
-                mock_down_before_update_global_version(&committed.report)?;
-                tidb_failpoint::inject_call(
-                    "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
-                    &mut ((*job).clone(), 0_i64),
-                );
-                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *job);
-                *job_w.job.as_ref().unwrap().write() = *job;
+            Ok(DdlStepResult::Paused) => {
+                tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *job.write());
                 return Ok(());
             }
-            DdlPhaseOutcome::Committed(committed) => {
-                mock_down_before_update_global_version(&committed.report)?;
-                // Reorganization outcomes are read by exactly one step.
-                schema_state.reorg.clear();
-                if let ClusterDdlReport::Applied { schema_version, .. } = &committed.report {
-                    if *schema_version > 0 {
-                        schema_state.pending_version = Some(*schema_version);
-                    }
+            Ok(DdlStepResult::Committed(mut committed)) => {
+                *job.write() = (*committed.job).clone();
+                if committed.terminal {
+                    // Go `finishDDLJob`: the job context goes with the job.
+                    crate::job_ctx::remove_job_ctx(schema_state.worker.job_key(committed.job.id));
                 }
-                // Go `transitOneJobStepAndWaitSync` waits for the step's
-                // version (the next pass's schema sync, which then calls
-                // `afterWaitSchemaSynced`) or, with no version to wait for,
-                // calls it now.
-                let mut job = committed.job;
-                if schema_state.pending_version.is_none() {
-                    log_unchanged_schema_version(&job);
-                    tidb_failpoint::inject_call(
-                        "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
-                        &mut ((*job).clone(), 0_i64),
-                    );
-                    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *job);
+                if done {
+                    handle_job_done(schema_state, &committed.job, job_done, schema_state.step_started);
+                } else if !committed.terminal {
+                    after_job_step_committed(schema_state, &mut committed, panicked, check_owner, wait_retry)?;
                 }
-                *job_w.job.as_ref().unwrap().write() = *job;
-                step_committed = true;
-                // Go `commitActiveJobStep`: a non-retryable error skips the
-                // sleep unless the job panicked, is rolling back or is in a
-                // non-rollbackable state and must keep retrying.
-                let must_wait = committed.run_error.as_ref().is_some_and(|(error, error_count)| {
-                    let retryable = is_retryable_job_error(error, *error_count, tidb_vardef::ddl_error_count_limit());
-                    if retryable {
-                        tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&error.to_string()]).inc();
-                    }
-                    let job = job_w.job.as_ref().unwrap().read();
-                    retryable
-                        || job.is_rollingback()
-                        || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
-                });
-                if panicked || must_wait {
-                    check_owner().map_err(ClusterDdlError::SchemaSync)?;
-                    let error = committed.run_error.map(|(error, _)| ClusterDdlError::Plan(error));
-                    wait_before_retry(ddl_job_id, error.as_ref(), panicked, wait_retry)?;
+                break committed;
+            }
+            Err(error) => {
+                log_job(&job.read(), "transit one job step failed", vec![zap_error(error.to_string())]);
+                // Go `worker.applyStepOutcome`: a panicked step waits before
+                // the next try even if it could not be saved, unless this
+                // server is no longer the owner.
+                if panicked && !matches!(error, ClusterDdlError::SchemaSync(_)) {
+                    wait_before_retry(job.read().id, Some(&error), true, wait_retry)?;
                 }
-                if schema_state.pending_version.is_none() {
-                    return Ok(());
-                }
+                return Err(error);
             }
         }
+    };
+    mock_down_before_update_global_version(committed.schema_ver)?;
+
+    let mut synced_job = committed.job;
+    // Go's `beforeWaitSchemaSynced` (job, schemaVer), as a snapshot the
+    // callback reads.
+    tidb_failpoint::inject_call(
+        "github.com/pingcap/tidb/pkg/ddl/beforeWaitSchemaSynced",
+        &mut ((*synced_job).clone(), committed.schema_ver),
+    );
+    // "Here means the job enters another state (delete only, write only,
+    // public, etc...) or is cancelled. If the job is done or still running or
+    // rolling back, we will wait 2 * lease time or util MDL synced to
+    // guarantee other servers to update the newest schema."
+    check_owner().map_err(ClusterDdlError::SchemaSync)?;
+    update_global_version_and_wait_synced(
+        schema_state.mdl_enabled,
+        &synced_job,
+        committed.schema_ver,
+        notifier,
+        schema_sync,
+    )?;
+    check_owner().map_err(ClusterDdlError::SchemaSync)?;
+    clean_mdl_info(schema_state, schema_sync, &synced_job);
+    schema_state.worker.unsynced_jobs.remove_unsynced(synced_job.id);
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterWaitSchemaSynced", &mut *synced_job);
+    *job.write() = *synced_job;
+    Ok(())
+}
+
+/// The end of Go `worker.commitActiveJobStep`: "If error is non-retryable, we
+/// can ignore the sleep unless the job is rolling back or in a
+/// non-rollbackable state and must keep retrying."
+fn after_job_step_committed(
+    schema_state: &mut crate::cluster_ddl::DdlJobSchemaState,
+    committed: &mut CommittedDdlStep,
+    panicked: bool,
+    check_owner: &(dyn Fn() -> Result<(), String> + Sync),
+    wait_retry: &dyn Fn(Duration) -> Result<(), String>,
+) -> Result<(), ClusterDdlError> {
+    // Reorganization outcomes are read by exactly one step.
+    schema_state.reorg.clear();
+    let job = &committed.job;
+    schema_state.worker.unsynced_jobs.add_unsynced(job.id);
+    let run_error = committed.run_error.take();
+    let must_wait = run_error.as_ref().is_some_and(|(error, error_count)| {
+        let retryable = is_retryable_job_error(error, *error_count, tidb_vardef::ddl_error_count_limit());
+        if retryable {
+            tidb_metrics::ddl::RETRYABLE_ERROR_COUNT.with_label_values(&[&error.to_string()]).inc();
+        }
+        retryable
+            || job.is_rollingback()
+            || (job.state == tidb_model::JobState::RUNNING && !job.is_rollbackable())
+    });
+    if panicked || must_wait {
+        check_owner().map_err(ClusterDdlError::SchemaSync)?;
+        let error = run_error.map(|(error, _)| ClusterDdlError::Plan(error));
+        wait_before_retry(job.id, error.as_ref(), panicked, wait_retry)?;
     }
+    Ok(())
 }
 
 /// Pinned Go `GenGIDAndInsertJobsWithRetry`: lock the global-ID key, assign
@@ -1441,6 +1477,7 @@ where
     F: FnMut(&[tidb_ddl_jobsubmit::JobSpec]) -> Option<Cleanup>,
     Cleanup: FnOnce(),
 {
+    let _vardef = tidb_vardef::snapshot::enter(sess_pool.vardef().unwrap_or_else(tidb_vardef::snapshot::process));
     let mut attempt = 0_u32;
     loop {
         let transaction = SessionTransaction::begin_pessimistic(
@@ -1702,6 +1739,12 @@ impl<S: StoreClient> crate::cluster_ddl::SnapshotMetaAt for StoreSnapshotMeta<S>
             .map_err(DdlPlanError::Meta)
     }
 
+    fn affinity_table_groups_at(&self, ts: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError> {
+        let mut meta = self.meta_at(ts)?;
+        tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.affinity_table_groups())
+            .map_err(DdlPlanError::Meta)
+    }
+
     fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError> {
         tidb_meta::transaction::get_schema_diff_commit_ts(&self.opener, version, start_ts)
             .map_err(|error| DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(error.to_string())))
@@ -1768,40 +1811,25 @@ pub fn load_history_persisted_ddl_job<S: StoreClient>(
     Ok(history)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn commit_cluster_ddl_phase<S: StoreClient>(
-    opener: Arc<TikvStorage<S>>,
-    phase: DdlPhase<'_>,
-    notifier: Option<&dyn SchemaVersionNotifier>,
+/// The transaction of Go `worker.transitOneJobStep`: `prepareTxn`, the step,
+/// and its commit.
+fn run_step_transaction<S: StoreClient>(
+    opener: &Arc<TikvStorage<S>>,
+    schema_state: &crate::cluster_ddl::DdlJobSchemaState,
     backfiller: &dyn IndexBackfiller,
+    check_owner: &dyn Fn() -> Result<(), String>,
     owner_id: &str,
-) -> Result<DdlPhaseOutcome, ClusterDdlError> {
-    (phase.check_owner)().map_err(ClusterDdlError::SchemaSync)?;
-    // The step reads its DDL's keyspace vardef values (multi-keyspace design
-    // §6.3), which its domain handed the DDL's session pool.
-    let _vardef = tidb_vardef::snapshot::enter(
-        phase.schema_state.vardef.clone().unwrap_or_else(tidb_vardef::snapshot::process),
-    );
-    // Go `transitOneJobStepAndWaitSync` checks the previous schema barrier
-    // before `transitOneJobStep`'s hook and prepareTxn. A cancellation in
-    // beforeTransitOneJobStep must be visible at the new transaction's TSO.
-    let mut job_w = phase.schema_state.delivered_job.clone();
-    let preflight = SessionTransaction::begin(Arc::clone(&opener), ddl_transaction_options())?;
-    let recovery = crate::cluster_ddl::schema_sync_before_step(
-        &mut SnapshotMetaSnapshot::new(preflight.snapshot()
-            .map_err(|error| ClusterDdlError::backfill_storage(error))?),
-        &phase.schema_state, &job_w.job.as_ref().unwrap().read(),
-    );
-    preflight.rollback().map_err(ClusterDdlError::NotCommitted)?;
-    if let Some(PersistedDdlJobPlan::SchemaSync { version, mdl_info, publish_version, job }) = recovery? {
-        return Ok(DdlPhaseOutcome::SchemaSync { version, mdl_info, publish_version, job });
-    }
-    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", &mut job_w);
+) -> Result<DdlStepResult, ClusterDdlError> {
+    check_owner().map_err(ClusterDdlError::SchemaSync)?;
+    let _vardef = tidb_vardef::snapshot::enter(schema_state.vardef.clone().unwrap_or_else(tidb_vardef::snapshot::process));
+    let mut schema_state = schema_state.clone();
+    tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeTransitOneJobStep", &mut schema_state.delivered_job);
+    let ddl_job_id = schema_state.delivered_job.job.as_ref().expect("a delivered job").read().id;
     // Go `prepareTxn`: the step's transaction carries the job's resource
     // group tagger, published once the step has loaded the job.
     let step_kv_context = tidb_kv::StatementKvContextCell::default();
     let transaction = SessionTransaction::begin(
-        Arc::clone(&opener),
+        Arc::clone(opener),
         ddl_transaction_options().with_statement_kv_context(step_kv_context.clone()),
     )?;
     tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockRunJobTime", |val| {
@@ -1816,7 +1844,6 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let buffer = MutationBuffer::new();
     transaction.bind_mutation_buffer(&buffer);
     let step_start = buffer.checkpoint();
-    let mut schema_state = phase.schema_state.clone();
     schema_state.step_kv_context = Some(step_kv_context);
     schema_state.keyspace = Some(std::sync::Arc::new(tidb_keyspace::KeyspaceContext::new(
         opener.store().get_keyspace(),
@@ -1830,68 +1857,27 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     schema_state.worker.step_sql = Arc::clone(&step_sql);
     // Go `transitOneJobStep`: `jobCtx.mustRollbackTxnOnError = false`.
     schema_state.worker.step_ctx = Default::default();
-    let sess_pool = Arc::clone(&schema_state.worker.sess_pool);
     // Go `transitOneJobStep`: a version generated in this step stays locked
     // until the step commits, and every exit unlocks it.
+    let _unlock_schema_version = UnlockSchemaVersion(Arc::clone(&schema_state.worker.schema_ver), ddl_job_id);
+
+    let step = match plan_step(&transaction, &schema_state, ddl_job_id) {
+        Ok(PersistedDdlJobPlan::Step(step)) => step,
+        other => {
+            end_step_session(&step_sql);
+            let rollback = transaction.rollback().map_err(ClusterDdlError::NotCommitted);
+            let plan = other?;
+            rollback?;
+            return match plan {
+                PersistedDdlJobPlan::Paused => Ok(DdlStepResult::Paused),
+                PersistedDdlJobPlan::Reorg(reorg) => Ok(DdlStepResult::Reorg(Box::new(reorg))),
+                PersistedDdlJobPlan::Step(_) => unreachable!(),
+            };
+        }
+    };
+    let sess_pool = Arc::clone(&schema_state.worker.sess_pool);
     let schema_ver = Arc::clone(&schema_state.worker.schema_ver);
     let seq_allocator = Arc::clone(&schema_state.worker.seq_allocator);
-    let _unlock_schema_version = UnlockSchemaVersion(Arc::clone(&schema_ver), phase.ddl_job_id);
-    let plan = {
-        let mut snapshot = SnapshotMetaSnapshot::new(
-            transaction
-                .snapshot()
-                .map_err(|error| ClusterDdlError::backfill_storage(error))?,
-        )
-        .with_auto_ids_opt(schema_state.worker.auto_ids.as_ref());
-        match transit_one_job_step(
-            &mut snapshot,
-            start_ts,
-            &schema_state,
-            &|| refresh_ddl_error_count_limit(&*sess_pool, phase.ddl_job_id),
-        ) {
-            Ok(PersistedDdlJobPlan::Paused) => {
-                end_step_session(&step_sql);
-                transaction
-                    .rollback()
-                    .map_err(ClusterDdlError::NotCommitted)?;
-                return Ok(DdlPhaseOutcome::Paused);
-            }
-            Ok(PersistedDdlJobPlan::SchemaSync {
-                version,
-                mdl_info,
-                publish_version,
-                job,
-            }) => {
-                end_step_session(&step_sql);
-                transaction
-                    .rollback()
-                    .map_err(ClusterDdlError::NotCommitted)?;
-                return Ok(DdlPhaseOutcome::SchemaSync {
-                    version,
-                    mdl_info,
-                    publish_version,
-                    job,
-                });
-            }
-            Ok(PersistedDdlJobPlan::Reorg(reorg)) => {
-                end_step_session(&step_sql);
-                transaction
-                    .rollback()
-                    .map_err(ClusterDdlError::NotCommitted)?;
-                return Ok(DdlPhaseOutcome::Reorg(Box::new(reorg)));
-            }
-            Ok(PersistedDdlJobPlan::Step(step)) => Ok(step),
-            Err(error) => Err(error),
-        }
-    };
-    let step = match plan {
-        Ok(step) => step,
-        Err(error) => {
-            end_step_session(&step_sql);
-            let _ = transaction.rollback();
-            return Err(error.into());
-        }
-    };
     let persisted_job_terminal = step.terminal;
     let run_error = step.run_error.map(|error| (error, step.error_count));
     let job = step.job;
@@ -1903,7 +1889,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let mut delivery = external_delivery::ExternalDelivery::default();
     let journal_pd = tidb_ddl_pdjournal::pd::InfoSyncerPd(tidb_domain_infosync::info_syncer::get());
     let abort = |delivery: &external_delivery::ExternalDelivery, cause: ClusterDdlError| {
-        match delivery.compensate(phase.check_owner, &journal_pd) {
+        match delivery.compensate(check_owner, &journal_pd) {
             Ok(()) => cause,
             Err(note) => ClusterDdlError::NotCommitted(format!("{cause}; and {note}")),
         }
@@ -1912,8 +1898,8 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let timeout = opener.rpc_timeout();
     let journal = external_delivery::StepJournal {
         store: Arc::new(tidb_store_driver_txn::meta_txn::MetaStore::new(Arc::clone(&opener), timeout)),
-        attempt: tidb_ddl_pdjournal::journal::Attempt { op_id: format!("{owner_id}/{}/{start_ts}", phase.ddl_job_id),
-            owner: owner_id.to_owned(), job_id: phase.ddl_job_id, scope: tidb_ddl_pdjournal::pd::scope(&journal_pd.0) },
+        attempt: tidb_ddl_pdjournal::journal::Attempt { op_id: format!("{owner_id}/{}/{start_ts}", ddl_job_id),
+            owner: owner_id.to_owned(), job_id: ddl_job_id, scope: tidb_ddl_pdjournal::pd::scope(&journal_pd.0) },
     };
     let step_objects = external_delivery::StepObjects {
         codec: codec.as_ref(),
@@ -1925,7 +1911,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     let journal_records = snapshots.map_err(|error| error.to_string()).and_then(|(snapshot, catalog)| {
         // The catalog baselines read the owner's image of the snapshot's
         // version when it has one, else load it.
-        let catalog = match &phase.schema_state.info_cache {
+        let catalog = match &schema_state.info_cache {
             Some(cache) => SnapshotMetaSnapshot::new(catalog).with_latest_info_schema(cache.get_latest()),
             None => SnapshotMetaSnapshot::new(catalog),
         };
@@ -1984,7 +1970,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     }
     // The step's session ends; its writes stay in the step's buffer.
     end_step_session(&step_sql);
-    if let Err(error) = (phase.check_owner)() {
+    if let Err(error) = (check_owner)() {
         let _ = transaction.rollback();
         return Err(abort(&delivery, ClusterDdlError::SchemaSync(error)));
     }
@@ -1995,27 +1981,9 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     match transaction.commit_with(&buffer, mutations) {
         Ok(_) => {
             delivery.committed();
-            if planned_version != 0 {
-                if phase.schema_state.mdl_enabled {
-                    if let Some(notifier) = notifier {
-                        notifier
-                            .notify(planned_version)
-                            .map_err(ClusterDdlError::SchemaSync)?;
-                    }
-                } else {
-                    // Periodic reload can advance non-MDL self-version
-                    // keys even when the notification is unavailable.
-                    notify_schema_version(notifier, planned_version);
-                }
-            }
-            Ok(DdlPhaseOutcome::Committed(CommittedDdlPhase {
-                report: ClusterDdlReport::Applied {
-                    schema_version: planned_version,
-                    created_id: write.created_id,
-                    warnings: write.warnings.clone(),
-                    seq_num: 0,
-                },
-                persisted_job_terminal,
+            Ok(DdlStepResult::Committed(CommittedDdlStep {
+                schema_ver: planned_version,
+                terminal: persisted_job_terminal,
                 run_error,
                 job,
             }))
@@ -2031,6 +1999,22 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             }
         }
     }
+}
+
+/// Runs the step over the transaction's snapshot; its writes are not in the
+/// store yet.
+fn plan_step<S: StoreClient>(
+    transaction: &SessionTransaction<S>,
+    schema_state: &crate::cluster_ddl::DdlJobSchemaState,
+    ddl_job_id: i64,
+) -> Result<PersistedDdlJobPlan, ClusterDdlError> {
+    let snapshot = transaction.snapshot().map_err(ClusterDdlError::backfill_storage)?;
+    let mut snapshot =
+        SnapshotMetaSnapshot::new(snapshot).with_auto_ids_opt(schema_state.worker.auto_ids.as_ref());
+    transit_one_job_step(&mut snapshot, transaction.start_ts(), schema_state, &|| {
+        refresh_ddl_error_count_limit(&*schema_state.worker.sess_pool, ddl_job_id)
+    })
+    .map_err(ClusterDdlError::from)
 }
 
 /// Go `jobCtx.unlockSchemaVersion(jobCtx, job.ID)` at every exit of
@@ -2072,35 +2056,16 @@ pub fn classify_session_ddl_commit_error(
     }
 }
 
-/// Publishes a committed version, downgrading every failure to a warning.
-///
-/// Only a committed version is ever announced: a rolled-back change must not
-/// make peers reload to a version that does not exist. The announcement is
-/// also never retried here — Go retries inside its own etcd helper, and a
-/// second attempt from this path would only delay a statement whose result is
-/// already durable.
-pub fn notify_schema_version(notifier: Option<&dyn SchemaVersionNotifier>, version: i64) {
-    if version == 0 {
-        return;
+/// Go `schemaVerSyncer.OwnerUpdateGlobalVersion`; a store without etcd has
+/// nobody to tell.
+fn owner_update_global_version(notifier: Option<&dyn SchemaVersionNotifier>, version: i64) -> Result<(), String> {
+    notifier.map_or(Ok(()), |notifier| notifier.notify(version))?;
+    // Not a log line: rust/scripts/run-realtikv-ddl-notify.sh greps it on
+    // stderr. Go logs nothing on success.
+    if notifier.is_some() {
+        eprintln!("{{\"event\":\"schema_version_notified\",\"schema_version\":{version}}}");
     }
-    let Some(notifier) = notifier else {
-        return;
-    };
-    match notifier.notify(version) {
-        // Not a log line: rust/scripts/run-realtikv-ddl-notify.sh greps it on
-        // stderr. Go logs nothing on success.
-        Ok(()) => eprintln!(
-            "{{\"event\":\"schema_version_notified\",\"schema_version\":{version}}}"
-        ),
-        // Go `updateGlobalVersionAndWaitSynced`.
-        Err(error) => tidb_ddl_logutil::ddl_logger().info(
-            "update latest schema version failed",
-            &[
-                tidb_log::Field::new("ver", tidb_log::Value::I64(version)),
-                zap_error(error),
-            ],
-        ),
-    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2219,35 +2184,38 @@ mod tests {
         ));
     }
 
+    /// Go `updateGlobalVersionAndWaitSynced`: a failed announcement ends the
+    /// step under metadata locks; without them the wait goes on, because the
+    /// version is durable and every node's lease tick still finds it.
     #[test]
-    fn a_failed_notification_is_a_warning_and_never_reaches_the_client() {
+    fn a_failed_announcement_ends_the_step_only_under_metadata_locks() {
         struct Broken;
         impl SchemaVersionNotifier for Broken {
             fn notify(&self, _: i64) -> Result<(), String> {
                 Err("etcd 127.0.0.1:2379 unreachable".to_owned())
             }
         }
-        // Go's `job_worker.go` logs this failure and continues (outside MDL):
-        // the version is already durable, and every node's lease tick still
-        // finds it. Returning nothing is the whole contract being asserted.
-        notify_schema_version(Some(&Broken), 61);
-        notify_schema_version(None, 61);
-    }
-
-    #[test]
-    fn only_the_committed_version_is_announced() {
-        use std::cell::RefCell;
-
-        struct Recording(RefCell<Vec<i64>>);
-        impl SchemaVersionNotifier for Recording {
-            fn notify(&self, version: i64) -> Result<(), String> {
-                self.0.borrow_mut().push(version);
+        struct Synced(std::sync::Mutex<Vec<i64>>);
+        impl DdlSchemaSync for Synced {
+            fn owner_id(&self) -> &str {
+                "owner"
+            }
+            fn wait_version_synced(&self, _: i64, version: i64, _: bool) -> Result<(), String> {
+                self.0.lock().unwrap().push(version);
+                Ok(())
+            }
+            fn clean_job_versions(&self, _: i64) -> Result<(), String> {
                 Ok(())
             }
         }
-        let recording = Recording(RefCell::new(Vec::new()));
-        notify_schema_version(Some(&recording), 61);
-        assert_eq!(*recording.0.borrow(), vec![61]);
+        let mut job = tidb_model::Job::default();
+        job.state = tidb_model::JobState::RUNNING;
+        for mdl_enabled in [true, false] {
+            let sync = Synced(std::sync::Mutex::new(Vec::new()));
+            let result = update_global_version_and_wait_synced(mdl_enabled, &job, 61, Some(&Broken), &sync);
+            assert_eq!(result.is_err(), mdl_enabled);
+            assert_eq!(*sync.0.lock().unwrap(), if mdl_enabled { vec![] } else { vec![61] });
+        }
     }
 }
 

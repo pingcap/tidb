@@ -873,26 +873,9 @@ impl LogicalPlan {
             // Go `LogicalApply` embeds `LogicalJoin` and its `BuildKeyInfo`.
             Self::Apply(op) => op.join.build_key_info(self_schema, child_schema),
             Self::Aggregation(op) => op.build_key_info(self_schema, child_schema),
-            Self::DataSource(op) => {
-                let (index_keys, nullable_unique_keys) = op.index_keys(self_schema);
-                op.build_key_info(self_schema, index_keys);
-                self_schema.nullable_uk = nullable_unique_keys;
-            }
-            Self::TableScan(op) => {
-                let (index_keys, nullable_unique_keys) = op.source.as_ref().map_or_else(
-                    || (Vec::new(), Vec::new()),
-                    |source| source.index_keys(self_schema),
-                );
-                op.build_key_info(self_schema, index_keys);
-                self_schema.nullable_uk = nullable_unique_keys;
-            }
-            Self::IndexScan(op) => {
-                let (index_keys, nullable_unique_keys) = op.source.as_ref().map_or_else(
-                    || (Vec::new(), Vec::new()),
-                    |source| source.index_keys(self_schema),
-                );
-                op.build_key_info(self_schema, index_keys, nullable_unique_keys);
-            }
+            Self::DataSource(op) => op.build_key_info(self_schema),
+            Self::TableScan(op) => op.build_key_info(self_schema),
+            Self::IndexScan(op) => op.build_key_info(self_schema),
             Self::Limit(op) => op.build_key_info(self_schema, child_schema),
             Self::TopN(op) => op.build_key_info(self_schema, child_schema),
             Self::TiKVSingleGather(_) => {
@@ -1379,13 +1362,27 @@ impl LogicalPlan {
     }
 
     /// Go `SetChildren(...)` (`<16th>`).
+    ///
+    /// Go's `LogicalMaxOneRow.Schema()` computes the child's schema with every
+    /// column nullable at each call; here it is computed when the child is
+    /// installed, which every rewrite of the child does.
     pub fn set_children(&mut self, children: Vec<Self>) {
         self.base_mut().set_children(children);
+        self.refresh_max_one_row_schema();
     }
 
     /// Go `SetChild(i, child)` (`<17th>`); returns the replaced child.
     pub fn set_child(&mut self, i: usize, child: Self) -> Option<Self> {
-        self.base_mut().set_child(i, child)
+        let replaced = self.base_mut().set_child(i, child);
+        self.refresh_max_one_row_schema();
+        replaced
+    }
+
+    fn refresh_max_one_row_schema(&mut self) {
+        if let Self::MaxOneRow(op) = self {
+            let schema = op.base.children().first().and_then(Self::schema).map(LogicalMaxOneRow::schema);
+            op.base.base.set_schema(schema);
+        }
     }
 
     /// Go `RollBackTaskMap(TS)` (`<18th>`).

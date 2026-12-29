@@ -86,14 +86,6 @@
 //!   (`:3101`). Aggregates in window expressions are carried by auxiliary
 //!   select fields and Column markers, matching `windowAggMap` positions.
 //!   The auxiliary-subquery-field machinery remains a boundary.
-//! * `expression.GetCmpFunction` / `expression.GetAccurateCmpType`
-//!   (`builtin_compare.go:1489` / `:1420`). Not transcreated. Every call this
-//!   stage makes compares two expressions of the SAME `FieldType` — `(col,
-//!   col)` for a `RANGE CURRENT ROW` bound, and `(col, calcFunc)` for an
-//!   explicit one, where `NewFunctionBase` was handed `col.RetType`. For that
-//!   case `GetAccurateCmpType` reduces to a pure function of the one field
-//!   type, which is [`cmp_type_for_same_field_type`]; it is not a general
-//!   stand-in and takes ONE type for that reason.
 //! * `ast.Groups` (`checkOriginWindowSpec`'s `ErrNotSupportedYet("GROUPS")`).
 //!   [`tidb_ast::FrameKind`] has only `Rows` and `Range`, so a `GROUPS` frame
 //!   is unrepresentable and the check is vacuous rather than omitted.
@@ -105,7 +97,7 @@
 //! default (`ON`).
 
 use tidb_planner_core_base::PlanTree;
-use tidb_planner_property::ColumnSortItem;
+use tidb_planner_property::SortItem;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -115,6 +107,7 @@ use tidb_ast::{
 };
 use tidb_datatype::{EvalType, FieldName, FieldType, FieldTypeCode};
 use tidb_expression_aggregation::{need_frame, use_default_frame, WindowFuncDesc};
+use tidb_expr::builtin_compare::{get_accurate_cmp_type, CmpOperand};
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::get_uint64_from_constant;
 use tidb_expr::expression::Expression;
@@ -144,8 +137,8 @@ pub type WindowGroups = Vec<(SpecId, Vec<usize>)>;
 /// `PARTITION BY` items, the `ORDER BY` items and the rewritten arguments.
 pub type WindowProjection = (
     LogicalPlan,
-    Vec<ColumnSortItem>,
-    Vec<ColumnSortItem>,
+    Vec<SortItem>,
+    Vec<SortItem>,
     Vec<Expression>,
 );
 
@@ -491,65 +484,6 @@ pub fn sort_window_specs(arena: &SpecArena, ordered: &[SpecId]) -> Vec<SpecId> {
     windows
 }
 
-// ***** GetAccurateCmpType, for the one shape this stage needs *****
-
-/// Go `expression.GetAccurateCmpType(ctx, lhs, rhs)`
-/// (`builtin_compare.go:1420`) SPECIALISED to `lhs` and `rhs` of the SAME
-/// `FieldType`, which is the only shape a window frame bound produces; see
-/// section 3.
-///
-/// Go's `getBaseCmpType` falls through to `ETReal` for a `DATETIME` /
-/// `TIMESTAMP` / `DATE` pair — none of the string, int, decimal or
-/// year-vs-date arms matches — and no override in `GetAccurateCmpType`
-/// rescues it, because both the `ETString`-and-time arm and the
-/// temporal-column-vs-constant arm require a constant on one side. A `RANGE`
-/// frame over a datetime `ORDER BY` key therefore compares as REAL. That is a
-/// Go quirk visible through the built `FrameBound`, and it is reproduced here
-/// rather than repaired.
-#[must_use]
-pub fn cmp_type_for_same_field_type(field_type: &FieldType) -> EvalType {
-    let code = field_type.code();
-    let eval_type = field_type.eval_type();
-    // `lft.GetType() == rft.GetType() == TypeUnspecified` -> `ETString`.
-    if code == FieldTypeCode::Unspecified {
-        return EvalType::String;
-    }
-    if eval_type == EvalType::VectorFloat32 {
-        return EvalType::VectorFloat32;
-    }
-    if code == FieldTypeCode::Json {
-        return EvalType::Json;
-    }
-    // `lhs.IsStringKind() && rhs.IsStringKind()` -> `ETString`; a string-kind
-    // field type is never `IsTypeTime`, so the time override cannot fire.
-    if matches!(eval_type, EvalType::String | EvalType::Json) {
-        return EvalType::String;
-    }
-    // `(lhs == ETInt || lft.Hybrid()) && (rhs == ETInt || rft.Hybrid())`.
-    if eval_type == EvalType::Int || is_hybrid(code) {
-        return EvalType::Int;
-    }
-    if eval_type == EvalType::Decimal {
-        return EvalType::Decimal;
-    }
-    // `lhsFieldType.GetType() == TypeDuration && rhs likewise` -> `ETDuration`.
-    if code == FieldTypeCode::Duration {
-        return EvalType::Duration;
-    }
-    // Everything left — REAL, DOUBLE, FLOAT, and the temporal-with-date types
-    // — takes `getBaseCmpType`'s trailing `return types.ETReal`.
-    EvalType::Real
-}
-
-/// Go `types.FieldType.Hybrid()`: the types stored as an integer but printed
-/// as a string.
-const fn is_hybrid(code: FieldTypeCode) -> bool {
-    matches!(
-        code,
-        FieldTypeCode::Enum | FieldTypeCode::Bit | FieldTypeCode::Set
-    )
-}
-
 /// Go `expression.GetCmpFunction`'s RESULT identity
 /// (`builtin_compare.go:1489`), as [`FrameBound::cmp_func_tokens`] carries it;
 /// see [`tidb_planner_core_operator_logicalop::window`]'s header for why a token and not a function
@@ -817,45 +751,20 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Ok((arena, groups))
     }
 
-    /// Go `appendAuxiliaryFieldsForSubqueries`: the columns of `plan` that
-    /// the subqueries written beside a window function read. The window stage
-    /// is built above the select list's projection, so that projection must
-    /// carry them.
-    ///
-    /// Go rewrites each subquery expression against `plan` for this, without
-    /// a window map: a window call that is a quantified form's left operand
-    /// is refused here.
+    /// The columns of `plan` that `subqueries` read (Go
+    /// `appendAuxiliaryFieldsForSubqueries`).
     ///
     /// # Errors
     ///
-    /// 3593 for such an operand, and the subquery's own build errors.
+    /// The subqueries' own build errors.
     pub(super) fn subquery_outer_columns(
         &mut self,
         plan: &LogicalPlan,
-        fields: &[ProjectionField],
-        windows: &[(String, WindowDef)],
-        order_by: &[tidb_ast::OrderItem],
+        subqueries: &[HeldSubquery],
     ) -> Result<Vec<FieldName>, PlanError> {
-        let specs = windows.iter().flat_map(|(_, def)| {
-            def.spec
-                .partition_by
-                .iter()
-                .chain(&def.spec.order_by)
-                .map(|item| &item.expr)
-        });
-        let holders = fields
-            .iter()
-            .map(|field| &field.expr)
-            .filter(|expr| has_window_flag(expr))
-            .chain(specs)
-            .chain(order_by.iter().map(|item| &item.expr).filter(|expr| has_window_flag(expr)));
-        let mut subqueries = Vec::new();
-        for holder in holders {
-            collect_subqueries(holder, &mut subqueries)?;
-        }
         let mut columns = Vec::new();
         for HeldSubquery { query, ctx } in subqueries {
-            self.outer_columns_of(plan, &query, ctx, &mut columns)?;
+            self.outer_columns_of(plan, query, *ctx, &mut columns)?;
         }
         Ok(columns)
     }
@@ -933,7 +842,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &self,
         bound: &AstFrameBound,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<(), PlanError> {
         let Some(offset) = bound_offset(bound) else {
             // `bound.Type == ast.CurrentRow || bound.UnBounded`.
@@ -1007,7 +916,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn check_origin_window_spec(
         &self,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<(), PlanError> {
         let Some(frame) = &spec.def.spec.frame else {
             return Ok(());
@@ -1069,7 +978,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn check_origin_window_funcs(
         &self,
         funcs: &[&WindowFuncCall],
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<(), PlanError> {
         for func in funcs {
             if func.ignore_null {
@@ -1161,7 +1070,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn build_window_function_frame_bound(
         &mut self,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
         bound: &AstFrameBound,
     ) -> Result<FrameBound, PlanError> {
         let frame_kind = spec
@@ -1193,11 +1102,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         built.cmp_func_tokens = Vec::with_capacity(order_by.len());
         if built.bound_type == BoundType::CurrentRow {
             for item in order_by {
-                let eval_type = item
-                    .col
-                    .get_static_type()
-                    .map_or(EvalType::Real, cmp_type_for_same_field_type);
-                built.calc_funcs.push(Expression::Column(item.col.clone()));
+                let col = Expression::Column(item.col.clone());
+                let eval_type = get_accurate_cmp_type(CmpOperand::of(&col), CmpOperand::of(&col));
+                built.calc_funcs.push(col);
                 built
                     .cmp_func_tokens
                     .push(cmp_func_token(eval_type).to_owned());
@@ -1321,11 +1228,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             (None, false) => "plus",
         };
         let calc = new_function_base(self.ctx, func_name, ret_type.clone(), args)?;
+        let cmp_data_type = get_accurate_cmp_type(CmpOperand::of(&Expression::Column(col)), CmpOperand::of(&calc));
         built.calc_funcs.push(calc);
         built.cmp_func_tokens.push(String::new());
-        // Go `GetAccurateCmpType(col, bound.CalcFuncs[0])`; the calc function
-        // was built WITH `col.RetType`, so both sides carry one field type.
-        built.update_cmp_funcs_and_cmp_data_type(cmp_type_for_same_field_type(&ret_type));
+        built.update_cmp_funcs_and_cmp_data_type(cmp_data_type);
         Ok(built)
     }
 
@@ -1342,7 +1248,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub fn build_window_function_frame(
         &mut self,
         spec: &NamedWindowSpec,
-        order_by: &[ColumnSortItem],
+        order_by: &[SortItem],
     ) -> Result<Option<WindowFrame>, PlanError> {
         let Some(frame) = &spec.def.spec.frame else {
             return Ok(None);
@@ -1472,7 +1378,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         proj_exprs: &mut Vec<Expression>,
         proj_schema: &mut Schema,
         proj_names: &mut Vec<FieldName>,
-        sort_items: &mut Vec<ColumnSortItem>,
+        sort_items: &mut Vec<SortItem>,
     ) -> Result<LogicalPlan, PlanError> {
         for item in items {
             let built = if let Some(position) = super::item_position(&item.expr) {
@@ -1493,7 +1399,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 continue;
             }
             if let Expression::Column(column) = &built {
-                sort_items.push(ColumnSortItem::new(column.clone(), item.desc));
+                sort_items.push(SortItem::new(column.clone(), item.desc));
                 if !proj_schema.contains(column) {
                     proj_exprs.push(built.clone());
                     proj_names.push(FieldName::default());
@@ -1509,7 +1415,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             proj_names.push(FieldName::default());
             let column = Column::new(self.column_ids.alloc(), ret_type);
             proj_schema.append([column.clone()]);
-            sort_items.push(ColumnSortItem::new(column, item.desc));
+            sort_items.push(SortItem::new(column, item.desc));
         }
         Ok(plan)
     }
@@ -1662,6 +1568,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<(LogicalPlan, BTreeMap<usize, Column>), PlanError> {
         self.mark_cte_recursive_forbidden_operator();
+        // Deriving a TopN needs a window function; the rule only visits the
+        // plan when the variable is on, so it is recorded here to cover OFF
+        // too. A WINDOW clause no function refers to builds no window.
+        if groups.iter().any(|(_, funcs)| !funcs.is_empty()) {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_DERIVE_TOP_N);
+        }
         let ordered: Vec<SpecId> =
             sort_window_specs(arena, &groups.iter().map(|(id, _)| *id).collect::<Vec<_>>());
         let by_spec: BTreeMap<SpecId, &Vec<usize>> =
@@ -1913,6 +1825,34 @@ pub(super) struct HeldSubquery {
     pub ctx: SubQueryCtx,
 }
 
+/// The subqueries inside the select fields and ORDER BY items that hold a
+/// window function, and inside every `WINDOW` definition.
+///
+/// # Errors
+///
+/// 3593 for a window call that is a quantified form's left operand, which Go
+/// rewrites without a window map.
+pub(super) fn window_subqueries(
+    fields: &[ProjectionField],
+    windows: &[(String, WindowDef)],
+    order_by: &[tidb_ast::OrderItem],
+) -> Result<Vec<HeldSubquery>, PlanError> {
+    let specs = windows
+        .iter()
+        .flat_map(|(_, def)| def.spec.partition_by.iter().chain(&def.spec.order_by).map(|item| &item.expr));
+    let holders = fields
+        .iter()
+        .map(|field| &field.expr)
+        .filter(|expr| has_window_flag(expr))
+        .chain(specs)
+        .chain(order_by.iter().map(|item| &item.expr).filter(|expr| has_window_flag(expr)));
+    let mut subqueries = Vec::new();
+    for holder in holders {
+        collect_subqueries(holder, &mut subqueries)?;
+    }
+    Ok(subqueries)
+}
+
 /// Go `subqueryExprExtractor`: the queries of the subquery expressions in
 /// `expr`, a quantified form's left operand included.
 pub(super) fn collect_subqueries(expr: &Expr, out: &mut Vec<HeldSubquery>) -> Result<(), PlanError> {
@@ -1999,7 +1939,7 @@ pub(super) fn append_auxiliary_fields(fields: &mut Vec<ProjectionField>, columns
         fields.push(ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: false,
-            window_spec_column: false,
+            auxiliary_col_in_order_by: false,
             expr: super::having_window_order_by_resolver::source_column(column),
             column_reference: true,
             alias: None,

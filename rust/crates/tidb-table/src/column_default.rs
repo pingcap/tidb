@@ -665,11 +665,7 @@ pub fn evaluate(
     let converted = value
         .convert_to_in_context(
             field_type,
-            &tidb_datatype::ConversionContext::new(
-                flags,
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
+            &tidb_datatype::ConversionContext::without_warnings(flags, &zone),
             &zone,
         );
     column_value(converted, field_type)
@@ -976,11 +972,7 @@ mod tests {
             &stored,
             &field_type,
             COLUMN_INFO_VERSION1,
-            &tidb_datatype::ConversionContext::new(
-                tidb_datatype::DEFAULT_STATEMENT_FLAGS,
-                tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
-            ),
+            &tidb_datatype::ConversionContext::without_warnings(tidb_datatype::DEFAULT_STATEMENT_FLAGS, &zone),
             &zone,
         )
         .unwrap();

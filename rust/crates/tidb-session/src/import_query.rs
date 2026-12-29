@@ -143,7 +143,7 @@ impl Session {
     /// Go `storeQueryStates`: the states of the submitting session for the
     /// worker.
     fn store_query_states(&self) -> Result<tidb_sessionstates::SessionStates, DriverError> {
-        let mut states = self.encode_session_states()?;
+        let mut states = self.encode_states()?;
         let timestamp = self.vars.get_system("timestamp").map_err(crate::variables::var_error)?;
         states.system_vars.insert("timestamp".to_owned(), timestamp);
         Ok(states)
@@ -193,6 +193,8 @@ impl Session {
         self.ctx_exec_details = Some(crate::user_table::StatementCtxDetails {
             exec_details: std::sync::Arc::clone(query.exec_details),
             ru_details: std::sync::Arc::default(),
+            ruv2_metrics: None,
+            write_retry_usage: None,
         });
         self.context_with_initialized_exec_details(query.import_sql);
         let domain = self

@@ -14,6 +14,7 @@
 
 
 use crate::bad_null::*;
+use tidb_errctx::Level;
 use tidb_datatype::{BinaryJSON, BinaryJSONValue, BinaryLiteral, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, StringDatum, Time, TimeType};
 
 use crate::DriverError;
@@ -45,12 +46,12 @@ fn test_handle_bad_null() {
     let nullable = FieldType::new(FieldTypeCode::Long);
     let context = crate::StmtContext::default();
     let mut value = Datum::Null;
-    assert!(!handle_bad_null(&mut value, &nullable, "a", NullLevel::Error, &context,).unwrap());
+    assert!(!handle_bad_null(&mut value, &nullable, "a", Level::Error, &context,).unwrap());
     assert_eq!(value, Datum::Null);
 
     let not_null = nullable.with_flags(FieldTypeFlags::NOT_NULL);
     assert!(
-        (handle_bad_null(&mut Datum::Null, &not_null, "a", NullLevel::Error, &context,)
+        (handle_bad_null(&mut Datum::Null, &not_null, "a", Level::Error, &context,)
             .map_err(DriverError::from))
         .is_err_and(
             |error| error.equal(&tidb_table::table_errors::ERR_COLUMN_CANT_NULL)
@@ -64,7 +65,7 @@ fn test_handle_bad_null() {
     );
 
     let mut warned = Datum::Null;
-    assert!(handle_bad_null(&mut warned, &not_null, "a", NullLevel::Warn, &context,).unwrap());
+    assert!(handle_bad_null(&mut warned, &not_null, "a", Level::Warn, &context,).unwrap());
     assert_eq!(warned, Datum::Int(0));
     assert_eq!(context.take_warnings().len(), 1);
 }
@@ -85,7 +86,7 @@ fn test_check() {
     let context = crate::StmtContext::default();
     let mut value = Datum::Null;
     let nullable = columns.get(0).unwrap().read().field_type.clone();
-    assert!(!handle_bad_null(&mut value, &nullable, "a", NullLevel::Error, &context,).unwrap());
+    assert!(!handle_bad_null(&mut value, &nullable, "a", Level::Error, &context,).unwrap());
 
     columns
         .get(0)
@@ -94,7 +95,7 @@ fn test_check() {
         .add_flag(u64::from(FieldTypeFlags::NOT_NULL));
     let not_null = columns.get(0).unwrap().read().field_type.clone();
     assert!(
-        handle_bad_null(&mut Datum::Null, &not_null, "a", NullLevel::Error, &context,).is_err()
+        handle_bad_null(&mut Datum::Null, &not_null, "a", Level::Error, &context,).is_err()
     );
 
     assert!(check_once(&GoSharedPointerSlice::default()).is_ok());

@@ -38,11 +38,11 @@ impl Session {
                 SessionStmt::Set(set) => {
                     self.plan_set(set, ctx)?;
                 }
-                SessionStmt::Begin(_) => {
+                SessionStmt::Begin(begin) => {
                     // The markers have no value yet: Go's `ParamMarkerExpr` holds NULL.
                     let markers = vec![tidb_datatype::Datum::Null; tidb_executor::parsed_parameter_count(stmt)];
                     let previous = self.prepared_params.replace(markers.into());
-                    let evaluated = self.prepare_begin_as_of(stmt);
+                    let evaluated = self.build_begin_stmt(begin);
                     self.prepared_params = previous;
                     evaluated?;
                 }
@@ -75,7 +75,7 @@ impl Session {
                         }
                     }
                 }
-                _ => return Ok(self.build_statement_plan(stmt)?.and_then(|(plan, _, _)| plan.output())),
+                _ => return Ok(self.build_statement_plan(stmt, false)?.and_then(|(plan, _, _)| plan.output())),
             },
             _ => {}
         }
@@ -133,9 +133,7 @@ impl Session {
         ctx: &StmtContext,
     ) -> Result<tidb_planner::common_plans::Plan, DriverError> {
         let current_db = self.vars.current_db.clone();
-        let (plan, visits) =
-            self.with_catalog_mut(|catalog| tidb_executor::driver::plan_show_stmt(show, catalog, &current_db, ctx))?;
-        self.check_visit_infos(&visits)?;
-        Ok(plan)
+        let ctx = &self.with_sub_query_privilege_check(ctx.clone());
+        self.with_catalog_mut(|catalog| tidb_executor::driver::plan_show_stmt(show, catalog, &current_db, ctx))
     }
 }

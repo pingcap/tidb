@@ -45,21 +45,6 @@ fn with_task_manager_session<T>(
     }
 }
 
-/// Go `timeutil.ZoneName`.
-fn zone_name(zone: &tidb_datatype::SessionTimeZone) -> String {
-    let (name, offset) = zone.dag_zone();
-    if !name.is_empty() {
-        return name;
-    }
-    let (sign, offset) = if offset < 0 { ('-', -offset) } else { ('+', offset) };
-    let (hours, minutes, seconds) = (offset / 3600, offset % 3600 / 60, offset % 60);
-    if seconds != 0 {
-        format!("{sign}{hours:02}:{minutes:02}:{seconds:02}")
-    } else {
-        format!("{sign}{hours:02}:{minutes:02}")
-    }
-}
-
 /// Go `convertToMySQLTime`: a DATETIME at second precision in `zone`.
 fn to_mysql_time(t: chrono::DateTime<chrono::FixedOffset>, zone: &tidb_datatype::SessionTimeZone) -> Datum {
     use chrono::Timelike;
@@ -262,7 +247,7 @@ pub trait ImportIntoExec: ImportIntoSession + crate::sessionctx::SessionContext 
         ImportSessionInfo {
             sql_mode: self.import_session_vars().sql_mode().0,
             important_sys_vars: tidb_executor_importer::get_important_sys_vars(system),
-            location_id: zone_name(&self.import_session_vars().session_time_zone()),
+            location_id: tidb_timeutil::zone_name(&self.import_session_vars().session_time_zone().into()),
             distsql_scan_concurrency: system(tidb_vardef::tidb_vars::TIDB_DIST_SQL_SCAN_CONCURRENCY)
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(tidb_vardef::defaults::DEF_DIST_SQL_SCAN_CONCURRENCY as usize),

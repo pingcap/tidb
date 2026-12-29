@@ -17,14 +17,13 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
-use tidb_goruntime::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use tidb_datatype::Datum;
 use tidb_sqlescape::SqlArg;
 use tidb_workloadlearning::{Handle, Session, SessionPool, WlCacheWorker};
 
-use super::{Domain, UsageWorkerStop};
+use super::{Domain, DomainWorker, UsageWorkerStop};
 use crate::sys_session::{DomainSysSession, DomainSysSessionPool};
 
 /// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnWorkloadLearning)`.
@@ -39,9 +38,7 @@ struct PooledSession<'a> {
 
 impl PooledSession<'_> {
     fn with_context<T>(&self, callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>) -> Result<T, String> {
-        self.session
-            .with_session_context(|context| callback(context).map_err(tidb_syssession::SysSessionError::new))
-            .map_err(|error| error.to_string())
+        crate::sys_session::with_context(self.session, callback)
     }
 }
 
@@ -87,17 +84,11 @@ impl SessionPool for SysSessionPool {
 }
 
 /// The node's `readTableCostWorker`.
-pub(super) struct WorkloadLearningWorker {
-    stop: Arc<UsageWorkerStop>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
-}
+pub(super) struct WorkloadLearningWorker(#[allow(dead_code)] DomainWorker);
 
 impl WorkloadLearningWorker {
     pub(super) fn start(factory: &Arc<Domain>) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let pool: Arc<dyn SessionPool> =
             Arc::new(SysSessionPool(factory.advanced_sys_session_pool()));
         let handle = Handle::new(Arc::clone(&pool));
@@ -124,23 +115,7 @@ impl WorkloadLearningWorker {
                 }
             })))
             .expect("workload-based learning worker spawns");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
+        Self(DomainWorker::new(stop, thread))
     }
 }
 
-impl Drop for WorkloadLearningWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}

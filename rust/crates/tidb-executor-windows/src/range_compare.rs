@@ -329,7 +329,7 @@ impl DecimalOperand {
                 i32::try_from(*n).ok()?
             }
             Datum::Decimal(operand) if literal_type.code() == FieldTypeCode::NewDecimal => {
-                let (coefficient, scale) = operand.coefficient_i128()?;
+                let (coefficient, scale) = operand.to_i128_scaled()?;
                 if scale != 0 {
                     return None;
                 }

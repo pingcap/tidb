@@ -537,37 +537,6 @@ pub struct TopN {
 /// does.
 pub type SharedTopNBytes = Arc<RwLock<Vec<u8>>>;
 
-/// Native counterpart of tipb's nullable `CMSketchRow` message.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CmsSketchProtoRow {
-    /// Nullable unpacked counter slice.
-    pub counters: Option<Vec<u32>>,
-}
-
-/// Native counterpart of tipb's nullable `CMSketchTopN` message.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CmsSketchProtoTopN {
-    /// Nullable encoded-value slice.
-    pub data: Option<Vec<u8>>,
-    /// Estimated count for the value.
-    pub count: u64,
-}
-
-/// Mutable source-shaped input graph for `CMSketchAndTopNFromProto`.
-///
-/// Both repeated-message fields and their pointer elements retain Go's
-/// nil-versus-allocated representation. Counter and data byte slices do the
-/// same, including a distinct present-empty state.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct CmsSketchProto {
-    /// Nullable row-pointer slice.
-    pub rows: Option<Vec<Option<CmsSketchProtoRow>>>,
-    /// Nullable TopN-pointer slice.
-    pub top_n: Option<Vec<Option<CmsSketchProtoTopN>>>,
-    /// Sketch default value.
-    pub default_value: u64,
-}
-
 impl Clone for TopN {
     fn clone(&self) -> Self {
         // Go `Copy` deep-copies entries and returns a fresh sync.Once.
@@ -999,7 +968,7 @@ pub fn query_value(
     timezone: Option<&tidb_datatype::SessionTimeZone>,
 ) -> Result<u64, tidb_tablecodec::TableRowError> {
     query_value_with_encoder(cms, topn, value, |value| {
-        tidb_tablecodec::encode_table_value(timezone, value)
+        tidb_tablecodec::encode_value(timezone, value)
     })
 }
 
@@ -1451,9 +1420,9 @@ fn sketch_from_rows<'a>(
     Ok(Some(sketch))
 }
 
-/// Reconstructs statistics from a decoded TiPB CMSketch and moves its TopN
-/// bytes into the result.
-pub fn cmsketch_and_topn_from_decoded<'a>(
+/// Go `CMSketchAndTopNFromProto`, over the rows and the TopN of a decoded
+/// message, whose bytes move into the result.
+pub fn cm_sketch_and_top_n_from_proto<'a>(
     rows: impl ExactSizeIterator<Item = &'a [u32]>,
     topn: impl Iterator<Item = TopNEntry>,
     default_value: u64,
@@ -1471,45 +1440,6 @@ pub fn cmsketch_and_topn_from_decoded<'a>(
         })
     };
     Ok((sketch, topn))
-}
-
-/// Go `CMSketchAndTopNFromProto` at its nullable in-memory message boundary.
-///
-/// TopN conversion deliberately precedes the empty-row check and row pointer
-/// dereferences. It deep-copies every data slice, normalizes nil data to an
-/// allocated empty value, and uses Go 1.25.10 `slices.SortFunc` ordering.
-/// The first row fixes width; shorter rows zero-fill, a longer row panics, and
-/// total count is reset to the sum of each row in turn.
-pub fn cm_sketch_and_top_n_from_proto(
-    proto: Option<&CmsSketchProto>,
-) -> (Option<CmsSketch>, Option<TopN>) {
-    let Some(proto) = proto else {
-        return (None, None);
-    };
-
-    let proto_topn = proto.top_n.as_deref().unwrap_or_default();
-    let topn = if proto_topn.is_empty() {
-        None
-    } else {
-        let mut topn = TopN::new(proto_topn.len());
-        for entry in proto_topn {
-            let entry = entry.as_ref().expect("nil CMSketchTopN message");
-            topn.append(entry.data.as_deref().unwrap_or_default(), entry.count);
-        }
-        topn.sort();
-        Some(topn)
-    };
-
-    let rows = proto.rows.as_deref().unwrap_or_default().iter().map(|row| {
-        row.as_ref()
-            .expect("nil CMSketchRow message")
-            .counters
-            .as_deref()
-            .unwrap_or_default()
-    });
-    let sketch = sketch_from_rows(rows, proto.default_value)
-        .expect("CMSketch protobuf dimensions exceed addressable memory");
-    (sketch, topn)
 }
 
 /// Decodes a CMSketch snapshot. Empty input is the Go `nil` result.
@@ -1534,7 +1464,7 @@ pub fn decode_cmsketch_and_embedded_topn(
         return Ok((None, None));
     }
     let (rows, entries, default_value) = decode_proto(data)?;
-    cmsketch_and_topn_from_decoded(rows.iter().map(Vec::as_slice), entries.into_iter(), default_value)
+    cm_sketch_and_top_n_from_proto(rows.iter().map(Vec::as_slice), entries.into_iter(), default_value)
 }
 
 /// Decodes TopN rows supplied by the caller's storage layer.

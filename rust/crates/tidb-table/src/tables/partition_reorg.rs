@@ -27,12 +27,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tidb_datatype::{Datum, SessionTimeZone};
+use tidb_datatype::Datum;
 use tidb_kv::storage::TableStorage;
 use tidb_kv::Key;
 
 use super::table_meta::IndexState;
-use super::{Index, TableCommon, KvTableError, NonPublicIndex, RowDecodeContext, TableHandle};
+use super::{
+    AddRecordOpt, Index, KvTableError, NonPublicIndex, RowDecodeContext, TableCommon, TableHandle, UpdateRecordOpt,
+};
 use crate::partition_routing::PartitionExpr;
 
 /// One table's ongoing partition reorganization, as Go's
@@ -70,15 +72,6 @@ pub struct PartitionIndexMode {
     /// `DDLChangedIndex` entries this partition carries as they are, in
     /// their own state rather than [`Self::state`].
     pub changed: BTreeSet<i64>,
-}
-
-/// What an UPDATE does beyond its own partition during a reorganization.
-pub(crate) struct ReorgUpdate {
-    /// Remove the old row's copy from this partition.
-    remove_from: Option<i64>,
-    /// Add the new row's copy to this partition, under `copy_handle`.
-    add_to: Option<i64>,
-    copy_handle: TableHandle,
 }
 
 impl TableCommon {
@@ -215,77 +208,12 @@ impl TableCommon {
         self.pk_handle_offset.is_some() || !self.common_handle_offsets.is_empty()
     }
 
-    /// Go `addRecord` on a double-write partition (`skipAssert`): the
-    /// record under the same handle, and the partition's index set.
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_partition_copy(
-        &self,
-        store: &dyn TableStorage,
-        physical_id: i64,
-        row: &[Datum],
-        handle: &TableHandle,
-        zone: &SessionTimeZone,
-        connection_id: Option<u64>,
-        lazy_dup_check: bool,
-        pessimistic: bool,
-        check_in_prewrite: bool,
-        row_encoding: tidb_tblctx::RowEncodingConfig,
-    ) -> Result<(), KvTableError> {
-        let value = self.encode_row_value(row, zone, row_encoding, handle)?;
-        let key = Key::from_bytes(super::encode_row_key_with_handle(
-            physical_id,
-            &handle.record_handle(),
-        ));
-        let duplicate_value = if self.clustered() {
-            super::clustered_key_text(self, row)
-        } else {
-            match handle {
-                TableHandle::Int(value) => value.to_string(),
-                TableHandle::Common(_) => unreachable!("a heap table has an integer handle"),
-            }
-        };
-        let presume = self.check_insert_key(store, 
-            &key,
-            &duplicate_value,
-            &self.qualified_key("PRIMARY"),
-            lazy_dup_check,
-        )?;
-        self.write_index_entries(store, 
-            row,
-            handle,
-            physical_id,
-            zone,
-            connection_id,
-            lazy_dup_check,
-            pessimistic,
-            check_in_prewrite,
-        )?;
-        store
-            .set_with_flags(
-                key,
-                value,
-                super::index_entries::deferred_check_flags(presume, pessimistic && check_in_prewrite),
-                tidb_kv::AssertionOp::AssertNone,
-            )
-            .map_err(KvTableError::from)
-    }
-
-    /// Go `removeRecord` on the other side of a reorganization.
-    pub fn remove_record(
-        &self,
-        store: &dyn TableStorage,
-        physical_id: i64,
-        row: &[Datum],
-        handle: &TableHandle,
-        zone: &SessionTimeZone,
-        connection_id: Option<u64>,
-    ) -> Result<(), KvTableError> {
-        self.delete_index_entries(store, row, handle, physical_id, zone, connection_id)?;
-        let key = Key::from_bytes(super::encode_row_key_with_handle(
-            physical_id,
-            &handle.record_handle(),
-        ));
-        store.delete(key).map_err(KvTableError::from)
+    /// Go `TableCommon.skipAssert`: the partition is one of the
+    /// reorganization's copies, which is not public.
+    pub(crate) fn skip_assert(&self, physical_id: i64) -> bool {
+        self.partition_reorg
+            .as_deref()
+            .is_some_and(|reorg| reorg.double_write.contains(&physical_id))
     }
 
     /// The stored copy under `handle` in `physical_id`, if any.
@@ -320,197 +248,171 @@ impl TableCommon {
         Ok(stored.iter().zip(row).all(|(left, right)| left == right))
     }
 
-    /// `partitionedTableAddRecord`'s tail: a row added to a partition being
-    /// reorganized is added again where the new scheme routes it, unless the
-    /// reorganization only mirrors deletions by now.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn double_write_insert(
+    /// Go `partitionedTableAddRecord`: the row's partition takes it, and
+    /// during a reorganization the partition the new scheme routes it to.
+    pub(crate) fn partitioned_table_add_record(
         &self,
         store: &dyn TableStorage,
-        physical_id: i64,
         row: &[Datum],
-        handle: &TableHandle,
-        zone: &SessionTimeZone,
-        lazy_dup_check: bool,
-        pessimistic: bool,
-        check_in_prewrite: bool,
+        record_id: Option<i64>,
+        opt: AddRecordOpt,
         ctx: &dyn tidb_exprctx::Columns,
-        row_encoding: tidb_tblctx::RowEncodingConfig,
-    ) -> Result<(), KvTableError> {
-        if self.reorg_delete_only() || !self.reorganizes(physical_id) {
-            return Ok(());
+        stats_ctx: Option<&dyn tidb_tblctx::MutateContext>,
+    ) -> Result<TableHandle, KvTableError> {
+        let pid = self.locate_partition(row, ctx)?;
+        let handle = self.physical_add_record(store, pid, row, record_id, opt, ctx, stats_ctx)?;
+        if self.reorg_delete_only() || !self.reorganizes(pid) {
+            return Ok(handle);
         }
-        let Some(target) = self.locate_reorg_partition(row, ctx)? else {
-            return Ok(());
-        };
-        self.add_partition_copy(store, 
-            target,
-            row,
-            handle,
-            zone,
-            ctx.connection_id(),
-            lazy_dup_check,
-            pessimistic,
-            check_in_prewrite,
-            row_encoding,
-        )
+        // "Double write to the ongoing reorganized partition"
+        if let Some(pid) = self.locate_reorg_partition(row, ctx)? {
+            // "Preserve the _tidb_rowid also in the new partition!"
+            self.physical_add_record(store, pid, row, self.row_id_of(&handle), opt, ctx, stats_ctx)?;
+        }
+        Ok(handle)
     }
 
-    /// `partitionedTable.RemoveRecord`'s tail: the copy goes too -- a heap
-    /// table's only while it still holds this row's values.
-    pub(crate) fn double_write_remove(
+    /// The `_tidb_rowid` a record of a heap table is stored under, `None`
+    /// when the table is clustered.
+    fn row_id_of(&self, handle: &TableHandle) -> Option<i64> {
+        match handle {
+            TableHandle::Int(row_id) if !self.clustered() => Some(*row_id),
+            _ => None,
+        }
+    }
+
+    /// Go `partitionedTable.RemoveRecord`: the row leaves its partition, and
+    /// so does its reorganized copy -- a heap table's only while the copy
+    /// still holds this row's values.
+    pub(crate) fn partitioned_table_remove_record(
         &self,
         store: &dyn TableStorage,
-        physical_id: i64,
-        row: &[Datum],
         handle: &TableHandle,
+        row: &[Datum],
         ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
-        if !self.reorganizes(physical_id) {
+        let from = self.locate_partition(row, ctx)?;
+        // Both records take the non-public values the partition holds.
+        let write_row = self.delete_write_row(store, from, handle, row, ctx)?;
+        let row = write_row.as_deref().unwrap_or(row);
+        self.physical_remove_record(store, from, handle, row, ctx)?;
+        if !self.reorganizes(from) {
             return Ok(());
         }
-        let Some(target) = self.locate_reorg_partition(row, ctx)? else {
+        let Some(new_from) = self.locate_reorg_partition(row, ctx)? else {
             return Ok(());
         };
-        let zone = ctx.session_zone();
-        if self.clustered() {
-            return self.remove_record(store, target, row, handle, &zone, ctx.connection_id());
-        }
-        if let Some(copy) = self.partition_copy(store, target, handle)? {
-            if self.copy_equals_row(handle, &copy, row, ctx)? {
-                return self.remove_record(store, target, row, handle, &zone, ctx.connection_id());
+        if !self.clustered() {
+            match self.partition_copy(store, new_from, handle)? {
+                Some(copy) if self.copy_equals_row(handle, &copy, row, ctx)? => {}
+                _ => return Ok(()),
             }
         }
-        Ok(())
+        self.physical_remove_record(store, new_from, handle, row, ctx)
     }
 
-    /// `partitionedTableUpdateRecord`'s reorganization half, decided before
-    /// the update's own write: the copies to remove and add, and -- for a
-    /// heap row staying in its partition whose copy diverged -- the fresh
-    /// handle (`AllocHandle`) the row then moves to in BOTH partitions.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn plan_reorg_update(
+    /// Go `partitionedTableUpdateRecord`.
+    pub(crate) fn partitioned_table_update_record(
         &self,
         store: &dyn TableStorage,
-        old_physical_id: i64,
-        new_physical_id: i64,
+        handle: &TableHandle,
+        curr_data: &[Datum],
+        new_data: &[Datum],
+        opt: UpdateRecordOpt,
+        ctx: &dyn tidb_tblctx::MutateContext,
+    ) -> Result<(), KvTableError> {
+        let from = self.locate_partition(curr_data, ctx)?;
+        let to = self.locate_partition(new_data, ctx)?;
+        Self::with_staging(store, |_| {
+            if from != to {
+                // The row leaves its old partition, and the new one gives a
+                // heap row a new `_tidb_rowid`.
+                self.physical_remove_record(store, from, handle, curr_data, ctx)?;
+                let new_handle =
+                    self.physical_add_record(store, to, new_data, None, opt.get_add_record_opt(), ctx, Some(ctx))?;
+                self.update_reorganized_copies(store, (from, to), handle, &new_handle, curr_data, new_data, opt, ctx)?;
+                return Ok(());
+            }
+            if self.clustered() {
+                self.physical_update_record(store, to, handle, curr_data, new_data, opt, ctx)?;
+                self.update_reorganized_copies(store, (from, to), handle, handle, curr_data, new_data, opt, ctx)?;
+                return Ok(());
+            }
+            // "We don't yet know if there will be a new record id generate or
+            // not, better defer handling current record until checked
+            // reorganized partitions so we know!"
+            let moved =
+                self.update_reorganized_copies(store, (from, to), handle, handle, curr_data, new_data, opt, ctx)?;
+            let Some(row_id) = moved else {
+                return self.physical_update_record(store, to, handle, curr_data, new_data, opt, ctx);
+            };
+            self.physical_remove_record(store, from, handle, curr_data, ctx)?;
+            let opt = opt.get_add_record_opt_keep_record_id();
+            self.physical_add_record(store, to, new_data, Some(row_id), opt, ctx, Some(ctx))?;
+            Ok(())
+        })
+    }
+
+    /// `partitionedTableUpdateRecord`'s second half: the copies of the old
+    /// and the new row in the partitions the reorganization's scheme routes
+    /// them to. Returns the new `_tidb_rowid` of a heap row whose own is taken
+    /// by another row there.
+    #[allow(clippy::too_many_arguments)]
+    fn update_reorganized_copies(
+        &self,
+        store: &dyn TableStorage,
+        (from, to): (i64, i64),
         handle: &TableHandle,
         new_handle: &TableHandle,
-        old_row: &[Datum],
-        new_row: &[Datum],
+        curr_data: &[Datum],
+        new_data: &[Datum],
+        opt: UpdateRecordOpt,
         ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<Option<ReorgUpdate>, KvTableError> {
-        let new_to = if self.reorganizes(new_physical_id) {
-            self.locate_reorg_partition(new_row, ctx)?
-        } else {
-            None
-        };
-        let new_from = if self.reorganizes(old_physical_id) {
-            self.locate_reorg_partition(old_row, ctx)?
-        } else {
-            None
-        };
-        if new_from.is_none() && new_to.is_none() {
+    ) -> Result<Option<i64>, KvTableError> {
+        let new_to = if self.reorganizes(to) { self.locate_reorg_partition(new_data, ctx)? } else { None };
+        let new_from = if self.reorganizes(from) { self.locate_reorg_partition(curr_data, ctx)? } else { None };
+        let new_to = new_to.filter(|_| !self.reorg_delete_only());
+        // "Always do Remove+Add, to always have the indexes in-sync, since the
+        // indexes might not been created yet, i.e. not backfilled yet."
+        if self.clustered() {
+            if let Some(new_from) = new_from {
+                self.physical_remove_record(store, new_from, handle, curr_data, ctx)?;
+            }
+            if let Some(new_to) = new_to {
+                self.physical_add_record(store, new_to, new_data, None, opt.get_add_record_opt(), ctx, Some(ctx))?;
+            }
             return Ok(None);
         }
-        let delete_only = self.reorg_delete_only();
-        if self.clustered() {
-            // Always remove and add, keeping the copy's indexes in sync even
-            // when they are not backfilled yet.
-            return Ok(Some(ReorgUpdate {
-                remove_from: new_from,
-                add_to: new_to.filter(|_| !delete_only),
-                copy_handle: new_handle.clone(),
-            }));
-        }
-        let mut copy_handle = new_handle.clone();
-        let mut remove_from = None;
-        let mut same_as_from = None;
-        if let Some(from) = new_from {
-            if let Some(copy) = self.partition_copy(store, from, handle)? {
-                let same = self.copy_equals_row(handle, &copy, old_row, ctx)?;
-                if same {
-                    remove_from = Some(from);
-                }
-                if new_to == Some(from) {
-                    same_as_from = Some(same);
-                }
-            }
-        }
-        let Some(to) = new_to.filter(|_| !delete_only) else {
-            return Ok(Some(ReorgUpdate {
-                remove_from,
-                add_to: None,
-                copy_handle,
-            }));
+        // A copy may belong to another row with the same `_tidb_rowid`, after
+        // an EXCHANGE PARTITION.
+        let is_this_row = |copy: Option<Vec<u8>>| {
+            copy.map(|copy| self.copy_equals_row(handle, &copy, curr_data, ctx)).transpose()
         };
-        // Only a copy under the SAME handle can collide; a row that already
-        // moved partitions has a fresh handle no copy carries.
-        let collides = if Some(to) == new_from {
-            same_as_from.map(|same| !same)
-        } else if new_handle == handle {
-            match self.partition_copy(store, to, handle)? {
-                Some(copy) => Some(!self.copy_equals_row(handle, &copy, old_row, ctx)?),
-                None => None,
+        let mut same = None;
+        if let Some(new_from) = new_from {
+            let from_is_same = is_this_row(self.partition_copy(store, new_from, handle)?)?;
+            if from_is_same == Some(true) {
+                self.physical_remove_record(store, new_from, handle, curr_data, ctx)?;
             }
+            if new_to == Some(new_from) {
+                same = from_is_same;
+            }
+        }
+        let Some(new_to) = new_to else {
+            return Ok(None);
+        };
+        // A row with a new `_tidb_rowid` cannot be found there.
+        if Some(new_to) != new_from && new_handle == handle {
+            same = is_this_row(self.partition_copy(store, new_to, handle)?)?;
+        }
+        let new_handle = if same == Some(false) {
+            &self.handle_of_row(new_data, &ctx.session_zone(), 0, Some(ctx))?
         } else {
-            None
+            new_handle
         };
-        if collides == Some(true) {
-            copy_handle = self.handle_of_row(new_row, &ctx.session_zone(), 0, Some(ctx))?;
-        }
-        Ok(Some(ReorgUpdate {
-            remove_from,
-            add_to: Some(to),
-            copy_handle,
-        }))
-    }
-
-    /// Applies a [`ReorgUpdate`] after the update's own write.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn apply_reorg_update(
-        &self,
-        store: &dyn TableStorage,
-        plan: ReorgUpdate,
-        handle: &TableHandle,
-        old_row: &[Datum],
-        new_row: &[Datum],
-        lazy_dup_check: bool,
-        pessimistic: bool,
-        check_in_prewrite: bool,
-        ctx: &dyn tidb_tblctx::MutateContext,
-    ) -> Result<(), KvTableError> {
-        let zone = ctx.session_zone();
-        if let Some(from) = plan.remove_from {
-            self.remove_record(store, from, old_row, handle, &zone, ctx.connection_id())?;
-        }
-        if let Some(to) = plan.add_to {
-            self.add_partition_copy(store, 
-                to,
-                new_row,
-                &plan.copy_handle,
-                &zone,
-                ctx.connection_id(),
-                lazy_dup_check,
-                pessimistic,
-                check_in_prewrite,
-                ctx.row_encoding_config(),
-            )?;
-        }
-        Ok(())
-    }
-
-    /// The handle a heap row moves to when its reorganized copy diverged,
-    /// which the update's own write must use too.
-    pub(crate) fn reorg_moved_handle<'a>(
-        &self,
-        plan: Option<&'a ReorgUpdate>,
-        handle: &TableHandle,
-    ) -> Option<&'a TableHandle> {
-        plan.filter(|plan| {
-            !self.clustered() && plan.add_to.is_some() && &plan.copy_handle != handle
-        })
-        .map(|plan| &plan.copy_handle)
+        let row_id = self.row_id_of(new_handle);
+        let opt = opt.get_add_record_opt_keep_record_id();
+        self.physical_add_record(store, new_to, new_data, row_id, opt, ctx, Some(ctx))?;
+        Ok(row_id.filter(|_| new_handle != handle))
     }
 }
-

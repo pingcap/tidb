@@ -229,7 +229,7 @@ pub fn do_bootstrap_sql_file(domain: &Arc<Domain>) -> Result<(), (&'static str, 
     let session = domain
         .open_session(super::SessionContext::internal(0))
         .map_err(|error| ("open session", error.message))?;
-    let session = super::ClusterStatsSessionContext::new(session, domain.global_vars.clone());
+    let session = super::ClusterStatsSessionContext::new(session);
     session.state.adopt_request_source_type(tidb_kv::INTERNAL_TXN_BOOTSTRAP);
     session
         .with_session(|session| {

@@ -18,6 +18,7 @@
 //! sessions hold, is the parent module.
 
 pub mod ddl_notifier;
+mod meta_snapshot_store;
 mod ru_stats_writer;
 pub mod workload_learning;
 pub mod plan_replayer_owner;
@@ -61,8 +62,9 @@ use crate::cluster_session::{
 };
 use crate::cluster_sysvar_seam::ClusterSysvarWriter;
 use crate::cluster_transactions::ClusterTransactions;
+use tidb_stats_handle_syncload::stats_watch::TableStatsState;
 use crate::ddl_job_history_store;
-use crate::sys_session::{stats_session_error, system_process_trackers};
+use crate::sys_session::{stats_session_error, SysProcesses};
 use crate::util::is_analyze_table_sql;
 
 /// The node's lock-wait reader for `DATA_LOCK_WAITS`.
@@ -310,13 +312,24 @@ impl Domain {
     }
 }
 
-/// Go `pdhelper.GlobalPDHelper`: approximate table row counts from PD, cached.
+/// What Go's `pdhelper` takes from the session of the statement.
+enum CountingSession {
+    /// A session of this domain.
+    Domain(Arc<std::sync::OnceLock<Weak<Domain>>>),
+    /// A cross keyspace session: the statement's own pool and schema.
+    CrossKs {
+        keyspace: String,
+        pool: Arc<crate::sys_session::DomainSysSessionPool>,
+        snapshot_info_schema: Option<tidb_infoschema::SessionExtendedInfoSchema>,
+    },
+}
+
+/// Go `pdhelper.GlobalPDHelper` for the store of one session: approximate
+/// table row counts from PD, cached.
 pub struct ClusterApproximateTableCountProvider {
-    /// The node's transactions, which reach PD.
+    /// The store's transactions, which reach PD.
     pub transactions: Arc<dyn ClusterTransactions>,
-    /// Go `domain.GetAnalyzeStatsHandle(sctx).SPool()`'s owner.
-    domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
-    helper: tidb_pdhelper::PDHelper,
+    session: CountingSession,
 }
 
 impl ClusterApproximateTableCountProvider {
@@ -324,10 +337,42 @@ impl ClusterApproximateTableCountProvider {
         transactions: Arc<dyn ClusterTransactions>,
         domain: Arc<std::sync::OnceLock<Weak<Domain>>>,
     ) -> Self {
-        Self {
-            transactions,
-            domain,
-            helper: tidb_pdhelper::PDHelper::default().start(),
+        Self { transactions, session: CountingSession::Domain(domain) }
+    }
+
+    /// The counts of a store that is not this node's own, for a statement
+    /// whose statistics handle has `pool`. A cross keyspace session loads
+    /// only system tables, so the statement's schema names the table.
+    #[must_use]
+    pub fn new_cross_ks(
+        transactions: Arc<dyn ClusterTransactions>,
+        keyspace: String,
+        pool: Arc<crate::sys_session::DomainSysSessionPool>,
+        snapshot_info_schema: Option<tidb_infoschema::SessionExtendedInfoSchema>,
+    ) -> Self {
+        Self { transactions, session: CountingSession::CrossKs { keyspace, pool, snapshot_info_schema } }
+    }
+
+    /// Go `getApproximateTableCountFromStorage`.
+    fn get_approximate_table_count_from_storage(
+        &self,
+        ctx: &tidb_gocontext::Context,
+        tid: i64,
+        db_name: &str,
+        table_name: &str,
+        partition_name: &str,
+    ) -> (f64, bool) {
+        match self.transactions.record_region_stats(ctx, tid) {
+            // If this table is not small, we directly use the count from PD,
+            // since for a small table, it's possible that it's data is in the
+            // same region with part of another large table. Thus, we use the
+            // number of the regions of the table's table KV to decide whether
+            // the table is small.
+            Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
+            // Otherwise, we use count(*) to calc it's size, since it's very
+            // small, the table data can be filled in no more than 2 regions.
+            Ok(Some(_)) => self.count_table_rows(ctx, db_name, table_name, partition_name),
+            Ok(None) | Err(_) => (0.0, false),
         }
     }
 
@@ -335,37 +380,56 @@ impl ClusterApproximateTableCountProvider {
     fn count_table_rows(
         &self,
         ctx: &tidb_gocontext::Context,
-        database: &str,
-        table: &str,
-        partition: &str,
-    ) -> Option<i64> {
+        db_name: &str,
+        table_name: &str,
+        partition_name: &str,
+    ) -> (f64, bool) {
         use tidb_sqlescape::SqlArg;
         let mut sql = "select count(*) from %n.%n".to_owned();
-        let mut arguments = vec![SqlArg::String(database.as_bytes()), SqlArg::String(table.as_bytes())];
-        if !partition.is_empty() {
+        let mut arguments = vec![SqlArg::from(db_name), SqlArg::from(table_name)];
+        if !partition_name.is_empty() {
             sql.push_str(" partition(%n)");
-            arguments.push(SqlArg::String(partition.as_bytes()));
+            arguments.push(SqlArg::from(partition_name));
         }
         let ctx = tidb_kv::with_internal_source_type(ctx, tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY);
-        let session_pool = self.domain.get().and_then(Weak::upgrade).map(|domain| domain.advanced_sys_session_pool());
-        let mut count = None;
-        crate::sys_session::StatsPool { session_pool: session_pool.as_ref() }
-            .call_with_sctx(
-                &mut |sctx| {
-                    let (rows, _) = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, sctx, &sql, &arguments)?;
-                    count = rows.first().and_then(|row| row.first()).map(tidb_datatype::Datum::get_int64);
-                    Ok(())
-                },
-                &[],
-            )
-            .ok()?;
-        count
+        let (pool, snapshot_info_schema) = match &self.session {
+            CountingSession::Domain(domain) => {
+                (domain.get().and_then(Weak::upgrade).map(|domain| domain.advanced_sys_session_pool()), None)
+            }
+            CountingSession::CrossKs { pool, snapshot_info_schema, .. } => {
+                (Some(Arc::clone(pool)), snapshot_info_schema.as_ref())
+            }
+        };
+        let Some(pool) = pool else { return (0.0, false) };
+        let mut rows = Vec::new();
+        let counted = tidb_stats_handle_util::call_with_sctx(
+            pool.as_ref(),
+            |internal_sctx| {
+                // Clear it at the end, because the pool lends the session to
+                // queries on system tables.
+                let _snapshot_info_schema = snapshot_info_schema
+                    .map(|schema| crate::sys_session::with_snapshot_info_schema(internal_sctx, schema));
+                rows = tidb_stats_handle_util::exec_rows_with_ctx(&ctx, internal_sctx, &sql, &arguments)?.0;
+                Ok(())
+            },
+            &[],
+        );
+        // The COUNT(*) would always return one row.
+        let Some(count) = counted.ok().and_then(|()| rows.first()?.first().map(tidb_datatype::Datum::get_int64)) else {
+            return (0.0, false);
+        };
+        tidb_failpoint::inject_call(
+            "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/afterCountTableRows",
+            &mut (partition_name.to_owned(), count),
+        );
+        (count as f64, true)
     }
 }
 
 impl tidb_pdhelper::ApproximateTableCountProvider
     for ClusterApproximateTableCountProvider
 {
+    /// Go `PDHelper.GetApproximateTableCountFromStorage`.
     fn approximate_table_count(
         &self,
         ctx: &tidb_gocontext::Context,
@@ -374,23 +438,27 @@ impl tidb_pdhelper::ApproximateTableCountProvider
         table: &str,
         partition: &str,
     ) -> (f64, bool) {
-        self.helper.get_approximate_table_count_from_storage(physical_id, database, table, partition, || {
-            let mut region_stats = self.transactions.record_region_stats(ctx, physical_id);
-            // Go `getApproximateTableCountFromStorage`'s
-            // `calcSampleRateByStorageCount`: PD answers one region of a million
-            // keys.
-            if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
-                region_stats = Ok(Some(tidb_pdhelper::RegionCountStats { count: 1, storage_keys: 1_000_000 }));
+        // Force the TiDB thinking that there's PD and the count of region is
+        // small.
+        if tidb_failpoint::eval("github.com/pingcap/tidb/pkg/executor/internal/pdhelper/calcSampleRateByStorageCount").is_some() {
+            return self.count_table_rows(ctx, database, table, partition);
+        }
+        let domain;
+        let keyspace = match &self.session {
+            CountingSession::Domain(own) => {
+                domain = own.get().and_then(Weak::upgrade);
+                domain.as_ref().map_or("", |domain| domain.store_keyspace())
             }
-            match region_stats {
-                Ok(Some(stats)) if stats.count > 2 => (stats.storage_keys as f64, true),
-                Ok(Some(_)) => {
-                    self.count_table_rows(ctx, database, table, partition)
-                        .map_or((0.0, false), |count| (count as f64, true))
-                }
-                Ok(None) | Err(_) => (0.0, false),
-            }
-        })
+            CountingSession::CrossKs { keyspace, .. } => keyspace,
+        };
+        tidb_pdhelper::GLOBAL_PD_HELPER.get_approximate_table_count_from_storage(
+            keyspace,
+            physical_id,
+            database,
+            table,
+            partition,
+            || self.get_approximate_table_count_from_storage(ctx, physical_id, database, table, partition),
+        )
     }
 }
 
@@ -568,7 +636,7 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
             let current = self.stats.load();
             let Some(current) = current
                 .get(&item.table_id)
-                .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+                .and_then(TableStatsState::loaded)
             else {
                 continue;
             };
@@ -809,6 +877,11 @@ pub struct Domain {
         std::sync::OnceLock<Arc<dyn tidb_ddl::ddl_history::DdlJobHistoryStore>>,
     /// Go `autoAnalyzeWorker`, installed after stable `Arc` ownership.
     pub auto_analyze_worker: std::sync::OnceLock<AutoAnalyzeWorker>,
+    /// Go `Domain.stopAutoAnalyze`.
+    stop_auto_analyze: std::sync::atomic::AtomicBool,
+    /// The dispatcher of the auto-analyze statements, which Go's stats handle
+    /// creates with `Domain.newAutoAnalyzeDispatcher`.
+    auto_analyze_dispatcher: std::sync::OnceLock<Arc<dyn tidb_stats_handle_autoanalyze_exec::Dispatcher>>,
     /// Go `planReplayerHandle` and the dump-file GC loop.
     plan_replayer: std::sync::OnceLock<plan_replayer_owner::PlanReplayerRuntime>,
     /// Go `Domain.extractTaskHandle`.
@@ -1224,6 +1297,8 @@ impl Domain {
             meta_store: std::sync::OnceLock::new(),
             ddl_job_history_store: std::sync::OnceLock::new(),
             auto_analyze_worker: std::sync::OnceLock::new(),
+            stop_auto_analyze: std::sync::atomic::AtomicBool::new(false),
+            auto_analyze_dispatcher: std::sync::OnceLock::new(),
             plan_replayer: std::sync::OnceLock::new(),
             extract_task_handle: std::sync::OnceLock::new(),
             runaway: std::sync::OnceLock::new(),
@@ -1293,6 +1368,16 @@ impl Domain {
                 ),
             ))
         }))
+    }
+
+    /// Go `statsHandle.Get`: the cached statistics of a physical table.
+    fn stats_cache_get(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.stats.load().get(&physical_id).and_then(TableStatsState::loaded).cloned()
+    }
+
+    /// Go `statsHandle.GetNonPseudoPhysicalTableStats`.
+    fn get_non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.stats_cache_get(physical_id).filter(|stats| !stats.hist_coll.pseudo)
     }
 
     fn auto_analyze_refresh_parameters(
@@ -1555,7 +1640,7 @@ impl Domain {
                 if rows.is_empty() {
                     return Ok(());
                 }
-                let instances = syncer
+                let mut instances = syncer
                     .get_all_server_info()
                     .map_err(crate::sys_session::stats_session_error)?
                     .into_values()
@@ -1566,6 +1651,16 @@ impl Domain {
                         )
                     })
                     .collect::<HashSet<_>>();
+                if tidb_config_kerneltype::is_next_gen() {
+                    // A job can also run on a DXF service node, which is not a server of this keyspace. Its node
+                    // ID is also IP:Port. On a list error the function returns: it marks no live job as failed.
+                    let nodes = tidb_dxf_storage::get_dxf_svc_task_mgr()?
+                        .get_all_nodes(&tidb_kv::with_internal_source_type(
+                            &tidb_gocontext::Context::background(),
+                            tidb_kv::INTERNAL_TXN_STATS_FOREGROUND_PRIORITY,
+                        ))?;
+                    instances.extend(nodes.into_iter().map(|node| node.id));
+                }
                 let job_ids: Vec<String> = rows
                     .iter()
                     .filter(|row| {
@@ -1732,6 +1827,48 @@ impl Domain {
             .set(AutoAnalyzeWorker::start(self, lease));
     }
 
+    /// Go `Domain.StopAutoAnalyze`: the auto-analyze worker launches no new
+    /// jobs.
+    pub fn stop_auto_analyze(&self) {
+        self.stop_auto_analyze.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Go `Domain.AutoAnalyzeStopped`: whether [`Self::stop_auto_analyze`] was
+    /// called. A graceful shutdown calls it before it kills the sys processes,
+    /// so a killed process can see the shutdown.
+    #[must_use]
+    pub fn auto_analyze_stopped(&self) -> bool {
+        self.stop_auto_analyze.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Go `Domain.SetAutoAnalyzeDispatcher`: installs the dispatcher of the
+    /// auto-analyze statements.
+    pub fn set_auto_analyze_dispatcher(&self, dispatcher: Arc<dyn tidb_stats_handle_autoanalyze_exec::Dispatcher>) {
+        let _ = self.auto_analyze_dispatcher.set(dispatcher);
+    }
+
+    /// The dispatcher [`Self::set_auto_analyze_dispatcher`] installed.
+    #[must_use]
+    pub fn auto_analyze_dispatcher(&self) -> Option<&dyn tidb_stats_handle_autoanalyze_exec::Dispatcher> {
+        self.auto_analyze_dispatcher.get().map(|dispatcher| &**dispatcher)
+    }
+
+    /// The process-ID generator Go's domain hands its stats handle
+    /// (`NextConnID` and `ReleaseConnID`): the ID names this node's server ID,
+    /// so `KILL` routes it here.
+    #[must_use]
+    pub fn auto_analyze_proc_id_generator(&self) -> impl tidb_stats_handle_util::AutoAnalyzeProcIdGenerator + 'static {
+        let ids = self.next_conn_id();
+        let released = Arc::clone(&ids);
+        tidb_stats_handle_util::Generator::new(move || ids.next_id(), move |id| released.release(id))
+    }
+
+    /// Go `Domain.SysProcTracker`.
+    #[must_use]
+    pub fn sys_proc_tracker(&self) -> Arc<dyn tidb_sqlexec::Tracker> {
+        Arc::new(SysProcesses(self.processes()))
+    }
+
     /// One tick of Go's auto-analyze loop: runs auto analyze when
     /// `run_auto_analyze` and the window allows it.
     pub fn handle_auto_analyze_tick(
@@ -1750,6 +1887,11 @@ impl Domain {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .close_priority_queue();
             }
+            return;
+        }
+        // A tick during the shutdown must not start another analyze, which
+        // would hold up the exit (Go issue 41318).
+        if self.auto_analyze_stopped() {
             return;
         }
         let Ok(parameters) = self.auto_analyze_refresh_parameters() else {
@@ -1805,6 +1947,12 @@ impl Domain {
             self.stats_usage.lease(),
             i64::try_from(lease.as_nanos()).unwrap_or(i64::MAX),
         );
+    }
+
+    /// Go `Handle.Lease`.
+    #[must_use]
+    pub fn stats_lease(&self) -> Duration {
+        Duration::from_nanos(tidb_stats_handle_util::LeaseGetter::lease(self.stats_usage.lease()).max(0) as u64)
     }
 
     /// Go `statsUsageImpl.DumpStatsDeltaToKV`.
@@ -1876,7 +2024,7 @@ impl Domain {
                 };
                 let realtime_count = stats
                     .get(&table_id)
-                    .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
+                    .and_then(TableStatsState::loaded)
                     .map(|table| table.hist_coll.realtime_count);
                 if !tidb_stats_handle_usage::need_dump_stats_delta(
                     force_dump,
@@ -2415,24 +2563,37 @@ pub struct StatsUsageWorkers {
     pub flush_on_exit: bool,
 }
 
-/// Go `Domain.analyzeJobsCleanupWorker`.
-pub struct AnalyzeJobsCleanupWorker {
+/// One background loop of the domain, stopped and joined when dropped: Go's
+/// `do.exit` and `do.wg` for that loop.
+pub struct DomainWorker {
     stop: Arc<UsageWorkerStop>,
     thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
 }
 
-/// Go `Domain.autoAnalyzeWorker`.
-pub struct AutoAnalyzeWorker {
-    stop: Arc<UsageWorkerStop>,
-    thread: Option<tidb_goruntime::proc::JoinHandle<()>>,
+impl DomainWorker {
+    fn new(stop: Arc<UsageWorkerStop>, thread: tidb_goruntime::proc::JoinHandle<()>) -> Self {
+        Self { stop, thread: Some(thread) }
+    }
 }
+
+impl Drop for DomainWorker {
+    fn drop(&mut self) {
+        self.stop.stop();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Go `Domain.analyzeJobsCleanupWorker`.
+pub struct AnalyzeJobsCleanupWorker(#[allow(dead_code)] DomainWorker);
+
+/// Go `Domain.autoAnalyzeWorker`.
+pub struct AutoAnalyzeWorker(#[allow(dead_code)] DomainWorker);
 
 impl AutoAnalyzeWorker {
     fn start(factory: &Arc<Domain>, stats_lease: Duration) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("auto-analyze")
@@ -2450,33 +2611,13 @@ impl AutoAnalyzeWorker {
                 );
             })))
             .expect("auto-analyze worker spawns");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
-    }
-}
-
-impl Drop for AutoAnalyzeWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        Self(DomainWorker::new(stop, thread))
     }
 }
 
 impl AnalyzeJobsCleanupWorker {
     fn start(factory: &Arc<Domain>, stats_lease: Duration) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak = Arc::downgrade(factory);
         let running = Arc::clone(&stop);
         let thread = tidb_worker_stack::sql_worker_thread("analyze-jobs-cleanup")
@@ -2542,10 +2683,7 @@ impl AnalyzeJobsCleanupWorker {
                 }
             })))
             .expect("analyze-jobs cleanup worker spawns");
-        Self {
-            stop,
-            thread: Some(thread),
-        }
+        Self(DomainWorker::new(stop, thread))
     }
 }
 
@@ -2564,20 +2702,6 @@ pub(crate) fn log_cleanup_analyze_jobs_current_instance_failed(error: impl std::
     );
 }
 
-impl Drop for AnalyzeJobsCleanupWorker {
-    fn drop(&mut self) {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 pub(crate) fn timestamp_before(duration: Duration) -> Result<tidb_datatype::Time, String> {
     let nanoseconds = i64::try_from(duration.as_nanos())
         .map_err(|_| "analyze-job cleanup duration is too large".to_owned())?;
@@ -2589,6 +2713,7 @@ pub(crate) fn timestamp_before(duration: Duration) -> Result<tidb_datatype::Time
 }
 
 /// A stop signal a worker waits on between its rounds.
+#[derive(Default)]
 pub struct UsageWorkerStop {
     /// Whether the worker was told to stop.
     pub stopped: Mutex<bool>,
@@ -2597,6 +2722,12 @@ pub struct UsageWorkerStop {
 }
 
 impl UsageWorkerStop {
+    /// Tells the workers to stop.
+    pub fn stop(&self) {
+        *self.stopped.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+        self.wake.notify_all();
+    }
+
     /// Waits up to `interval` for a stop; true once stopped.
     pub fn wait(&self, interval: Duration) -> bool {
         let stopped = self
@@ -2616,10 +2747,7 @@ impl UsageWorkerStop {
 
 impl StatsUsageWorkers {
     fn start(factory: &Arc<Domain>, lease: crate::node_config::StatsLease) -> Self {
-        let stop = Arc::new(UsageWorkerStop {
-            stopped: Mutex::new(false),
-            wake: Condvar::new(),
-        });
+        let stop = Arc::new(UsageWorkerStop::default());
         let weak = Arc::downgrade(factory);
         let mut threads = vec![spawn_usage_worker(
             INDEX_USAGE_WORKER,
@@ -2663,12 +2791,7 @@ impl StatsUsageWorkers {
     /// Stops and joins every usage worker; true when Go's delta worker then
     /// flushes. A later call has nothing left to stop or flush.
     pub fn stop(&self) -> bool {
-        *self
-            .stop
-            .stopped
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = true;
-        self.stop.wake.notify_all();
+        self.stop.stop();
         let threads = std::mem::take(
             &mut *self
                 .threads
@@ -3209,102 +3332,111 @@ impl ClusterPriorityQueueSource {
 impl tidb_stats_handle_autoanalyze_priorityqueue::PriorityQueueSource
     for ClusterPriorityQueueSource
 {
-    fn next_check_version_with_offset(&self) -> u64 {
-        self.factory()
-            .map(|factory| {
-                factory
-                    .stats
-                    .get_next_check_version_with_offset(self.stats_lease)
-            })
-            .unwrap_or(0)
+    fn get_next_check_version_with_offset(&self) -> u64 {
+        self.factory().map_or(0, |factory| {
+            factory.stats.get_next_check_version_with_offset(self.stats_lease)
+        })
     }
 
-    fn queue_inventory(
-        &self,
-    ) -> Result<tidb_stats_handle_autoanalyze_priorityqueue::QueueInventory, String> {
-        use tidb_stats_handle_autoanalyze_priorityqueue::{
-            InventoryTable, PartitionIdAndName, PartitionPruneMode, QueueInventory,
+    fn queue_session(&self) -> Result<tidb_stats_handle_autoanalyze_priorityqueue::QueueSession, String> {
+        use tidb_stats_handle_autoanalyze_exec::{
+            get_auto_analyze_parameters, parse_auto_analyze_ratio, AutoAnalyzeSessionContext,
         };
-
-        let factory = self.factory()?;
-        let catalog = factory.catalog.get_latest();
-        let statistics = factory.stats.load();
-        let snapshot = factory.transactions.open_snapshot("default")?;
-        let current_ts = snapshot.start_ts();
-        // Go `statsHandle.GetLockedTables` on a statistics session.
-        let locked_table_ids = {
-            let pool = factory.stats_session_pool()?;
-            let mut locked = std::collections::BTreeSet::new();
-            tidb_stats_handle_util::call_with_sctx(
-                pool.as_ref(),
-                |sctx| {
-                    locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
-                    Ok(())
-                },
-                &[],
-            )
-            .map_err(|error| error.to_string())?;
-            locked.into_iter().collect::<std::collections::HashSet<i64>>()
-        };
-        let ratio = factory
-            .global_vars
-            .get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)
-            .map_err(|error| format!("{error:?}"))?;
-        let prune_mode = factory
-            .global_vars
-            .get(tidb_vardef::tidb_vars::TIDB_PARTITION_PRUNE_MODE)
-            .map_err(|error| format!("{error:?}"))?;
-        let requested_version = factory
-            .global_vars
-            .get(tidb_vardef::tidb_vars::TIDB_ANALYZE_VERSION)
-            .map_err(|error| format!("{error:?}"))?
-            .parse::<i32>()
-            .map_err(|error| error.to_string())?;
-        let mut tables = Vec::new();
-        for database in &catalog.stored_schemas() {
-            for table in catalog.schema_table_infos(database.read().name.original()).map_err(|error| error.to_string())? {
-                let table = table.read();
-                let global_stats = statistics
-                    .get(&table.id)
-                    .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-                    .map(|stats| stats.as_ref().clone());
-                let mut partition_stats = std::collections::HashMap::new();
-                if let Some(partition) = table.get_partition_info() {
-                    for definition in partition.read().definitions.snapshot() {
-                        if let Some(stats) = statistics
-                            .get(&definition.id)
-                            .and_then(tidb_stats_handle_syncload::stats_watch::TableStatsState::loaded)
-                        {
-                            partition_stats.insert(
-                                PartitionIdAndName::new(definition.name.original(), definition.id),
-                                stats.as_ref().clone(),
-                            );
-                        }
-                    }
-                }
-                tables.push(InventoryTable {
-                    schema_name: database.read().name.original().to_owned(),
-                    table: Arc::new(table.clone()),
-                    global_stats,
-                    partition_stats,
+        use tidb_stats_handle_autoanalyze_priorityqueue::{PartitionPruneMode, QueueSession};
+        let mut session = None;
+        tidb_stats_handle_util::call_with_sctx(
+            self.session_pool.as_ref(),
+            |sctx| {
+                let parameters = get_auto_analyze_parameters(sctx);
+                let ratio = parameters
+                    .get(tidb_vardef::tidb_vars::TIDB_AUTO_ANALYZE_RATIO)
+                    .map_or("", String::as_str);
+                let locked = tidb_stats_handle_lockstats::session_stats_lock::query_locked_tables(sctx)?;
+                session = Some(QueueSession {
+                    locked_tables: locked.into_iter().collect(),
+                    prune_mode: if AutoAnalyzeSessionContext::partition_prune_mode(sctx).eq_ignore_ascii_case("static") {
+                        PartitionPruneMode::Static
+                    } else {
+                        PartitionPruneMode::Dynamic
+                    },
+                    auto_analyze_ratio: parse_auto_analyze_ratio(ratio),
+                    analyze_version: i32::try_from(tidb_stats_handle_util::StatsSessionContext::analyze_version(sctx))?,
+                    current_ts: tidb_stats_handle_util::get_start_ts(sctx)?,
                 });
-            }
-        }
-        Ok(QueueInventory {
-            tables,
-            locked_table_ids,
-            prune_mode: if prune_mode.eq_ignore_ascii_case("static") {
-                PartitionPruneMode::Static
-            } else {
-                PartitionPruneMode::Dynamic
+                Ok(())
             },
-            auto_analyze_ratio: tidb_stats_handle_autoanalyze_exec::parse_auto_analyze_ratio(
-                &ratio,
-            ),
-            requested_version,
+            &[tidb_stats_handle_util::FLAG_WRAP_TXN],
+        )
+        .map_err(|error| error.to_string())?;
+        session.ok_or_else(|| "the statistics session did not run".to_owned())
+    }
+
+    fn get_start_ts(&self) -> Result<u64, String> {
+        let mut start_ts = 0;
+        tidb_stats_handle_util::call_with_sctx(
+            self.session_pool.as_ref(),
+            |sctx| {
+                start_ts = tidb_stats_handle_util::get_start_ts(sctx)?;
+                Ok(())
+            },
+            &[tidb_stats_handle_util::FLAG_WRAP_TXN],
+        )
+        .map_err(|error| error.to_string())?;
+        Ok(start_ts)
+    }
+
+    fn iter_user_tables(
+        &self,
+        current_ts: u64,
+        visit: &mut (dyn FnMut(&tidb_model::TableInfo) + Send),
+    ) -> Result<(), String> {
+        let factory = self.factory()?;
+        // A table whose database the latest schema does not have was dropped
+        // with it.
+        let databases: std::collections::HashSet<i64> = factory
+            .catalog
+            .get_latest()
+            .stored_schemas()
+            .iter()
+            .map(|database| database.read())
+            .filter(|database| !tidb_metadef::is_mem_or_sys_db(database.name.lowercase()))
+            .map(|database| database.id)
+            .collect();
+        tidb_meta::transaction::iter_all_tables(
+            &meta_snapshot_store::ClusterMetaSnapshotStore(factory.transactions.as_ref()),
             current_ts,
-            auto_analyze_min_count: tidb_stats::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst),
-        })
+            (tidb_cpu::get_cpu_count() / 2) as i32,
+            &|| false,
+            |table| {
+                if databases.contains(&table.db_id) {
+                    visit(table);
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())
+    }
+
+    fn stats_cache_values(&self) -> Vec<Arc<tidb_stats::Table>> {
+        self.factory().map_or_else(
+            |_| Vec::new(),
+            |factory| {
+                let statistics = factory.stats.load();
+                statistics.values().filter_map(TableStatsState::loaded).cloned().collect()
+            },
+        )
+    }
+
+    fn stats_cache_get(&self, table_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.factory().ok()?.stats_cache_get(table_id)
+    }
+
+    fn get_non_pseudo_physical_table_stats(&self, physical_id: i64) -> Option<Arc<tidb_stats::Table>> {
+        self.factory().ok()?.get_non_pseudo_physical_table_stats(physical_id)
+    }
+
+    fn table_info_by_id(&self, physical_id: i64) -> Option<tidb_model::GoShared<tidb_model::TableInfo>> {
+        self.factory().ok()?.catalog.get_latest().physical_table_info_by_id(physical_id)
     }
 }
 
@@ -3415,6 +3547,7 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         &self,
         stats_version: i32,
         need_version_rewrite_warning: bool,
+        table_id: i64,
         sql: &str,
         arguments: &[String],
     ) -> bool {
@@ -3422,25 +3555,23 @@ impl tidb_stats_handle_autoanalyze_priorityqueue::AnalysisJobContext
         tidb_stats_handle_util::call_with_sctx(
             self.session_pool.as_ref(),
             |context| {
-                // Go hands the stats handle `Domain.NextConnID` and
-                // `ReleaseConnID` as its auto-analyze process-ID generator, so
-                // the ID names this node's server ID and `KILL` routes it here.
                 let factory = self.factory().map_err(stats_session_error)?;
-                let ids = factory.next_conn_id();
-                let released = Arc::clone(&ids);
-                let generator = tidb_stats_handle_util::Generator::new(
-                    move || ids.next_id(),
-                    move |id| released.release(id),
-                );
-                let (track, untrack) = system_process_trackers(factory.processes());
+                let generator = factory.auto_analyze_proc_id_generator();
+                let tracker = factory.sys_proc_tracker();
                 let arguments = arguments
                     .iter()
                     .map(|argument| tidb_sqlescape::SqlArg::from(argument.as_str()))
                     .collect::<Vec<_>>();
-                analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(&generator, track, untrack).auto_analyze(
+                analyzed = tidb_stats_handle_autoanalyze_exec::new_runner(
+                    &generator,
+                    &tracker,
+                    factory.auto_analyze_dispatcher(),
+                )
+                .auto_analyze(
                     context,
                     stats_version,
                     need_version_rewrite_warning,
+                    table_id,
                     sql,
                     &arguments,
                 );
@@ -3597,24 +3728,26 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
         TIDB_GC_SCAN_LOCK_MODE,
     };
     let tidb_table = Arc::new(TiDBTableValues(domain.clone()));
-    let getter = |key: &'static str, default: &'static str| {
+    for name in [TIDB_GC_ENABLE, TIDB_GC_RUN_INTERVAL, TIDB_GC_LIFETIME, TIDB_GC_CONCURRENCY, TIDB_GC_SCAN_LOCK_MODE] {
         let tidb_table = Arc::clone(&tidb_table);
-        Arc::new(move || tidb_table.get_tidb_table_value_or(key, default))
-            as tidb_domain::global_sysvars::GetGlobalHook
-    };
+        globals.register_get_global_hook(
+            name,
+            Arc::new(move || {
+                tidb_variable::sysvar::get_gc_global(name, |row| tidb_table.get_tidb_table_value(row))
+                    .expect("a GC variable")
+            }),
+        );
+    }
     let setter = |key: &'static str, comment: &'static str| {
         let tidb_table = Arc::clone(&tidb_table);
         Arc::new(move |value: &str| Ok(tidb_table.set_tidb_table_value(key, value, comment)?))
             as tidb_domain::global_sysvars::SetGlobalHook
     };
-    globals.register_get_global_hook(TIDB_GC_ENABLE, getter("tikv_gc_enable", "ON"));
     globals.register_set_global_hook(TIDB_GC_ENABLE, setter("tikv_gc_enable", "Current GC enable status"));
-    globals.register_get_global_hook(TIDB_GC_RUN_INTERVAL, getter("tikv_gc_run_interval", "10m0s"));
     globals.register_set_global_hook(
         TIDB_GC_RUN_INTERVAL,
         setter("tikv_gc_run_interval", "GC run interval, at least 10m, in Go format."),
     );
-    globals.register_get_global_hook(TIDB_GC_LIFETIME, getter("tikv_gc_life_time", "10m0s"));
     globals.register_set_global_hook(
         TIDB_GC_LIFETIME,
         setter(
@@ -3622,16 +3755,6 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
             "All versions within life time will not be collected by GC, at least 10m, in Go format.",
         ),
     );
-    globals.register_get_global_hook(TIDB_GC_CONCURRENCY, {
-        let tidb_table = Arc::clone(&tidb_table);
-        Arc::new(move || {
-            if tidb_table.get_tidb_table_value_or("tikv_gc_auto_concurrency", "ON") == "ON" {
-                // The convention for "AUTO".
-                return "-1".to_owned();
-            }
-            tidb_table.get_tidb_table_value_or("tikv_gc_concurrency", "-1")
-        })
-    });
     globals.register_set_global_hook(TIDB_GC_CONCURRENCY, {
         let tidb_table = Arc::clone(&tidb_table);
         Arc::new(move |value: &str| {
@@ -3649,7 +3772,6 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
             )?)
         })
     });
-    globals.register_get_global_hook(TIDB_GC_SCAN_LOCK_MODE, getter("tikv_gc_scan_lock_mode", "LEGACY"));
     globals.register_set_global_hook(
         TIDB_GC_SCAN_LOCK_MODE,
         setter("tikv_gc_scan_lock_mode", "Mode of scanning locks, \"physical\" or \"legacy\""),
@@ -3676,46 +3798,22 @@ impl TiDBTableValues {
             .map_err(|error| error.to_string())
     }
 
-    /// Go `getTiDBTableValue`: `true`/`false` read as ON/OFF; the default
-    /// when the row cannot be read.
-    fn get_tidb_table_value_or(&self, name: &str, default: &str) -> String {
-        let sql = tidb_sqlescape::escape_sql_text(
-            "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
-            &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
-        );
-        let value = sql
-            .map_err(|error| error.to_string())
-            .and_then(|sql| {
-                // Go `GetTiDBTableValue`'s `kv.InternalTxnSysVar`.
-                self.with_session(|session| crate::sys_session::exec_sql(session, tidb_kv::INTERNAL_TXN_SYS_VAR, &sql, &[]))
-            })
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|row| row.into_iter().next())
-            .and_then(|value| match value {
-                tidb_datatype::Datum::String(text) => {
-                    Some(String::from_utf8_lossy(text.bytes()).into_owned())
-                }
-                tidb_datatype::Datum::Bytes(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                _ => None,
-            });
-        match value {
-            Some(value) if value.eq_ignore_ascii_case("true") => "ON".to_owned(),
-            Some(value) if value.eq_ignore_ascii_case("false") => "OFF".to_owned(),
-            Some(value) => value,
-            None => default.to_owned(),
-        }
+    /// Go `GetTiDBTableValue`.
+    fn get_tidb_table_value(&self, name: &str) -> Result<String, String> {
+        let rows = self.with_session(|session| {
+            crate::sys_session::exec_sql(
+                session,
+                tidb_kv::INTERNAL_TXN_SYS_VAR,
+                "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
+                &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
+            )
+        })?;
+        tidb_domain::sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
     }
 
     /// Go `setTiDBTableValue`: ON/OFF stored as `true`/`false`.
     fn set_tidb_table_value(&self, name: &str, value: &str, comment: &str) -> Result<(), String> {
-        let value = if value.eq_ignore_ascii_case("ON") {
-            "true"
-        } else if value.eq_ignore_ascii_case("OFF") {
-            "false"
-        } else {
-            value
-        };
+        let value = tidb_vardef::option_values::on_off_to_true_false(value);
         // Go `SetTiDBTableValue`: `ExecRestrictedSQL` under
         // `kv.InternalTxnSysVar`.
         let ctx = tikv_client::util::with_internal_source_type(

@@ -1,18 +1,7 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/server/handler/tikvhandler/tikv_handler.go:IngestConcurrencyHandler`.
-use tidb_domain_core::cluster_transactions::ClusterTransactions;
 use tidb_ingestor_ingestctrl::rate_limiter_param::IngestParam;
 
-/// Go `startStatusHTTP`'s four ingest-control routes.
-pub fn ingest_param(path: &str) -> Option<IngestParam> {
-    match &*crate::http_status::url_path(path) {
-        "/ingest/max-batch-split-ranges" => Some(IngestParam::MaxBatchSplitRanges),
-        "/ingest/max-split-ranges-per-sec" => Some(IngestParam::MaxSplitRangesPerSec),
-        "/ingest/max-ingest-inflight" => Some(IngestParam::MaxInflight),
-        "/ingest/max-ingest-per-sec" => Some(IngestParam::MaxPerSecond),
-        _ => None,
-    }
-}
 /// Go `IngestParam`'s string value.
 fn param_name(param: IngestParam) -> &'static str {
     match param {
@@ -23,21 +12,19 @@ fn param_name(param: IngestParam) -> &'static str {
     }
 }
 /// Go `IngestConcurrencyHandler.ServeHTTP` over the node's metadata owner.
-pub fn ingest_response(
-    path: &str,
-    request: &str,
-    store: Option<&dyn ClusterTransactions>,
-) -> Option<(u16, &'static str, String)> {
-    let param = ingest_param(path)?;
-    let method = request.split_whitespace().next().unwrap_or_default();
-    let body = request.split_once("\r\n\r\n").map_or("", |(_, body)| body);
-    Some(serve_http(param, method, body, |param, value| {
-        store
+pub(crate) fn ingest_response(
+    r: &crate::http_status::Request<'_>,
+    param: IngestParam,
+) -> (u16, &'static str, String) {
+    serve_http(param, r.method, r.body, |param, value| {
+        r.server
+            .transactions
+            .as_deref()
             .ok_or_else(|| {
                 "ingest parameter metadata is unavailable from this storage owner".to_owned()
             })?
             .ingest_parameter(param, value)
-    }))
+    })
 }
 /// Go `IngestConcurrencyHandler.ServeHTTP`: commit first, then publish local
 /// parameters. GET always reads storage, including the `is_null` bit.
@@ -115,13 +102,12 @@ mod tests {
     fn test_ingest_param() {
         let m = Mutator::new(MemoryTransaction::default());
         tidb_ingestor_ingestctrl::rate_limiter_param::initialize_rate_limiter_param(&m).unwrap();
-        for (url, default, modified) in [
-            ("/ingest/max-batch-split-ranges", 2048.0, 1000.0),
-            ("/ingest/max-split-ranges-per-sec", 0.0, 2000.0),
-            ("/ingest/max-ingest-inflight", 0.0, 1000.0),
-            ("/ingest/max-ingest-per-sec", 0.0, 2000.0),
+        for (param, default, modified) in [
+            (IngestParam::MaxBatchSplitRanges, 2048.0, 1000.0),
+            (IngestParam::MaxSplitRangesPerSec, 0.0, 2000.0),
+            (IngestParam::MaxInflight, 0.0, 1000.0),
+            (IngestParam::MaxPerSecond, 0.0, 2000.0),
         ] {
-            let param = ingest_param(url).unwrap();
             let access = |p: IngestParam, v: Option<f64>| {
                 if let Some(v) = v {
                     p.set(&m, v).map_err(|e| e.to_string())?;

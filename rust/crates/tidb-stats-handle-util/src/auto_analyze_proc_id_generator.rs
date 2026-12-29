@@ -16,7 +16,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, LazyLock};
 use tidb_goruntime::sync::RwLock;
 
-use tidb_sqlexec::{SqlExecError, TrackProc, TrackSysProc, UnTrackSysProc};
+use tidb_sqlexec::{SqlExecError, TrackProc, Tracker};
 
 /// Go `AutoAnalyzeProcIDGenerator`.
 pub trait AutoAnalyzeProcIdGenerator: Send + Sync {
@@ -104,27 +104,26 @@ pub static GLOBAL_AUTO_ANALYZE_PROCESS_LIST: LazyLock<AutoAnalyzeProcessList> =
 
 /// Go `AutoAnalyzeTracker`.
 pub struct AutoAnalyzeTracker {
-    track: TrackSysProc,
-    untrack: UnTrackSysProc,
+    sys_proc_tracker: Arc<dyn Tracker>,
 }
 
 impl AutoAnalyzeTracker {
     /// Go `NewAutoAnalyzeTracker`.
-    pub fn new(track: TrackSysProc, untrack: UnTrackSysProc) -> Self {
-        Self { track, untrack }
+    pub fn new(sys_proc_tracker: Arc<dyn Tracker>) -> Self {
+        Self { sys_proc_tracker }
     }
 
     /// Go `Track`. The global list is updated before the delegated callback,
     /// including when that callback returns an error.
     pub fn track(&self, id: u64, context: Arc<dyn TrackProc>) -> Result<(), SqlExecError> {
         GLOBAL_AUTO_ANALYZE_PROCESS_LIST.tracker(id);
-        (self.track)(id, context)
+        self.sys_proc_tracker.track(id, context)
     }
 
     /// Go `UnTrack`. The global list is updated before the delegated callback.
     pub fn un_track(&self, id: u64) {
         GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untracker(id);
-        (self.untrack)(id);
+        self.sys_proc_tracker.un_track(id);
     }
 }
 
@@ -164,24 +163,29 @@ mod tests {
         assert!(!list.contains(1));
     }
 
+    struct Events(Arc<Mutex<Vec<&'static str>>>);
+
+    impl Tracker for Events {
+        fn track(&self, id: u64, _: Arc<dyn TrackProc>) -> Result<(), SqlExecError> {
+            assert!(GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
+            self.0.lock().unwrap().push("track");
+            Ok(())
+        }
+
+        fn un_track(&self, id: u64) {
+            assert!(!GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
+            self.0.lock().unwrap().push("untrack");
+        }
+
+        fn kill_sys_process(&self, _: u64) {}
+    }
+
     #[test]
     fn tracker_updates_global_state_before_callbacks() {
         const ID: u64 = u64::MAX - 7;
         GLOBAL_AUTO_ANALYZE_PROCESS_LIST.untracker(ID);
         let events = Arc::new(Mutex::new(Vec::new()));
-        let track_events = Arc::clone(&events);
-        let untrack_events = Arc::clone(&events);
-        let tracker = AutoAnalyzeTracker::new(
-            Arc::new(move |id, _| {
-                assert!(GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
-                track_events.lock().unwrap().push("track");
-                Ok(())
-            }),
-            Arc::new(move |id| {
-                assert!(!GLOBAL_AUTO_ANALYZE_PROCESS_LIST.contains(id));
-                untrack_events.lock().unwrap().push("untrack");
-            }),
-        );
+        let tracker = AutoAnalyzeTracker::new(Arc::new(Events(Arc::clone(&events))));
         tracker.track(ID, Arc::new(())).unwrap();
         tracker.un_track(ID);
         assert_eq!(*events.lock().unwrap(), ["track", "untrack"]);

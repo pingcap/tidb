@@ -294,7 +294,7 @@ alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn
 alter table ac add column nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn int as (zz)
 => ERR 1059 Identifier name 'nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn' is too long
 alter table ac add column d geometry as (rand())
-=> ERR 1235 This version of TiDB doesn't yet support 'geometry columns'
+=> ERR 3102 Expression of generated column 'd' contains a disallowed function.
 alter table ac add column d int as (rand()) stored
 => ERR 3102 Expression of generated column 'd' contains a disallowed function.
 alter table ac add column d int as (a + 1) stored
@@ -410,7 +410,7 @@ alter table sq1 partition by hash (nextval(nosq)) partitions 2
 alter table sq1 drop column zz, add column c int default (nextval(nosq))
 => ERR 1146 Table 'test.nosq' doesn't exist
 alter table sq1 add column c int default (nextval(nosq)), rename to nodb.x
-=> ERR 1060 Duplicate column name 'c'
+=> ERR 8200 Unsupported multi schema change for rename table
 alter table sq1 modify column a int default (nextval(sq))
 show create table sq1
 => RS sq1|CREATE TABLE `sq1` (\n  `a` int DEFAULT (nextval(`test`.`sq`)),\n  `b` int DEFAULT NULL,\n  `c` int GENERATED ALWAYS AS (nextval(`sq`)) VIRTUAL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin

@@ -17,22 +17,10 @@
 //! consulted.
 
 use tidb_hack::{GoCaseCompare, GoToLower};
+use tidb_metadef::{is_mem_db, is_mem_or_sys_db};
 use tidb_mysql::PrivilegeType;
 
 use crate::PrivilegeTypeExt;
-
-/// Go `metadef.IsMemDB`: the three virtual schemas whose privilege answers
-/// are decided by `UserPrivileges.RequestVerification`'s own early arms
-/// (`privileges.go` around line 194) rather than by any stored grant.
-fn is_mem_db(database: &str) -> bool {
-    database.go_lower_eq("information_schema")
-        || database.go_lower_eq("performance_schema")
-        || database.go_lower_eq("metrics_schema")
-}
-
-fn is_mem_or_sys_db(database: &str) -> bool {
-    database.go_lower_eq("mysql") || is_mem_db(database)
-}
 
 /// SEM's hard table rule, evaluated before stored grants and before the
 /// ordinary virtual-schema rule below. `None` means SEM has no opinion and
@@ -89,7 +77,7 @@ pub fn sem_verdict_mask(
 /// FROM information_schema.*` need no grant at all while
 /// `performance_schema` and `metrics_schema` still consult stored grants.
 pub fn mem_db_verdict_mask(database: &str, mask: u64) -> Option<bool> {
-    if !is_mem_db(database) {
+    if !is_mem_db(&database.go_to_lower()) {
         return None;
     }
     const REFUSED: &[PrivilegeType] = &[

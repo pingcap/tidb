@@ -211,13 +211,7 @@ pub fn prepare_sort_dir(cfg: &BackendConfig) -> Result<()> {
     if cfg.checkpoint_enabled && cfg.local_store_dir.is_dir() {
         return Ok(());
     }
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(&cfg.local_store_dir)?;
+    tidb_goruntime::go_os::mkdir(&cfg.local_store_dir, 0o700)?;
     Ok(())
 }
 #[cfg(test)]

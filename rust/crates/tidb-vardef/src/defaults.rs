@@ -577,6 +577,8 @@ pub const DEF_TIDB_MEM_OOM_ACTION: &str = "CANCEL";
 pub const DEF_TIDB_MAX_AUTO_ANALYZE_TIME: i64 = 43200;
 /// Go `DefTiDBAutoAnalyzeConcurrency` (= `3`).
 pub const DEF_TIDB_AUTO_ANALYZE_CONCURRENCY: i64 = 3;
+/// Go `DefTiDBEnableDistTaskAutoAnalyze` (= `true`).
+pub const DEF_TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE: bool = true;
 /// Go `DefTiDBEnablePrepPlanCache` (= `true`).
 pub const DEF_TIDB_ENABLE_PREP_PLAN_CACHE: bool = true;
 /// Go `DefTiDBPrepPlanCacheSize` (= `100`).
@@ -930,6 +932,10 @@ pub const DEF_TIDB_INDEX_LOOK_UP_PUSH_DOWN_POLICY: &str = "hint-only";
 pub const DEF_ENABLE_CACHE_PREPARE_STMT: bool = false;
 /// Go `DefTiDBEnableConnectionEventLog` (= `false`).
 pub const DEF_TIDB_ENABLE_CONNECTION_EVENT_LOG: bool = false;
+/// Go `DefTiDBEnableAffinityTableGroup`.
+pub const DEF_TIDB_ENABLE_AFFINITY_TABLE_GROUP: bool = false;
+/// Go `DefTiDBAffinityTableGroupMaxGlobalID`.
+pub const DEF_TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID: i64 = 1 << 31;
 
 #[cfg(test)]
 mod tests {

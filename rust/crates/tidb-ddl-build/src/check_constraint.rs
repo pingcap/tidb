@@ -157,23 +157,10 @@ pub fn if_check_constraint_expr_bool_type(
     expr: &Expr,
     table_info: &TableInfo,
 ) -> Result<(), MysqlError> {
-    let (names, types): (Vec<_>, Vec<_>) = table_info
-        .columns
-        .iter_deref()
-        .filter_map(|column| {
-            let column = column.read();
-            (column.state == SchemaState::PUBLIC && !column.hidden).then(|| column.name_and_type())
-        })
-        .unzip();
+    let (names, types) = crate::expression_index::expression_columns(table_info);
     let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
-    let mut resolver = tidb_table::generated_column::TableColumnResolver::with_like_default_escape(
-        &names,
-        &types,
-        eval_ctx.time_zone(),
-        eval_ctx.like_default_escape(),
-    )
-    .with_source_table(table_info.name.original())
-    .without_cast_array();
+    let mut resolver =
+        crate::expression_index::expression_resolver(ctx, table_info, &names, &types).without_cast_array();
     if let Some(database) = eval_ctx.current_database() {
         resolver = resolver.with_current_database(&database);
     }

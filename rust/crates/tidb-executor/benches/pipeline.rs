@@ -539,7 +539,7 @@ use tidb_exprctx::NoColumns;
             );
         }
         let constant = Constant::new(
-            Datum::Decimal(tidb_datatype::Decimal::parse_mysql(text).0),
+            Datum::Decimal(tidb_datatype::Decimal::from_string(text).0),
             FieldType::new(FieldTypeCode::NewDecimal)
                 .with_flen(4)
                 .with_decimal(1),

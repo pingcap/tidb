@@ -23,10 +23,32 @@ use tidb_planner_core_operator_physicalop::{
 
 use super::PlanBuilder;
 use super::insert_values::{InsertTarget, InsertValues};
+use super::visit_info::VisitAuthError;
 
 pub use tidb_planner_core_operator_physicalop::InsertExpressions;
 
 impl<S: TableSource> PlanBuilder<'_, S> {
+    /// Go `buildInsert`'s first appends to `b.visitInfo`, before it builds
+    /// any value or source: `InsertPriv` on the target (with the
+    /// `ErrTableaccessDenied` authErr), then `DeletePriv` for `REPLACE` or
+    /// `UpdatePriv` for `ON DUPLICATE KEY UPDATE`.
+    pub fn append_insert_target_visits(&mut self, insert: &InsertStmt, database: &str, table: &str) {
+        let (database, table) = (
+            tidb_mysql::to_lowercase(database),
+            tidb_mysql::to_lowercase(table),
+        );
+        let mut append = |privilege, command: &'static str| {
+            let error = VisitAuthError::TableAccessDenied { command, table: table.clone().into() };
+            self.append_visit_info(privilege, database.clone(), table.clone(), error);
+        };
+        append(tidb_mysql::InsertPriv, "INSERT");
+        if insert.replace {
+            append(tidb_mysql::DeletePriv, "DELETE");
+        } else if !insert.on_duplicate.is_empty() {
+            append(tidb_mysql::UpdatePriv, "UPDATE");
+        }
+    }
+
     /// Go `PlanBuilder.buildInsert`. The callbacks supply `DoOptimize` and
     /// `Insert.BuildOnInsertFKTriggers` session services; neither builds the
     /// source AST. All expression and query building uses this receiver.

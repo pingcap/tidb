@@ -34,7 +34,6 @@
 //!
 //! Narrowings, each named at its own definition site:
 //! - [`RegionCache`] `// boundary:` `tikv.Storage`/`tikv.RegionCache`.
-//! - [`find_primary_index`] `// boundary:` `pkg/table/tables.FindPrimaryIndex`.
 //! - [`TimeUnitType`] `// boundary:` `pkg/parser/ast.TimeUnitType`, not yet in
 //!   `tidb-ast`.
 //! - [`eval_expire_time`] carries two further boundaries at its own definition:
@@ -62,8 +61,9 @@ use tidb_exprstatic::ExprContext;
 use tidb_expr::column_resolver::ZonedNoResolver;
 use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions, SimpleExprError};
 use tidb_expr::eval_expression_once;
-use tidb_exprctx::{Columns, ErrorLevel, EvalError};
+use tidb_exprctx::{Columns, Level, EvalError};
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, PartitionDefinition, SchemaState, TableInfo};
+use tidb_table::tables::scan_from_infos::find_primary_index;
 use tidb_tablecodec::table_key;
 use tidb_kv::Key;
 
@@ -118,16 +118,6 @@ pub fn get_table_key_columns(tbl: &TableInfo) -> Result<(Vec<ColumnInfo>, Vec<Fi
     let extra_handle_col_info = ColumnInfo::new_extra_handle_col_info();
     let field_type = extra_handle_col_info.field_type.clone();
     Ok((vec![extra_handle_col_info], vec![field_type]))
-}
-
-/// `// boundary:` `pkg/table/tables.FindPrimaryIndex`.
-///
-/// `pkg/table/tables` is not transcreated, and `table.go` calls exactly this
-/// one function from it: the first index flagged primary, or none.
-fn find_primary_index(tbl: &TableInfo) -> Option<GoShared<IndexInfo>> {
-    (0..tbl.indices.len())
-        .filter_map(|i| tbl.indices.get(i))
-        .find(|idx| idx.read().primary)
 }
 
 /// Go `ScanRange`: the range to scan, `[Start, End)`.
@@ -1519,12 +1509,12 @@ impl Columns for StaticNoColumns {
         self.0.clone()
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
-        ErrorLevel::Error
+    fn truncate_level(&self) -> Level {
+        Level::Error
     }
 
-    fn division_by_zero_level(&self) -> ErrorLevel {
-        ErrorLevel::Error
+    fn division_by_zero_level(&self) -> Level {
+        Level::Error
     }
 }
 

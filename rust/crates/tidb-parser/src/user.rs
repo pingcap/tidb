@@ -26,49 +26,8 @@ use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
 
-#[derive(Clone, Copy)]
-enum UserDdlKind {
-    Create,
-    Alter,
-    Rename,
-    Drop,
-}
-
 impl<'sql> Parser<'sql> {
-    /// Recognizes the complete account-owned DDL prefixes. Keeping the
-    /// classifier here lets the statement root retain only dispatch while the
-    /// Go-owned leaf controls every token after the statement leader.
-    pub(crate) fn is_user_ddl_statement(&self) -> bool {
-        self.user_ddl_kind().is_some()
-    }
-
-    pub(crate) fn parse_user_ddl_statement(&mut self) -> PResult<AdminStmt> {
-        match self
-            .user_ddl_kind()
-            .ok_or_else(|| self.err_here("expected account DDL statement"))?
-        {
-            UserDdlKind::Create => self.parse_create_user_or_role(),
-            UserDdlKind::Alter => Ok(AdminStmt::AlterUser(Box::new(parse_alter_user(self)?))),
-            UserDdlKind::Rename => self.parse_rename_user(),
-            UserDdlKind::Drop => self.parse_drop_user_or_role(),
-        }
-    }
-
-    fn user_ddl_kind(&self) -> Option<UserDdlKind> {
-        if self.is_kw(kw::CREATE) && (self.is_kw_at(1, kw::USER) || self.is_kw_at(1, kw::ROLE)) {
-            Some(UserDdlKind::Create)
-        } else if self.is_kw(kw::ALTER) && self.is_kw_at(1, kw::USER) {
-            Some(UserDdlKind::Alter)
-        } else if self.is_kw(kw::RENAME) && self.is_kw_at(1, kw::USER) {
-            Some(UserDdlKind::Rename)
-        } else if self.is_kw(kw::DROP) && (self.is_kw_at(1, kw::USER) || self.is_kw_at(1, kw::ROLE)) {
-            Some(UserDdlKind::Drop)
-        } else {
-            None
-        }
-    }
-
-    fn parse_create_user_or_role(&mut self) -> PResult<AdminStmt> {
+    pub(crate) fn parse_create_user_or_role(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::CREATE)?;
         if self.is_kw(kw::ROLE) {
             self.advance();
@@ -125,7 +84,7 @@ impl<'sql> Parser<'sql> {
         })
     }
 
-    fn parse_rename_user(&mut self) -> PResult<AdminStmt> {
+    pub(crate) fn parse_rename_user_stmt(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::RENAME)?;
         self.expect_kw(kw::USER)?;
         let mut pairs = Vec::new();
@@ -142,7 +101,7 @@ impl<'sql> Parser<'sql> {
         Ok(AdminStmt::RenameUser { pairs })
     }
 
-    fn parse_drop_user_or_role(&mut self) -> PResult<AdminStmt> {
+    pub(crate) fn parse_drop_user_or_role(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::DROP)?;
         let is_role = if self.is_kw(kw::ROLE) {
             self.advance();
@@ -427,7 +386,7 @@ pub(crate) fn parse_show_create_user(parser: &mut Parser) -> PResult<UserSpec> {
     parser.parse_user_spec()
 }
 
-pub(crate) fn parse_alter_user(parser: &mut Parser) -> PResult<AlterUserStmt> {
+pub(crate) fn parse_alter_user_stmt(parser: &mut Parser) -> PResult<AlterUserStmt> {
     parser.expect_kw(kw::ALTER)?;
     parser.expect_kw(kw::USER)?;
     let if_exists = parser.parse_if_exists()?;

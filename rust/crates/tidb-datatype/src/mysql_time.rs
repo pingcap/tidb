@@ -189,6 +189,17 @@ pub fn truncate_datetime_fraction<TZ: TimeZone>(
 }
 
 impl Time {
+    /// Go's repeated rule "Truncate hh:mm:ss part if the type is Date": this
+    /// time as a value of `kind`.
+    #[must_use]
+    pub fn truncated_for(mut self, kind: TimeType) -> Self {
+        if kind == TimeType::Date {
+            let core = self.core_time();
+            self.set_core_time(CoreTime::from_date(core.year() as u16, core.month(), core.day(), 0, 0, 0, 0));
+        }
+        self
+    }
+
     /// Constructs a temporal value from its internal calendar fields.
     pub fn new(core: CoreTime, kind: TimeType, fsp: i64) -> Result<Self, TimeError> {
         let fsp = if kind == TimeType::Date {

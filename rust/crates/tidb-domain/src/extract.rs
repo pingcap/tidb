@@ -402,17 +402,6 @@ fn decode_binary_plan(sctx: &ExtractSeams<'_>, b_plan: &str) -> Result<String, P
     Ok(plan.trim_matches('\n').to_owned())
 }
 
-/// The archive the extract task writes, buffered until Go's deferred close.
-struct ArchiveWriter(tidb_replayer::zip::ZipWriter<Vec<u8>>);
-
-impl DumpArchiveWriter for ArchiveWriter {
-    fn create_file(&mut self, name: &str, contents: &[u8]) -> Result<(), PlanReplayerError> {
-        self.0
-            .create_file(name, contents)
-            .map_err(|error| PlanReplayerError::Other(error.to_string()))
-    }
-}
-
 /// Go `dumpExtractPlanPackage` will dump the information about sqls
 /// collected in stmt_summary_history.
 fn dump_extract_plan_package(
@@ -421,7 +410,8 @@ fn dump_extract_plan_package(
     p: &ExtractPlanPackage,
 ) -> Result<String, PlanReplayerError> {
     let (mut f, name) = generate_extract_file()?;
-    let mut zw = ArchiveWriter(tidb_replayer::zip::ZipWriter::new(Vec::new()));
+    let mut archive = tidb_replayer::zip::ZipWriter::new(Vec::new());
+    let zw: &mut dyn DumpArchiveWriter = &mut archive;
     let result = (|| -> Result<(), PlanReplayerError> {
         // Dump config
         zw.create_file(
@@ -434,9 +424,9 @@ fn dump_extract_plan_package(
             build_meta_txt().as_bytes(),
         )?;
         // dump extract plan task meta
-        dump_extract_meta(task, &mut zw)?;
+        dump_extract_meta(task, zw)?;
         // Dump Schema and View
-        dump_schemas(&p.tables, &mut zw, sctx.sql)?;
+        dump_schemas(&p.tables, zw, sctx.sql)?;
         // Dump tables tiflash replicas
         zw.create_file(
             dump_file::PLAN_REPLAYER_TIFLASH_REPLICAS_FILE,
@@ -450,13 +440,13 @@ fn dump_extract_plan_package(
             flat_toml(&variables).as_bytes(),
         )?;
         // Dump global bindings
-        dump_global_bindings(sctx.sql, &mut zw)?;
+        dump_global_bindings(sctx.sql, zw)?;
         // Dump stats
         if !task.skip_stats {
-            dump_stats(sctx.stats, &p.tables, &mut zw)?;
+            dump_stats(sctx.stats, &p.tables, zw)?;
         }
         // Dump sqls and plan
-        dump_sql_records(&p.records, &mut zw)
+        dump_sql_records(&p.records, zw)
     })();
     if let Err(error) = &result {
         tidb_logutil::bg_logger().error(
@@ -466,8 +456,8 @@ fn dump_extract_plan_package(
     }
     // Go's deferred `zw.Close` and `f.Close`.
     let mut bytes = Vec::new();
-    match zw.0.close() {
-        Ok(()) => bytes = zw.0.into_inner(),
+    match archive.close() {
+        Ok(()) => bytes = archive.into_inner(),
         Err(error) => tidb_logutil::bg_logger().warn(
             "close zip writer failed",
             &[

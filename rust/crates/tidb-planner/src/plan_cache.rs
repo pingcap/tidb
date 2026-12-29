@@ -533,10 +533,10 @@ pub struct CachedPlan {
     /// execution and reused by every later one of this entry. A new plan
     /// (Go clears it on a schema change) starts empty.
     column_infos: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
-    /// The statement as the preprocessor walked it, with what the walk
-    /// returned, for an execution to reuse instead of walking it again (Go
-    /// preprocesses a prepared statement once, and again only when the
-    /// schema changed). A new plan starts empty.
+    /// What the preprocessor's walk of the statement returned, for an
+    /// execution to reuse instead of walking it again (Go preprocesses a
+    /// prepared statement once, and again only when the schema changed). A
+    /// new plan starts empty.
     preprocessed: std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
     /// Go `PlanCacheValue.maskingPolicyChecks`: the planning statement's
     /// `StmtCtx.MaskingPolicyChecks`, checked again by each reuse.
@@ -650,7 +650,7 @@ pub struct CachedPlanParts<'a> {
     pub physical: &'a mut std::sync::Arc<PhysicalPlan>,
     /// Go `PlanCacheStmt.NormalizedPlan` / `PlanDigest`, once computed.
     pub digest: &'a std::sync::Arc<std::sync::OnceLock<std::sync::Arc<tidb_stmtctx::process_plan::CachedPlanFacts>>>,
-    /// The preprocessed statement's slot.
+    /// The slot of the statement's preprocessor result.
     pub preprocessed: &'a tidb_planner_core_operator_physicalop::ExecMemo,
     /// Go `PlanCacheStmt.PointGet.ColumnInfos`' slot.
     pub column_infos: &'a std::sync::Arc<tidb_planner_core_operator_physicalop::ExecMemo>,
@@ -704,30 +704,15 @@ pub fn cached_physical_query_plan(
         return Ok(None);
     }
     ctx.start_prepared_range_tracking();
-    // Go `optimize` tries `TryFastPlan` before the optimizer, for a cached
-    // statement too; the point plan keeps its parameter markers
-    // (`HandleConstant` / `IndexConstants`) so a hit rebuilds its keys.
-    let fast = match query {
-        tidb_ast::QueryStmt::Select(select) if ctx.isolation_read_contains_tikv() => {
-            crate::point_get_plan::try_fast_plan(select, catalog, current_database, ctx)?
-        }
-        tidb_ast::QueryStmt::Select(_) | tidb_ast::QueryStmt::SetOpr(_) => None,
+    let state = crate::optimize::PlanState::default();
+    let parts = crate::optimize::BuilderParts {
+        use_plan_cache: true,
+        ..state.parts(hooks, catalog, current_database, ctx)
     };
-    let physical = match fast {
-        Some(physical) => physical,
-        None => {
-            // Go `generateNewPlan` -> `Optimize`'s warm-up (`optimize.go:361`).
-            ctx.advise_txn_warmup();
-            let state = crate::optimize::PlanState::default();
-            let parts = crate::optimize::BuilderParts {
-                use_plan_cache: true,
-                ..state.parts(hooks, catalog, current_database, ctx)
-            };
-            crate::optimize::optimize_query(&parts, query, crate::optimize::BuildVisits::Check)
-                .map_err(crate::optimize::planner_error_to_driver)?
-                .1
-        }
-    };
+    // Go `generateNewPlan` -> `OptimizeAstNodeNoCache`. A fast plan keeps its
+    // parameter markers (`HandleConstant` / `IndexConstants`), so a hit
+    // rebuilds its keys.
+    let physical = crate::optimize::optimize_query_stmt(&parts, query)?;
     if ctx.skip_plan_cache() {
         return Ok(Some((physical, false)));
     }
@@ -1414,6 +1399,10 @@ pub struct PlanCacheStmt {
     /// The schema version at which none of the tables' databases was
     /// read-only.
     writable_schema_version: std::sync::atomic::AtomicU64,
+    /// Whether an entry's rebuild evaluated an expression that needs the
+    /// executing statement (`a >= ? - ?`): [`Self::bind_cached_for_statement`]
+    /// has none, so it leaves the lookup to [`Self::bind_for_statement`].
+    rebuild_needs_statement: std::sync::atomic::AtomicBool,
 }
 
 /// What planning a statement for the plan cache warned of, for the statement
@@ -1484,6 +1473,7 @@ impl PlanCacheStmt {
             last_limit_values: tidb_goruntime::sync::Mutex::default(),
             resolved_tables: tidb_goruntime::sync::Mutex::default(),
             writable_schema_version: std::sync::atomic::AtomicU64::new(u64::MAX),
+            rebuild_needs_statement: std::sync::atomic::AtomicBool::new(false),
             cache_key: statement_key(current_database, &stmt.restore()).into(),
             table_names,
             contains_sequence_functions: crate::plan_cache_utils::statement_contains_sequence_functions(stmt),
@@ -1680,37 +1670,7 @@ impl PlanCacheStmt {
         }
         let parameters: Arc<[Datum]> = Arc::from(values);
         let rebound = match cached {
-            Some(plan) => {
-                let Ok(mut guard) = plan.lock() else {
-                    return Ok(None);
-                };
-                // Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`,
-                // read under the entry's lock (the entry is shared by every
-                // session: no count is taken on its checks).
-                if !guard.masking_policy_checks.is_empty() {
-                    let Some(ctx) = ctx else {
-                        return Ok(None);
-                    };
-                    crate::masking_policy_restrict::check_cached_masking_policy_access(
-                        catalog,
-                        ctx,
-                        &guard.masking_policy_checks,
-                    )
-                    .map_err(crate::optimize::planner_error_to_driver)?;
-                }
-                let generation = guard.bind(values, ctx);
-                drop(guard);
-                match generation {
-                    Ok(generation) => Some((plan, generation)),
-                    // Every hit rebuilds each range from its access
-                    // conditions, so a partially rebuilt entry is safe to
-                    // keep, as Go keeps it.
-                    Err(failure) if failure.replan(ctx) => None,
-                    // A context-free lookup leaves the entry for the bind
-                    // that carries the statement.
-                    Err(_) => return Ok(None),
-                }
-            }
+            Some(plan) => self.adjust_cached_plan(plan, values, catalog, ctx)?,
             None => None,
         };
         if let Some((cached_plan, generation)) = rebound {
@@ -1754,6 +1714,56 @@ impl PlanCacheStmt {
             },
             reads_masked_column: ctx.reads_masked_column(),
         }))
+    }
+
+    /// Go `adjustCachedPlan`: `checkCachedMaskingPolicyAccess`, then
+    /// `RebuildPlan4CachedPlan` in place. The entry and its generation, or
+    /// `None` when a new plan replaces it; a lookup without a statement
+    /// context also answers `None` for an entry that needs one, and leaves it
+    /// for the bind that carries the statement.
+    ///
+    /// # Errors
+    ///
+    /// The masking policy's refusal.
+    fn adjust_cached_plan(
+        &self,
+        plan: Arc<Mutex<CachedPlan>>,
+        values: &[Datum],
+        catalog: &SessionExtendedInfoSchema,
+        ctx: Option<&StmtContext>,
+    ) -> Result<Option<(Arc<Mutex<CachedPlan>>, u64)>, DriverError> {
+        let Ok(mut guard) = plan.lock() else {
+            return Ok(None);
+        };
+        // Read under the entry's lock (the entry is shared by every session:
+        // no count is taken on its checks).
+        if !guard.masking_policy_checks.is_empty() {
+            let Some(ctx) = ctx else {
+                return Ok(None);
+            };
+            crate::masking_policy_restrict::check_cached_masking_policy_access(
+                catalog,
+                ctx,
+                &guard.masking_policy_checks,
+            )
+            .map_err(crate::optimize::planner_error_to_driver)?;
+        }
+        let bound = guard.bind(values, ctx);
+        drop(guard);
+        match bound {
+            Ok(generation) => Ok(Some((plan, generation))),
+            // Every hit rebuilds each range from its access conditions, so a
+            // partially rebuilt entry is safe to keep, as Go keeps it.
+            Err(failure) => {
+                if failure == crate::plan_cache_rebuild::CachedPlanBindFailure::NeedsStatement {
+                    self.rebuild_needs_statement.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Some(ctx) = ctx {
+                    failure.warn(ctx);
+                }
+                Ok(None)
+            }
+        }
     }
 }
 
@@ -1825,40 +1835,16 @@ pub fn cached_dml_physical_plan(
     let Stmt::Dml(dml) = statement else {
         return Ok(None);
     };
-    if let tidb_ast::DmlStmt::Insert(insert) = dml.as_ref() {
-        ctx.start_prepared_range_tracking();
-        // Go `generateNewPlan` -> `Optimize`'s warm-up: an INSERT has no fast
-        // plan (`optimize.go:361`).
-        ctx.advise_txn_warmup();
-        let (built, _, _, table_mode_check_tables) =
-            crate::statement_plan::insert_plan(hooks, insert, catalog, current_database, ctx, true)
-                .map_err(crate::optimize::planner_error_to_driver)?;
-        // Go `generateNewPlan` -> `Optimize` -> `CheckTableMode`'s view tables.
-        crate::privilege_check::check_table_mode_check_tables(&table_mode_check_tables)?;
-        let mut root = built;
-        hooks.prepare_plan(&mut root, ctx)?;
-        if ctx.skip_plan_cache() {
-            return Ok(Some((root, false)));
-        }
-        let cacheable = keeps_plan(&root, ctx, cacheability);
-        return Ok(Some((root, cacheable)));
-    }
-    let write = match dml.as_ref() {
-        tidb_ast::DmlStmt::Update(update) => crate::dml_optimize::MultiDmlRef::Update(update.as_ref()),
-        tidb_ast::DmlStmt::Delete(delete) => crate::dml_optimize::MultiDmlRef::Delete(delete.as_ref()),
-        _ => return Ok(None),
-    };
     ctx.start_prepared_range_tracking();
     let state = crate::optimize::PlanState::default();
     let parts = crate::optimize::BuilderParts {
         use_plan_cache: true,
         ..state.parts(hooks, catalog, current_database, ctx)
     };
-    let root = crate::dml_optimize::optimize_dml(&parts, write, crate::optimize::BuildVisits::Check)?;
-    if ctx.skip_plan_cache() {
-        return Ok(Some((root, false)));
-    }
-    let cacheable = keeps_plan(&root, ctx, cacheability);
+    let Some(root) = crate::dml_optimize::optimize_write(&parts, dml, crate::optimize::BuildVisits::Check)? else {
+        return Ok(None);
+    };
+    let cacheable = !ctx.skip_plan_cache() && keeps_plan(&root, ctx, cacheability);
     Ok(Some((root, cacheable)))
 }
 
@@ -1998,6 +1984,9 @@ impl PlanCacheStmt {
         environment: &Arc<PreparedPlanCacheEnvironment>,
         statement: &Stmt,
     ) -> Option<PlanCacheExecution> {
+        if self.rebuild_needs_statement.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
         self.bind_inner(
             hooks,
             cache,

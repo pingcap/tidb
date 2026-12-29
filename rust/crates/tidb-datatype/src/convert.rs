@@ -1037,7 +1037,7 @@ pub fn number_to_duration(
     ))
 }
 
-fn converted_result<T>(result: Result<T, (T, ScalarConversionError)>) -> Converted<T> {
+pub(crate) fn converted_result<T>(result: Result<T, (T, ScalarConversionError)>) -> Converted<T> {
     match result {
         Ok(value) => Converted::exact(value),
         Err((value, error)) => Converted {
@@ -1229,7 +1229,7 @@ pub(crate) fn json_to_float_reported(
 /// value beside the error, so `'1,999.00'` converts to `1`, not to `0`.
 ///
 /// The whole rule -- prefix acceptance, the fixed word buffer, and the
-/// `MaxInt32/2` exponent clamp -- lives in [`Decimal::parse_mysql`], which is
+/// `MaxInt32/2` exponent clamp -- lives in [`Decimal::from_string`], which is
 /// the byte-for-byte transcreation of `FromString`. This function only maps its
 /// error disposition onto the conversion event. It deliberately does NOT expand
 /// the exponent into a digit string first: `convert_scientific_notation` is the
@@ -1239,10 +1239,10 @@ pub(crate) fn json_to_float_reported(
 /// 9.2-exabyte allocation instead of Go's clamped 81 nines plus `ErrOverflow`.
 pub(crate) fn decimal_from_text(text: impl AsRef<[u8]>) -> Converted<Decimal> {
     let text = text.as_ref();
-    let (value, error) = Decimal::parse_mysql(text);
+    let (value, error) = Decimal::from_string(text);
     let event = match error {
         None => None,
-        Some(crate::DecimalParseError::Overflow) => Some(ScalarConversionEvent::Overflow(
+        Some(crate::DecimalError::Overflow) => Some(ScalarConversionEvent::Overflow(
             overflow(String::from_utf8_lossy(text), FieldTypeCode::NewDecimal),
         )),
         Some(_) => Some(ScalarConversionEvent::Truncated),
@@ -1315,9 +1315,6 @@ pub(crate) fn decimal_conversion_error(
     input: &[u8],
 ) -> tidb_terror::TerrorError {
     match error {
-        crate::DecimalError::Truncated => crate::types_errors::ERR_TRUNCATED.clone(),
-        crate::DecimalError::Overflow => crate::types_errors::ERR_OVERFLOW.clone(),
-        crate::DecimalError::BadNumber => crate::types_errors::ERR_BAD_NUMBER.clone(),
         crate::DecimalError::TruncatedWrongValue => {
             let input = &input[input
                 .iter()
@@ -1330,6 +1327,7 @@ pub(crate) fn decimal_conversion_error(
             };
             tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.generate(crate::types_errors::truncated_wrong_value_text("DECIMAL", String::from_utf8_lossy(input)))
         }
+        error => error.to_error(),
     }
 }
 
@@ -2098,7 +2096,7 @@ mod tests {
             scalar_to_string(ScalarStringValue::Duration(duration)).unwrap(),
             "11:11:11.999999"
         );
-        let decimal = Decimal::from_signed_literal("3.14159");
+        let decimal = Decimal::from_literal("3.14159");
         assert_eq!(
             scalar_to_string(ScalarStringValue::Decimal(&decimal)).unwrap(),
             "3.14159"

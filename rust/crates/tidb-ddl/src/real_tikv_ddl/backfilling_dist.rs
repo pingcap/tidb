@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go distributed backfill over the owner's native store and session pool.
+use tidb_dxf_handle::RecordedObjStore;
 use super::*;
 use crate::backfilling_dist_executor::{
     BackfillSubTaskMeta, BackfillTaskMeta, decode_backfill_sub_task_meta,
@@ -844,34 +845,6 @@ fn task_indexes(table: &tidb_model::TableInfo, meta: &BackfillTaskMeta) -> Vec<t
         .collect()
 }
 
-/// Go `handle.NewObjStoreWithRecording` and its deferred merge into the
-/// subtask summary and the meter recorder.
-struct RecordedObjStore {
-    store: Arc<dyn tidb_objstore::storeapi::Storage>,
-    rec: Arc<tidb_objstore_recording::AccessStats>,
-    summary: Arc<SubtaskSummary>,
-    meter_rec: Arc<tidb_dxf_metering::Recorder>,
-}
-
-impl RecordedObjStore {
-    fn new(
-        ctx: &Context,
-        uri: &str,
-        summary: &Arc<SubtaskSummary>,
-        meter_rec: Arc<tidb_dxf_metering::Recorder>,
-    ) -> Result<Self, Error> {
-        let (rec, store) = tidb_dxf_handle::new_obj_store_with_recording(ctx, uri).map_err(plain)?;
-        Ok(Self { store, rec, summary: Arc::clone(summary), meter_rec })
-    }
-}
-
-impl Drop for RecordedObjStore {
-    fn drop(&mut self) {
-        self.summary.merge_obj_store_requests(&self.rec.requests);
-        self.meter_rec.merge_obj_store_access(&self.rec);
-    }
-}
-
 fn read_external_with<'a>(
     ctx: &Context,
     store: &'a dyn tidb_objstore::storeapi::Storage,
@@ -908,7 +881,7 @@ impl<S: StoreClient> StepExecutor for MergeSortStepExecutor<S> {
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("merge sort executor run subtask", &[]);
         let _ = &self.ddl;
-        let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, self.get_meter_recorder())?;
+        let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, self.get_meter_recorder()).map_err(plain)?;
         let obj_store = Arc::clone(&recorded.store);
         let read = read_external_with(ctx, obj_store.as_ref());
         let mut sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
@@ -1042,7 +1015,7 @@ impl<S: StoreClient> StepExecutor for CloudImportStepExecutor<S> {
     fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> tidb_dxf_execute::Result<()> {
         tidb_ddl_logutil::ddl_logger().info("cloud import executor run subtask", &[]);
         let meter_rec = self.get_meter_recorder();
-        let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, Arc::clone(&meter_rec))?;
+        let recorded = RecordedObjStore::new(ctx, &self.cloud_store_uri, &self.summary, Arc::clone(&meter_rec)).map_err(plain)?;
         let obj_store = Arc::clone(&recorded.store);
         let read = read_external_with(ctx, obj_store.as_ref());
         let sm = decode_backfill_sub_task_meta(&subtask.meta, Some(&read))?;
@@ -1844,7 +1817,7 @@ impl<S: StoreClient> StepExecutor for ReadIndexStepExecutor<S> {
         tidb_ddl_logutil::ddl_logger()
             .info("read index executor run subtask", &[tidb_log::Field::new("use cloud", tidb_log::Value::Bool(global_sort))]);
         let recorded = if global_sort {
-            Some(RecordedObjStore::new(ctx, &meta.cloud_storage_uri, &self.summary, self.get_meter_recorder())?)
+            Some(RecordedObjStore::new(ctx, &meta.cloud_storage_uri, &self.summary, self.get_meter_recorder()).map_err(plain)?)
         } else {
             None
         };

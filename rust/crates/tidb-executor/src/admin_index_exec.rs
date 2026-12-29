@@ -758,11 +758,11 @@ impl CleanupIndexExec {
                     self.idx_values.push((handle.clone(), physical_id, Vec::new()));
                     self.idx_values.len() - 1
                 });
-                self.idx_values[at].2.push(idx_vals.clone());
                 let (idx_key, _) = self
                     .table
-                    .gen_index_key(self.index.read().id, idx_vals, Some(&handle), physical_id, &zone)
+                    .gen_index_key(self.index.read().id, &idx_vals, Some(&handle), physical_id, &zone)
                     .map_err(kv_error)?;
+                self.idx_values[at].2.push(idx_vals);
                 self.scan_row_cnt += 1;
                 self.last_idx_key = idx_key;
                 if self.scan_row_cnt >= self.batch_size {
@@ -798,7 +798,7 @@ impl CleanupIndexExec {
             for handle_idx_vals in group {
                 let (idx_key, _) = self
                     .table
-                    .gen_index_key(self.index.read().id, handle_idx_vals.clone(), Some(handle), *physical_id, &zone)
+                    .gen_index_key(self.index.read().id, handle_idx_vals, Some(handle), *physical_id, &zone)
                     .map_err(kv_error)?;
                 store.delete(Key::from_bytes(idx_key)).map_err(storage_error)?;
                 self.remove_cnt += 1;

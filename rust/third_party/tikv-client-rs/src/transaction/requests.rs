@@ -4034,7 +4034,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .keys,
-            [b"batch-bucket-a".to_vec(), b"batch-bucket-b".to_vec()]
+            [codec.encode_key(b"batch-bucket-a"), codec.encode_key(b"batch-bucket-b")]
         );
 
         let mut malformed_response = crate::proto::coprocessor::Response {

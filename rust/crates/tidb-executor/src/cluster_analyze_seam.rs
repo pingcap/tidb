@@ -65,7 +65,7 @@ use tidb_store_driver_txn::transaction::TikvStorage;
 use tidb_sqlkiller::SqlKiller;
 
 use crate::real_tikv_analyze::cluster_analyze_error;
-use tidb_stats_handle_storage::stats_read_writer::StatsSessionPool;
+use tidb_stats_handle_storage::stats_read_writer::{new_analyze_storage, StatsSessionPool};
 use tidb_terror::MysqlError;
 
 /// This node's one route to the cluster's stored statistics.
@@ -235,7 +235,7 @@ where
             &self.opener,
             plan,
             vars,
-            &self.stats,
+            &*self.stats,
             approximate_counts,
             resource_group,
             self.timeout,
@@ -293,6 +293,52 @@ where
         // failure: the rows are durable either way.
         self.refresh_stats(physical_ids.to_vec(), &[], stats_pool)
             .map_err(MysqlError::unknown)
+    }
+}
+
+/// The analyzer of Go's `analyze.NewHandleWithoutCache`: a session without a
+/// domain, such as one of another keyspace, reads the statistics in the
+/// storage and loads the new ones into no cache, so a node that needs them at
+/// once must load them.
+pub struct ClusterAnalyzeWithoutCache<S: StoreClient> {
+    opener: Arc<TikvStorage<S>>,
+    timeout: Duration,
+    stats_lease: Duration,
+}
+
+impl<S: StoreClient> ClusterAnalyzeWithoutCache<S> {
+    /// The analyzer of the tables in the store of `opener`.
+    #[must_use]
+    pub fn new(opener: Arc<TikvStorage<S>>, timeout: Duration, stats_lease: Duration) -> Self {
+        Self { opener, timeout, stats_lease }
+    }
+}
+
+impl<S: StoreClient> ClusterAnalyze for ClusterAnalyzeWithoutCache<S> {
+    fn execute(
+        &self,
+        plan: &tidb_planner::plan_builder::analyze::Analyze,
+        vars: &AnalyzeStatement,
+        resource_group: &str,
+        approximate_counts: &dyn ApproximateTableCountProvider,
+        killer: &SqlKiller,
+        jobs: &dyn AnalyzeJobLifecycle,
+        stats_pool: &dyn StatsSessionPool,
+    ) -> Result<AnalyzeExecReport, MysqlError> {
+        analyze_exec_next(
+            &self.opener,
+            plan,
+            vars,
+            &new_analyze_storage(stats_pool, self.stats_lease),
+            approximate_counts,
+            resource_group,
+            self.timeout,
+            self.stats_lease,
+            killer,
+            jobs,
+            stats_pool,
+        )
+        .map_err(cluster_analyze_error)
     }
 }
 

@@ -99,7 +99,7 @@ fn generate_plans_in(
                 plan_digest: gened_plan.plan_digest.clone(),
                 ..Binding::default()
             };
-            prepare_hints(sctx, &mut binding)?;
+            prepare_hints(&mut binding, &mut |sql| check_binding_validation(sctx, sql))?;
             plans.push(BindingPlanInfo {
                 binding,
                 plan: gened_plan.plan_text(),
@@ -110,17 +110,16 @@ fn generate_plans_in(
     Ok(())
 }
 
-/// Go `prepareHints` (`binding.go`) for a binding built in code or read from
-/// storage: its hints,
-/// tables and digests from its bind SQL, which must still plan.
+/// Go `prepareHints` (`binding.go`): the binding's hints, tables and digest
+/// from its bind SQL, which `check_binding_validation` plans.
 ///
 /// # Errors
 ///
-/// The bind SQL does not parse, or does not plan.
-pub fn prepare_hints<R>(sctx: &mut R, binding: &mut Binding) -> Result<(), DriverError>
-where
-    R: crate::binding_utils::InternalSqlRunner + ?Sized,
-{
+/// The bind SQL does not parse, does not plan, or has only invalid hints.
+pub fn prepare_hints(
+    binding: &mut Binding,
+    check_binding_validation: &mut dyn FnMut(&str) -> Result<(), DriverError>,
+) -> Result<(), DriverError> {
     if binding.status == crate::binding::STATUS_DELETED {
         return Ok(());
     }
@@ -133,10 +132,18 @@ where
         tidb_hint::parse_hints_set(&binding.bind_sql, &binding.charset, &binding.collation, db_name)
             .map_err(plain_error)?;
     if !is_cross_db && !has_param(&stmt) {
-        check_binding_validation(sctx, &binding.bind_sql)?;
+        check_binding_validation(&binding.bind_sql)?;
     }
-    // A totally invalid hint escalates its warning to an error.
-    if hints_set.restore().is_empty() {
+    binding.hints = valid_hints(hints_set, warns)?;
+    binding.no_db_digest = crate::binding::no_db_digest(&stmt);
+    binding.table_names = table_names;
+    Ok(())
+}
+
+/// `hints`, unless all of them were invalid: the first warning about them is
+/// an error then.
+fn valid_hints(hints: tidb_hint::HintsSet, warns: Vec<tidb_parser::HintDiagnostic>) -> Result<tidb_hint::HintsSet, DriverError> {
+    if hints.restore().is_empty() {
         if let Some(warn) = warns.into_iter().next() {
             return Err(match warn.terror {
                 Some(terror) => DriverError::from(terror.gen_with_stack(warn.body())),
@@ -144,15 +151,22 @@ where
             });
         }
     }
-    binding.hints = hints_set;
-    binding.no_db_digest = crate::binding::no_db_digest(&stmt);
-    binding.table_names = table_names;
-    Ok(())
+    Ok(hints)
+}
+
+/// Go `checkHintedSQL` (`planbuilder.go`): `sql`'s hints as they were written.
+///
+/// # Errors
+///
+/// `sql` does not parse, or has only invalid hints.
+pub fn check_hinted_sql(sql: &str, charset: &str, collation: &str, db: &str) -> Result<(), DriverError> {
+    let (hints, _, warns) = tidb_hint::parse_hints_set(sql, charset, collation, db).map_err(plain_error)?;
+    valid_hints(hints, warns).map(|_| ())
 }
 
 /// Go `checkBindingValidation` (`binding.go`): `EXPLAIN FORMAT='hint'` of the
 /// bind SQL, an internal statement planned without bindings.
-fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
+pub(crate) fn check_binding_validation<R>(sctx: &mut R, binding_sql: &str) -> Result<(), DriverError>
 where
     R: crate::binding_utils::InternalSqlRunner + ?Sized,
 {
@@ -338,6 +352,9 @@ fn generate_plan_with_sctx(
     sctx.set_current_db(default_schema);
     sctx.set_cost_model_version(2); // cost factors only work on cost model v2
     let (vars, fixes) = sctx.record_relevant_opt_vars_and_fixes(&stmt)?;
+    // The optimizer records every variable relevant to this statement; only
+    // tune the known ones.
+    let (vars, fixes) = explorable_vars_and_fixes(vars, fixes);
     let table_names = extract_select_table_names(default_schema, &stmt);
     // Enumerate all possible leading-2 table pairs.
     let mut possible_leading2 = Vec::with_capacity(8);
@@ -424,7 +441,8 @@ fn breadth_first_plan_search(
 }
 
 /// Go `genPlanUnderState`: a plan generated under `state`. The SQL is parsed
-/// again for every state, as Go does.
+/// again for every state: Go plans one tree for all, and leaves a state's
+/// `NO_DECORRELATE` hint in it for the states after it.
 fn gen_plan_under_state(
     sctx: &mut dyn PlanExploreSession,
     sql: &str,
@@ -432,9 +450,7 @@ fn gen_plan_under_state(
 ) -> Result<GenedPlan, DriverError> {
     let mut stmt = tidb_parser::parse(sql).map_err(|error| plain_error(error.message))?;
     for (var_name, value) in state.var_names.iter().zip(&state.var_values) {
-        if !GEN_PLAN_VARS.contains(&var_name.as_str()) {
-            return Err(plain_error(format!("unsupported variable {var_name} in plan generation")));
-        }
+        explore_var(var_name)?;
         sctx.set_opt_var(var_name, *value)?;
     }
 
@@ -506,91 +522,90 @@ fn gen_plan_under_state(
     })
 }
 
-/// The variables `genPlanUnderState` sets.
-const GEN_PLAN_VARS: &[&str] = &[
-    vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR,
-    vars::TIDB_OPT_INDEX_READER_COST_FACTOR,
-    vars::TIDB_OPT_TABLE_READER_COST_FACTOR,
-    vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR,
-    vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR,
-    vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR,
-    vars::TIDB_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR,
-    vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR,
-    vars::TIDB_OPT_INDEX_MERGE_COST_FACTOR,
-    vars::TIDB_OPT_SORT_COST_FACTOR,
-    vars::TIDB_OPT_TOP_N_COST_FACTOR,
-    vars::TIDB_OPT_LIMIT_COST_FACTOR,
-    vars::TIDB_OPT_STREAM_AGG_COST_FACTOR,
-    vars::TIDB_OPT_HASH_AGG_COST_FACTOR,
-    vars::TIDB_OPT_MERGE_JOIN_COST_FACTOR,
-    vars::TIDB_OPT_HASH_JOIN_COST_FACTOR,
-    vars::TIDB_OPT_INDEX_JOIN_COST_FACTOR,
-    vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO,
-    vars::TIDB_OPT_RISK_EQ_SKEW_RATIO,
-    vars::TIDB_OPT_RISK_GROUP_NDV_SKEW_RATIO,
-    vars::TIDB_OPT_RISK_RANGE_SKEW_RATIO,
-    vars::TIDB_OPT_PREFER_RANGE_SCAN,
-    vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT,
-    vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE,
-    vars::TIDB_OPT_SELECTIVITY_FACTOR,
-    vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS,
+/// Go `exploreVar`: how plan generation explores one optimizer variable, with
+/// its value in the start state.
+enum ExploreVar {
+    /// Go `costFactorVar`: each step adds a penalty of 5 times its current
+    /// value.
+    CostFactor(f64),
+    /// Go `ratioVar`: a ratio in [0, 1] where "<=0" means disabled; each step
+    /// increases it by 0.1.
+    Ratio(f64),
+    /// Go `switchVar`: an ON/OFF switch, which each step flips.
+    Switch(bool),
+}
+
+/// Go `exploreVars`: the optimizer variables plan generation knows how to
+/// tune. The optimizer may record more variables as relevant to a statement;
+/// those are left untouched.
+///
+/// `tidb_opt_always_keep_join_key` is recorded but deliberately not explored:
+/// it changes which join conditions the plan keeps, and the hints of a
+/// generated binding cannot reproduce that.
+const EXPLORE_VARS: &[(&str, ExploreVar)] = &[
+    (vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_INDEX_SCAN_COST_FACTOR)),
+    (vars::TIDB_OPT_INDEX_READER_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_INDEX_READER_COST_FACTOR)),
+    (vars::TIDB_OPT_TABLE_READER_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_TABLE_READER_COST_FACTOR)),
+    (vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_TABLE_FULL_SCAN_COST_FACTOR)),
+    (vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_TABLE_RANGE_SCAN_COST_FACTOR)),
+    (vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR)),
+    (vars::TIDB_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR)),
+    (vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_INDEX_LOOKUP_COST_FACTOR)),
+    (vars::TIDB_OPT_INDEX_MERGE_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_INDEX_MERGE_COST_FACTOR)),
+    (vars::TIDB_OPT_SORT_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_SORT_COST_FACTOR)),
+    (vars::TIDB_OPT_TOP_N_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_TOP_N_COST_FACTOR)),
+    (vars::TIDB_OPT_LIMIT_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_LIMIT_COST_FACTOR)),
+    (vars::TIDB_OPT_STREAM_AGG_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_STREAM_AGG_COST_FACTOR)),
+    (vars::TIDB_OPT_HASH_AGG_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_HASH_AGG_COST_FACTOR)),
+    (vars::TIDB_OPT_MERGE_JOIN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_MERGE_JOIN_COST_FACTOR)),
+    (vars::TIDB_OPT_HASH_JOIN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_HASH_JOIN_COST_FACTOR)),
+    (vars::TIDB_OPT_INDEX_JOIN_COST_FACTOR, ExploreVar::CostFactor(def::DEF_OPT_INDEX_JOIN_COST_FACTOR)),
+    (vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO, ExploreVar::Ratio(def::DEF_TIDB_OPT_ORDERING_IDX_SEL_RATIO)),
+    (vars::TIDB_OPT_RISK_EQ_SKEW_RATIO, ExploreVar::Ratio(def::DEF_OPT_RISK_EQ_SKEW_RATIO)),
+    (vars::TIDB_OPT_RISK_RANGE_SKEW_RATIO, ExploreVar::Ratio(def::DEF_OPT_RISK_RANGE_SKEW_RATIO)),
+    (vars::TIDB_OPT_RISK_GROUP_NDV_SKEW_RATIO, ExploreVar::Ratio(def::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO)),
+    (vars::TIDB_OPT_SELECTIVITY_FACTOR, ExploreVar::Ratio(def::DEF_OPT_SELECTIVITY_FACTOR)),
+    (vars::TIDB_OPT_PREFER_RANGE_SCAN, ExploreVar::Switch(def::DEF_OPT_PREFER_RANGE_SCAN)),
+    (vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT, ExploreVar::Switch(def::DEF_OPT_ENABLE_NO_DECORRELATE_IN_SELECT)),
+    (vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE, ExploreVar::Switch(def::DEF_OPT_ENABLE_SEMI_JOIN_REWRITE)),
+    (vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS, ExploreVar::Switch(def::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS)),
 ];
+
+/// The entry of `var_name` in [`EXPLORE_VARS`].
+fn explore_var(var_name: &str) -> Result<&'static ExploreVar, DriverError> {
+    EXPLORE_VARS
+        .iter()
+        .find(|(name, _)| *name == var_name)
+        .map(|(_, var)| var)
+        .ok_or_else(|| plain_error(format!("unsupported variable {var_name} in plan generation")))
+}
+
+/// Go `explorableFixes`: the fix controls plan generation knows how to tune,
+/// with their values in the start state.
+const EXPLORABLE_FIXES: &[(u64, &str)] =
+    &[(tidb_fixcontrol::FIX_44855, "OFF"), (tidb_fixcontrol::FIX_45132, "1000"), (tidb_fixcontrol::FIX_52869, "OFF")];
+
+/// Go `explorableVarsAndFixes`: drops the variables and fix controls that
+/// plan generation cannot tune.
+fn explorable_vars_and_fixes(mut vars: Vec<String>, mut fixes: Vec<u64>) -> (Vec<String>, Vec<u64>) {
+    vars.retain(|name| explore_var(name).is_ok());
+    fixes.retain(|id| EXPLORABLE_FIXES.iter().any(|(fix, _)| fix == id));
+    (vars, fixes)
+}
 
 /// Go `adjustVar`: the variable's next value in plan generation.
 fn adjust_var(var_name: &str, var_val: OptVarValue) -> Result<OptVarValue, DriverError> {
-    let unsupported = || plain_error(format!("unsupported variable {var_name} in plan generation"));
-    match var_name {
-        vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR
-        | vars::TIDB_OPT_INDEX_READER_COST_FACTOR
-        | vars::TIDB_OPT_TABLE_READER_COST_FACTOR
-        | vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR
-        | vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR
-        | vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR
-        | vars::TIDB_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR
-        | vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR
-        | vars::TIDB_OPT_INDEX_MERGE_COST_FACTOR
-        | vars::TIDB_OPT_SORT_COST_FACTOR
-        | vars::TIDB_OPT_TOP_N_COST_FACTOR
-        | vars::TIDB_OPT_LIMIT_COST_FACTOR
-        | vars::TIDB_OPT_STREAM_AGG_COST_FACTOR
-        | vars::TIDB_OPT_HASH_AGG_COST_FACTOR
-        | vars::TIDB_OPT_MERGE_JOIN_COST_FACTOR
-        | vars::TIDB_OPT_HASH_JOIN_COST_FACTOR
-        | vars::TIDB_OPT_INDEX_JOIN_COST_FACTOR => {
-            // Cost factors take a penalty of 5 times their current cost in
-            // each step.
-            let OptVarValue::Float(v) = var_val else { return Err(unsupported()) };
-            if v >= 1e6 {
-                return Ok(OptVarValue::Float(v)); // avoid too large a penalty
-            }
-            Ok(OptVarValue::Float(v * 5.0))
-        }
-        // Range [0, 1]; "<= 0" means disabled.
-        vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO
-        | vars::TIDB_OPT_RISK_EQ_SKEW_RATIO
-        | vars::TIDB_OPT_RISK_RANGE_SKEW_RATIO
-        | vars::TIDB_OPT_RISK_GROUP_NDV_SKEW_RATIO
-        | vars::TIDB_OPT_SELECTIVITY_FACTOR => {
-            let OptVarValue::Float(v) = var_val else { return Err(unsupported()) };
-            if v <= 0.0 {
-                return Ok(OptVarValue::Float(0.1));
-            } else if v + 0.1 > 1.0 {
-                return Ok(OptVarValue::Float(v));
-            }
-            // Increase 0.1 each step.
-            Ok(OptVarValue::Float(v + 0.1))
-        }
-        // Flip the switch.
-        vars::TIDB_OPT_PREFER_RANGE_SCAN
-        | vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT
-        | vars::TIDB_OPT_ALWAYS_KEEP_JOIN_KEY
-        | vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE
-        | vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS => {
-            let OptVarValue::Bool(v) = var_val else { return Err(unsupported()) };
-            Ok(OptVarValue::Bool(!v))
-        }
-        _ => Err(unsupported()),
-    }
+    Ok(match (explore_var(var_name)?, var_val) {
+        // Avoid too large a penalty.
+        (ExploreVar::CostFactor(_), OptVarValue::Float(v)) if v >= 1e6 => OptVarValue::Float(v),
+        (ExploreVar::CostFactor(_), OptVarValue::Float(v)) => OptVarValue::Float(v * 5.0),
+        (ExploreVar::Ratio(_), OptVarValue::Float(v)) if v <= 0.0 => OptVarValue::Float(0.1),
+        (ExploreVar::Ratio(_), OptVarValue::Float(v)) if v + 0.1 > 1.0 => OptVarValue::Float(v),
+        (ExploreVar::Ratio(_), OptVarValue::Float(v)) => OptVarValue::Float(v + 0.1),
+        // Go `flipSwitch`.
+        (ExploreVar::Switch(_), OptVarValue::Bool(v)) => OptVarValue::Bool(!v),
+        (_, value) => unreachable!("{var_name} never holds {value:?}"),
+    })
 }
 
 /// Go `adjustFix`: the fix control's next value in plan generation.
@@ -629,47 +644,17 @@ fn get_start_state(vars: &[String], fixes: &[u64], index_hint_count: usize) -> R
         fix_values: Vec::with_capacity(fixes.len()),
     };
     for var_name in vars {
-        let value = match var_name.as_str() {
-            vars::TIDB_OPT_INDEX_SCAN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_INDEX_SCAN_COST_FACTOR),
-            vars::TIDB_OPT_INDEX_READER_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_INDEX_READER_COST_FACTOR),
-            vars::TIDB_OPT_TABLE_READER_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_TABLE_READER_COST_FACTOR),
-            vars::TIDB_OPT_TABLE_FULL_SCAN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_TABLE_FULL_SCAN_COST_FACTOR),
-            vars::TIDB_OPT_TABLE_RANGE_SCAN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_TABLE_RANGE_SCAN_COST_FACTOR),
-            vars::TIDB_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_TABLE_ROW_ID_SCAN_COST_FACTOR),
-            vars::TIDB_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_TABLE_TIFLASH_SCAN_COST_FACTOR),
-            vars::TIDB_OPT_INDEX_LOOKUP_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_INDEX_LOOKUP_COST_FACTOR),
-            vars::TIDB_OPT_INDEX_MERGE_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_INDEX_MERGE_COST_FACTOR),
-            vars::TIDB_OPT_SORT_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_SORT_COST_FACTOR),
-            vars::TIDB_OPT_TOP_N_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_TOP_N_COST_FACTOR),
-            vars::TIDB_OPT_LIMIT_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_LIMIT_COST_FACTOR),
-            vars::TIDB_OPT_STREAM_AGG_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_STREAM_AGG_COST_FACTOR),
-            vars::TIDB_OPT_HASH_AGG_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_HASH_AGG_COST_FACTOR),
-            vars::TIDB_OPT_MERGE_JOIN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_MERGE_JOIN_COST_FACTOR),
-            vars::TIDB_OPT_HASH_JOIN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_HASH_JOIN_COST_FACTOR),
-            vars::TIDB_OPT_INDEX_JOIN_COST_FACTOR => OptVarValue::Float(def::DEF_OPT_INDEX_JOIN_COST_FACTOR),
-            vars::TIDB_OPT_ORDERING_IDX_SEL_RATIO => OptVarValue::Float(def::DEF_TIDB_OPT_ORDERING_IDX_SEL_RATIO),
-            vars::TIDB_OPT_RISK_EQ_SKEW_RATIO => OptVarValue::Float(def::DEF_OPT_RISK_EQ_SKEW_RATIO),
-            vars::TIDB_OPT_RISK_RANGE_SKEW_RATIO => OptVarValue::Float(def::DEF_OPT_RISK_RANGE_SKEW_RATIO),
-            vars::TIDB_OPT_RISK_GROUP_NDV_SKEW_RATIO => OptVarValue::Float(def::DEF_OPT_RISK_GROUP_NDV_SKEW_RATIO),
-            vars::TIDB_OPT_PREFER_RANGE_SCAN => OptVarValue::Bool(def::DEF_OPT_PREFER_RANGE_SCAN),
-            vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT => OptVarValue::Bool(def::DEF_OPT_ENABLE_NO_DECORRELATE_IN_SELECT),
-            vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE => OptVarValue::Bool(def::DEF_OPT_ENABLE_SEMI_JOIN_REWRITE),
-            vars::TIDB_OPT_ALWAYS_KEEP_JOIN_KEY => OptVarValue::Bool(def::DEF_OPT_ALWAYS_KEEP_JOIN_KEY),
-            vars::TIDB_OPT_SELECTIVITY_FACTOR => OptVarValue::Float(def::DEF_OPT_SELECTIVITY_FACTOR),
-            vars::TIDB_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD => OptVarValue::Float(def::DEF_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD),
-            vars::TIDB_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS => OptVarValue::Bool(def::DEF_OPT_ENABLE_ALTERNATIVE_LOGICAL_PLANS),
-            _ => return Err(plain_error(format!("unsupported variable {var_name} in plan generation"))),
-        };
-        state.var_values.push(value);
+        state.var_values.push(match explore_var(var_name)? {
+            ExploreVar::CostFactor(def) | ExploreVar::Ratio(def) => OptVarValue::Float(*def),
+            ExploreVar::Switch(def) => OptVarValue::Bool(*def),
+        });
     }
     for fix_id in fixes {
-        let value = match *fix_id {
-            tidb_fixcontrol::FIX_44855 => "OFF",
-            tidb_fixcontrol::FIX_45132 => "1000",
-            tidb_fixcontrol::FIX_52869 => "OFF",
-            _ => return Err(plain_error(format!("unsupported fix-control {fix_id} in plan generation"))),
-        };
-        state.fix_values.push(value.to_owned());
+        let (_, value) = EXPLORABLE_FIXES
+            .iter()
+            .find(|(fix, _)| fix == fix_id)
+            .ok_or_else(|| plain_error(format!("unsupported fix-control {fix_id} in plan generation")))?;
+        state.fix_values.push((*value).to_owned());
     }
     Ok(state)
 }
@@ -1057,7 +1042,6 @@ mod tests {
             vars::TIDB_OPT_PREFER_RANGE_SCAN,
             vars::TIDB_OPT_ENABLE_NO_DECORRELATE_IN_SELECT,
             vars::TIDB_OPT_ENABLE_SEMI_JOIN_REWRITE,
-            vars::TIDB_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
         ]
         .iter()
         .map(|name| (*name).to_owned())
@@ -1066,7 +1050,32 @@ mod tests {
         let state = get_start_state(&vars, &fixes, 0).unwrap();
         assert_eq!(
             state.encode(),
-            "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,0.0000,OFF,1000,OFF"
+            "1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,1.0000,0.0100,0.0000,0.0000,0.0000,0.8000,true,false,false,OFF,1000,OFF"
         );
+    }
+
+    /// Go `TestExploreVarsRegistry`: every variable's start value and its
+    /// adjusted one are of one type, and what is recorded but cannot be tuned
+    /// is dropped.
+    #[test]
+    fn test_explore_vars_registry() {
+        let names: Vec<String> = EXPLORE_VARS.iter().map(|(name, _)| (*name).to_owned()).collect();
+        let state = get_start_state(&names, &[], 0).unwrap();
+        for (name, value) in names.iter().zip(&state.var_values) {
+            adjust_var(name, *value).unwrap();
+        }
+        let (vars, fixes) = explorable_vars_and_fixes(
+            [
+                vars::TIDB_OPT_ENABLE_SKIP_SCAN,
+                vars::TIDB_OPT_HASH_JOIN_COST_FACTOR,
+                vars::TIDB_OPT_AGG_PUSH_DOWN,
+                vars::TIDB_OPT_CARTESIAN_JOIN_ORDER_THRESHOLD,
+            ]
+            .map(str::to_owned)
+            .to_vec(),
+            vec![tidb_fixcontrol::FIX_45822, tidb_fixcontrol::FIX_44855],
+        );
+        assert_eq!(vars, [tidb_vardef::tidb_vars::TIDB_OPT_HASH_JOIN_COST_FACTOR]);
+        assert_eq!(fixes, [tidb_fixcontrol::FIX_44855]);
     }
 }

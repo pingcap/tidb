@@ -31,12 +31,12 @@ use tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter;
 use tidb_planner_core_operator_physicalop::{PhysicalHashJoin, PhysicalPlan, PhysicalTableScan};
 use tidb_variable::session_vars::{RuntimeFilterMode, RuntimeFilterType};
 
-use crate::optimizer::OptimizeContext;
+use tidb_sessionctx::StmtContext;
 
 /// Go `generateRuntimeFilter` (`optimizer.go`).
-pub(crate) fn generate_runtime_filter<C: OptimizeContext>(ctx: &C, plan: &mut PhysicalPlan) {
+pub(crate) fn generate_runtime_filter(ctx: &StmtContext, plan: &mut PhysicalPlan) {
     let rf_types = ctx.runtime_filter_types();
-    if rf_types.is_empty() || ctx.in_restricted_sql() {
+    if rf_types.is_empty() || tidb_exprctx::Columns::in_restricted_sql(ctx) {
         return;
     }
     let mut generator = RuntimeFilterGenerator {

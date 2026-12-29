@@ -169,7 +169,7 @@ use tidb_ast::{Expr, IndexPart};
 use std::borrow::Cow;
 
 use tidb_ast::CiString;
-use tidb_datatype::{FieldTypeCode, FieldTypeFlags};
+use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_model::column::{ColumnInfo, GoStringSet, CURR_LATEST_COLUMN_INFO_VERSION};
 use tidb_model::schema_state::SchemaState;
 use tidb_model::table_info::TableInfo;
@@ -179,6 +179,7 @@ use tidb_terror::MysqlError;
 
 use crate::generated_column::is_disallowed_generated_function;
 use tidb_table::generated_column::TableColumnResolver;
+use tidb_expr::column_resolver::rewrite_expr_resolved;
 use tidb_expr::EvalErrorSql;
 
 /// Go `pkg/ddl/executor.go`'s `expressionIndexPrefix`.
@@ -248,7 +249,7 @@ pub enum GenType {
 /// came first in the tree. An early-returning walk answers by TREE POSITION
 /// instead, which is a different function of the same input.
 #[derive(Default)]
-struct AdmissibilityScan {
+struct AdmissibilityScan<'a> {
     /// Which object the expression generates; it picks the error identities
     /// and whether the GA list applies.
     gen_type: GenType,
@@ -276,9 +277,12 @@ struct AdmissibilityScan {
     /// first node other than parentheses, so `CAST(... AS ... ARRAY)` is
     /// admitted only as the whole expression.
     cast_array_allowed: bool,
+    /// Go `isGeometry`: whether an expression is typed GEOMETRY; `None` if no
+    /// expression can be.
+    is_geometry: Option<&'a dyn Fn(&Expr) -> bool>,
 }
 
-impl AdmissibilityScan {
+impl AdmissibilityScan<'_> {
     /// Go's `Enter`, which returns `skipChildren` for the arms that set a
     /// terminal flag -- so the subtree under an aggregate or a row value is
     /// never scanned and cannot set a flag of its own.
@@ -391,6 +395,14 @@ impl AdmissibilityScan {
                 // Go `*ast.JSONSumCrc32Expr`, whose ARRAY type is not a cast's.
                 if cast.style == tidb_ast::CastStyle::JsonSumCrc32 {
                     self.walk(&cast.expr);
+                    return;
+                }
+                // CAST(<geometry> AS JSON) computes what ST_AsGeoJSON does,
+                // and no geometry function is allowed in v1.
+                if matches!(cast.cast_type, tidb_ast::CastType::Json)
+                    && self.is_geometry.is_some_and(|is_geometry| is_geometry(&cast.expr))
+                {
+                    self.illegal_func = true;
                     return;
                 }
                 // An ordinary `*ast.FuncCastExpr` is not a function call, so
@@ -588,15 +600,28 @@ impl AdmissibilityScan {
 
 /// Go `checkIllegalFn4Generated` (`pkg/ddl/generated_column.go:351`): the
 /// function, aggregate, row-value, window and arity rules a generated
-/// column's expression or an expression index key part must pass, `name`
-/// being the column or the index.
+/// column's expression or an expression index key part on the table
+/// `tbl_info` must pass, `name` being the column or the index.
 pub fn check_illegal_fn_4_generated(
+    ctx: &tidb_metabuild::Context,
+    tbl_info: &TableInfo,
     name: &str,
     gen_type: GenType,
     expr: &Expr,
 ) -> Result<(), MysqlError> {
+    let is_geometry = |expr: &Expr| {
+        let (names, types) = expression_columns(tbl_info);
+        // An expression that does not build is left to the other checks.
+        rewrite_expr_resolved(expr, &expression_resolver(ctx, tbl_info, &names, &types))
+            .is_ok_and(|built| built.static_type().is_some_and(|ty| ty.code() == FieldTypeCode::Geometry))
+    };
+    // An expression allowed here can only be typed GEOMETRY through a
+    // geometry column.
+    let has_geometry =
+        tbl_info.columns.iter_deref().any(|column| column.read().field_type.code() == FieldTypeCode::Geometry);
     let mut scan = AdmissibilityScan {
         gen_type,
+        is_geometry: has_geometry.then_some(&is_geometry as &dyn Fn(&Expr) -> bool),
         cast_array_allowed: true,
         ..AdmissibilityScan::default()
     };
@@ -626,14 +651,16 @@ pub fn build_hidden_column_info_with_check(
     if !has_expr(index_part_specifications) {
         return Ok(Vec::new());
     }
-    precheck_build_hidden_column_info(index_part_specifications, index_name)?;
+    precheck_build_hidden_column_info(ctx, index_part_specifications, index_name, tbl_info)?;
     build_hidden_column_info(ctx, index_part_specifications.to_mut(), index_name, tbl_info)
 }
 
 /// Go `precheckBuildHiddenColumnInfo`.
 fn precheck_build_hidden_column_info(
+    ctx: &tidb_metabuild::Context,
     index_part_specifications: &[IndexPart],
     index_name: &CiString,
+    tbl_info: &TableInfo,
 ) -> Result<(), MysqlError> {
     for (i, part) in index_part_specifications.iter().enumerate() {
         let IndexPart::Expr { expr, .. } = part else {
@@ -644,13 +671,45 @@ fn precheck_build_hidden_column_info(
                 &tidb_dbterror::ERR_TOO_LONG_IDENT.gen_with_stack_by_args(&["hidden column".into()]),
             ));
         }
-        check_illegal_fn_4_generated(index_name.lowercase(), GenType::Index, expr)?;
+        check_illegal_fn_4_generated(
+            ctx,
+            tbl_info,
+            index_name.lowercase(),
+            GenType::Index,
+            expr,
+        )?;
     }
     Ok(())
 }
 
 fn hidden_column_name(index_name: &CiString, position: usize) -> String {
     format!("{HIDDEN_COLUMN_PREFIX}_{}_{position}", index_name.original())
+}
+
+/// The columns an expression on the table may name. One never names the
+/// hidden column of another index.
+pub(crate) fn expression_columns(tbl_info: &TableInfo) -> (Vec<String>, Vec<FieldType>) {
+    tbl_info
+        .columns
+        .iter_deref()
+        .filter_map(|column| {
+            let column = column.read();
+            (column.state == SchemaState::PUBLIC && !column.hidden).then(|| column.name_and_type())
+        })
+        .unzip()
+}
+
+/// Go `expression.WithTableInfo(CurrentDB, tblInfo)`, over
+/// [`expression_columns`].
+pub(crate) fn expression_resolver<'a>(
+    ctx: &tidb_metabuild::Context,
+    tbl_info: &TableInfo,
+    names: &'a [String],
+    types: &'a [FieldType],
+) -> TableColumnResolver<'a> {
+    let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
+    TableColumnResolver::with_like_default_escape(names, types, eval_ctx.time_zone(), eval_ctx.like_default_escape())
+        .with_source_table(tbl_info.name.original())
 }
 
 /// Go `BuildHiddenColumnInfo`.
@@ -660,16 +719,7 @@ fn build_hidden_column_info(
     index_name: &CiString,
     tbl_info: &TableInfo,
 ) -> Result<Vec<ColumnInfo>, MysqlError> {
-    // Go `expression.WithTableInfo(CurrentDB, tblInfo)`: an expression never
-    // names the hidden column of another index.
-    let (names, types): (Vec<_>, Vec<_>) = tbl_info
-        .columns
-        .iter_deref()
-        .filter_map(|column| {
-            let column = column.read();
-            (column.state == SchemaState::PUBLIC && !column.hidden).then(|| column.name_and_type())
-        })
-        .unzip();
+    let (names, types) = expression_columns(tbl_info);
     let eval_ctx = ctx.get_expr_ctx().get_eval_ctx();
     let mut hidden_cols = Vec::new();
     for (i, part) in index_part_specifications.iter_mut().enumerate() {
@@ -684,14 +734,8 @@ fn build_hidden_column_info(
             ));
         }
         let expr = &*crate::generated_column::normalize_generated_column_week_mode(eval_ctx.default_week_format(), expr);
-        let resolver = TableColumnResolver::with_like_default_escape(
-            &names,
-            &types,
-            eval_ctx.time_zone(),
-            eval_ctx.like_default_escape(),
-        )
-        .with_source_table(tbl_info.name.original());
-        let built = tidb_expr::column_resolver::rewrite_expr_resolved(expr, &resolver).map_err(|error| match error {
+        let resolver = expression_resolver(ctx, tbl_info, &names, &types);
+        let built = rewrite_expr_resolved(expr, &resolver).map_err(|error| match error {
             tidb_exprctx::EvalError::Unsupported(_) => {
                 MysqlError::unknown("this expression index's expression is not supported yet")
             }

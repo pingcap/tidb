@@ -24,7 +24,7 @@ use crate::config::NEXT_GEN;
 use crate::interceptor::RpcInterceptorChain;
 use crate::kv::HexRepr;
 use crate::pd::PdClient;
-use crate::resource_control::ResourceGroupControllerHandle;
+use crate::resource_control::{ResourceGroup, ResourceGroupControllerHandle};
 use crate::stats;
 
 use crate::proto::kvrpcpb;
@@ -1051,7 +1051,7 @@ where
         .keyspace_name_option(keyspace_name)
         .request_source(&ctx.request_source)
         .rpc_interceptor_option(ctx.rpc_interceptor.clone())
-        .resource_group_option(ctx.resource_group_name.as_deref())
+        .resource_group_option(ResourceGroup { name: ctx.resource_group_name.as_deref(), provider: None })
         .resource_control_option(ctx.resource_control.clone())
         .ru_details_option(ctx.ru_details.clone())
         .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)
@@ -2745,7 +2745,7 @@ impl LockResolver {
             .keyspace_name_option(keyspace_name)
             .request_source(self.ctx.request_source.clone())
             .rpc_interceptor_option(self.ctx.rpc_interceptor.clone())
-            .resource_group_option(self.ctx.resource_group_name.as_deref())
+            .resource_group_option(ResourceGroup { name: self.ctx.resource_group_name.as_deref(), provider: None })
             .resource_control_option(self.ctx.resource_control.clone())
             .ru_details_option(self.ctx.ru_details.clone())
             .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)

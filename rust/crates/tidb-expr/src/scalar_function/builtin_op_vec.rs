@@ -3,10 +3,11 @@
 //! Go `builtin_op_vec.go`: logical, unary, and NULL/truth predicates.
 
 use super::{Kernel, ScalarFunction, vec_eval};
+use crate::arg_eval_type::{eval_int, eval_real};
 use crate::{Columns, EvalError};
 use tidb_ast::{BinaryOp, UnaryOp};
 use tidb_chunk::{chunk::Chunk, column::Column};
-use tidb_datatype::{EvalType, MyDecimal};
+use tidb_datatype::{Datum, EvalType, MyDecimal};
 
 /// Go `builtinLogic{And,Or,Xor}Sig.vecEvalInt`.
 pub(super) fn logic(
@@ -121,12 +122,62 @@ pub(super) fn bitwise(op: BinaryOp, result: &mut Column, right: &Column) {
         });
     }
     match op {
-        BinaryOp::BitAnd => update(result, right, |a, b| a & b),
-        BinaryOp::BitOr => update(result, right, |a, b| a | b),
-        BinaryOp::BitXor => update(result, right, |a, b| a ^ b),
-        BinaryOp::LeftShift => update(result, right, crate::ops::shift_left),
-        BinaryOp::RightShift => update(result, right, crate::ops::shift_right),
+        BinaryOp::BitAnd => update(result, right, |a, b| bit_operation(BinaryOp::BitAnd, a, b)),
+        BinaryOp::BitOr => update(result, right, |a, b| bit_operation(BinaryOp::BitOr, a, b)),
+        BinaryOp::BitXor => update(result, right, |a, b| bit_operation(BinaryOp::BitXor, a, b)),
+        BinaryOp::LeftShift => update(result, right, |a, b| bit_operation(BinaryOp::LeftShift, a, b)),
+        BinaryOp::RightShift => update(result, right, |a, b| bit_operation(BinaryOp::RightShift, a, b)),
         _ => unreachable!(),
+    }
+}
+
+/// Go `builtin{BitAnd,BitOr,BitXor,LeftShift,RightShift}Sig` over two values.
+/// A shift by 64 or more bits is 0.
+#[inline]
+pub(crate) fn bit_operation(op: BinaryOp, a: u64, b: u64) -> u64 {
+    let shift = |shifted: fn(u64, u32) -> Option<u64>| {
+        u32::try_from(b).ok().and_then(|b| shifted(a, b)).unwrap_or(0)
+    };
+    match op {
+        BinaryOp::BitAnd => a & b,
+        BinaryOp::BitOr => a | b,
+        BinaryOp::BitXor => a ^ b,
+        BinaryOp::LeftShift => shift(u64::checked_shl),
+        BinaryOp::RightShift => shift(u64::checked_shr),
+        _ => unreachable!("{op:?} is not a bit operation"),
+    }
+}
+
+/// Go `builtinUnaryMinus{Int,Real,Decimal}Sig.eval*`, `builtinBitNegSig.evalInt`.
+pub(super) fn unary_row(
+    function: &ScalarFunction,
+    op: UnaryOp,
+    ctx: &dyn Columns,
+    row: tidb_chunk::row::Row<'_>,
+) -> Result<Datum, EvalError> {
+    let arg = &function.args[0];
+    let domain = function.get_static_type().expect("unary type").eval_type();
+    let value = super::eval_numeric_row(arg, ctx, row, domain)?;
+    if value.is_null() {
+        return Ok(Datum::Null);
+    }
+    match (op, domain) {
+        (UnaryOp::BitNeg, EvalType::Int) => {
+            Ok(Datum::UInt(!(eval_int(&value)?.unwrap_or_default() as u64)))
+        }
+        (UnaryOp::Minus, EvalType::Int) => {
+            let bits = eval_int(&value)?.unwrap_or_default();
+            negate_int(bits.to_ne_bytes(), crate::wrap_cast::type_of(arg).is_unsigned())
+                .map(|cell| Datum::Int(i64::from_ne_bytes(cell)))
+        }
+        (UnaryOp::Minus, EvalType::Real) => {
+            Ok(Datum::Real(-eval_real(&value, ctx)?.unwrap_or_default()))
+        }
+        (UnaryOp::Minus, EvalType::Decimal) => match value {
+            Datum::Decimal(value) => Ok(Datum::Decimal(value.negate())),
+            _ => Err(EvalError::Unsupported("un-cast types.ETDecimal argument")),
+        },
+        _ => Err(EvalError::Unsupported("unary signature domain")),
     }
 }
 

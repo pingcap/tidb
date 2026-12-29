@@ -2,6 +2,7 @@
 
 //! Go `pkg/ddl/executor.go`: statement methods build jobs directly.
 
+use crate::cluster_ddl::recover_table;
 use crate::cluster_ddl::drop_object::ObjectType;
 use crate::cluster_ddl::Executor;
 use super::*;
@@ -963,6 +964,24 @@ pub fn drop_placement_policy<E: ExecutorStore>(
     Executor::run(executor, "", context, |executor| executor.drop_placement_policy(statement))
 }
 
+/// Go `executor.CreateAffinityTableGroup`.
+pub fn create_affinity_table_group<E: ExecutorStore>(
+    executor: &E,
+    stmt: &tidb_ast::CreateAffinityTableGroupStmt,
+    context: &dyn DdlSessionContext,
+) -> Result<ClusterDdlReport, MysqlError> {
+    Executor::run(executor, "", context, |executor| executor.create_affinity_table_group(stmt))
+}
+
+/// Go `executor.DropAffinityTableGroup`.
+pub fn drop_affinity_table_group<E: ExecutorStore>(
+    executor: &E,
+    stmt: &tidb_ast::DropAffinityTableGroupStmt,
+    context: &dyn DdlSessionContext,
+) -> Result<ClusterDdlReport, MysqlError> {
+    Executor::run(executor, "", context, |executor| executor.drop_affinity_table_group(stmt))
+}
+
 /// Go `executor.AlterSchema`: charset, then placement; the session runs the TiFlash loop.
 pub fn alter_schema<E: ExecutorStore>(
     executor: &E,
@@ -1051,17 +1070,18 @@ pub(super) fn recover_table<S: StoreClient>(
             .map(|path| split_name(path, current_db, "table"))
             .transpose()?;
         let catalog = executor.info_schema()?;
-        let job = crate::cluster_ddl::recover_table::recover_table_by_job_or_name(
-            executor.snapshot()?,
-            &catalog,
-            &table,
-            &job_id,
-            &new_name.to_owned(),
-            &flashback,
-            context,
-            &|| crate::cluster_ddl::recover_table::get_gc_safe_point(session_pool),
-            &crate::real_tikv_ddl::StoreSnapshotMeta { opener },
-        )?;
+        let source = recover_table::RecoverSource {
+            catalog: &catalog,
+            gc_safe_point: &|| recover_table::get_gc_safe_point(session_pool),
+            at: &crate::real_tikv_ddl::StoreSnapshotMeta { opener },
+        };
+        let snapshot = executor.snapshot()?;
+        let job = match &table {
+            Some(table) if flashback => {
+                recover_table::execute_flashback_table(snapshot, &source, table, new_name, context)?
+            }
+            table => recover_table::execute_recover_table(snapshot, &source, table.as_ref(), job_id, context)?,
+        };
         executor.do_ddl_job_wrapper(job)
     })
 }
@@ -1077,8 +1097,8 @@ pub(super) fn recover_schema<S: StoreClient>(
     let (opener, session_pool) = (Arc::clone(&executor.opener), executor.scheduler.session_pool.as_ref());
     Executor::run(executor, current_db, context, |executor| {
         let catalog = executor.info_schema()?;
-        let safe_point = crate::cluster_ddl::recover_table::get_gc_safe_point(session_pool)?;
-        let job = crate::cluster_ddl::recover_table::recover_schema(
+        let safe_point = recover_table::get_gc_safe_point(session_pool)?;
+        let job = recover_table::recover_schema(
             executor.snapshot()?,
             &catalog,
             &name.to_owned(),

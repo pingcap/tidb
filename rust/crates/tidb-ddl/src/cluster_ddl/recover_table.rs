@@ -62,6 +62,8 @@ pub struct DdlStepWorker {
     pub schema_ver: Arc<crate::SchemaVersionManager>,
     /// Go `worker.seqAllocator` (the job scheduler's).
     pub seq_allocator: Arc<std::sync::atomic::AtomicU64>,
+    /// Go `jobContext.unSyncedJobTracker` (the job scheduler's).
+    pub unsynced_jobs: Arc<crate::ddl_job_scheduler::UnSyncedJobTracker>,
     /// The advisory locks `w.sess` holds for this delivery (Go
     /// `GetAdvisoryLock`); dropping the worker at the end of the delivery
     /// releases them (Go `deliveryJob`'s `ReleaseAllAdvisoryLocks`).
@@ -422,7 +424,6 @@ pub(super) fn on_recover_table(
                 start_ts,
             );
             cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
-            drop(renewer);
             let mut table_info = table.read().clone();
             table_info.state = SchemaState::PUBLIC;
             table_info.update_ts = start_ts;
@@ -432,7 +433,8 @@ pub(super) fn on_recover_table(
                 tids = vec![table_info.id];
             }
             args.write().affected_physical_ids = tids;
-            let mut write = update_version_and_table_info(txn, active, &mut table_info, true)?;
+            let updated = update_version_and_table_info(txn, active, &mut table_info, true);
+            let mut write = cancel_on_recover_barrier_renew_err(updated, active, &renewer)?;
             {
                 let mut table = table.write();
                 table.state = SchemaState::PUBLIC;
@@ -609,17 +611,20 @@ pub(super) fn on_recover_schema(
                 );
                 cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             }
-            if let Err(error) = recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts) {
+            let recovered = recover_schema_materialized_view_infos(txn, sessions, &recover_tables, snapshot_ts).map_err(|error| {
                 if error.equal(&tidb_dbterror::ERR_INVALID_DDL_JOB) {
-                    return Err(cancel_ddl_job(active, error));
+                    cancel_ddl_job(active, error)
+                } else {
+                    error
                 }
-                return Err(error);
-            }
+            });
+            cancel_on_recover_barrier_renew_err(recovered, active, &renewer)?;
             schema_info.write().state = SchemaState::PUBLIC;
             // Use to update the InfoSchema.
             let schema_id = schema_info.read().id;
             active.job.schema_id = schema_id;
-            let mut write = update_schema_version(txn, active, &[])?;
+            let updated = update_schema_version(txn, active, &[]);
+            let mut write = cancel_on_recover_barrier_renew_err(updated, active, &renewer)?;
             active.job.finish_db_job(
                 JobState::DONE,
                 SchemaState::PUBLIC,
@@ -1058,117 +1063,134 @@ pub trait SnapshotMetaAt {
     fn schema_diff_commit_ts(&self, version: i64, start_ts: u64) -> Result<u64, DdlPlanError>;
     /// Go `snapMeta.ListDatabases()`.
     fn databases_at(&self, ts: u64) -> Result<Vec<tidb_model::db::DBInfo>, DdlPlanError>;
+    /// Go `snapMeta.ListAffinityTableGroups()`.
+    fn affinity_table_groups_at(&self, ts: u64) -> Result<Vec<tidb_model::AffinityTableGroupInfo>, DdlPlanError>;
 }
 
 fn unknown(message: String) -> DdlPlanError {
     DdlPlanError::from_mysql_error(tidb_terror::MysqlError::unknown(message))
 }
 
-/// Go `executor.RecoverTable` and its DDLExec history lookup. `gc_safe_point`
-/// is Go `gcutil.GetGCSafePoint`, which a lookup by job id reads only once
-/// the job is found.
-pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
+/// What Go's `DDLExec` reads of the domain to recover a table.
+pub(crate) struct RecoverSource<'a> {
+    /// Go `dom.InfoSchema()`.
+    pub(crate) catalog: &'a SessionExtendedInfoSchema,
+    /// Go `gcutil.GetGCSafePoint`, read only once a job id is found.
+    pub(crate) gc_safe_point: &'a dyn Fn() -> Result<u64, DdlPlanError>,
+    /// Go `dom.GetSnapshotMeta`.
+    pub(crate) at: &'a dyn SnapshotMetaAt,
+}
+
+/// Go `DDLExec.executeRecoverTable`; the table is named or that of a job.
+pub(crate) fn execute_recover_table<S: MetaSnapshot>(
     snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
-    by_name: &Option<(String, String)>,
-    job_id: &i64,
-    new_name: &String,
-    flashback: &bool,
+    source: &RecoverSource<'_>,
+    by_name: Option<&(String, String)>,
+    job_id: i64,
     job_context: &dyn DdlSessionContext,
-    gc_safe_point: &dyn Fn() -> Result<u64, DdlPlanError>,
-    at: &dyn SnapshotMetaAt,
 ) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
-    let (job, mut table_info) = match by_name {
-        Some((schema, table)) => {
-            recover_table_by_name(snapshot, catalog, schema, table, gc_safe_point()?, at, *flashback)?
-        }
-        None => {
-            // Go `getRecoverTableByJobID`.
-            let job = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| {
-                reader.get_history_ddl_job::<Job>(*job_id)
-            })
-            .map_err(DdlPlanError::Meta)?
-            .ok_or_else(|| {
-                DdlPlanError::from(
-                    tidb_dbterror::ERR_DDL_JOB_NOT_FOUND
-                        .gen_with_stack_by_args(&[(*job_id).into()]),
-                )
-            })?;
-            if !matches!(
-                job.type_,
-                ActionType::ACTION_DROP_TABLE | ActionType::ACTION_TRUNCATE_TABLE
-            ) {
-                return Err(unknown(format!(
-                    "Job {} type is {}, not dropped/truncated table",
-                    job.id, job.type_
-                )));
-            }
-            let snapshot_ts = get_recover_snapshot_ts(&job);
-            tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, gc_safe_point()?).map_err(
-                |error| {
-                    gc_error(match error {
-                        tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {
-                            tidb_gcutil::Error::SnapshotTooOld { safe_point_time }
-                        }
-                        other => tidb_gcutil::Error::Context(tidb_terror::MysqlError::unknown(
-                            other.to_string(),
-                        )),
-                    })
-                },
-            )?;
-            let table = at
-                .table_at(snapshot_ts, job.schema_id, job.table_id)?
-                .ok_or_else(|| {
-                    DdlPlanError::from(
-                        tidb_infoschema::err_table_not_exists(&format!("(Schema ID {})", job.schema_id), &format!("(Table ID {})", job.table_id)),
-                    )
-                })?;
-            (job, table)
-        }
+    // Check the named table first (Go issue #46296).
+    let (job, table_info) = match by_name {
+        Some((schema, table)) => get_recover_table_by_table_name(snapshot, source, schema, table, false)?,
+        None => get_recover_table_by_job_id(snapshot, source, job_id)?,
     };
-    let old_table_name = match by_name {
-        // Go `executeFlashbackTable`: `s.Table.Name.L`.
-        Some((_, table)) if *flashback => table.go_to_lower(),
-        _ => table_info.name.lowercase().to_owned(),
-    };
+    if let Some(existing) = table_name_by_id(source.catalog, table_info.id) {
+        return Err(table_exists(format!(
+            "Table '{}' already been recover to '{existing}', can't be recover repeatedly",
+            table_info.name.original()
+        )));
+    }
+    let old_table_name = table_info.name.lowercase().to_owned();
+    recover_table_job(source, &job, table_info, old_table_name, job_context)
+}
+
+/// Go `DDLExec.executeFlashbackTable`.
+pub(crate) fn execute_flashback_table<S: MetaSnapshot>(
+    snapshot: &mut S,
+    source: &RecoverSource<'_>,
+    (schema, table): &(String, String),
+    new_name: &str,
+    job_context: &dyn DdlSessionContext,
+) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
+    let (job, mut table_info) = get_recover_table_by_table_name(snapshot, source, schema, table, true)?;
     if !new_name.is_empty() {
-        let old_name = table_info.name.lowercase().to_owned();
-        table_info.name = tidb_ast::CiString::new(new_name);
+        let old_name = std::mem::replace(&mut table_info.name, tidb_ast::CiString::new(new_name));
         // A self-reference follows the rename.
         let old_schema = job.schema_name.to_string().go_to_lower();
         for fk in table_info.foreign_keys.iter_deref() {
             let mut fk = fk.write();
             if fk.version >= tidb_model::table::FK_VERSION1
                 && fk.ref_schema.lowercase() == old_schema
-                && fk.ref_table.lowercase() == old_name
+                && fk.ref_table.lowercase() == old_name.lowercase()
             {
                 fk.ref_table = table_info.name.clone();
             }
         }
     }
-    // Check that the table ID does not exist (Go `is.TableByID`, over the
-    // metadata this catalog image holds).
-    let existing = catalog
-        .table_info_by_id(table_info.id)
-        .map(|table| table.read().name.original().to_owned());
-    if let Some(existing) = existing {
-        let action = if *flashback { "flashback" } else { "recover" };
-        let name = match by_name {
-            Some((_, table)) if *flashback => table.clone(),
-            _ => table_info.name.original().to_owned(),
-        };
-        return Err(DdlPlanError::from(
-            tidb_dbterror::CLASS_SCHEMA
-                .new_std(tidb_errno::errcode::ErrTableExists)
-                .generate(format!(
-                    "Table '{name}' already been {action} to '{existing}', can't be {action} repeatedly"
-                )),
-        ));
+    if let Some(existing) = table_name_by_id(source.catalog, table_info.id) {
+        return Err(table_exists(format!(
+            "Table '{table}' already been flashback to '{existing}', can't be flashback repeatedly"
+        )));
+    }
+    recover_table_job(source, &job, table_info, table.go_to_lower(), job_context)
+}
+
+/// The name of the table that has `id` now (Go `is.TableByID`).
+fn table_name_by_id(catalog: &SessionExtendedInfoSchema, id: i64) -> Option<String> {
+    catalog.table_info_by_id(id).map(|table| table.read().name.original().to_owned())
+}
+
+fn table_exists(message: String) -> DdlPlanError {
+    DdlPlanError::from(tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS.generate(message))
+}
+
+/// Go `DDLExec.getRecoverTableByJobID`.
+fn get_recover_table_by_job_id<S: MetaSnapshot>(
+    snapshot: &mut S,
+    source: &RecoverSource<'_>,
+    job_id: i64,
+) -> Result<(Job, TableInfo), DdlPlanError> {
+    let job = tidb_infoschema::cluster_catalog::with_meta_reader(snapshot, |reader| {
+        reader.get_history_ddl_job::<Job>(job_id)
+    })
+    .map_err(DdlPlanError::Meta)?
+    .ok_or_else(|| {
+        DdlPlanError::from(tidb_dbterror::ERR_DDL_JOB_NOT_FOUND.gen_with_stack_by_args(&[job_id.into()]))
+    })?;
+    if !matches!(job.type_, ActionType::ACTION_DROP_TABLE | ActionType::ACTION_TRUNCATE_TABLE) {
+        return Err(unknown(format!("Job {} type is {}, not dropped/truncated table", job.id, job.type_)));
     }
     let snapshot_ts = get_recover_snapshot_ts(&job);
-    let auto_ids = at.auto_ids_at(snapshot_ts, job.schema_id, job.table_id)?;
+    // Check GC safe point for getting snapshot infoSchema.
+    tidb_gcutil::validate_snapshot_with_gc_safe_point(snapshot_ts, (source.gc_safe_point)()?).map_err(|error| {
+        gc_error(match error {
+            tidb_gcutil::Error::SnapshotTooOld { safe_point_time } => {
+                tidb_gcutil::Error::SnapshotTooOld { safe_point_time }
+            }
+            other => tidb_gcutil::Error::Context(tidb_terror::MysqlError::unknown(other.to_string())),
+        })
+    })?;
+    let table = source.at.table_at(snapshot_ts, job.schema_id, job.table_id)?.ok_or_else(|| {
+        DdlPlanError::from(tidb_infoschema::err_table_not_exists(
+            &format!("(Schema ID {})", job.schema_id),
+            &format!("(Table ID {})", job.table_id),
+        ))
+    })?;
+    Ok((job, table))
+}
 
-    // Go `executor.RecoverTable`.
+/// The job of Go `executor.RecoverTable`, which brings back `table_info`, dropped
+/// by `job`.
+fn recover_table_job(
+    source: &RecoverSource<'_>,
+    job: &Job,
+    mut table_info: TableInfo,
+    old_table_name: String,
+    job_context: &dyn DdlSessionContext,
+) -> Result<tidb_ddl_jobsubmit::JobSpec, DdlPlanError> {
+    let (catalog, at) = (source.catalog, source.at);
+    let snapshot_ts = get_recover_snapshot_ts(job);
+    let auto_ids = at.auto_ids_at(snapshot_ts, job.schema_id, job.table_id)?;
     let schema_id = job.schema_id;
     let Some(schema) = catalog.schema_by_id(schema_id) else {
         return Err(DdlPlanError::from(
@@ -1176,27 +1198,30 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
                 .gen_with_stack_by_args(&[format!("(Schema ID {schema_id})").into()]),
         ));
     };
-    let schema_name = schema.read().name.clone();
+    let (schema_name, read_only) = {
+        let schema = schema.read();
+        (schema.name.clone(), schema.read_only)
+    };
+    if read_only && !job_context.has_explicit_replica_writer_admin() {
+        return Err(DdlPlanError::from(
+            tidb_dbterror::ERR_SCHEMA_IN_READ_ONLY_MODE.gen_with_stack_by_args(&[schema_name.original().into()]),
+        ));
+    }
     if catalog.table_exists(schema_name.original(), table_info.name.original()) {
         return Err(DdlPlanError::from(
             tidb_infoschema::infoschema_errors::ERR_TABLE_EXISTS
                 .gen_with_stack_by_args(&[table_info.name.original().into()]),
         ));
     }
-    // FLASHBACK TABLE ... TO renames within the same schema.
+    // "flashback table xxx to yyy" only changes the table name; the schema
+    // remains the same.
+    let involved = |table: &str| tidb_model::InvolvingSchemaInfo {
+        database: schema_name.lowercase().into(),
+        table: table.into(),
+        ..Default::default()
+    };
     let involving_schema_info = if old_table_name != table_info.name.lowercase() {
-        vec![
-            tidb_model::InvolvingSchemaInfo {
-                database: schema_name.lowercase().into(),
-                table: old_table_name.as_str().into(),
-                ..Default::default()
-            },
-            tidb_model::InvolvingSchemaInfo {
-                database: schema_name.lowercase().into(),
-                table: table_info.name.lowercase().into(),
-                ..Default::default()
-            },
-        ]
+        vec![involved(&old_table_name), involved(table_info.name.lowercase())]
     } else {
         Vec::new()
     };
@@ -1216,8 +1241,6 @@ pub(crate) fn recover_table_by_job_or_name<S: MetaSnapshot>(
         old_schema_name: job.schema_name.to_string(),
         old_table_name,
     };
-    // Go `executor.RecoverTable`: `checkRecoverTableForeignKeys` against the
-    // table at the recovery's snapshot.
     crate::foreign_key_build::check_recover_table_foreign_keys(
         catalog,
         schema_name.lowercase(),
@@ -1335,13 +1358,11 @@ fn check_flashback_table_materialized_view(tbl_info: &TableInfo) -> Result<(), D
 /// Go `getRecoverTableByTableName` over `IterHistoryDDLJobs` and
 /// `GetDropOrTruncateTableInfoFromJobs`; `for_flashback` refuses a
 /// materialized view, its log or its shadow (Go master).
-fn recover_table_by_name<S: MetaSnapshot>(
+fn get_recover_table_by_table_name<S: MetaSnapshot>(
     snapshot: &mut S,
-    catalog: &SessionExtendedInfoSchema,
+    &RecoverSource { catalog, gc_safe_point, at }: &RecoverSource<'_>,
     schema: &str,
     table: &str,
-    gc_safe_point: u64,
-    at: &dyn SnapshotMetaAt,
     for_flashback: bool,
 ) -> Result<(Job, TableInfo), DdlPlanError> {
     let schema_name = schema.go_to_lower();
@@ -1351,6 +1372,7 @@ fn recover_table_by_name<S: MetaSnapshot>(
             check_flashback_table_materialized_view(&current_table.read())?;
         }
     }
+    let gc_safe_point = gc_safe_point()?;
     let mut found = None;
     let mut handle_job_and_table_info = |job: &Job, tbl_info: TableInfo| {
         if tbl_info.name.lowercase() != table_name {
@@ -1391,7 +1413,7 @@ fn recover_table_by_name<S: MetaSnapshot>(
         if error.equal(&tidb_variable::variable_errors::ERR_SNAPSHOT_TOO_OLD) {
             return Err(unknown(format!(
                 "Can't find dropped/truncated table '{table}' in GC safe point {}",
-                ts_convert2_time_string(gc_safe_point)
+                tidb_model::ts_convert_2_time(gc_safe_point).to_string()
             )));
         }
         return Err(error);
@@ -1408,11 +1430,6 @@ fn recover_table_by_name<S: MetaSnapshot>(
         ));
     }
     Ok((job, table_info))
-}
-
-/// Go `model.TSConvert2Time(ts).String()`.
-fn ts_convert2_time_string(ts: u64) -> String {
-    tidb_go_time_layout::go_unix_milli_string(tidb_model::GoTime::from_tso(ts).unix_milli())
 }
 
 /// Go `executor.RecoverSchema` and its DDLExec history lookup.

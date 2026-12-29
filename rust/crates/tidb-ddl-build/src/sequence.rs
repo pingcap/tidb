@@ -215,7 +215,8 @@ fn sequence_table_option_string_value(option: &tidb_ast::TableOption) -> String 
         | tidb_ast::TableOption::StatsColChoice(value)
         | tidb_ast::TableOption::StatsColList(value)
         | tidb_ast::TableOption::TtlJobInterval(value)
-        | tidb_ast::TableOption::Affinity(value) => value.clone(),
+        | tidb_ast::TableOption::Affinity(value)
+        | tidb_ast::TableOption::AffinityTableGroup(value) => value.clone(),
         tidb_ast::TableOption::StatsPersistent
         | tidb_ast::TableOption::PackKeys
         | tidb_ast::TableOption::SecondaryEngineNull

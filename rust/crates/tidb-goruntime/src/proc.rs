@@ -857,17 +857,71 @@ pub fn preempt_point() {
 /// every call. Here a goroutine measures against its own stack; anywhere
 /// else (a plain thread, a segment stacker grew) stacker decides.
 pub fn maybe_grow<R>(red_zone: usize, stack_size: usize, callback: impl FnOnce() -> R) -> R {
-    let running = running();
-    if !running.is_null() {
-        // SAFETY: the running goroutine's state outlives this call.
-        let (limit, base) = unsafe { (*running).stack };
-        let marker = 0_u8;
-        let sp = std::ptr::addr_of!(marker) as usize;
-        if sp > limit && sp <= base {
-            return if sp - limit >= red_zone { callback() } else { stacker::grow(stack_size, callback) };
-        }
+    let marker = 0_u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    match goroutine_stack(sp) {
+        Some((limit, _)) if sp - limit >= red_zone => callback(),
+        Some(_) => stacker::grow(stack_size, callback),
+        None => stacker::maybe_grow(red_zone, stack_size, callback),
     }
-    stacker::maybe_grow(red_zone, stack_size, callback)
+}
+
+/// The lowest and highest address of the running goroutine's stack, while
+/// `sp` is on it: not on a plain thread or a segment stacker grew.
+fn goroutine_stack(sp: usize) -> Option<(usize, usize)> {
+    let running = running();
+    if running.is_null() {
+        return None;
+    }
+    // SAFETY: the running goroutine's state outlives this call.
+    let bounds = unsafe { (*running).stack };
+    (bounds.0 < sp && sp <= bounds.1).then_some(bounds)
+}
+
+/// The lowest and highest address of the stack this call runs on, the
+/// goroutine's or the thread's: what a frame-pointer walk may read. `None` on
+/// a segment stacker grew, whose bounds nobody keeps.
+pub fn stack_bounds() -> Option<(usize, usize)> {
+    let marker = 0_u8;
+    let sp = std::ptr::addr_of!(marker) as usize;
+    goroutine_stack(sp).or_else(|| {
+        thread_local!(static THREAD: Option<(usize, usize)> = thread_stack());
+        THREAD.with(|&bounds| bounds).filter(|&(limit, base)| limit < sp && sp <= base)
+    })
+}
+
+/// The bounds the OS gave this thread's stack.
+#[cfg(target_os = "linux")]
+fn thread_stack() -> Option<(usize, usize)> {
+    let mut attr = std::mem::MaybeUninit::uninit();
+    let (mut limit, mut size) = (std::ptr::null_mut(), 0);
+    // SAFETY: `pthread_getattr_np` initializes the attributes when it returns
+    // 0; they are read, then destroyed once.
+    unsafe {
+        if libc::pthread_getattr_np(libc::pthread_self(), attr.as_mut_ptr()) != 0 {
+            return None;
+        }
+        let read = libc::pthread_attr_getstack(attr.as_ptr(), &mut limit, &mut size);
+        libc::pthread_attr_destroy(attr.as_mut_ptr());
+        (read == 0).then_some((limit as usize, limit as usize + size))
+    }
+}
+
+/// The bounds the OS gave this thread's stack.
+#[cfg(target_os = "macos")]
+fn thread_stack() -> Option<(usize, usize)> {
+    // SAFETY: both calls only read this live thread's descriptor.
+    let (base, size) = unsafe {
+        let thread = libc::pthread_self();
+        (libc::pthread_get_stackaddr_np(thread) as usize, libc::pthread_get_stacksize_np(thread))
+    };
+    Some((base - size, base))
+}
+
+/// The bounds the OS gave this thread's stack.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn thread_stack() -> Option<(usize, usize)> {
+    None
 }
 
 /// The deepest stack `f` used, in bytes below this call: the measurement
@@ -903,13 +957,9 @@ pub fn stack_reached_by<R>(f: impl FnOnce() -> R) -> (R, usize, usize) {
     const STACK_PAINT_MAX: usize = 16 << 20;
     let marker = 0_u8;
     let sp = std::ptr::addr_of!(marker) as usize;
-    let running = running();
-    let remaining = if running.is_null() {
-        stacker::remaining_stack().unwrap_or(0)
-    } else {
-        // SAFETY: the running goroutine's state outlives this call.
-        let (limit, base) = unsafe { (*running).stack };
-        if sp > limit && sp <= base { sp - limit } else { stacker::remaining_stack().unwrap_or(0) }
+    let remaining = match goroutine_stack(sp) {
+        Some((limit, _)) => sp - limit,
+        None => stacker::remaining_stack().unwrap_or(0),
     };
     let top = (sp - SKIP) & !(WORD - 1);
     let window = remaining.saturating_sub(SKIP + GUARD).min(STACK_PAINT_MAX) & !(WORD - 1);

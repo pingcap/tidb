@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 /// Go `time.UTC`, the zone these source tests encode and decode in.
 const UTC: tidb_datatype::SessionTimeZone = tidb_datatype::SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC);
-use tidb_codec::{cut_one, decode_int, decode_one, encode_bytes, encode_int, encode_key, encode_value, Encoder, BYTES_FLAG, DECIMAL_FLAG};
+use tidb_codec::{cut_one, decode_int, decode_one, encode_bytes, encode_int, encode_key, Encoder, BYTES_FLAG, DECIMAL_FLAG};
 use tidb_tablecodec::table_key::decode_table_id;
 use tidb_rowcodec::{encode_row, ColumnInfo};
 use tidb_datatype::{BinaryLiteral, BinaryLiteralWidth, CoreTime, Datum, Decimal, FieldType, FieldTypeCode, MySqlDuration, MysqlEnum, MysqlSet, Time, TimeType, UNSPECIFIED_LENGTH};
@@ -49,7 +49,7 @@ use tidb_tablecodec::table_key::decode_meta_key;
 use tidb_tablecodec::table_key::decode_index_id;
 use tidb_tablecodec::table_key::cut_row_key_prefix;
 use tidb_tablecodec::table_key::cut_index_prefix;
-use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_table_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, IndexColumn, IndexInfo, TableColumn, TableInfo, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
+use tidb_tablecodec::{cut_index_key, cut_index_key_by_ids, cut_table_row, decode_column_value, decode_handle_in_index_value, decode_index_handle, decode_index_kv, decode_table_row_into_map, decode_table_row_to_map, decode_temp_index_value, encode_handle_in_unique_index_value, encode_old_table_row, encode_table_row, encode_value, filter_overwritten_temp_index_values, generate_index_key, generate_index_value, get_table_index_key_range, index_key_to_temp_index_key, index_kv_is_unique, is_record_key, is_table_key, split_index_value, temp_index_key_to_index_key, temp_index_value_is_untouched, truncate_index_value, unflatten_datum, unflatten_datums, verify_table_ids_for_ranges, HandleStatus, IndexColumn, IndexInfo, TableColumn, TableInfo, TableKeyRange, TempIndexValue, TempIndexValueElem, COMMON_HANDLE_FLAG, INDEX_ID_MASK, INDEX_VERSION_FLAG, PARTITION_ID_FLAG};
 use tidb_tablecodec::table_key::is_index_key;
 use tidb_tablecodec::table_key::is_temp_index_key;
 use tidb_tablecodec::table_key::is_untouched_index_kv;
@@ -168,7 +168,7 @@ fn test_row_codec() {
         Datum::Set(MysqlSet::new("a", 0), Collation::Binary),
         Datum::Float32(1.5),
     ] {
-        assert!(!encode_table_value(Some(&UTC), &datum).unwrap().is_empty());
+        assert!(!encode_value(Some(&UTC), &datum).unwrap().is_empty());
     }
 }
 
@@ -200,7 +200,7 @@ fn test_decode_column_value() {
         ),
     ];
     for (datum, field_type) in cases {
-        let encoded = encode_table_value(Some(&UTC), &datum).unwrap();
+        let encoded = encode_value(Some(&UTC), &datum).unwrap();
         assert_eq!(
             decode_column_value(&encoded, &field_type, Some(&UTC)).unwrap(),
             datum
@@ -213,7 +213,7 @@ fn enum_and_set_column_values_preserve_non_utf8_element_bytes() {
     let enum_value = Datum::Enum(MysqlEnum::new(vec![0xff], 1), Collation::Binary);
     let enum_type = field(FieldTypeCode::Enum).with_elems([vec![0xff]]);
     let decoded = decode_column_value(
-        &encode_table_value(Some(&UTC), &enum_value).unwrap(),
+        &encode_value(Some(&UTC), &enum_value).unwrap(),
         &enum_type,
         Some(&UTC),
     )
@@ -226,7 +226,7 @@ fn enum_and_set_column_values_preserve_non_utf8_element_bytes() {
     let set_value = Datum::Set(MysqlSet::new(vec![0xfe], 1), Collation::Binary);
     let set_type = field(FieldTypeCode::Set).with_elems([vec![0xfe]]);
     let decoded = decode_column_value(
-        &encode_table_value(Some(&UTC), &set_value).unwrap(),
+        &encode_value(Some(&UTC), &set_value).unwrap(),
         &set_type,
         Some(&UTC),
     )
@@ -282,7 +282,7 @@ fn unflatten_moves_payloads_and_leaves_the_failing_datum_unchanged() {
 fn decode_compact_column_reuses_a_same_width_string_buffer() {
     let field = field(FieldTypeCode::Blob).with_collation(Collation::Utf8Mb4Bin);
     let next = Datum::Bytes(vec![0xfa; 4096]);
-    let encoded = encode_table_value(Some(&UTC), &next).unwrap();
+    let encoded = encode_value(Some(&UTC), &next).unwrap();
     let mut output = Datum::new_collation_string_datum(vec![0xff; 4096], Collation::Binary);
     let pointer = output.go_bytes().as_ptr();
 
@@ -305,7 +305,7 @@ fn decode_compact_column_reuses_a_same_width_string_buffer() {
 fn decode_compact_column_in_place_retains_the_encoded_payload() {
     let field = field(FieldTypeCode::Blob).with_collation(Collation::Utf8Mb4Bin);
     let original = Datum::Bytes(vec![0xfa; 4096]);
-    let encoded = encode_table_value(Some(&UTC), &original).unwrap();
+    let encoded = encode_value(Some(&UTC), &original).unwrap();
     let (_, bytes) = tidb_codec::decode_compact_bytes(&encoded[1..]).unwrap();
     let pointer = bytes.as_ptr();
     let mut value = Datum::Bytes(encoded);
@@ -767,7 +767,7 @@ fn temp_element(
 #[test]
 fn test_temp_index_value_codec() {
     let normal = temp_element(
-        encode_value(&[Datum::Int(1)]).unwrap(),
+        tidb_codec::encode_value(&[Datum::Int(1)]).unwrap(),
         None,
         b'b',
         false,
@@ -1020,7 +1020,7 @@ fn test_bench_daily() {
         let key = encode_row_key_with_handle(100, &RecordHandle::Int(100));
         assert_eq!(decode_row_key(&key).unwrap(), RecordHandle::Int(100));
         assert!(is_record_key(&key));
-        let value = encode_table_value(Some(&UTC), &Datum::Int(100)).unwrap();
+        let value = encode_value(Some(&UTC), &Datum::Int(100)).unwrap();
         assert_eq!(decode_one(&value).unwrap().1, Datum::Int(100));
     }
 }
@@ -1309,7 +1309,7 @@ fn extensible_v0_single_integer_common_handle_reencodes_as_varint() {
         &columns,
     )
     .unwrap();
-    assert_eq!(decoded[1], encode_value(&[Datum::Int(2022)]).unwrap());
+    assert_eq!(decoded[1], tidb_codec::encode_value(&[Datum::Int(2022)]).unwrap());
 }
 
 /// Source support: V1 uniqueness is carried only by a common handle.
@@ -1714,7 +1714,7 @@ fn unflatten_null_is_type_independent() {
 fn flatten_rejects_truncated_binary_literals() {
     let too_wide = Datum::BinaryLiteral(BinaryLiteral::from(vec![1; 9]));
     assert_eq!(
-        encode_table_value(Some(&UTC), &too_wide)
+        encode_value(Some(&UTC), &too_wide)
             .unwrap_err()
             .to_string(),
         "invalid binary literal exceeds uint64 datum"
@@ -1736,8 +1736,8 @@ fn encode_flat_byte_values_preserves_non_utf8_payload() {
         Datum::Bytes(raw.to_vec()),
         Datum::new_collation_string_datum(raw, Collation::Binary),
     ] {
-        assert_eq!(encode_table_value(None, &value).unwrap(), expected);
-        assert_eq!(encode_table_value(Some(&UTC), &value).unwrap(), expected);
+        assert_eq!(encode_value(None, &value).unwrap(), expected);
+        assert_eq!(encode_value(Some(&UTC), &value).unwrap(), expected);
     }
 }
 

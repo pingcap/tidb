@@ -56,11 +56,13 @@ All but `std` and `idle` also compare the crates with the vendored client
 (third_party/tikv-client-rs); `words`, `list` and `type` compare the client with
 itself too. scripts/tests/test_go_copy_audit.py plants a copy for each kind.
 
-The fix is to call one of them: move it to the lowest crate both can use. Go's
-own copies are the reason to `--accept` one. The baseline is
+A pair that ports two Go functions which are copies in Go too is not reported.
+
+The fix is to call one of them: move it to the lowest crate both can use. The baseline is
 docs/parity/go-copy.tsv: kind, key, size, reason. It may only shrink.
 """
 import collections
+import difflib
 import functools
 import importlib.util
 import itertools
@@ -108,6 +110,8 @@ LIST_TEXTS, LIST_SHARE = 8, 0.8
 # and for any two; and the fewest members.
 TYPE_NAMED, TYPE_MEMBERS = (10, 0.5), (25, 0.8)
 TYPE_FIELDS = 3
+# Two Go functions this alike are copies in Go.
+GO_COPY = 0.6
 LONG_TEXT = 40
 # A run found in more functions than this is a language idiom.
 IDIOM = 12
@@ -212,6 +216,27 @@ def go_functions(tree):
                     functions[m.group(2).lower()][owner.lower()].add(
                         f"{owner + '.' if owner else ''}{m.group(2)} ({os.path.relpath(path, tree)})")
     return functions
+
+
+@functools.lru_cache(None)
+def go_body(tree, source):
+    """The tokens of the Go function that `go_functions` calls `source`."""
+    name, path = source.rstrip(')').split(' (')
+    text = shape.read(os.path.join(tree, path))
+    code = shape.blank(text, shape.GO_TOKEN)
+    for m in GO_METHOD.finditer(code):
+        if '.'.join(filter(None, m.groups())) == name:
+            end = code.find('\n}', m.end())
+            return re.findall(r'"[^"\n]*"|`[^`]*`|\w+|[^\w\s]', re.sub(r'//[^\n]*', '', text[m.end():end]))
+    return []
+
+
+def go_copies(tree, one, two):
+    """Whether the two functions port two Go functions that are copies too."""
+    if len(one) != 1 or len(two) != 1 or one == two:
+        return False
+    left, right = (go_body(tree, min(source)) for source in (one, two))
+    return bool(left and right) and difflib.SequenceMatcher(None, left, right, False).ratio() >= GO_COPY
 
 
 def shared_runs(functions, run=RUN, names=RUN_NAMES, in_all=0):
@@ -689,9 +714,12 @@ def copies(tree):
 
     # The Go function that is ported twice, if it is one.
     ported = {fact.place: fact.go for fact in facts}
-    for (kind, key), (size, where) in found.items():
+    for (kind, key), (size, where) in list(found.items()):
         if kind not in ("type", "text", "std", "idle"):
             sides = [go for place in where.split() if (go := ported[place])]
+            if kind != "name" and len(sides) == 2 and go_copies(tree, *sides):
+                del found[kind, key]
+                continue
             source = sides and (set.intersection(*map(set, sides)) or set().union(*sides))
             if source and len(source) == 1:
                 found[kind, key] = size, f"{where} Go: {min(source)}"

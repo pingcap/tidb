@@ -16,16 +16,84 @@
 //! `buildSort(Order)`, `buildLimit`), with the statement's `WITH` and table
 //! hints pushed for it (`pushTableHints(stmt.TableHints, 0)`). This crate's
 //! builder takes that input as a `SELECT` over the complete rows (`*`);
-//! [`dml_source_select`] is the one place that statement is assembled.
+//! [`DmlWrite::read`] assembles that statement.
 
 use tidb_ast::{
-    Expr, Hint, Join, JoinNode, JoinType, Limit, OrderItem, SelectField, SelectFieldList,
-    SelectStmt, TableRef, WithClause,
+    DeleteKind, DeleteStmt, Join, JoinNode, JoinType, SelectField, SelectFieldList, SelectStmt, TableRef,
+    UpdateKind, UpdateStmt,
 };
 
+/// The UPDATE or DELETE being planned.
+#[derive(Clone, Copy)]
+pub enum DmlWrite<'a> {
+    /// An UPDATE.
+    Update(&'a UpdateStmt),
+    /// A DELETE.
+    Delete(&'a DeleteStmt),
+}
+
+impl<'a> DmlWrite<'a> {
+    /// The one table a single-table statement writes.
+    #[must_use]
+    pub fn single_table(self) -> Option<&'a TableRef> {
+        match self {
+            Self::Update(UpdateStmt { kind: UpdateKind::Single(table), .. })
+            | Self::Delete(DeleteStmt { kind: DeleteKind::Single(table), .. }) => Some(table),
+            _ => None,
+        }
+    }
+
+    /// The read of the statement: its tables with the `WHERE`, `ORDER BY` and
+    /// `LIMIT` above them, carrying its `WITH` clause and hints.
+    #[must_use]
+    pub fn read(self) -> SelectStmt {
+        let (with, hints, where_clause, order_by, limit) = match self {
+            Self::Update(update) => (&update.with, &update.hints, &update.where_clause, &update.order_by, &update.limit),
+            Self::Delete(delete) => (&delete.with, &delete.hints, &delete.where_clause, &delete.order_by, &delete.limit),
+        };
+        let from = match self {
+            Self::Update(UpdateStmt { kind: UpdateKind::Single(table), .. })
+            | Self::Delete(DeleteStmt { kind: DeleteKind::Single(table), .. }) => single_table_join(table),
+            Self::Update(UpdateStmt { kind: UpdateKind::Multi { from, .. }, .. })
+            | Self::Delete(DeleteStmt { kind: DeleteKind::Multi { from, .. }, .. }) => (**from).clone(),
+        };
+        let mut fields = SelectFieldList::default();
+        fields.push(SelectField::Wildcard(Vec::new()));
+        SelectStmt {
+            kind: Default::default(),
+            is_in_braces: false,
+            with_before_braces: false,
+            with: with.clone(),
+            hints: hints.to_vec().into(),
+            priority: Default::default(),
+            sql_small_result: false,
+            sql_big_result: false,
+            sql_buffer_result: false,
+            sql_no_cache: false,
+            straight_join: false,
+            calc_found_rows: false,
+            distinct: false,
+            all: false,
+            fields,
+            values: Vec::new(),
+            from: Some(from),
+            where_clause: where_clause.clone(),
+            group_by: Vec::new(),
+            rollup: false,
+            having: None,
+            windows: Vec::new(),
+            order_by: order_by.clone(),
+            limit: limit.clone(),
+            lock: None,
+            into_outfile: None,
+            query_block_offset: tidb_ast::QueryBlockOffset::default(),
+            as_view_schema: false,
+        }
+    }
+}
+
 /// The `FROM` of a single-table write: the table alone.
-#[must_use]
-pub fn single_table_join(table_ref: &TableRef) -> Join {
+fn single_table_join(table_ref: &TableRef) -> Join {
     Join {
         left: JoinNode::Table(table_ref.clone()),
         right: None,
@@ -35,50 +103,5 @@ pub fn single_table_join(table_ref: &TableRef) -> Join {
         using: Vec::new(),
         natural: false,
         explicit_parens: false,
-    }
-}
-
-/// The read of a write: `from` with the `WHERE`, `ORDER BY` and `LIMIT`
-/// above it, carrying the statement's `WITH` clause and hints.
-#[must_use]
-pub fn dml_source_select(
-    with: Option<&WithClause>,
-    hints: &[Hint],
-    from: Join,
-    where_clause: Option<&Expr>,
-    order_by: &[OrderItem],
-    limit: Option<&Limit>,
-) -> SelectStmt {
-    let mut fields = SelectFieldList::default();
-    fields.push(SelectField::Wildcard(Vec::new()));
-    SelectStmt {
-        kind: Default::default(),
-        is_in_braces: false,
-        with_before_braces: false,
-        with: with.cloned(),
-        hints: hints.to_vec().into(),
-        priority: Default::default(),
-        sql_small_result: false,
-        sql_big_result: false,
-        sql_buffer_result: false,
-        sql_no_cache: false,
-        straight_join: false,
-        calc_found_rows: false,
-        distinct: false,
-        all: false,
-        fields,
-        values: Vec::new(),
-        from: Some(from),
-        where_clause: where_clause.cloned(),
-        group_by: Vec::new(),
-        rollup: false,
-        having: None,
-        windows: Vec::new(),
-        order_by: order_by.to_vec(),
-        limit: limit.cloned(),
-        lock: None,
-        into_outfile: None,
-        query_block_offset: tidb_ast::QueryBlockOffset::default(),
-        as_view_schema: false,
     }
 }

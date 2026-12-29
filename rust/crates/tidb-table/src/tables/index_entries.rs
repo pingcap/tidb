@@ -46,7 +46,9 @@ use tidb_kv::storage::{StorageError, TableStorage};
 
 use super::index_states::{encode_temp_value, gen_temp_idx_key_by_state, txn_handle, with_states};
 use super::table_meta::IndexState;
-use super::{datum_text, Index, TableCommon, KvTableError, TableHandle};
+use super::{
+    datum_text, CreateIdxOpt, DupKeyCheckMode, Index, KvTableError, TableCommon, TableHandle, UpdateRecordOpt,
+};
 
 /// One index entry `ADMIN CHECK` reads back.
 pub struct IndexEntryForCheck {
@@ -660,7 +662,7 @@ impl TableCommon {
     pub fn gen_index_key(
         &self,
         index_id: i64,
-        values: Vec<Datum>,
+        values: &[Datum],
         handle: Option<&TableHandle>,
         physical_id: i64,
         zone: &SessionTimeZone,
@@ -675,7 +677,7 @@ impl TableCommon {
         else {
             return Err(KvTableError::Decode("no such index".to_owned()));
         };
-        self.index_key_of_values(index, &values, handle, physical_id, zone, false)
+        self.index_key_of_values(index, values, handle, physical_id, zone, false)
     }
 
     /// Go `GenIndexKey` over one value tuple and an optional handle.
@@ -1036,9 +1038,10 @@ impl TableCommon {
         .map_err(|e| KvTableError::Encode(format!("{e:?}")))
     }
 
-    /// Writes every index entry for `row`, rejecting a duplicate on a unique
+    /// Go `addIndices`: writes every index entry for `row`, rejecting a duplicate on a unique
     /// index as Go's `index.Create` does with `ErrKeyExists`.
-    pub fn write_index_entries(
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_indices(
         &self,
         store: &dyn TableStorage,
         row: &[Datum],
@@ -1046,9 +1049,8 @@ impl TableCommon {
         physical_id: i64,
         zone: &SessionTimeZone,
         connection_id: Option<u64>,
-        lazy_dup_check: bool,
+        opt: CreateIdxOpt,
         pessimistic: bool,
-        check_in_prewrite: bool,
     ) -> Result<(), KvTableError> {
         // A partition being reorganized carries its own index set.
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
@@ -1071,9 +1073,8 @@ impl TableCommon {
                 zone,
                 connection_id,
                 false,
-                lazy_dup_check,
+                opt,
                 pessimistic,
-                check_in_prewrite,
             )?;
         }
         Ok(())
@@ -1098,9 +1099,8 @@ impl TableCommon {
         zone: &SessionTimeZone,
         connection_id: Option<u64>,
         mut untouched: bool,
-        lazy_dup_check: bool,
+        opt: CreateIdxOpt,
         pessimistic: bool,
-        check_in_prewrite: bool,
     ) -> Result<(), KvTableError> {
         // Go `index.create`'s region (the statement's writes pass their ctx).
         let _create = tidb_tracing::start_thread_region("index.Create");
@@ -1136,6 +1136,11 @@ impl TableCommon {
                     .fast_gen_by_args(&[value.into_owned().into(), key.into_owned().into()]),
             ))
         };
+        let lazy = opt.dup_key_check() == DupKeyCheckMode::Lazy;
+        // The rows of a partition being truncated are no one's duplicates, so
+        // a global index is checked even for a caller that did.
+        let skip_check = opt.dup_key_check() == DupKeyCheckMode::Skip
+            && overwritable_partitions().is_none_or(|partitions| partitions.is_empty());
         for entry in self.index_entries_for_write(index, row, handle, physical_id, zone)? {
             let (key, temp_key, key_version) = gen_temp_idx_key_by_state(state, entry.key)?;
             // While the backfill runs, the temporary key is the one key
@@ -1181,7 +1186,8 @@ impl TableCommon {
             }
             // DDL may write the same non-distinct key, without locking the
             // record; the statement locks the key itself.
-            let ddl_race_flags: &[tidb_kv::FlagsOp] = if !entry.distinct && state.may_ddl_merging_temp_index() {
+            let checked = entry.distinct && !skip_check;
+            let ddl_race_flags: &[tidb_kv::FlagsOp] = if !checked && state.may_ddl_merging_temp_index() {
                 &[tidb_kv::FlagsOp::SetNeedLocked]
             } else {
                 &[]
@@ -1190,13 +1196,20 @@ impl TableCommon {
                 // The memory buffer alone cannot answer for a temporary key:
                 // a lazily checked value could overwrite its history.
                 let previous = if entry.distinct {
-                    let probe = temp_key.as_deref().unwrap_or(key.as_bytes());
-                    let (duplicate, previous) =
-                        self.fetch_duplicated_handle_for_temp_index_key(store, &Key::from_bytes(probe.to_vec()), key_version)?;
-                    if duplicate.is_some() {
-                        return Err(key_exists());
+                    let probe = Key::from_bytes(temp_key.as_deref().unwrap_or(key.as_bytes()).to_vec());
+                    if checked {
+                        let (duplicate, previous) =
+                            self.fetch_duplicated_handle_for_temp_index_key(store, &probe, key_version)?;
+                        if duplicate.is_some() {
+                            return Err(key_exists());
+                        }
+                        previous
+                    } else {
+                        // "Skipping the duplicate check must not erase another
+                        // handle's pending delete."
+                        self.get_key_in_txn(store, &probe)?
                     }
-                    previous.unwrap_or_default()
+                    .unwrap_or_default()
                 } else {
                     Vec::new()
                 };
@@ -1224,7 +1237,7 @@ impl TableCommon {
                 self.add_one_temp_index_write(connection_id, !key_is_temp);
                 continue;
             }
-            let overwritable_partitions = if entry.distinct { overwritable_partitions() } else { None };
+            let overwritable_partitions = if checked { overwritable_partitions() } else { None };
             if let Some(ignored) = overwritable_partitions.as_ref() {
                 // Go: the mem buffer first (a tombstone counts as found),
                 // then a non-lazy snapshot read.
@@ -1255,14 +1268,14 @@ impl TableCommon {
                 }
                 // Not found: Go's ordinary not-found path below.
             }
-            let lazy_check = if entry.distinct {
-                self.check_insert_key_with_hint(store, &key, lazy_dup_check, duplicate_hint)?
+            let lazy_check = if checked {
+                self.check_insert_key_with_hint(store, &key, lazy, duplicate_hint)?
             } else {
-                lazy_dup_check
+                lazy
             };
             let (flags, assertion) = (
-                if entry.distinct {
-                    deferred_check_flags(lazy_check, pessimistic && check_in_prewrite)
+                if checked {
+                    deferred_check_flags(lazy_check, opt.checks_in_prewrite(pessimistic))
                 } else {
                     ddl_race_flags
                 },
@@ -1387,8 +1400,8 @@ impl TableCommon {
         Ok(())
     }
 
-    /// Removes every index entry for `row`.
-    pub fn delete_index_entries(
+    /// Go `removeRowIndices`: removes every index entry for `row`.
+    pub fn remove_row_indices(
         &self,
         store: &dyn TableStorage,
         row: &[Datum],
@@ -1414,23 +1427,18 @@ impl TableCommon {
         Ok(())
     }
 
-    /// Rewrites only the index entries whose stored bytes the update changes.
+    /// Go `rebuildUpdateRecordIndices`: rewrites the index entries the update
+    /// changes.
     ///
-    /// Go `pkg/table/tables/tables.go :: TableCommon.rebuildUpdateRecordIndices`
-    /// skips an index entirely when none of its `Meta().Columns` /
-    /// `AffectColumn` offsets are touched, and
-    /// `pkg/executor/write.go :: updateRecord` arms that skip with
-    /// `table.SkipWriteUntouchedIndices` for every update that is not
-    /// continuing an explicit transaction and has no foreign-key cascades
-    /// pending ("If txn is auto commit and index is untouched, no need to
-    /// write index value"). A rewrite whose resulting key AND value are
-    /// byte-identical to the stored entry changes no committed state and no
-    /// read result -- so this port skips exactly those rewrites on every
-    /// update shape: the same rows as Go in both of its branches, minus work
-    /// whose only effect was storing the same bytes again (which also keeps
-    /// single-row updates inside one region, where Go's 1PC lives).
+    /// Go skips an index none of whose `Meta().Columns` / `AffectColumn`
+    /// offsets are touched, under `SkipWriteUntouchedIndices`. A rewrite whose
+    /// resulting key AND value are byte-identical to the stored entry changes
+    /// no committed state and no read result, so exactly those rewrites are
+    /// skipped here too: the same rows as Go, minus work whose only effect was
+    /// storing the same bytes again (which also keeps single-row updates
+    /// inside one region, where 1PC lives).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn rewrite_changed_index_entries(
+    pub(crate) fn rebuild_update_record_indices(
         &self,
         store: &dyn TableStorage,
         old_row: &[Datum],
@@ -1438,17 +1446,17 @@ impl TableCommon {
         handle: &TableHandle,
         physical_id: i64,
         zone: &SessionTimeZone,
-        connection_id: Option<u64>,
-        lazy_dup_check: bool,
-        pessimistic: bool,
-        check_in_prewrite: bool,
-        write_untouched: bool,
+        opt: UpdateRecordOpt,
+        ctx: &dyn tidb_tblctx::MutateContext,
     ) -> Result<(), KvTableError> {
-        debug_assert!(!lazy_dup_check || pessimistic);
+        let connection_id = ctx.connection_id();
+        let pessimistic = ctx.pessimistic_transaction();
         // Go's untouched rewrite exists only where the commit drops it; for
         // pipelined DML Go disables the untouched optimization to avoid extra
         // RPCs for `MemBuffer.Get()`.
-        let write_untouched = write_untouched && store.filters_untouched_index_values() && !store.is_pipelined();
+        let write_untouched =
+            !opt.skip_write_untouched_indices() && store.filters_untouched_index_values() && !store.is_pipelined();
+        let opt = opt.get_create_idx_opt();
         let (indexes, nonpublic) = self.partition_index_sets(physical_id);
         // Under case-insensitive or PAD SPACE collations a common-handle column
         // can change its raw bytes (`'ABC'` -> `'abc'`) while keeping the exact
@@ -1473,9 +1481,8 @@ impl TableCommon {
                 zone,
                 connection_id,
                 untouched,
-                lazy_dup_check,
+                opt,
                 pessimistic,
-                check_in_prewrite,
             )
         };
         let remove = |index, state| {
@@ -1525,76 +1532,66 @@ impl TableCommon {
             // old key and then creates every new one; a shared key keeps the
             // delete's AssertExist because the first assertion wins
             // (`setAssertion`). The entries of an index a DDL is still adding
-            // are always filed anew: its temporary index records each change.
-            if self.mv_index(index) || !state.is_public() {
+            // are always filed anew: its temporary index records each change;
+            // a global index's may overwrite a truncated partition's entry.
+            if self.mv_index(index) || !state.is_public() || index.read().global {
                 remove(index, state)?;
                 create(index, state, false)?;
                 continue;
             }
-            let old_values: Vec<_> = self.projected_index_values(index, old_row).collect();
-            let new_values: Vec<_> = self.projected_index_values(index, new_row).collect();
-            let (old_key, old_distinct) =
-                self.index_key_of_values(index, &old_values, Some(handle), physical_id, zone, true)?;
-            let (new_key, new_distinct) =
-                self.index_key_of_values(index, &new_values, Some(handle), physical_id, zone, true)?;
-            if old_key == new_key && old_distinct == new_distinct {
-                let old_value = self.index_entry_value_marked(
-                    index,
-                    &old_values,
-                    old_row,
-                    handle,
-                    old_distinct,
-                    false,
-                    physical_id,
-                    zone,
-                )?;
-                let new_value = self.index_entry_value_marked(
-                    index,
-                    &new_values,
-                    new_row,
-                    handle,
-                    new_distinct,
-                    false,
-                    physical_id,
-                    zone,
-                )?;
-                if old_value == new_value {
-                    // Byte-identical entry. Go deletes and re-creates it (its
-                    // columns WERE touched); outside a transaction that
-                    // stores the same bytes again and is skipped here, inside
-                    // one it leaves the entry in the membuffer, where the
-                    // transaction's `UnionScanExec` reads it.
-                    if write_untouched {
-                        let old_flags = Self::index_delete_flags(state, old_distinct);
-                        store
-                            .delete_with_flags(
-                                Key::from_bytes(old_key),
-                                old_flags,
-                                AssertionOp::AssertExist,
-                            )
-                            .map_err(KvTableError::from)?;
-                        store
-                            .set_with_assertion(
-                                Key::from_bytes(new_key),
-                                new_value,
-                                AssertionOp::AssertNotExist,
-                            )
-                            .map_err(KvTableError::from)?;
-                    }
-                    continue;
-                }
-                // Same index key, different payload (a covering or appended
-                // column changed): overwrite the entry in place.
-                store
-                    .set_with_assertion(
-                        Key::from_bytes(new_key),
-                        new_value,
-                        AssertionOp::AssertExist,
-                    )
-                    .map_err(KvTableError::from)?;
-                continue;
-            }
-            let value = self.index_entry_value_marked(
+            self.rewrite_touched_index_entry(
+                store,
+                index,
+                state,
+                old_row,
+                new_row,
+                handle,
+                physical_id,
+                zone,
+                opt,
+                pessimistic,
+                write_untouched,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::rebuild_update_record_indices`]'s delete and create of a public
+    /// index with one entry per row, some column of which was assigned: what
+    /// the assignment leaves byte-identical is not stored again.
+    #[allow(clippy::too_many_arguments)]
+    fn rewrite_touched_index_entry(
+        &self,
+        store: &dyn TableStorage,
+        index: &Index,
+        state: IndexState,
+        old_row: &[Datum],
+        new_row: &[Datum],
+        handle: &TableHandle,
+        physical_id: i64,
+        zone: &SessionTimeZone,
+        opt: CreateIdxOpt,
+        pessimistic: bool,
+        write_untouched: bool,
+    ) -> Result<(), KvTableError> {
+        let old_values: Vec<_> = self.projected_index_values(index, old_row).collect();
+        let new_values: Vec<_> = self.projected_index_values(index, new_row).collect();
+        let (old_key, old_distinct) =
+            self.index_key_of_values(index, &old_values, Some(handle), physical_id, zone, true)?;
+        let (new_key, new_distinct) =
+            self.index_key_of_values(index, &new_values, Some(handle), physical_id, zone, true)?;
+        if old_key == new_key && old_distinct == new_distinct {
+            let old_value = self.index_entry_value_marked(
+                index,
+                &old_values,
+                old_row,
+                handle,
+                old_distinct,
+                false,
+                physical_id,
+                zone,
+            )?;
+            let new_value = self.index_entry_value_marked(
                 index,
                 &new_values,
                 new_row,
@@ -1604,42 +1601,90 @@ impl TableCommon {
                 physical_id,
                 zone,
             )?;
-            let key = Key::from_bytes(new_key);
-            let lazy_check = if new_distinct {
-                self.check_insert_key_with_hint(
-                    store,
-                    &key,
-                    lazy_dup_check,
-                    || {
-                        (
-                            Cow::Owned(duplicate_value_text_parts(
-                                new_values.iter().map(Cow::as_ref),
-                            )),
-                            Cow::Owned(self.qualified_key(index.read().name.original())),
+            if old_value == new_value {
+                // Byte-identical entry. Go deletes and re-creates it (its
+                // columns WERE touched); outside a transaction that
+                // stores the same bytes again and is skipped here, inside
+                // one it leaves the entry in the membuffer, where the
+                // transaction's `UnionScanExec` reads it.
+                if write_untouched {
+                    let old_flags = Self::index_delete_flags(state, old_distinct);
+                    store
+                        .delete_with_flags(
+                            Key::from_bytes(old_key),
+                            old_flags,
+                            AssertionOp::AssertExist,
                         )
-                    },
-                )?
-            } else {
-                false
-            };
-            let old_flags = Self::index_delete_flags(state, old_distinct);
+                        .map_err(KvTableError::from)?;
+                    store
+                        .set_with_assertion(
+                            Key::from_bytes(new_key),
+                            new_value,
+                            AssertionOp::AssertNotExist,
+                        )
+                        .map_err(KvTableError::from)?;
+                }
+                return Ok(());
+            }
+            // Same index key, different payload (a covering or appended
+            // column changed): overwrite the entry in place.
             store
-                .delete_with_flags(
-                    Key::from_bytes(old_key),
-                    old_flags,
+                .set_with_assertion(
+                    Key::from_bytes(new_key),
+                    new_value,
                     AssertionOp::AssertExist,
                 )
                 .map_err(KvTableError::from)?;
-            store
-                .set_with_flags(
-                    key,
-                    value,
-                    deferred_check_flags(lazy_check, pessimistic && check_in_prewrite),
-                    AssertionOp::AssertNotExist,
-                )
-                .map_err(KvTableError::from)?;
+            return Ok(());
         }
-        Ok(())
+        let value = self.index_entry_value_marked(
+            index,
+            &new_values,
+            new_row,
+            handle,
+            new_distinct,
+            false,
+            physical_id,
+            zone,
+        )?;
+        let key = Key::from_bytes(new_key);
+        let lazy_check = if new_distinct {
+            self.check_insert_key_with_hint(
+                store,
+                &key,
+                opt.dup_key_check() == DupKeyCheckMode::Lazy,
+                || {
+                    (
+                        Cow::Owned(duplicate_value_text_parts(
+                            new_values.iter().map(Cow::as_ref),
+                        )),
+                        Cow::Owned(self.qualified_key(index.read().name.original())),
+                    )
+                },
+            )?
+        } else {
+            false
+        };
+        let old_flags = Self::index_delete_flags(state, old_distinct);
+        store
+            .delete_with_flags(
+                Key::from_bytes(old_key),
+                old_flags,
+                AssertionOp::AssertExist,
+            )
+            .map_err(KvTableError::from)?;
+        store
+            .set_with_flags(
+                key,
+                value,
+                deferred_check_flags(lazy_check, opt.checks_in_prewrite(pessimistic)),
+                if lazy_check && !pessimistic {
+                    AssertionOp::AssertUnknown
+                } else {
+                    AssertionOp::AssertNotExist
+                },
+            )
+            .map_err(KvTableError::from)
     }
 
     /// Looks a row handle up through a unique index, the point-get Go plans as

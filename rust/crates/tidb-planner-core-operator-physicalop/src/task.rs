@@ -39,14 +39,14 @@
 //! * `StatsInfo.StatsVersion` is carried by the property profile; preserving
 //!   it through every task transition belongs to this task package.
 
+use crate::physical_indexlookup_reader::build_index_look_up_task;
 use crate::PhysicalPlan;
 use tidb_planner_property::MppPartitionType;
-use crate::physical_table_reader::ReadReqType;
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::PlanError;
 use std::sync::Arc;
 use tidb_expr::expression::Expression;
-use tidb_planner_cardinality::derive_stats::{ScaleByExpectCnt, StatsInfoScale};
+use tidb_planner_cardinality::derive_stats::StatsInfoScale;
 
 mod virtual_columns;
 pub use virtual_columns::{expand as expand_virtual_column, expand_schema as expand_virtual_column_schema};
@@ -64,8 +64,6 @@ pub trait TaskAttacher {
         &self,
         plan: PhysicalPlan,
         tasks: Vec<Task>,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-        evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
     ) -> Result<Task, PlanError>;
 }
 
@@ -404,26 +402,9 @@ impl MppTask {
             return Ok(Task::invalid_task());
         }
 
-        let mut sender_base = crate::BasePhysicalPlan::new(
-            allocator,
-            "ExchangeSender",
-            plan.query_block_offset(),
-        );
-        sender_base.base.set_stats_shared(plan.stats_shared().cloned());
-        sender_base.base.set_schema_shared(plan.schema_shared().cloned());
-        let mut plan = plan;
-        // Go `PhysicalTableReader.Init`: an MPP reader's scans read through
-        // MPP (`setMppOrBatchCopForTableScan`).
-        crate::set_mpp_or_batch_cop_for_table_scan(&mut plan);
-        sender_base.set_children(vec![plan]);
-        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(crate::PhysicalExchangeSender {
-            base: sender_base,
-            exchange_type: crate::ExchangeType::PassThrough,
-            hash_cols: Vec::new(),
-            compression_mode: Default::default(),
-            target_tasks: Vec::new(),
-            tasks: Vec::new(),
-        }));
+        let sender = PhysicalPlan::ExchangeSender(crate::PlanBox::new(
+            crate::PhysicalExchangeSender::init(allocator, plan, crate::ExchangeType::PassThrough),
+        ));
 
         // Go `collectPartitionInfosFromMPPPlan`, and "Preserve partition
         // pruning metadata for single-table readers".
@@ -440,23 +421,15 @@ impl MppTask {
             [info] => info.phys_plan_part_info.clone(),
             _ => None,
         };
-        let mut reader_base = crate::BasePhysicalPlan::new(
+        let mut reader = crate::PhysicalTableReader::init(
             allocator,
-            "TableReader",
-            sender.query_block_offset(),
+            sender,
+            StoreType::TiFlash,
+            self.stats_context.allow_batch_cop,
         );
-        reader_base.base.set_stats_shared(sender.stats_shared().cloned());
-        reader_base.base.set_schema_shared(sender.schema_shared().cloned());
-        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
-            base: reader_base,
-            table_plan: Some(sender),
-            store_type: StoreType::TiFlash,
-            is_common_handle: false,
-            read_req_type: ReadReqType::Mpp,
-            plan_part_info,
-            table_scan_and_partition_infos,
-            exec_memo: Default::default(),
-        }));
+        reader.plan_part_info = plan_part_info;
+        reader.table_scan_and_partition_infos = table_scan_and_partition_infos;
+        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(reader));
 
         let mut root = RootTask::default();
         root.set_plan(reader);
@@ -723,181 +696,6 @@ impl CopTask {
         root
     }
 
-    /// Go `BuildIndexLookUpTask` (`physical_indexlookup_reader.go:284`): the
-    /// double-read cop task becomes a root task holding a
-    /// `PhysicalIndexLookUpReader` whose schema and stats are the TABLE
-    /// side's (`Init`, `:205`). The `NeedExtraProj` projection restores
-    /// `OriginSchema`. Go skips that projection when the table side
-    /// already holds a pushed partial aggregate.
-    fn build_index_look_up_task(
-        mut self,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-    ) -> Result<Task, PlanError> {
-        let mut index_plan = self
-            .index_plan
-            .take()
-            .ok_or_else(|| PlanError::internal("BuildIndexLookUpTask without an index half"))?;
-        let mut table_plan = self
-            .table_plan
-            .take()
-            .ok_or_else(|| PlanError::internal("BuildIndexLookUpTask without a table half"))?;
-        let agg_pushed_down = matches!(
-            &table_plan,
-            PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
-        );
-        let mut base = crate::BasePhysicalPlan::init(
-            allocator,
-            "IndexLookUp",
-            table_plan.query_block_offset(),
-            table_plan.stats_shared().cloned(),
-            Vec::new(),
-        );
-        base.base.set_schema_shared(table_plan.schema_shared().cloned());
-        let mut index_look_up_push_down = if self.index_lookup_push_down_by
-            == tidb_planner_util::path::IndexLookUpPushDownByType::None
-        {
-            false
-        } else if self.keep_order {
-            if self.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::Hint {
-                self.warnings.append_warning(
-                    "hint INDEX_LOOKUP_PUSHDOWN is inapplicable, keep order is not supported.",
-                );
-            }
-            false
-        } else {
-            true
-        };
-        if index_look_up_push_down {
-            fn reset_plan_ids(
-                plan: &mut PhysicalPlan,
-                allocator: &tidb_planner_core_base::PlanIdAllocator,
-            ) {
-                plan.base_mut().base.set_id(allocator.alloc());
-                for child in plan.base_mut().children_mut() {
-                    reset_plan_ids(child, allocator);
-                }
-            }
-
-            fn attach_local_lookup(
-                mut table_subtree: PhysicalPlan,
-                index_subtree: PhysicalPlan,
-                index_handle_offsets: Vec<u32>,
-                allocator: &tidb_planner_core_base::PlanIdAllocator,
-                query_block_offset: i32,
-            ) -> Result<PhysicalPlan, PlanError> {
-                if matches!(table_subtree, PhysicalPlan::TableScan(_)) {
-                    let stats = table_subtree.stats_info().cloned();
-                    let schema = table_subtree.schema().cloned();
-                    let mut base = crate::BasePhysicalPlan::new(
-                        allocator,
-                        "LocalIndexLookUp",
-                        query_block_offset,
-                    );
-                    base.base.set_stats(stats);
-                    base.base.set_schema(schema);
-                    base.set_children(vec![index_subtree, table_subtree]);
-                    return Ok(PhysicalPlan::LocalIndexLookUp(
-                        crate::PlanBox::new(crate::PhysicalLocalIndexLookUp {
-                            base,
-                            index_handle_offsets,
-                        }),
-                    ));
-                }
-                if table_subtree.children().len() != 1 {
-                    return Err(PlanError::internal(
-                        "buildPushDownIndexLookUpPlan requires a unary table plan ending in TableScan",
-                    ));
-                }
-                let child = table_subtree
-                    .base_mut()
-                    .take_children()
-                    .pop()
-                    .expect("the unary table subtree has one child");
-                let replacement = attach_local_lookup(
-                    child,
-                    index_subtree,
-                    index_handle_offsets,
-                    allocator,
-                    query_block_offset,
-                )?;
-                table_subtree.set_children(vec![replacement]);
-                Ok(table_subtree)
-            }
-
-            fn zero_stats(plan: &mut PhysicalPlan) {
-                let stats = plan.stats_info().map(|stats| stats.scale(0.0, 1.0));
-                plan.base_mut().base.set_stats(stats);
-                for child in plan.base_mut().children_mut() {
-                    zero_stats(child);
-                }
-            }
-
-            let rewrite = (|| {
-                let mut cloned_table_plan = table_plan.deep_clone();
-                reset_plan_ids(&mut cloned_table_plan, allocator);
-                let index_handle_offsets = if self.common_handle_cols.is_empty() {
-                    let schema = index_plan.schema().ok_or_else(|| {
-                        PlanError::internal("buildPushDownIndexLookUpPlan requires an index schema")
-                    })?;
-                    let offset = schema
-                        .columns
-                        .iter()
-                        .rposition(|column| {
-                            column.id >= 0
-                                || column.id == tidb_planner_core_operator_logicalop::data_source::EXTRA_HANDLE_ID
-                        })
-                        .ok_or_else(|| {
-                            PlanError::internal("cannot find handle column in index schema")
-                        })?;
-                    vec![u32::try_from(offset).expect("a schema offset fits in u32")]
-                } else {
-                    Vec::new()
-                };
-                attach_local_lookup(
-                    cloned_table_plan,
-                    index_plan.deep_clone(),
-                    index_handle_offsets,
-                    allocator,
-                    table_plan.query_block_offset(),
-                )
-            })();
-            if let Ok(rewritten) = rewrite {
-                index_plan = rewritten;
-                zero_stats(&mut table_plan);
-                base.base.set_stats_shared(index_plan.stats_shared().cloned());
-            } else {
-                // Go treats this as an internal assertion/log entry and keeps
-                // the ordinary two-phase lookup plan user-visible.
-                index_look_up_push_down = false;
-            }
-        }
-        let reader = PhysicalPlan::IndexLookUpReader(crate::PlanBox::new(crate::PhysicalIndexLookUpReader {
-            base,
-            index_plan: Some(index_plan),
-            table_plan: Some(table_plan),
-            extra_handle_col: self.extra_handle_col,
-            common_handle_cols: self.common_handle_cols,
-            index_look_up_push_down,
-            keep_order: self.keep_order,
-            expected_cnt: self.expect_cnt,
-            paging: false,
-            pushed_limit: None,
-            plan_part_info: self.phys_plan_part_info.clone(),
-        }));
-        let reader = if self.need_extra_proj && !agg_pushed_down {
-            Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?
-        } else {
-            reader
-        };
-        let mut root = RootTask::default();
-        root.set_plan(reader);
-        root.index_join_info = self.index_join_info.take();
-        if self.warnings.warning_count() > 0 {
-            root.warnings.copy_of(&self.warnings);
-        }
-        Ok(Task::Root(root))
-    }
-
     /// Go `CopTask.ConvertToRootTaskImpl` with the static evaluator.
     ///
     /// # Errors
@@ -907,13 +705,14 @@ impl CopTask {
         self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
     ) -> Result<Task, PlanError> {
-        self.convert_to_root_task_impl_in(allocator, &tidb_ranger::points::evaluate_static)
+        self.convert_to_root_task_impl_in(allocator, &tidb_ranger::points::evaluate_static, None)
     }
 
     fn convert_to_root_task_impl_in(
         mut self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
         // Go calls `FinishIndexPlan` first, for every branch: a double read
         // converted right after a Limit attached to its open index half
@@ -934,184 +733,67 @@ impl CopTask {
                 self.origin_schema = origin;
             }
         }
-        self.convert_expanded_to_root_task(allocator, evaluate)
+        let stats_context = self.stats_context.clone();
+        let conds = std::mem::take(&mut self.root_task_conds);
+        let mut root = RootTask::default();
+        // Go's deferred copies.
+        root.index_join_info = self.index_join_info.take();
+        if self.warnings.warning_count() > 0 {
+            root.warnings.copy_of(&self.warnings);
+        }
+        let plan = if !self.idx_merge_part_plans.is_empty() {
+            root.idx_merge_mv_covered_conds = std::mem::take(&mut self.idx_merge_mv_covered_conds);
+            self.index_merge_reader(allocator)?
+        } else if self.index_plan.is_some() && self.table_plan.is_some() {
+            build_index_look_up_task(allocator, self, session)?
+        } else if let Some(index_plan) = self.index_plan.take() {
+            let mut reader = crate::PhysicalIndexReader::init(allocator, index_plan)?;
+            reader.plan_part_info = self.phys_plan_part_info.take();
+            PhysicalPlan::IndexReader(crate::PlanBox::new(reader))
+        } else {
+            self.table_reader(allocator)?
+        };
+        root.set_plan(plan);
+        Ok(Task::Root(Self::handle_root_task_conds(
+            conds,
+            root,
+            allocator,
+            stats_context,
+            evaluate,
+        )))
     }
 
-    /// Projects `plan`'s rows back to the columns the cop task started with.
-    fn project_origin_schema(
-        plan: PhysicalPlan,
-        schema: Option<tidb_expr::schema::Schema>,
-        allocator: &tidb_planner_core_base::PlanIdAllocator,
-    ) -> Result<PhysicalPlan, PlanError> {
-        let schema = schema.ok_or_else(|| {
-            PlanError::internal("NeedExtraProj requires the cop task's OriginSchema")
-        })?;
-        Ok(PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection::of_columns(plan, schema, allocator))))
-    }
-
-    fn convert_expanded_to_root_task(
+    fn index_merge_reader(
         mut self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
-        evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
-    ) -> Result<Task, PlanError> {
-        let stats_context = self.stats_context.clone();
-        if !self.idx_merge_part_plans.is_empty() {
-            let partial_plans_raw = std::mem::take(&mut self.idx_merge_part_plans);
-            let first = partial_plans_raw
-                .first()
-                .expect("the index-merge branch requires a partial plan");
-            let mut base = crate::BasePhysicalPlan::new(
-                allocator,
-                "IndexMerge",
-                first.query_block_offset(),
-            );
-            let table_plan = self.table_plan.take();
-            let handle_cols = crate::PhysicalIndexMergeReader::table_plan_handle_cols(table_plan.as_ref());
-            // Go `PhysicalIndexMergeReader.Init`: with a table plan, its stats
-            // and schema; without one (an index-only merge, Go 44174cf4745),
-            // the first partial's stats scaled to the partials' total row
-            // count, and the schema of the first partial's leaf scan — an
-            // index scan's DataSourceSchema, a table scan's own schema.
-            if let Some(table_plan) = table_plan.as_ref() {
-                base.base.set_stats_shared(table_plan.stats_shared().cloned());
-                base.base.set_schema_shared(table_plan.schema_shared().cloned());
-            } else {
-                let total_row_count: f64 = partial_plans_raw
-                    .iter()
-                    .map(|plan| plan.stats_count().unwrap_or_default())
-                    .sum();
-                base.base.set_stats_shared(first.stats_shared().map(|stats| {
-                    stats.scale_by_expect_cnt(total_row_count, stats_context.scale_ndv_skew_ratio)
-                }));
-                let leaf = crate::flatten_list_push_down_plan(first)[0];
-                let schema = match leaf {
-                    PhysicalPlan::TableScan(_) => leaf.schema().cloned(),
-                    PhysicalPlan::IndexScan(scan) => scan.data_source_schema.as_deref().cloned(),
-                    _ => {
-                        return Err(PlanError::internal(
-                            "an index-merge partial plan must start with a table or index scan",
-                        ))
-                    }
-                };
-                base.base.set_schema(schema);
-            }
-            let reader =
-                PhysicalPlan::IndexMergeReader(crate::PlanBox::new(crate::PhysicalIndexMergeReader {
-                    base,
-                    partial_plans_raw,
-                    table_plan,
-                    is_intersection_type: self.idx_merge_is_intersection,
-                    access_mv_index: self.idx_merge_access_mv_index,
-                    pushed_limit: None,
-                    by_items: if self.keep_order {
-                        self.idx_merge_order
-                            .take()
-                            .map_or_else(Vec::new, |order| order.by_items)
-                    } else {
-                        Vec::new()
-                    },
-                    keep_order: self.keep_order,
-                    plan_part_info: self.phys_plan_part_info.clone(),
-                    handle_cols,
-                }));
-            let reader = if self.need_extra_proj {
-                Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?
-            } else {
-                reader
-            };
-            let mut root = RootTask::default();
-            root.set_plan(reader);
-            root.idx_merge_mv_covered_conds = std::mem::take(&mut self.idx_merge_mv_covered_conds);
-            root.index_join_info = self.index_join_info.take();
-            if self.warnings.warning_count() > 0 {
-                root.warnings.copy_of(&self.warnings);
-            }
-            let conds = std::mem::take(&mut self.root_task_conds);
-            return Ok(Task::Root(Self::handle_root_task_conds(
-                conds,
-                root,
-                allocator,
-                stats_context,
-                evaluate,
-            )));
+    ) -> Result<PhysicalPlan, PlanError> {
+        let mut reader = crate::PhysicalIndexMergeReader::init(
+            allocator,
+            std::mem::take(&mut self.idx_merge_part_plans),
+            self.table_plan.take(),
+            self.stats_context.scale_ndv_skew_ratio,
+        )?;
+        reader.is_intersection_type = self.idx_merge_is_intersection;
+        reader.access_mv_index = self.idx_merge_access_mv_index;
+        reader.keep_order = self.keep_order;
+        if self.keep_order {
+            reader.by_items = self
+                .idx_merge_order
+                .take()
+                .map_or_else(Vec::new, |order| order.by_items);
         }
-        if self.index_plan.is_some() && self.table_plan.is_some() {
-            let conds = std::mem::take(&mut self.root_task_conds);
-            return self
-                .build_index_look_up_task(allocator)
-                .map(|task| match task {
-                    Task::Root(root) => Task::Root(Self::handle_root_task_conds(
-                        conds,
-                        root,
-                        allocator,
-                        stats_context,
-                        evaluate,
-                    )),
-                    other => other,
-                });
+        reader.plan_part_info = self.phys_plan_part_info.take();
+        let reader = PhysicalPlan::IndexMergeReader(crate::PlanBox::new(reader));
+        if self.need_extra_proj {
+            return Self::project_origin_schema(reader, self.origin_schema.take(), allocator);
         }
-        if let Some(index_plan) = self.index_plan.take() {
-            // Go's index branch (`task_base.go:563`): wrap the pushed-down
-            // index plan in a PhysicalIndexReader carrying its stats, at its
-            // query-block offset. The reader reuses the pushed plan's id —
-            // the same named narrowing as the table branch.
-            let mut base = crate::BasePhysicalPlan::init(
-                allocator,
-                "IndexReader",
-                index_plan.query_block_offset(),
-                index_plan.stats_shared().cloned(),
-                Vec::new(),
-            );
-            // Go PhysicalIndexReader.SetSchema keeps aggregate/projection
-            // output, otherwise it exposes the scan's DataSourceSchema.
-            // Other unary pushed operators retain the leaf datasource output.
-            let output_schema = if matches!(
-                &index_plan,
-                PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::Projection(_)
-            ) {
-                index_plan.schema()
-            } else {
-                let mut scan = &index_plan;
-                while let [child] = scan.children() {
-                    scan = child;
-                }
-                match scan {
-                    PhysicalPlan::IndexScan(scan) => {
-                        Some(scan.data_source_schema.as_deref().ok_or_else(|| {
-                            PlanError::internal(
-                                "IndexReader requires the index scan's DataSourceSchema",
-                            )
-                        })?)
-                    }
-                    _ => index_plan.schema(),
-                }
-            };
-            base.base.set_schema(output_schema.cloned());
-            let output_columns = output_schema
-                .map(|schema| schema.columns.clone())
-                .unwrap_or_default();
-            let reader = PhysicalPlan::IndexReader(crate::PlanBox::new(crate::PhysicalIndexReader {
-                base,
-                index_plan: Some(index_plan),
-                output_columns,
-                plan_part_info: self.phys_plan_part_info.clone(),
-            }));
-            let mut root = RootTask::default();
-            root.set_plan(reader);
-            root.index_join_info = self.index_join_info.take();
-            if self.warnings.warning_count() > 0 {
-                root.warnings.copy_of(&self.warnings);
-            }
-            let conds = std::mem::take(&mut self.root_task_conds);
-            return Ok(Task::Root(Self::handle_root_task_conds(
-                conds,
-                root,
-                allocator,
-                stats_context,
-                evaluate,
-            )));
-        }
-        self.finish_index_plan();
+        Ok(reader)
+    }
+
+    fn table_reader(
+        mut self,
+        allocator: &tidb_planner_core_base::PlanIdAllocator,
+    ) -> Result<PhysicalPlan, PlanError> {
         let Some(table_plan) = self.table_plan.take() else {
             return Err(PlanError::internal(
                 "convertToRootTaskImpl: a cop task with neither half",
@@ -1129,94 +811,42 @@ impl CopTask {
             )));
         };
         let store_type = scan.store_type;
-        let projection_stats = scan.base.base.stats_info().cloned();
+        let is_common_handle = scan.is_common_handle();
+        let scan_stats = scan.base.base.stats_info().cloned();
         let agg_pushed_down = matches!(
             &table_plan,
             PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_)
         );
-        let is_common_handle = scan.is_common_handle();
-        // Go `adjustReadReqType` (`physical_table_reader.go:299`): a TiFlash
-        // reader over an `ExchangeSender` reads through MPP; one whose table
-        // scans keep no order reads through a batch request when
-        // `tidb_allow_batch_cop` asks for it (1: only for a pushed
-        // aggregation or TopN, 2: always).
-        let read_req_type = if store_type == tidb_kv::store_type::StoreType::TiFlash {
-            let mut plans = Vec::new();
-            let mut node = Some(&table_plan);
-            while let Some(plan) = node {
-                plans.push(plan);
-                node = plan.children().first();
-            }
-            let any_keep_order = plans
-                .iter()
-                .any(|plan| matches!(plan, PhysicalPlan::TableScan(scan) if scan.keep_order));
-            if matches!(&table_plan, PhysicalPlan::ExchangeSender(_)) {
-                crate::physical_table_reader::ReadReqType::Mpp
-            } else if any_keep_order {
-                crate::physical_table_reader::ReadReqType::Cop
-            } else {
-                match stats_context.allow_batch_cop {
-                    1 if plans.iter().any(|plan| {
-                        matches!(plan, PhysicalPlan::HashAgg(_) | PhysicalPlan::StreamAgg(_) | PhysicalPlan::TopN(_))
-                    }) =>
-                    {
-                        crate::physical_table_reader::ReadReqType::BatchCop
-                    }
-                    2 => crate::physical_table_reader::ReadReqType::BatchCop,
-                    _ => crate::physical_table_reader::ReadReqType::Cop,
-                }
-            }
-        } else {
-            crate::physical_table_reader::ReadReqType::Cop
-        };
-        let mut table_plan = table_plan;
-        // Go `PhysicalTableReader.Init`: `setMppOrBatchCopForTableScan`.
-        if matches!(
-            read_req_type,
-            crate::physical_table_reader::ReadReqType::BatchCop | crate::physical_table_reader::ReadReqType::Mpp
-        ) {
-            crate::set_mpp_or_batch_cop_for_table_scan(&mut table_plan);
-        }
-        let mut base = crate::BasePhysicalPlan::init(
+        let mut reader = crate::PhysicalTableReader::init(
             allocator,
-            "TableReader",
-            table_plan.query_block_offset(),
-            table_plan.stats_shared().cloned(),
-            Vec::new(),
-        );
-        base.base.set_schema_shared(table_plan.schema_shared().cloned());
-        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(crate::PhysicalTableReader {
-            base,
-            table_plan: Some(table_plan),
+            table_plan,
             store_type,
-            is_common_handle,
-            read_req_type,
-            plan_part_info: self.phys_plan_part_info.clone(),
-            table_scan_and_partition_infos: Vec::new(),
-            exec_memo: Default::default(),
-        }));
-        let reader = if self.need_extra_proj && !agg_pushed_down {
+            self.stats_context.allow_batch_cop,
+        );
+        reader.is_common_handle = is_common_handle;
+        reader.plan_part_info = self.phys_plan_part_info.take();
+        let reader = PhysicalPlan::TableReader(crate::PlanBox::new(reader));
+        // A pushed-down aggregation's partial schema is what the final
+        // aggregation reads: no projection may come between them.
+        if self.need_extra_proj && !agg_pushed_down {
             let mut projection =
                 Self::project_origin_schema(reader, self.origin_schema.take(), allocator)?;
-            projection.base_mut().base.set_stats(projection_stats);
-            projection
-        } else {
-            reader
-        };
-        let mut root = RootTask::default();
-        root.set_plan(reader);
-        root.index_join_info = self.index_join_info.take();
-        if self.warnings.warning_count() > 0 {
-            root.warnings.copy_of(&self.warnings);
+            projection.base_mut().base.set_stats(scan_stats);
+            return Ok(projection);
         }
-        let conds = std::mem::take(&mut self.root_task_conds);
-        Ok(Task::Root(Self::handle_root_task_conds(
-            conds,
-            root,
-            allocator,
-            stats_context,
-            evaluate,
-        )))
+        Ok(reader)
+    }
+
+    /// Projects `plan`'s rows back to the columns the cop task started with.
+    fn project_origin_schema(
+        plan: PhysicalPlan,
+        schema: Option<tidb_expr::schema::Schema>,
+        allocator: &tidb_planner_core_base::PlanIdAllocator,
+    ) -> Result<PhysicalPlan, PlanError> {
+        let schema = schema.ok_or_else(|| {
+            PlanError::internal("NeedExtraProj requires the cop task's OriginSchema")
+        })?;
+        Ok(PhysicalPlan::Projection(crate::PlanBox::new(crate::PhysicalProjection::of_columns(plan, schema, allocator))))
     }
 
     /// Go `GetStoreType` (`task.go:84-96`): walk the table half; more than
@@ -1352,8 +982,9 @@ impl Task {
         &self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
-        self.copy().into_root_task_in(allocator, evaluate)
+        self.copy().into_root_task_in(allocator, evaluate, session)
     }
 
     /// Owned conversion using the current statement evaluator.
@@ -1361,10 +992,11 @@ impl Task {
         self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
         evaluate: &tidb_ranger::points::ExpressionEvaluator<'_>,
+        session: Option<&dyn crate::enforce::MppWarningSink>,
     ) -> Result<Task, PlanError> {
         match self {
             Task::Root(task) => Ok(Task::Root(task)),
-            Task::Cop(task) => task.convert_to_root_task_impl_in(allocator, evaluate),
+            Task::Cop(task) => task.convert_to_root_task_impl_in(allocator, evaluate, session),
             Task::Mpp(task) => task.into_root_task_in(allocator, evaluate),
         }
     }
@@ -1374,7 +1006,7 @@ impl Task {
         self,
         allocator: &tidb_planner_core_base::PlanIdAllocator,
     ) -> Result<Task, PlanError> {
-        self.into_root_task_in(allocator, &tidb_ranger::points::evaluate_static)
+        self.into_root_task_in(allocator, &tidb_ranger::points::evaluate_static, None)
     }
 
     /// Go `AppendWarning(err)`.

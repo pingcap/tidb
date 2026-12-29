@@ -92,7 +92,7 @@ fn test_decimal_codec() {
     for text in [
         "123400", "1234", "12.34", "0.1234", "0.01234", "-0.1234", "-0.01234", "-12.34", "0",
     ] {
-        let value = Decimal::from_signed_literal(text);
+        let value = Decimal::from_literal(text);
         let mut encoded = Vec::new();
         encode_decimal_fixed(&mut encoded, &value, 0, 0).unwrap();
         let (remain, decoded, _, _) = decode_decimal(&encoded).unwrap();
@@ -103,7 +103,7 @@ fn test_decimal_codec() {
 
 #[test]
 fn test_frac() {
-    for value in [Decimal::from_int(3), Decimal::from_signed_literal("0.03")] {
+    for value in [Decimal::from_int(3), Decimal::from_literal("0.03")] {
         let mut encoded = Vec::new();
         encode_decimal_fixed(&mut encoded, &value, 0, 0).unwrap();
         assert_eq!(
@@ -347,7 +347,7 @@ fn test_duration() {
 #[test]
 fn test_decimal() {
     for text in ["-123.45", "0", "12.340", "999999999.999"] {
-        let value = Datum::new_decimal(Decimal::from_signed_literal(text));
+        let value = Datum::new_decimal(Decimal::from_literal(text));
         let encoded = encode_key(std::slice::from_ref(&value)).unwrap();
         assert_eq!(decode_one(&encoded).unwrap().1, value);
     }
@@ -370,7 +370,7 @@ fn test_cut() {
         Datum::UInt(1),
         Datum::Real(1.25),
         Datum::new_bytes_datum(b"abc"),
-        Datum::new_decimal(Decimal::from_signed_literal("1.2")),
+        Datum::new_decimal(Decimal::from_literal("1.2")),
         Datum::new_duration(MySqlDuration::from_nanoseconds(1, 6).unwrap()),
         Datum::new_json(BinaryJSON::parse("[1]").unwrap()),
         Datum::new_vector_float32(VectorFloat32::parse("[1,2]").unwrap()),
@@ -424,10 +424,10 @@ fn test_decode_one_to_chunk() {
 
     let decimal_type = FieldType::new(FieldTypeCode::NewDecimal).with_decimal(2);
     let encoded =
-        encode_value(&[Datum::new_decimal(Decimal::from_signed_literal("1.235"))]).unwrap();
+        encode_value(&[Datum::new_decimal(Decimal::from_literal("1.235"))]).unwrap();
     assert_eq!(
         decode_one_typed(&encoded, &decimal_type).unwrap().1,
-        Datum::new_decimal(Decimal::from_signed_literal("1.24"))
+        Datum::new_decimal(Decimal::from_literal("1.24"))
     );
 
     let duration_type = FieldType::new(FieldTypeCode::Duration).with_decimal(2);
@@ -720,8 +720,8 @@ fn test_datum_hash_equals() {
     for (left, right, equal) in [
         (Datum::Int(1), Datum::Int(1), true),
         (
-            Datum::new_decimal(Decimal::from_signed_literal("1.0")),
-            Datum::new_decimal(Decimal::from_signed_literal("1.0")),
+            Datum::new_decimal(Decimal::from_literal("1.0")),
+            Datum::new_decimal(Decimal::from_literal("1.0")),
             true,
         ),
         (Datum::new_bytes_datum(b"a"), Datum::new_bytes_datum(b"b"), false),
@@ -939,7 +939,7 @@ fn test_bench_daily() {
     encode_int(&mut without_capacity, 10);
     assert_eq!(with_capacity, without_capacity);
 
-    let decimal = Decimal::from_signed_literal("1211.1211113");
+    let decimal = Decimal::from_literal("1211.1211113");
     let mut decimal_bytes = Vec::new();
     encode_decimal_fixed(&mut decimal_bytes, &decimal, 0, 0).unwrap();
     assert_eq!(decode_decimal(&decimal_bytes).unwrap().1, decimal);

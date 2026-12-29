@@ -105,15 +105,14 @@ impl<S: StoreClient> AnalyzeIndexExec<'_, S> {
     fn build_simple_stats(&self, consider_null: bool) -> Result<(tidb_stats::FmSketch, i64), AnalyzeError> {
         let mut sketch = tidb_stats::FmSketch::new(tidb_stats::MAX_SKETCH_SIZE);
         self.read_responses(false, |response| {
-            let fm = response
-                .collector
-                .and_then(|collector| collector.fm_sketch)
-                .ok_or_else(|| AnalyzeError::unsupported("TiKV index ANALYZE response has no FM sketch".to_owned()))?;
-            sketch.merge(&tidb_stats::FmSketch::from_raw_parts(
-                fm.mask.unwrap_or_default(),
-                tidb_stats::MAX_SKETCH_SIZE,
-                fm.hashset,
-            ));
+            // Like Go `updateIndexResult`: an answer without a sketch adds none.
+            if let Some(fm) = response.collector.and_then(|collector| collector.fm_sketch) {
+                sketch.merge(&tidb_stats::FmSketch::from_raw_parts(
+                    fm.mask.unwrap_or_default(),
+                    tidb_stats::MAX_SKETCH_SIZE,
+                    fm.hashset,
+                ));
+            }
             Ok(())
         })?;
         let mut null_count = 0;
@@ -227,7 +226,7 @@ fn decode_index_cmsketch(
         if cms.rows.is_empty() && cms.top_n.is_empty() {
             return Ok((None, None));
         }
-        tidb_stats::cmsketch_and_topn_from_decoded(
+        tidb_stats::cm_sketch_and_top_n_from_proto(
             cms.rows.iter().map(|row| row.counters.as_slice()),
             cms.top_n.into_iter().map(|entry| tidb_stats::TopNEntry {
                 encoded: entry.data.unwrap_or_default(),

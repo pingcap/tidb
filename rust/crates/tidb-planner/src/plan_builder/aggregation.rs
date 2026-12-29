@@ -42,12 +42,12 @@
 //! | Go map | [`MarkerKind`] | index means | bound by |
 //! | --- | --- | --- | --- |
 //! | `aggMapper` / `totalMap` | [`Agg`](MarkerKind::Agg) | position in the extracted aggregate list | [`agg_marker_columns`] |
-//! | `havingMap` | [`Having`](MarkerKind::Having) | position in the extracted aggregate list | [`agg_marker_columns`] |
+//! | `havingMap` | [`Having`](MarkerKind::Having) | select-list field index | the projection's schema |
 //! | `colMapper` | [`Column`](MarkerKind::Column) | select-list field index | the projection's schema |
 //! | `orderMap` | [`OrderBy`](MarkerKind::OrderBy) | select-list field index | the projection's schema |
 //! | `correlatedAggMapper` | [`CorrelatedAgg`](MarkerKind::CorrelatedAgg) | index into [`PlanBuilder::correlated_agg_columns`] | that vector |
 //!
-//! The `Agg`/`Having` binding is the one that needs a word. Go's map value
+//! The `Agg` binding is the one that needs a word. Go's map value
 //! starts as the aggregate's position in `aggFuncList` and is REMAPPED after
 //! the aggregation is built:
 //!
@@ -184,6 +184,29 @@ pub fn walk_exprs(expr: &Expr, f: &mut impl FnMut(&Expr) -> bool) {
 #[must_use]
 pub fn is_aggregate_call(expr: &Expr) -> bool {
     matches!(expr, Expr::Aggregate { .. } | Expr::GroupConcat { .. })
+}
+
+/// Go `skewDistinctAggApplicable`: whether the skew distinct rewrite can apply
+/// to these aggregate functions, on any store. It mirrors the checks of the
+/// rule: exactly one DISTINCT aggregate, and every aggregate a supported
+/// function over at most one column or constant.
+fn skew_distinct_agg_applicable(agg_funcs: &[Expr]) -> bool {
+    let mut distinct_count = 0;
+    for function in agg_funcs {
+        let Expr::Aggregate { name, distinct, args, .. } = function else {
+            return false;
+        };
+        distinct_count += usize::from(*distinct);
+        if args.len() > 1 || !args.iter().all(|arg| matches!(arg, Expr::Column(_)) || arg.is_value_expr()) {
+            return false;
+        }
+        match tidb_mysql::to_lowercase(name).as_str() {
+            agg_names::COUNT | agg_names::SUM | agg_names::MAX | agg_names::MIN => {}
+            agg_names::AVG if *distinct => {}
+            _ => return false,
+        }
+    }
+    distinct_count == 1
 }
 
 /// Whether `expr` contains a window call anywhere — Go `ast.HasWindowFlag`.
@@ -344,7 +367,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             fields.push(ProjectionField {
                 default_name: None,
                 auxiliary_col_in_agg: false,
-                window_spec_column: false,
+                auxiliary_col_in_order_by: false,
                 expr: agg.clone(),
                 column_reference: false,
                 alias: Some(format!("sel_subq_agg_{position}")),
@@ -949,7 +972,7 @@ pub fn aggregate_anywhere(expr: &Expr) -> bool {
 
 // ***** buildAggregation *****
 
-/// The [`MarkerKind::Agg`] / [`MarkerKind::Having`] column vector: Go's
+/// The [`MarkerKind::Agg`] column vector: Go's
 /// `for agg, idx := range totalMap { totalMap[agg] = aggIndexMap[idx] }`
 /// (`logical_plan_builder.go:4514`) composed with the aggregation's schema.
 ///
@@ -1035,6 +1058,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             | flags::PREDICATE_PUSH_DOWN
             | flags::ELIMINATE_AGG
             | flags::ELIMINATE_PROJECTION;
+        if !group_by_items.is_empty() && skew_distinct_agg_applicable(agg_funcs) {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_SKEW_DISTINCT_AGG);
+        }
         if self.ctx.enable_skew_distinct_agg() {
             self.opt_flag |= flags::SKEW_DISTINCT_AGG;
         }
@@ -1201,11 +1227,8 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // columns, which is what separates the super-aggregate rows.
         let mut group_by_items = group_by_items;
         if let Some(expand) = &rollup_expand {
-            if let Some(gid) = &expand.grouping_id_col {
-                group_by_items.push(Expression::Column(gid.clone()));
-            }
-            if let Some(gpos) = &expand.grouping_pos_col {
-                group_by_items.push(Expression::Column(gpos.clone()));
+            for column in [&expand.gid, &expand.gpos].into_iter().flatten() {
+                group_by_items.push(Expression::Column(Column::clone(column)));
             }
         }
 

@@ -141,7 +141,7 @@ impl DiskRootImpl {
         {
             return Err(check_env_error("mock error"));
         }
-        crate::env::create_dir(&self.path).map_err(|e| check_env_error(e.to_string()))?;
+        tidb_goruntime::go_os::mkdir_all(&self.path, 0o700).map_err(|e| check_env_error(e.to_string()))?;
         let size = (self.get_storage_size)(&self.path).map_err(|e| check_env_error(e.to_string()))?;
         if risk_of_disk_full(size.available, size.capacity) {
             tidb_ddl_logutil::ddl_ingest_logger().warn(

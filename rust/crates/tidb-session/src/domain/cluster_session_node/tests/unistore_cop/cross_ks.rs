@@ -53,7 +53,13 @@ fn test_manager() {
         schema_pins: pins.clone(),
         kv_client: target.factory.kv_client.clone(),
         mpp_client: target.factory.mpp_client.clone(),
-        global_vars: target.factory.global_vars.clone(),
+        global_vars: Arc::new(tidb_domain_crossks::GlobalVarCache::new(
+            tidb_gocontext::Context::background(),
+            target.factory.store_keyspace().to_owned(),
+            None,
+            tidb_domain::global_sysvars::GlobalSysvars::new(),
+        )),
+        new_analyzer: Box::new(|_| unreachable!("the test runs no ANALYZE")),
     });
     assert!(create_cross_ks_session(&resources.keyspace, resources.clone(), 991).is_err());
     let mut session = create_cross_ks_session("other-keyspace", resources.clone(), 992).unwrap();
@@ -101,7 +107,15 @@ fn test_manager() {
         .get_latest()
         .table_info_by_name("mysql", "tidb_import_jobs")
         .unwrap();
+    // Non-pessimistic read-only statements in internal explicit transactions
+    // take no metadata lock; other accesses to a system table take it, except
+    // to a table of the DDL framework.
+    assert!(pins.blocker(i64::MAX, &[table.read().id]).is_none());
+    rows(&mut session, "delete from mysql.tidb_import_jobs where id = -1");
     assert!(pins.blocker(i64::MAX, &[table.read().id]).is_some());
+    let (_, ddl_job) = target.factory.catalog.get_latest().table_info_by_name("mysql", "tidb_ddl_job").unwrap();
+    rows(&mut session, "delete from mysql.tidb_ddl_job where job_id = -1");
+    assert!(pins.blocker(i64::MAX, &[ddl_job.read().id]).is_none());
     rows(&mut session, "commit");
     assert!(pins.blocker(i64::MAX, &[table.read().id]).is_none());
     // Closing a target session with table locks enabled must not look up
@@ -166,6 +180,7 @@ fn test_manager() {
         Duration::from_secs(1),
         target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
+        tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
     .unwrap();
     assert!(runtime.info_cache().is_cross_ks());
@@ -192,6 +207,106 @@ fn test_manager() {
     runtime.close(None);
     assert_eq!(runtime.coordinator().internal_session_count(), 0);
     rows(&mut ordinary, "select count(1) from mysql.tidb_import_jobs");
+}
+
+/// The global variables of a target keyspace's sessions.
+fn accessor_of(
+    session: &tidb_syssession::Session<dyn tidb_dxf_storage::SessionContext>,
+) -> Arc<dyn tidb_variable::GlobalVarAccessor> {
+    session
+        .with_session_context(|context| {
+            let context: &dyn std::any::Any = context;
+            let context = context
+                .downcast_ref::<crate::domain::cluster_session_node::ClusterStatsSessionContext>()
+                .unwrap();
+            let globals = context.with_session(|session| Ok(session.session.vars.global_sysvars()));
+            globals.map_err(|error| tidb_syssession::SysSessionError::new(error.to_string()))
+        })
+        .unwrap()
+}
+
+/// Go `TestDomainAcquireKSRuntimeHandle`'s "read global variables of target
+/// keyspace", whose reloads an etcd notification starts
+/// ([`test_manager_etcd`] has those).
+#[test]
+fn read_global_variables_of_target_keyspace() {
+    use tidb_domain_sqlsvrapi::Runtime as _;
+    if tidb_config_kerneltype::is_classic() {
+        return;
+    }
+    let (target, _users) = cop_backed_stack();
+    let _skip_close = tidb_failpoint::enable_call_for_test(
+        "github.com/pingcap/tidb/pkg/domain/crossks/skipCloseStore",
+        |value| {
+            *value.downcast_mut::<bool>().unwrap() = false;
+        },
+    );
+    let instance = tidb_domain::global_sysvars::GlobalSysvars::new();
+    let runtime = crate::domain::cross_ks::SessionManager::create_session_manager(
+        "other-keyspace",
+        target.opener.clone(),
+        None,
+        target.factory.server_info.as_ref().unwrap().get_local_server_info(),
+        Duration::from_secs(1),
+        target.factory.kv_client.clone(),
+        target.factory.mpp_client.clone(),
+        instance.clone(),
+    )
+    .unwrap();
+    let cache = runtime.global_var_accessor();
+    // A runtime that has not read a global variable does not refresh them.
+    assert!(!cache.refresh_started());
+    let mut tk = target.factory.open_system_session().unwrap();
+    let pool = runtime.sys_session_pool();
+    let session = pool.get().unwrap();
+    let globals = accessor_of(&session);
+
+    rows(&mut tk, "set global cte_max_recursion_depth = 7");
+    assert_eq!(globals.get("cte_max_recursion_depth").unwrap(), "7");
+    assert!(cache.refresh_started());
+    // A value that does not fit the variable takes the default.
+    rows(
+        &mut tk,
+        "update mysql.global_variables set variable_value = 'abc' where variable_name = 'cte_max_recursion_depth'",
+    );
+    assert_eq!(globals.get("cte_max_recursion_depth").unwrap(), "7");
+    cache.load().unwrap();
+    assert_eq!(globals.get("cte_max_recursion_depth").unwrap(), "1000");
+    assert_eq!(globals.get("no_such_variable").unwrap_err().code, 1193);
+
+    assert_eq!(globals.get_for_global_scope("tidb_gc_life_time").unwrap(), "10m0s");
+    rows(
+        &mut tk,
+        "replace into mysql.tidb (variable_name, variable_value) values ('tikv_gc_life_time', '30m0s')",
+    );
+    assert_eq!(globals.get_for_global_scope("tidb_gc_life_time").unwrap(), "30m0s");
+    let refused = globals.set_with_time_zone("cte_max_recursion_depth", "8".into(), &tidb_datatype::SessionTimeZone::default()).unwrap_err();
+    assert!(refused.message.starts_with("cannot set cte_max_recursion_depth from a session of the runtime of keyspace"), "{}", refused.message);
+
+    // A variable with a `GetGlobal` hook reads the value of this instance.
+    rows(&mut tk, "set global tidb_enable_check_constraint = on");
+    tidb_vardef::ENABLE_CHECK_CONSTRAINT.store(false, std::sync::atomic::Ordering::SeqCst);
+    cache.load().unwrap();
+    assert_eq!(globals.get("tidb_enable_check_constraint").unwrap(), "ON");
+    assert_eq!(globals.get_for_global_scope("tidb_enable_check_constraint").unwrap(), "OFF");
+    assert!(!globals.enable_check_constraint());
+    // A read of the target never applies its variables to this instance.
+    assert_eq!(tidb_variable::GlobalVarAccessor::get(&instance, "cte_max_recursion_depth").unwrap(), "1000");
+    assert!(!instance.enable_check_constraint());
+    rows(&mut tk, "set global tidb_enable_check_constraint = default");
+
+    // Go `getSessionFactoryInternal`: an internal session's own settings.
+    for (name, value) in [("autocommit", "ON"), ("max_execution_time", "0"), ("tidb_constraint_check_in_place_pessimistic", "ON")] {
+        let stored = session
+            .with_session_context(|context| {
+                tidb_domain_core::sys_session::exec_sql(context, "ddl", &format!("select if(@@{name} = 1, 'ON', @@{name})"), &[])
+                    .map_err(tidb_syssession::SysSessionError::new)
+            })
+            .unwrap();
+        assert_eq!(displayed(stored), vec![vec![value]], "{name}");
+    }
+    pool.put(&session);
+    runtime.close(None);
 }
 
 /// Go `TestDomainAlterTableModeInKeyspaceSubmitOnly`: the target's existing
@@ -235,6 +350,7 @@ fn test_domain_alter_table_mode_in_keyspace_submit_only() {
         Duration::from_secs(1),
         target.factory.kv_client.clone(),
         target.factory.mpp_client.clone(),
+        tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
     .unwrap();
     let (context, _cancel) = tidb_gocontext::Context::with_timeout(
@@ -362,6 +478,7 @@ fn test_domain_acquire_ks_runtime_handle() {
                     Duration::from_secs(1),
                     target.factory().kv_client.clone(),
                     target.factory().mpp_client.clone(),
+                    tidb_domain::global_sysvars::GlobalSysvars::new(),
                 )
                 .map(|runtime| {
                     runtime
@@ -454,6 +571,7 @@ fn test_domain_acquire_ks_runtime_handle() {
                     Duration::from_secs(1),
                     kv.clone(),
                     mpp.clone(),
+                    tidb_domain::global_sysvars::GlobalSysvars::new(),
                 )
                 .map(|runtime| {
                     runtime
@@ -559,6 +677,7 @@ fn test_manager_etcd() {
         Duration::from_millis(500),
         target.factory().kv_client.clone(),
         target.factory().mpp_client.clone(),
+        tidb_domain::global_sysvars::GlobalSysvars::new(),
     )
     .unwrap();
     assert!(skip_called.load(std::sync::atomic::Ordering::SeqCst));
@@ -608,6 +727,16 @@ fn test_manager_etcd() {
         "old transaction must block the reserved-table MDL ack"
     );
     exec("commit");
+    // Go `TestDomainAcquireKSRuntimeHandle`'s "read global variables of target
+    // keyspace": a notified change is reloaded.
+    let globals = accessor_of(&session);
+    assert_eq!(globals.get("cte_max_recursion_depth").unwrap(), "1000");
+    rows(&mut ordinary, "set global cte_max_recursion_depth = 7");
+    while globals.get("cte_max_recursion_depth").unwrap() != "7" {
+        assert!(std::time::Instant::now() < deadline, "the notified variable was not reloaded");
+        observer.put(tidb_pd_client::SYSVAR_UPDATE_KEY.as_bytes(), b"").unwrap();
+        tidb_goruntime::proc::sleep(Duration::from_millis(50));
+    }
     pool.put(&session);
     while observer.get(ack_key.as_bytes()).unwrap().is_none() {
         assert!(
@@ -760,6 +889,7 @@ fn test_manager_etcd() {
         Duration::from_millis(500),
         None,
         None,
+        tidb_domain::global_sysvars::GlobalSysvars::new(),
     );
     assert!(failed.is_err());
     assert!(observer

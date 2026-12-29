@@ -2103,7 +2103,7 @@ fn with_reporter(
     let zone = shared.ctx.session_zone();
     let index_encode = |idx_row: &tidb_logutil_consistency::RecordData| {
         let table = table.as_ref()?;
-        let values = idx_row.values[..shared.index.read().columns.len().min(idx_row.values.len())].to_vec();
+        let values = &idx_row.values[..shared.index.read().columns.len().min(idx_row.values.len())];
         table
             .gen_index_key(
                 shared.index.read().id,

@@ -43,10 +43,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         stmt: &tidb_ast::Stmt,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Box<tidb_planner::common_plans::ImportInto>, DriverError> {
-        let (plan, visits) = self.with_planning_catalog(|catalog| {
-            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, ctx, self)
+        let ctx = &Session::with_sub_query_privilege_check(self, ctx.clone());
+        let (plan, _) = self.with_planning_catalog(|catalog| {
+            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, ctx, self, true)
         })?;
-        self.check_visit_infos(&visits)?;
         match plan {
             tidb_planner::common_plans::Plan::ImportInto(import) => Ok(import),
             _ => unreachable!("an IMPORT INTO statement builds an ImportInto plan"),
@@ -103,11 +103,6 @@ impl tidb_executor::compiler::CompilerSession for Session {
     fn prepared_statements_mut(&mut self) -> &mut tidb_executor::compiler::prepared::PreparedStore {
         &mut self.prepared_statements
     }
-
-    fn pending_plan_cache_refusal_mut(&mut self) -> &mut Option<&'static str> {
-        &mut self.pending_plan_cache_refusal
-    }
-
 
     fn retrieving_memory_tables<T>(&mut self, ctx: &tidb_sessionctx::StmtContext, run: impl FnMut(&mut Self) -> Result<T, DriverError>, ) -> Result<T, DriverError> {
         Session::retrieving_memory_tables(self, ctx, run)
@@ -328,21 +323,12 @@ impl tidb_planner::optimize::PlanCacheContext for Session {
         Session::with_extra_limit(self, statement)
     }
 
-    fn non_prepared_statement_context(&self) -> tidb_sessionctx::StmtContext {
-        tidb_executor::stmt_ctx_build::ResetContextOfStmt::statement_context(self, false)
+    fn non_prepared_statement_context(&self, statement: &tidb_ast::Stmt) -> tidb_sessionctx::StmtContext {
+        self.reset_compiled_stmt_ctx(statement)
     }
 
     fn prepared_miss_statement_context(&self, statement: &tidb_ast::Stmt) -> tidb_sessionctx::StmtContext {
-        use tidb_executor::stmt_ctx_build::ResetContextOfStmt as _;
-        let ctx = match statement {
-            tidb_ast::Stmt::Query(_) => self.statement_context_for_stmt(statement, false),
-            tidb_ast::Stmt::Dml(dml)
-                if matches!(dml.as_ref(), tidb_ast::DmlStmt::Update(_) | tidb_ast::DmlStmt::Delete(_)) =>
-            {
-                self.statement_context_for_update_read(false)
-            }
-            _ => self.statement_context(true),
-        };
+        let ctx = self.reset_compiled_stmt_ctx(statement);
         // Go `generateNewPlan` -> `Optimize`'s `CheckPrivilege` over the
         // miss's own build, and its `CheckTableMode` over the prepared
         // statement's tables (which also keeps `TryFastPlan` off a table not

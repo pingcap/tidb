@@ -407,7 +407,7 @@ impl<R: Read> PacketIoReader<R> {
     }
 }
 
-fn read_header_or_eof(reader: &mut impl Read, header: &mut [u8]) -> Result<(), PacketError> {
+pub(crate) fn read_header_or_eof(reader: &mut impl Read, header: &mut [u8]) -> Result<(), PacketError> {
     loop {
         match reader.read(&mut header[..1]) {
             Ok(0) => return Err(PacketError::EndOfStream),

@@ -128,7 +128,7 @@ pub fn decode_privilege_event<'a>(
 /// # Errors
 ///
 /// The handle's load failed.
-pub fn priv_reload_event(registry: &PrivilegeRegistry, event: &PrivilegeEvent) -> Result<(), String> {
+pub fn priv_reload_event(registry: &PrivilegeRegistry, event: &PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> {
     if !tidb_vardef::ACCELERATE_USER_CREATION_UPDATE.load(Ordering::Acquire) {
         registry.update_all()
     } else if event.all {
@@ -157,7 +157,7 @@ impl tidb_privilege::PrivilegeLoader for SysSessionPrivilegeLoader {
     fn with_tables(
         &self,
         load: &mut dyn FnMut(&mut dyn PrivilegeTables) -> Result<(), SystemTableError>,
-    ) -> Result<(), String> {
+    ) -> Result<(), tidb_terror::MysqlError> {
         crate::sys_session::StatsPool {
             session_pool: Some(&self.session_pool),
         }
@@ -166,11 +166,15 @@ impl tidb_privilege::PrivilegeLoader for SysSessionPrivilegeLoader {
                 load(&mut SqlPrivilegeTables {
                     exec: |sql: &str| tidb_stats_handle_util::exec_rows(sctx, sql, &[]),
                 })
-                .map_err(|error| tidb_sqlexec::SqlExecError::from(error.to_string()))
+                .map_err(|error| -> tidb_sqlexec::SqlExecError {
+                    match error {
+                        SystemTableError::Sql(error) => Box::new(error),
+                        error => error.to_string().into(),
+                    }
+                })
             },
             &[],
         )
-        .map_err(|error| error.message)
     }
 }
 
@@ -181,7 +185,7 @@ impl tidb_privilege::PrivilegeLoader for SysSessionPrivilegeLoader {
 /// can run against a fake reload in tests, without a real PD/TiKV
 /// connection.
 pub type PrivilegeReloadPass =
-    Box<dyn FnMut(&PrivilegeEvent) -> Result<(), String> + Send + 'static>;
+    Box<dyn FnMut(&PrivilegeEvent) -> Result<(), tidb_terror::MysqlError> + Send + 'static>;
 
 /// Keeps a node's live [`PrivilegeRegistry`] following the cluster's own
 /// `mysql.*` on a cadence, so a `GRANT`/`CREATE USER`/`DROP USER` a Go node
@@ -260,7 +264,7 @@ fn add_user_filter_condition(
 
 /// `mysql.*` read through internal SQL, Go `loadTable`: one
 /// `SELECT HIGH_PRIORITY` per table run by `exec` (a system session's
-/// `ExecRestrictedSQL`), a missing table skipped (Go `noSuchTable`).
+/// `ExecRestrictedSQL`).
 pub struct SqlPrivilegeTables<F> {
     /// Runs one statement, answering its rows and result fields.
     pub exec: F,
@@ -281,23 +285,16 @@ where
         columns: &[&str],
         timezone: Option<&tidb_datatype::SessionTimeZone>,
         users: Option<&std::collections::BTreeSet<String>>,
-    ) -> Result<Option<PrivilegeTableRows>, SystemTableError> {
+    ) -> Result<PrivilegeTableRows, SystemTableError> {
         let name = format!("mysql.{table}");
         let sql = add_user_filter_condition(
             format!("SELECT HIGH_PRIORITY {} FROM {name}", columns.join(",")),
             users,
         );
-        let (rows, fields) = match (self.exec)(&sql) {
-            Ok(result) => result,
-            Err(error)
-                if error
-                    .downcast_ref::<tidb_terror::MysqlError>()
-                    .is_some_and(|error| error.code == tidb_mysql::errors::errcode::ErrNoSuchTable) =>
-            {
-                return Ok(None)
-            }
-            Err(error) => return Err(SystemTableError::Snapshot(error.to_string())),
-        };
+        let (rows, fields) = (self.exec)(&sql).map_err(|error| match error.downcast_ref::<tidb_terror::MysqlError>() {
+            Some(error) => SystemTableError::Sql(error.clone()),
+            None => SystemTableError::Snapshot(error.to_string()),
+        })?;
         let view = SystemTableView::from_columns(
             &name,
             0,
@@ -328,7 +325,7 @@ where
             }
             values.push(map);
         }
-        Ok(Some((view, values)))
+        Ok((view, values))
     }
 }
 
@@ -756,7 +753,7 @@ mod tests {
         mut read: impl FnMut() -> Result<ClusterPrivileges, String> + Send + 'static,
     ) -> PrivilegeReloadPass {
         Box::new(move |_event| {
-            registry.replace_from(&registry_from_cluster(&read()?).registry);
+            registry.replace_from(&registry_from_cluster(&read().map_err(tidb_terror::MysqlError::unknown)?).registry);
             Ok(())
         })
     }

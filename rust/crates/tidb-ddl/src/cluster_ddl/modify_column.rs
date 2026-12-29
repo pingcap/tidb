@@ -151,7 +151,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         )?;
         add_ddl_analyze_vars(&mut job, self.context);
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/beforeSubmitModifyColumnJob", &mut ());
-        let result = self.do_ddl_job2(job, JobArgsValue::ModifyColumn(Some(GoShared::new(args))));
+        let result = self.submit_or_collect(job, JobArgsValue::ModifyColumn(Some(GoShared::new(args))));
         self.ignore_job_error(
             result,
             if_exists,
@@ -172,7 +172,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             self.init_job_reorg_meta_from_variables(&mut job, &stored)?;
             (job, renamed)
         };
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::ModifyColumn(Some(GoShared::new(tidb_model::ModifyColumnArgs {
                 column: Some(GoShared::new(renamed)),
@@ -253,8 +253,8 @@ fn get_modifiable_column_job(
                     .gen_with_stack_by_args(&[(column.name.clone()).into()]),
             ));
         }
-        if let Some((proto, message)) = &err_g {
-            return Err(coded_refusal(proto, message.clone()));
+        if let Some(error) = err_g.clone() {
+            return Err(error.into());
         }
     }
 
@@ -300,6 +300,8 @@ fn get_modifiable_column_job(
         &col.generated_expr_string,
     )
         .map_err(DdlPlanError::Admission)?;
+    tidb_ddl_build::table_info_build::check_geometry_column(&new_col).map_err(DdlPlanError::Admission)?;
+    check_geometry_modify(&col, &new_col)?;
     let masked = catalog
         .masking_policy_by_table_column(&tidb_gocontext::Context::background(), stored.id, col.id)
         .map_err(DdlPlanError::from_mysql_error)?
@@ -387,15 +389,11 @@ fn get_modifiable_column_job(
         position,
         context,
     )?;
-    if let Some((proto, message)) = err_g {
+    if let Some(error) = err_g {
         // Go wraps `errG.Error()`, the terror text with its class prefix.
-        return Err(coded_refusal(
-            &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN,
-            format!(
-                "'{}' is not supported for generated columns.",
-                proto.generate(message)
-            ),
-        ));
+        return Err(tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
+            .gen_with_stack_by_args(&[error.to_string().into()])
+            .into());
     }
 
     // Go: "the column referenced by TTL should be a time type".
@@ -523,7 +521,7 @@ fn check_index_in_modifiable_columns(
 /// Go `checkColumnWithIndexConstraint` (`modify_column.go:2185`): the
 /// primary key and then every other index over the column, each re-checked
 /// key part by key part and then by its total length.
-fn check_column_with_index_constraint(
+pub(super) fn check_column_with_index_constraint(
     info: &TableInfo,
     original_col: &tidb_model::ColumnInfo,
     new_col: &tidb_model::ColumnInfo,
@@ -1090,14 +1088,34 @@ fn check_and_apply_auto_random_bits<S: MetaSnapshot>(
 }
 
 /// Go `ErrColumnNotExists` (1054).
-fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
+pub(super) fn column_not_exists(column: &str, table: &str) -> DdlPlanError {
     DdlPlanError::from(
         tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
             .gen_with_stack_by_args(&[(column.to_owned()).into(), (table.to_owned()).into()]),
     )
 }
 
-/// Go `ErrUnsupportedModifyColumn` with its reason.
+/// Go `checkGeometryModify`: MODIFY and CHANGE COLUMN on a geometry column, or
+/// to one, are allowed only if the type, subtype and SRID attribute stay, so
+/// stored values are never rewritten.
+fn check_geometry_modify(from: &tidb_model::ColumnInfo, to: &tidb_model::ColumnInfo) -> Result<(), DdlPlanError> {
+    let (from_code, to_code) = (from.field_type.code(), to.field_type.code());
+    if from_code != FieldTypeCode::Geometry && to_code != FieldTypeCode::Geometry {
+        return Ok(());
+    }
+    if from_code != to_code {
+        return Err(unsupported_modify_column("can't convert a column to or from a geometry type"));
+    }
+    if from.field_type.geometry_type() != to.field_type.geometry_type()
+        || (from.has_srid, from.srid) != (to.has_srid, to.srid)
+    {
+        return Err(unsupported_modify_column(
+            "a geometry column can only change its name, comment, position, nullability and default",
+        ));
+    }
+    Ok(())
+}
+
 /// Go `isMaskedColumnTypeOrCharsetChanged`.
 fn is_masked_column_type_or_charset_changed(old_col: &tidb_model::ColumnInfo, new_col: &tidb_model::ColumnInfo) -> bool {
     // Go: "The owner may read mixed-case names from stored metadata."
@@ -1291,6 +1309,22 @@ fn check_request(
     new: &tidb_model::ColumnInfo,
     check_value_range: bool,
 ) -> PersistedDdlActionStep {
+    let check = ColumnDataCheck {
+        schema: target.schema.clone(),
+        table: Box::new(target.info.clone_like_go()),
+        old_column_id: target.old.read().id,
+        new_column: Box::new(new.clone_like_go()),
+        check_value_range,
+    };
+    check_step(active, &target.info, ReorgStageRequest::Check(check))
+}
+
+/// A step whose work outside the job is `stage`'s check of the table's rows.
+pub(super) fn check_step(
+    active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
+    info: &TableInfo,
+    stage: ReorgStageRequest,
+) -> PersistedDdlActionStep {
     reorg_step(
         &active.job,
         AddIndexReorg {
@@ -1298,14 +1332,8 @@ fn check_request(
             schema_name: active.job.schema_name.clone(),
             query: active.job.query.clone(),
             priority: active.job.priority,
-            stage: ReorgStageRequest::Check(ColumnDataCheck {
-                schema: target.schema.clone(),
-                table: Box::new(target.info.clone_like_go()),
-                old_column_id: target.old.read().id,
-                new_column: Box::new(new.clone_like_go()),
-                check_value_range,
-            }),
-            table: Box::new(target.info.clone_like_go()),
+            stage,
+            table: Box::new(info.clone_like_go()),
             index_ids: Vec::new(),
             merging: false,
             physical_ids: Vec::new(),
@@ -1371,6 +1399,11 @@ fn plan_modify_column_step_with_args(
         .clone_like_go();
     let old = target.old.read().clone_like_go();
 
+    // The column found by name may not be the one checked when the job was
+    // submitted.
+    if active.job.schema_state == SchemaState::NONE && !active.job.is_rollingback() {
+        check_geometry_modify(&old, &new).map_err(|error| cancel_ddl_job(active, error))?;
+    }
     // Go: the index prefix lengths, checked the first time.
     if active.job.schema_state == SchemaState::NONE {
         check_indexes_in_modifiable_columns(&target.info, &old, &new)
@@ -1452,6 +1485,36 @@ fn plan_modify_column_step_with_args(
         return Ok(step);
     }
 
+    // A generated column or functional index may have been added since
+    // submission. The reorganizing kinds check this dependency in
+    // `is_generated_related_column` below.
+    if matches!(
+        args.modify_column_type,
+        modify_type::PRECHECK | modify_type::NO_REORG | modify_type::NO_REORG_WITH_CHECK
+    ) {
+        if let Some(hidden) =
+            super::generated_column::has_dependent_by_generated_column(&target.info, old.name.lowercase())
+        {
+            active.job.state =
+                if has_modify_flag(&old) { JobState::ROLLINGBACK } else { JobState::CANCELLED };
+            let error = super::generated_column::generated_column_dependency_error(old.name.original(), hidden);
+            return Err(if old.name.lowercase() == new.name.lowercase() {
+                tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
+                    .gen_with_stack_by_args(&[error.to_string().into()])
+                    .into()
+            } else {
+                error.into()
+            });
+        }
+    }
+
+    // Reject invalid positions before migrating the allocator used by the
+    // unchanged AUTO_INCREMENT table.
+    if args.new_shard_bits != 0 {
+        super::column::validate_position(&target.info, &old, &modify_column_position(&args))
+            .map_err(|error| cancel_ddl_job(active, error))?;
+    }
+
     // Go `checkAndApplyAutoRandomBits`, for every kind of change.
     let database_id = active.job.schema_id;
     check_and_apply_auto_random_bits(
@@ -1507,6 +1570,7 @@ fn plan_modify_column_step_with_args(
         let mut load = load_related_table_from_meta(txn, catalog);
         if let Err(error) = super::materialized_view::build_materialized_view_related_table_info_for_modify_column(
             &mut load,
+            catalog,
             "MODIFY COLUMN",
             &target.info,
             &old,
@@ -1762,6 +1826,19 @@ fn adjust_table_info_after_modify_column(
     let mut new = new.clone_like_go();
     new.offset = old_offset;
     new.state = old_state;
+    // An earlier sub-job may have published or dropped an index since
+    // submission; a concurrent ADD PRIMARY KEY may have made the column NOT
+    // NULL.
+    {
+        let old_flags = old.read().get_flag();
+        let mut key_flags =
+            u64::from(FieldTypeFlags::PRI_KEY | FieldTypeFlags::UNIQUE_KEY | FieldTypeFlags::MULTIPLE_KEY);
+        if old_flags & u64::from(FieldTypeFlags::PRI_KEY) != 0 {
+            key_flags |= u64::from(FieldTypeFlags::NOT_NULL);
+        }
+        let flags = new.get_flag() & !key_flags | old_flags & key_flags;
+        new.set_flag(flags);
+    }
     preserve_origin_default_value(&mut new, &old.read())?;
     let table_name = info.name.original().to_owned();
     if let tidb_ast::ColumnPosition::After(anchor) = position {
@@ -1944,6 +2021,48 @@ fn load_related_table_from_meta<'t, 'a>(
     }
 }
 
+/// Go `ModifyColumnArgs.Position`, none being no position clause.
+fn modify_column_position(args: &tidb_model::ModifyColumnArgs) -> tidb_ast::ColumnPosition {
+    args.position.as_ref().map_or(tidb_ast::ColumnPosition::Default, |position| position.read().to_statement())
+}
+
+/// Go `finishTableJobWithMViewChanges`: MODIFY COLUMN sub-jobs share the
+/// parent's history. Keeps the latest version of each changed view or log,
+/// including tables changed only by an earlier sub-job.
+pub(super) fn finish_table_job_with_mview_changes(
+    job: &mut Job,
+    state: SchemaState,
+    version: i64,
+    base: TableInfo,
+    changed: Vec<TableInfo>,
+) {
+    let base = GoShared::new(base);
+    let mut infos: Vec<GoShared<TableInfo>> = job
+        .binlog_info
+        .as_ref()
+        .map(|history| history.read().multiple_table_infos.iter_deref().collect())
+        .unwrap_or_default();
+    if infos.is_empty() && changed.is_empty() {
+        job.finish_table_job(JobState::DONE, state, version, Some(base));
+        return;
+    }
+    // `finish_multiple_table_job` uses the last entry as the primary table.
+    // Refresh it even when a later sub-job changes only the base table.
+    if infos.last().is_some_and(|last| last.read().id == job.table_id) {
+        infos.pop();
+    }
+    for info in changed {
+        let position = infos.iter().position(|kept| kept.read().id == info.id);
+        let info = GoShared::new(info);
+        match position {
+            Some(position) => infos[position] = info,
+            None => infos.push(info),
+        }
+    }
+    infos.push(base);
+    job.finish_multiple_table_job(JobState::DONE, state, version, &GoSharedPointerSlice::from_handles(infos.into_iter().map(Some).collect()));
+}
+
 /// Go `finishModifyColumnWithoutReorg`.
 fn finish_modify_column_without_reorg(
     txn: &mut JobTxn<'_>,
@@ -1954,13 +2073,8 @@ fn finish_modify_column_without_reorg(
     new: &tidb_model::ColumnInfo,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let old = target.old.read().clone_like_go();
-    let position = args
-        .position
-        .as_ref()
-        .map(|position| position.read().to_statement())
-        .unwrap_or(tidb_ast::ColumnPosition::Default);
     if let Err(error) =
-        adjust_table_info_after_modify_column(&mut target.info, new, &target.old, &position)
+        adjust_table_info_after_modify_column(&mut target.info, new, &target.old, &modify_column_position(args))
     {
         active.job.state = JobState::ROLLINGBACK;
         return Err(error);
@@ -1987,12 +2101,14 @@ fn finish_modify_column_without_reorg(
         let mut load = load_related_table_from_meta(txn, catalog);
         super::materialized_view::build_materialized_view_related_table_info_for_modify_column(
             &mut load,
+            catalog,
             "MODIFY COLUMN",
             &target.info,
             &old,
             new,
         )
     };
+    let mview_changes_start = children.len();
     match mv_related {
         Ok(related) => children.extend(related),
         Err(error) => {
@@ -2014,11 +2130,13 @@ fn finish_modify_column_without_reorg(
             active.job.state = JobState::ROLLINGBACK;
             error
         })?;
-    active.job.finish_table_job(
-        JobState::DONE,
+    let changed = children.split_off(mview_changes_start).into_iter().map(|(_, info)| info).collect();
+    finish_table_job_with_mview_changes(
+        &mut active.job,
         SchemaState::PUBLIC,
         write.schema_version,
-        Some(GoShared::new(target.info.clone())),
+        target.info.clone(),
+        changed,
     );
     // Go mocks empty finished arguments for the delete range.
     active
@@ -2459,12 +2577,6 @@ fn analyze_state(job: &Job) -> i8 {
         })
 }
 
-fn set_analyze_state(job: &Job, state: i8) {
-    if let Some(meta) = &job.reorg_meta {
-        meta.write().analyze_state = state;
-    }
-}
-
 /// Go `reorderChangingIdx`: the changing indexes in the old indexes' order.
 fn reorder_changing_idx(old: &[GoShared<IndexInfo>], changing: &mut [GoShared<IndexInfo>]) {
     let by_origin: Vec<(String, GoShared<IndexInfo>)> = changing
@@ -2835,9 +2947,9 @@ fn do_modify_column_index_reorg(
                 if active.job.multi_schema_info.is_none()
                     && super::analyze::check_need_analyze(&active.job, &target.info)
                 {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
                 } else {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
                     check_and_mark_non_revertible(&mut active.job);
                 }
                 return Ok(with_args(
@@ -3144,9 +3256,9 @@ fn do_modify_column_type_with_data(
                 if active.job.multi_schema_info.is_none()
                     && super::analyze::check_need_analyze(&active.job, &target.info)
                 {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::RUNNING);
                 } else {
-                    set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
+                    super::analyze::set_analyze_state(&active.job, tidb_model::reorg::analyze_state::SKIPPED);
                     check_and_mark_non_revertible(&mut active.job);
                 }
                 return Ok(with_args(
@@ -3232,7 +3344,7 @@ fn do_modify_column_type_with_data(
             let analyzed = analyze_state(&active.job) == tidb_model::reorg::analyze_state::DONE;
             async_notify_event(
                 txn,
-                SchemaChangeEvent::modify_columns(
+                SchemaChangeEvent::new_modify_column_event(
                     target.info.clone_like_go(),
                     vec![changing.read().clone_like_go()],
                     analyzed,
@@ -3666,25 +3778,8 @@ fn prepare_rename_column(
                 .gen_with_stack_by_args(&[(to.to_owned()).into()]),
         ));
     }
-    // Go `checkModifyColumnWithGeneratedColumnsConstraint`.
-    if let Some(dependent) = stored.columns.iter_deref().find(|candidate| {
-        let candidate = candidate.read();
-        candidate.is_generated() && candidate.dependences.contains(&wanted)
-    }) {
-        return Err(if dependent.read().hidden {
-            coded_refusal(
-                &tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
-                format!(
-                    "Column '{from}' has an expression index dependency and cannot be dropped \
-                     or renamed"
-                ),
-            )
-        } else {
-            coded_refusal(
-                &tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN,
-                format!("Column '{from}' has a generated column dependency."),
-            )
-        });
+    if let Some(error) = check_modify_column_with_generated_columns_constraint(stored, &wanted, from) {
+        return Err(error.into());
     }
     check_drop_column_with_partition_constraint(stored, &wanted)?;
     let mut column = stored
@@ -3704,26 +3799,13 @@ fn check_modify_column_with_generated_columns_constraint(
     stored: &TableInfo,
     wanted: &str,
     written: &str,
-) -> Option<(&'static TerrorError, String)> {
-    let dependent = stored.columns.iter_deref().find(|candidate| {
+) -> Option<TerrorError> {
+    let dependent = stored.cols().iter_deref().find(|candidate| {
         let candidate = candidate.read();
         candidate.is_generated() && candidate.dependences.contains(wanted)
     })?;
     let hidden = dependent.read().hidden;
-    Some(if hidden {
-        (
-            &*tidb_dbterror::ERR_DEPENDENT_BY_FUNCTIONAL_INDEX,
-            format!(
-                "Column '{written}' has an expression index dependency and cannot be dropped or \
-                 renamed"
-            ),
-        )
-    } else {
-        (
-            &*tidb_dbterror::ERR_DEPENDENT_BY_GENERATED_COLUMN,
-            format!("Column '{written}' has a generated column dependency."),
-        )
-    })
+    Some(super::generated_column::generated_column_dependency_error(written, hidden))
 }
 
 /// Go `checkAndMarkNonRevertible`.

@@ -85,6 +85,7 @@ struct AppliedKvContext {
     resource_group_tagger: Option<tidb_kv::StatementResourceGroupTagger>,
     request_source_type: Option<std::borrow::Cow<'static, str>>,
     resource_group_name: Option<String>,
+    write_runaway: Option<tidb_kv::WriteRunawayPolicy>,
 }
 
 /// Whether two optional handles are the same one.
@@ -449,6 +450,12 @@ impl<S: PdClient> TikvTxn<S> {
         }
         if let Some(priority) = context.txn_priority {
             self.set_priority(priority);
+        }
+        // Go `txn.SetOption(kv.WriteResourceContext, ...)`.
+        if self.applied_kv_context.write_runaway != context.write_runaway {
+            let provider = context.write_runaway.as_ref().map(|policy| policy.provider.clone());
+            self.kv_txn.inner_mut().set_resource_control_context_provider(provider);
+            self.applied_kv_context.write_runaway.clone_from(&context.write_runaway);
         }
         if self.applied_kv_context.resource_group_name == context.resource_group_name {
             return false;
@@ -822,6 +829,9 @@ impl<S: PdClient> TikvTxn<S> {
         if let Some(tagger) = &self.applied_kv_context.resource_group_tagger {
             transaction.set_resource_group_tagger(Some(tagger.for_requests()));
         }
+        if let Some(policy) = &self.applied_kv_context.write_runaway {
+            transaction.set_resource_control_context_provider(Some(policy.provider.clone()));
+        }
         Ok(tikv_client::transaction::SyncTransaction::new(
             transaction,
             Arc::clone(self.store.runtime()),
@@ -905,6 +915,16 @@ impl<S: PdClient> TikvTxn<S> {
         self.finish_statement(true)?;
         self.calls.set(call);
         self.apply_statement_kv_context();
+        // Go `SetOptionsBeforeCommit`'s `kv.WriteCommitAdmission`: a pipelined
+        // transaction takes no option.
+        if let Some(policy) = self.applied_kv_context.write_runaway.as_ref().filter(|_| !self.pipelined_dml) {
+            let checker = Arc::clone(&policy.checker);
+            let estimate = checker.needs_commit_estimate();
+            let admit = move |cost| {
+                checker.before_commit(cost).map_err(|error| tikv_client::Error::External(Box::new(error)))
+            };
+            self.kv_txn.inner_mut().set_commit_admission(estimate, Arc::new(admit));
+        }
         let commit_ts = self.kv_commit().map_err(|error| self.extract_key_err(error))?;
         Ok(commit_ts.unwrap_or_default())
     }

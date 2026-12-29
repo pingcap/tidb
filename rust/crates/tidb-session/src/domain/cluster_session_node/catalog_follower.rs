@@ -85,20 +85,36 @@ impl CatalogFollower {
     pub(super) fn rebuild(&mut self, session: &mut Session) {
         // Go pins InfoSchema independently of Domain.StatsHandle. Statistics
         // reads already see current publications, including inside a transaction.
-        if self.catalog.latest_schema_meta_version() == self.schema_version
-            && self.catalog.latest_schema_ts() == self.schema_ts
+        if session.binds_schema_alone() || (self.catalog.latest_schema_meta_version() == self.schema_version
+            && self.catalog.latest_schema_ts() == self.schema_ts)
         {
             return;
         }
-        let loaded = self.catalog.get_latest();
+        self.replace(session, &self.catalog.get_latest());
+    }
+
+    /// Go `SessionVars.SnapshotInfoschema = schema` while `SnapshotTS` is 0:
+    /// the statements plan with `schema`, whatever the node's catalog does,
+    /// and read the current data. `None` follows the node's catalog again.
+    pub(super) fn set_snapshot_info_schema(
+        &mut self,
+        session: &mut Session,
+        schema: Option<&tidb_infoschema::SessionExtendedInfoSchema>,
+    ) {
+        session.snapshot_schema = schema.map(|schema| (0, schema.clone()));
+        let schema = schema.map_or_else(|| self.catalog.get_latest(), |schema| Arc::new(schema.clone()));
+        self.replace(session, &schema);
+    }
+
+    fn replace(&mut self, session: &mut Session, loaded: &Arc<tidb_infoschema::SessionExtendedInfoSchema>) {
         let shared = session.shared_catalog();
         let mut catalog = shared.lock().unwrap_or_else(|poison| poison.into_inner());
-        *catalog = (*loaded).clone();
+        *catalog = (**loaded).clone();
         drop(catalog);
         self.schema_version = loaded.schema_meta_version();
         self.schema_ts = loaded.schema_ts();
         session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
-        session.set_info_schema(Arc::clone(&loaded));
+        session.set_info_schema(Arc::clone(loaded));
         self.skipped = loaded.skipped_tables().to_vec();
     }
 }

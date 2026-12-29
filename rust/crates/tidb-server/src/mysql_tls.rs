@@ -359,8 +359,7 @@ const ENABLED_CIPHER_SUITES: [&str; 13] = [
 fn create_certificates(cert: &Path, key: &Path, rsa_bits: i64) -> Result<(), MysqlTlsError> {
     use openssl::{asn1::Asn1Time, bn::BigNum, hash::MessageDigest, x509::X509Builder};
     const VALIDITY: Duration = Duration::from_secs(90 * 24 * 60 * 60);
-    let hostname = tidb_sem::operating_system_hostname()
-        .ok_or_else(|| MysqlTlsError("could not read the OS hostname".to_owned()))?;
+    let hostname = tidb_goruntime::go_os::hostname().map_err(|error| MysqlTlsError(error.to_string()))?;
     let bits = u32::try_from(rsa_bits).ok().filter(|bits| *bits >= 1024).ok_or_else(|| {
         MysqlTlsError(format!("crypto/rsa: {rsa_bits}-bit keys are insecure (see https://go.dev/pkg/crypto/rsa#hdr-Minimum_key_size)"))
     })?;
@@ -1022,7 +1021,7 @@ mod account_tls_batch_tests {
         assert_eq!(names.len(), 1);
         assert_eq!(
             names[0].dnsname(),
-            tidb_sem::operating_system_hostname().as_deref()
+            tidb_goruntime::go_os::hostname().ok().as_deref()
         );
         let key = fs::read_to_string(path.join("key.pem")).unwrap();
         assert!(key.starts_with("-----BEGIN PRIVATE KEY-----"));

@@ -1,5 +1,6 @@
 // Copyright 2026 PingCAP, Inc. Licensed under Apache-2.0.
 //! Go `pkg/ddl/ingest/env.go`.
+use tidb_goruntime::go_os::mkdir_all;
 use crate::Result;
 use std::path::{Path, PathBuf};
 use tidb_log::{Field, Value};
@@ -21,23 +22,12 @@ pub fn gen_ingest_temp_data_dir() -> Result<PathBuf> {
             return Err(error.into());
         }
     }
-    if let Err(error) = create_dir(&path) {
+    if let Err(error) = mkdir_all(&path, 0o700) {
         logger.error("create ingest sort path error", &[sort_path(), zap_error(&error)]);
         return Err(error.into());
     }
     logger.info("the ingest sorted directory", &[Field::string("data path", path.display().to_string())]);
     Ok(path)
-}
-/// Go `os.MkdirAll(path, 0700)` used by ingest.
-pub(crate) fn create_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
 }
 /// Go `InstanceAddr`.
 pub fn instance_addr() -> String {
@@ -183,7 +173,7 @@ mod tests {
     fn test_lit_backend_ctx_mgr() {
         let dir = tempfile::tempdir().unwrap();
         for id in [100, 101] {
-            create_dir(&dir.path().join(id.to_string())).unwrap();
+            mkdir_all(dir.path().join(id.to_string()), 0o700).unwrap();
         }
         clean_up_temp_dir(dir.path(), |_| Ok(vec![100, 101]));
         assert!(dir.path().join("100").exists());

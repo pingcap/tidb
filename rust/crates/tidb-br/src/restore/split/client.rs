@@ -29,6 +29,7 @@ use tidb_goruntime::sync::Mutex;
 use std::time::Duration;
 
 use tidb_gocontext::Context;
+use tidb_kv::Key;
 use tidb_log::{Field, Value};
 use tidb_proto::{kvrpcpb, metapb, pdpb};
 use tikv_client::pd_http;
@@ -801,16 +802,11 @@ impl PdSplitClient {
         if sorted_split_keys.is_empty() {
             return Ok(Vec::new());
         }
-        let key_next = |k: &[u8]| {
-            let mut n = k.to_vec();
-            n.push(0);
-            n
-        };
         let last = sorted_split_keys.last().unwrap();
         let last_key = if last.is_empty() {
             Vec::new()
         } else {
-            key_next(last)
+            Key::from(last.as_slice()).next().into_bytes()
         };
         let (mut scan_start, mut scan_end) =
             Self::get_encoded_keys(&sorted_split_keys[0], &last_key);
@@ -826,7 +822,7 @@ impl PdSplitClient {
                 if !retry_keys.is_empty() {
                     (scan_start, scan_end) = Self::get_encoded_keys(
                         &retry_keys[0],
-                        &key_next(retry_keys.last().unwrap()),
+                        &Key::from(retry_keys.last().unwrap().as_slice()).next().into_bytes(),
                     );
                 }
                 let regions = paginate_scan_region(

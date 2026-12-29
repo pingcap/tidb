@@ -454,9 +454,14 @@ fn spilled_bytes(memory: &StatementMemory) -> i64 {
 }
 
 /// Go `TestHashJoinV1`'s spill: the build side moves to disk, and every join
-/// type answers the same rows in the same order.
+/// type answers the same rows in the same order. As in Go's test, the build
+/// waits for the spill it starts: a join may otherwise end before it.
 #[test]
 fn a_spilled_build_side_answers_the_same_rows() {
+    let _spill = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/executor/join/testRowContainerSpill",
+        "return(true)",
+    );
     for (join_type, use_outer_to_build) in SHAPES {
         let join = |memory: &StatementMemory| {
             let (probe, build) = (fixture(200, BUILD_KEYS, true), fixture(BUILD_ROWS, BUILD_KEYS + 7, true));

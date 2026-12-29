@@ -507,6 +507,7 @@ impl Session {
         if self.statement_boundary_open {
             self.statement_boundary_open = false;
             self.reset_text_prepared_params(stmt);
+            self.warn_routed_uncacheable_reason();
             return;
         }
         if !self.binary_prepared_execution {
@@ -517,6 +518,15 @@ impl Session {
         self.reset_plan_cache_tracker();
         let previous = std::mem::take(&mut self.warnings);
         self.install_statement_warning_state(stmt, previous);
+        self.warn_routed_uncacheable_reason();
+    }
+
+    /// Go `GetPlanFromPlanCache` warns of the reason PREPARE recorded, for an
+    /// EXECUTE that runs its statement as its text would.
+    fn warn_routed_uncacheable_reason(&mut self) {
+        if let Some(reason) = self.routed_uncacheable_reason.clone() {
+            self.warn_skip_prepared_plan_cache(&reason);
+        }
     }
 
     /// Go `ResetContextOfStmt`: a missing EXECUTE fails before PlanCacheParams.Reset.
@@ -562,9 +572,6 @@ impl Session {
         self.install_statement_warning_state(stmt, previous);
     }
 
-    /// Starts the boundary for the cached prepared PointGet path. That path is
-    /// known to be a SELECT rather than SHOW WARNINGS, so the previous buffer
-    /// is discarded without revisiting the retained AST.
     /// The statement boundary for a cluster-routed statement, which bypasses
     /// the ordinary run path: the previous statement's warnings go, and the
     /// routed statement is never SHOW WARNINGS.
@@ -581,10 +588,7 @@ impl Session {
             self.warnings.clear();
             self.in_show_warning = false;
         }
-        // Go `GetPlanFromPlanCache` warns of the reason PREPARE recorded.
-        if let Some(reason) = self.routed_uncacheable_reason.clone() {
-            self.warn_skip_prepared_plan_cache(&reason);
-        }
+        self.warn_routed_uncacheable_reason();
     }
 
     /// The end of a routed statement: Go's `clientConn.handleStmt` appends
@@ -595,9 +599,11 @@ impl Session {
         self.move_parse_warnings_behind_execution(succeeded);
     }
 
-    pub(crate) fn begin_cached_prepared_query_boundary(&mut self) {
+    /// The boundary of a SELECT the plan cache answered, with the EXECUTE's
+    /// `parameters`.
+    pub(crate) fn begin_cached_prepared_query_boundary(&mut self, parameters: std::sync::Arc<[Datum]>) {
         self.restore_statement_variables();
-        self.prepared_params = None;
+        self.prepared_params = Some(parameters);
         // Go's `ResetContextOfStmt` runs once per statement: a binary EXECUTE
         // opened this boundary before its plan-cache lookup.
         if std::mem::take(&mut self.statement_boundary_open) {
@@ -630,6 +636,7 @@ impl Session {
         })?;
         let previous = std::mem::take(&mut self.warnings);
         self.install_statement_warning_state(&stmt, previous);
+        self.statement_runaway = std::sync::Arc::default();
         self.reset_plan_cache_tracker();
         self.promote_plan_origin();
         // Go's next `PrevAffectedRows`, from the bits set for `stmt`, which
@@ -862,8 +869,8 @@ fn decimal_literal_warnings(sql: &str, stmt: &mut Stmt) -> Vec<String> {
     impl tidb_ast::Visitor for Collector {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
             if let Some(tidb_ast::Expr::Decimal(text)) = node.downcast_ref::<tidb_ast::Expr>() {
-                let (value, error) = tidb_datatype::Decimal::parse_mysql(text);
-                if matches!(error, Some(tidb_datatype::DecimalParseError::Overflow)) {
+                let (value, error) = tidb_datatype::Decimal::from_string(text);
+                if matches!(error, Some(tidb_datatype::DecimalError::Overflow)) {
                     // The parser's catalog masks no argument.
                     self.0
                         .push(format!("Truncated incorrect DECIMAL value: '{value}'"));

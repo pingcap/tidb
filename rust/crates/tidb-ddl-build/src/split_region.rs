@@ -165,11 +165,7 @@ fn convert_in(
     value: &tidb_datatype::Datum,
     col: &tidb_model::ColumnInfo,
 ) -> Result<tidb_datatype::Datum, MysqlError> {
-    let context = tidb_datatype::ConversionContext::new(
-        expr_ctx.type_flags(),
-        tidb_datatype::ConversionLocation::from_time_zone(location),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-    );
+    let context = tidb_datatype::ConversionContext::without_warnings(expr_ctx.type_flags(), location);
     tidb_util_regionsplit::convert_value_to_column_type(value, col, &context, location)
 }
 

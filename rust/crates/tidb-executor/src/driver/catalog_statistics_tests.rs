@@ -248,7 +248,7 @@
             ..Default::default()
         };
 
-        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100);
+        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_vars(|vars| vars.stats_load_sync_wait_ms = 100);
         load_needed_items(&catalog, &context, &catalog.statistics_demand(context.stats_handle(), &usage))
             .expect("start synchronous load");
         sync_wait_stats_load(&context)
@@ -291,7 +291,7 @@
                 ))
                 .unwrap();
             let _pseudo = PseudoTimeout::set(pseudo);
-            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(1000);
+            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_vars(|vars| vars.stats_load_sync_wait_ms = 100).with_max_execution_time_ms(1000);
             context.install_pending_statistics_load(
                 vec![receiver],
                 vec![requested],
@@ -345,7 +345,7 @@
             full_load: true,
         };
         let _pseudo = PseudoTimeout::set(false);
-        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(1000);
+        let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_vars(|vars| vars.stats_load_sync_wait_ms = 100).with_max_execution_time_ms(1000);
         let (sender, receiver) = tidb_goruntime::chan::bounded(1);
         sender
             .send(tidb_stats_handle_syncload::sync_load::SyncLoadOutcome::Item {
@@ -397,7 +397,7 @@
                 full_load: true,
             };
             let _pseudo = PseudoTimeout::set(false);
-            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_stats_load_sync_wait_ms(100).with_max_execution_time_ms(1);
+            let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_vars(|vars| vars.stats_load_sync_wait_ms = 100).with_max_execution_time_ms(1);
             let (sender, receiver) = tidb_goruntime::chan::bounded(1);
             let sender = if closed {
                 drop(sender);
@@ -636,9 +636,9 @@
             let (catalog, handle, table_id, partition_ids, indexes) = index_pruning_catalog(partitioned);
             handle.set_item_loader(Arc::new(RecordingLoader::default()), StatisticsLoadWorkers::new());
             let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle))
-                .with_stats_load_sync_wait_ms(0)
-                .with_opt_index_prune_threshold(1)
-                .with_static_partition_prune(static_prune);
+                .with_vars(|vars| vars.stats_load_sync_wait_ms = 0)
+                .with_vars(|vars| vars.opt_index_prune_threshold = 1)
+                .with_vars(|vars| vars.static_partition_prune = static_prune);
 
             plan_select("SELECT * FROM t WHERE a > 1", &catalog, &context);
 
@@ -724,8 +724,8 @@
         let usage_list = tidb_stats_handle_usage::SessionStatsList::new();
         let usage = usage_list.new_session_stats_item();
         let context = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle))
-            .with_stats_load_sync_wait_ms(100)
-            .with_plan_replayer_capture(true)
+            .with_vars(|vars| vars.stats_load_sync_wait_ms = 100)
+            .with_vars(|vars| vars.plan_replayer_capture_enabled = true)
             .with_column_stats_usage(crate::stmt_ctx_build::col_stats_usage_updater(&Some(Arc::clone(&usage))).as_ref());
 
         plan_select("SELECT * FROM t WHERE a > 1", &catalog, &context);
@@ -1039,7 +1039,7 @@
         assert_eq!(dynamic_usage.predicate_columns, expected);
         assert!(dynamic_usage.table_partition_ids.is_empty());
 
-        let static_prune = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_static_partition_prune(true);
+        let static_prune = crate::StmtContext::for_query().with_stats_handle(Arc::clone(&handle)).with_vars(|vars| vars.static_partition_prune = true);
         let (_, static_usage) =
             super::planner_bridge::statistics_usage_before_and_after_logical_optimization(
                 &query,

@@ -43,7 +43,9 @@ impl<E: ExecutorStore> Executor<'_, E> {
         );
         let (job, added) = {
             let stored = table.read();
-            check_add_column_too_many_columns(public_column_count(&stored) + 1)?;
+            if self.bctx.is_none() {
+                check_add_column_too_many_columns(public_column_count(&stored) + 1)?;
+            }
             let Some(mut added) = check_and_create_new_column(
                 &stored,
                 ident,
@@ -57,7 +59,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 return Ok(());
             };
             // Go `CheckAfterPositionExists`.
-            super::column::locate_offset_to_move(stored.columns.len(), position, &stored)?;
+            super::column::locate_offset_to_move(stored.columns.len(), position, self.validation_table(&stored))?;
             let bdr_role = self
                 .snapshot()?
                 .get(&key::bdr_role_kv_key())
@@ -80,11 +82,13 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             (job, added)
         };
-        self.do_ddl_job2(
+        let position =
+            self.resolve_pre_rename_position(tidb_ast::JobColumnPosition::from_statement(position));
+        self.submit_or_collect(
             job,
             JobArgsValue::TableColumn(Some(GoShared::new(tidb_model::TableColumnArgs {
                 col: Some(GoShared::new(added)),
-                pos: Some(GoShared::new(tidb_ast::JobColumnPosition::from_statement(position))),
+                pos: Some(GoShared::new(position)),
                 ignore_existence_err: if_not_exists,
                 ..tidb_model::TableColumnArgs::default()
             }))),
@@ -163,16 +167,20 @@ pub(super) fn check_unsupported_charset_for_tiflash(
         return Ok(());
     }
     let charset = column.field_type.charset_name();
-    if matches!(charset, "utf8" | "utf8mb4" | "ascii" | "latin1" | "binary") {
+    let reason = if !tidb_charset::TIFLASH_SUPPORTED_CHARSETS.contains(&charset) {
+        format!("{charset} encoding")
+    } else if column.field_type.code() == tidb_datatype::FieldTypeCode::Geometry {
+        // TiFlash does not support geometry values.
+        "geometry type".to_owned()
+    } else {
         return Ok(());
-    }
+    };
     Err(coded_refusal(
         &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMN,
         format!(
-            "unsupported add column '{}' when altering '{}' with TiFlash replicas and {} encoding",
+            "unsupported add column '{}' when altering '{}' with TiFlash replicas and {reason}",
             column.name.original(),
             info.name.original(),
-            charset
         ),
     ))
 }
@@ -401,7 +409,7 @@ pub(super) fn on_add_column(
     }
     async_notify_event(
         txn,
-        SchemaChangeEvent::add_columns(
+        SchemaChangeEvent::new_add_column_event(
             info.clone_like_go(),
             vec![column.read().clone_like_go()],
         ),
@@ -489,6 +497,21 @@ fn check_and_create_new_column(
         position,
         context.enable_check_constraint(),
     )?;
+    tidb_ddl_build::table_info_build::check_geometry_column(&added)?;
+    // Existing rows would read a zero value, and geometry has none.
+    if added.field_type.code() == tidb_datatype::FieldTypeCode::Geometry
+        && added.get_default_value().is_nil()
+        && added.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL)
+    {
+        return Err(coded_refusal(
+            &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMN,
+            format!(
+                "unsupported add column '{}' constraint NOT NULL without a default value on a geometry column when altering '{schema}.{}'",
+                added.name.original(),
+                ident.name.original()
+            ),
+        ));
+    }
     add_column::check_unsupported_charset_for_tiflash(info, &added)?;
     Ok(Some(added))
 }

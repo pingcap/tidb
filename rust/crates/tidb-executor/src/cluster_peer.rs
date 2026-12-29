@@ -96,14 +96,17 @@ pub struct PeerRows {
     pub warnings: Vec<(u16, String)>,
 }
 
-/// Go buildTiDBMemCopTasks: skip processes that cannot receive TiDB RPC
-/// (3c54db9b782) and optionally filter server ID.
+/// Go `buildTiDBMemCopTasks`: skips processes that register server info but
+/// cannot receive TiDB RPC, such as standalone BR, and the entries of cross
+/// keyspace runtimes: their address is a node of another keyspace, which runs
+/// the request there. `server_id` keeps one server.
 pub fn peer_addresses(servers: &[ServerInfo], server_id: Option<u64>) -> Vec<String> {
     servers
         .iter()
         .filter(|server| {
             let info = &server.static_info;
             !info.is_disable_rpc()
+                && !info.is_assumed()
                 && server_id.is_none_or(|wanted| {
                     wanted
                         == info
@@ -781,12 +784,10 @@ pub fn decode_select_response_rows(
         }
         return Ok(rows);
     }
-    for chunk in tidb_distsql::decode_response_chunks(response)
-        .map_err(|error| DriverError::unsupported(error.to_string()))?
-    {
+    for chunk in &response.chunks {
+        let data = chunk.rows_data.as_deref().unwrap_or_default();
         rows.extend(
-            chunk
-                .decode_default_datums_in_timezone(types, zone)
+            tidb_distsql::decode_default_rows(data, types, zone)
                 .map_err(|error| DriverError::unsupported(error.to_string()))?,
         );
     }

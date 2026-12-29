@@ -47,7 +47,7 @@ use tidb_proto::kvrpcpb::ScanDetailV2;
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::RecordHandle;
-use tidb_kv::{CommonHandle, Handle, IntHandle};
+use tidb_kv::{CommonHandle, Handle, IntHandle, Key};
 use tidb_unistore_dbreader::{
     DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult, ScanReq,
 };
@@ -67,14 +67,6 @@ pub(crate) type Chunk = Vec<Row>;
 /// Go `chunk.IsFull` for a `NewChunkWithCapacity(fieldTypes, DefaultBatchSize)`.
 fn is_full(chk: &Chunk) -> bool {
     chk.len() >= DEFAULT_BATCH_SIZE
-}
-
-/// Go `kv.Key.Next`: the key followed by a zero byte.
-fn key_next(key: &[u8]) -> Vec<u8> {
-    let mut next = Vec::with_capacity(key.len() + 1);
-    next.extend_from_slice(key);
-    next.push(0);
-    next
 }
 
 /// The `error` an executor returns, by how `genRespWithMPPExec` answers it.
@@ -110,6 +102,12 @@ impl std::fmt::Display for MppExecError {
 impl From<CopExecError> for MppExecError {
     fn from(error: CopExecError) -> Self {
         MppExecError::Exec(error)
+    }
+}
+
+impl From<tidb_tablecodec::TableRowError> for MppExecError {
+    fn from(error: tidb_tablecodec::TableRowError) -> Self {
+        MppExecError::Other(error.to_string())
     }
 }
 
@@ -307,7 +305,7 @@ fn scan_range(
 }
 
 /// A pair's non-lock store error, as `DBReader.Scan` returns it.
-fn pair_error(pair: &KvPair) -> Option<MppExecError> {
+pub(crate) fn pair_error(pair: &KvPair) -> Option<MppExecError> {
     pair.error.as_deref().map(|error| match error {
         tidb_unistore_kverrors::KvError::Locked(lock) => MppExecError::Locked(lock.clone()),
         conflict @ tidb_unistore_kverrors::KvError::Conflict { .. } => {
@@ -362,7 +360,7 @@ impl TableRowDecoder {
     /// Go `tablecodec.DecodeRowKey` + `ChunkDecoder.DecodeToChunk` (+ the
     /// physical table id): one row of the requested columns; `commit_ts` is
     /// the scanned version's (Go `DecodeToChunk(value, commitTS, ...)`).
-    fn decode_to_row(&self, key: &[u8], value: Vec<u8>, commit_ts: u64) -> Result<Row, MppExecError> {
+    pub(crate) fn decode_to_row(&self, key: &[u8], value: Vec<u8>, commit_ts: u64) -> Result<Row, MppExecError> {
         let other = |message: String| MppExecError::Other(message);
         // Go `tablecodec.DecodeRowKey`: an int handle answers directly, a
         // common handle carries the clustered primary key's datums.
@@ -404,7 +402,13 @@ impl TableRowDecoder {
             } else if let Some(datum) = stored.filter(|datum| !matches!(datum, Datum::Null)) {
                 row.push(datum.clone());
             } else if column.pk_handle() {
-                row.push(Datum::Int(handle));
+                // Go's chunk holds the handle's 64 bits; the column's type says
+                // how they read.
+                row.push(if self.column_types[&column.column_id()].is_unsigned() {
+                    Datum::UInt(handle as u64)
+                } else {
+                    Datum::Int(handle)
+                });
             } else if let Some(datum) = common_handle.as_ref().and_then(|datums| {
                 // Go `tryAppendHandleColumn` matches `PrimaryColumnIds`
                 // positionally against the handle's datums (encoded in key
@@ -492,7 +496,7 @@ fn merge_scan_detail_v2(dst: &mut ScanDetailV2, src: &ScanDetailV2) {
 }
 
 /// Go `recordScannedKV`.
-fn record_scanned_kv(detail: &mut ScanDetailV2, key_len: usize, value_len: usize) {
+pub(crate) fn record_scanned_kv(detail: &mut ScanDetailV2, key_len: usize, value_len: usize) {
     let kv_size = (key_len + value_len) as u64;
     detail.processed_versions += 1;
     detail.total_versions += 1;
@@ -804,7 +808,7 @@ impl<'a> MppExec<'a> for TableScanExec<'a> {
                         ..coprocessor::KeyRange::default()
                     },
                     (Some(key), false) => coprocessor::KeyRange {
-                        end: key_next(key).into(),
+                        end: Key::from(key.as_slice()).next().into_bytes().into(),
                         ..coprocessor::KeyRange::default()
                     },
                     (None, false) => coprocessor::KeyRange {
@@ -1078,7 +1082,7 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
                     }
                 } else {
                     coprocessor::KeyRange {
-                        end: key_next(&self.chunk_last_processed_keys[self.chk_idx - 1]).into(),
+                        end: Key::from(self.chunk_last_processed_keys[self.chk_idx - 1].as_slice()).next().into_bytes().into(),
                         ..coprocessor::KeyRange::default()
                     }
                 };
@@ -1207,7 +1211,7 @@ impl<'a> IndexLookUpExec<'a> {
             }
             ranges.push(coprocessor::KeyRange {
                 start: cur.keys[range_start].clone().into(),
-                end: key_next(&cur.keys[i]).into(),
+                end: Key::from(cur.keys[i].as_slice()).next().into_bytes().into(),
             });
             range_start = i + 1;
         }
@@ -1646,11 +1650,7 @@ impl<'a> AggExec<'a> {
                 let field_type = &self.base.field_types[i];
                 if field_type.code() == tidb_datatype::FieldTypeCode::LongLong && matches!(row[i], Datum::Decimal(_)) {
                     let zone = self.base.sctx.time_zone();
-                    let context = tidb_datatype::ConversionContext::new(
-                        self.base.sctx.type_flags(),
-                        tidb_datatype::ConversionLocation::from_time_zone(&zone),
-                        &tidb_context::IGNORE_CONVERSION_WARNINGS,
-                    );
+                    let context = tidb_datatype::ConversionContext::without_warnings(self.base.sctx.type_flags(), &zone);
                     let converted = row[i]
                         .convert_to_in_context(field_type, &context, &zone)
                         .map_err(|err| MppExecError::Other(err.to_string()))?;
@@ -2039,11 +2039,7 @@ impl JoinExec<'_> {
     fn get_hash_key(&self, key_col: &Datum) -> Result<Vec<u8>, MppExecError> {
         use tidb_exprctx::Columns;
         let zone = self.base.sctx.time_zone();
-        let context = tidb_datatype::ConversionContext::new(
-            self.base.sctx.type_flags(),
-            tidb_datatype::ConversionLocation::from_time_zone(&zone),
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
-        );
+        let context = tidb_datatype::ConversionContext::without_warnings(self.base.sctx.type_flags(), &zone);
         let converted = key_col
             .convert_to_in_context(&self.com_key_tp, &context, &zone)
             .map_err(|err| MppExecError::Other(err.to_string()))?;

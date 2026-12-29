@@ -19,7 +19,7 @@ use std::collections::BTreeMap;
 
 use tidb_datatype::{parse_json_path_expr, FieldType};
 use tidb_expr::column::Column;
-use tidb_expr::expr_to_pb::{projection_expressions_to_pb_list, PbConverter};
+use tidb_expr::expr_to_pb::{expressions_to_pb_list, PbConverter};
 use tidb_expr::expr_util::projection_benefits_from_pushed_down;
 use tidb_expr::expression::Expression;
 use tidb_expr::infer_pushdown::{can_exprs_push_down, ExprPushDownBlacklist};
@@ -57,9 +57,13 @@ impl CopContextBase {
             builder.add_computed(expr);
         }
         let eval_ctx = self.expr_context.eval_ctx();
+        // TiKV must also support the pass-through columns in the projection.
+        if !can_exprs_push_down(&builder.projection_exprs, StoreType::TiKv, eval_ctx.expr_pushdown_blacklist()) {
+            return;
+        }
         let zone = eval_ctx.time_zone();
         let converter = PbConverter::new(eval_ctx, false, &zone);
-        let Ok(pb_exprs) = projection_expressions_to_pb_list(&converter, &builder.projection_exprs) else {
+        let Ok(pb_exprs) = expressions_to_pb_list(&converter, &builder.projection_exprs) else {
             return;
         };
         builder.rewrite_virtual_cols(&pushed_exprs, &virtual_to_pushed, pushed_base);

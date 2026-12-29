@@ -17,23 +17,13 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 pub static FLUSH_INTERVAL: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(60_000_000_000);
 
-/// Go SDK `common.MeteringData`, passed to `MeteringWriter.Write`.
-#[derive(Clone, Debug)]
-pub struct MeteringData {
-    /// Go `SelfID`.
-    pub self_id: String,
-    /// Go `Timestamp`.
-    pub timestamp: i64,
-    /// Go `Category`.
-    pub category: String,
-    /// Go `Data`.
-    pub data: Vec<MeterItem>,
-}
+pub use tidb_metering_sdk::MeteringData;
+
 /// Go SDK `writer.MeteringWriter` operations used by this package.
 /// The storage provider/SDK adapter is a separate dependency of `NewMeter`.
 pub trait MeteringWriter: Send + Sync {
     /// Go `MeteringWriter.Write`.
-    fn write(&self, ctx: &Context, data: &MeteringData) -> Result<(), String>;
+    fn write(&self, ctx: &Context, data: &mut MeteringData) -> Result<(), String>;
     /// Go `MeteringWriter.Close`.
     fn close(&self) -> Result<(), String>;
 }
@@ -268,18 +258,19 @@ impl Meter {
             "github.com/pingcap/tidb/pkg/dxf/framework/metering/forceTSAtMinuteBoundary",
             &mut ts,
         );
-        let data = MeteringData {
+        let mut data = MeteringData {
             self_id: uuid.into(),
             timestamp: ts,
             category: CATEGORY.into(),
             data: items.to_vec(),
+            ..MeteringData::default()
         };
         let (flush_ctx, cancel) = Context::with_timeout(ctx, WRITE_TIMEOUT);
         let result = self
             .writer
             .as_ref()
             .expect("metering writer")
-            .write(&flush_ctx, &data);
+            .write(&flush_ctx, &mut data);
         cancel.cancel();
         if result.is_err() {
             tidb_dxf_dxfmetric::EXECUTE_EVENT_COUNTER
@@ -341,16 +332,11 @@ impl Meter {
 #[path = "metering_test.rs"]
 mod tests;
 
-/// Go SDK writer adapter for the `common.MeteringData` fields supplied by DXF.
 impl MeteringWriter for tidb_metering_sdk::writer::MeteringWriter {
-    /// Go `MeteringWriter.Write`: adapt DXF fields to the SDK envelope.
-    fn write(&self, ctx: &Context, data: &MeteringData) -> Result<(), String> {
-        self.write(ctx, &mut tidb_metering_sdk::MeteringData {
-            self_id: data.self_id.clone(), timestamp: data.timestamp,
-            category: data.category.clone(), data: data.data.clone(),
-            shared_pool_id: String::new(),
-        })
+    fn write(&self, ctx: &Context, data: &mut MeteringData) -> Result<(), String> {
+        self.write(ctx, data)
     }
-    /// Go `MeteringWriter.Close`.
-    fn close(&self) -> Result<(), String> {self.close()}
+    fn close(&self) -> Result<(), String> {
+        self.close()
+    }
 }

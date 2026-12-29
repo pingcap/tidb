@@ -26,7 +26,7 @@ use tidb_dbterror::catalog_support::{plain_err, std_err, Class};
 use tidb_terror::TerrorError;
 use tidb_errno::errcode;
 
-use crate::{Columns, ErrorLevel, EvalError};
+use crate::{Columns, Level, EvalError};
 use crate::EvalErrorSql;
 
 /// Source `expression.errCannotConvertString` (`pkg/expression/builtin_convert_charset.go:43`).
@@ -562,6 +562,18 @@ mod go_class_code_tests {
 // (`errors.go`'s `handleDivisionByZeroError` / `handleAllowedPacketOverflowed`,
 // and the `TypeCtx().HandleTruncate` sites), free functions as in Go.
 
+/// Go `errctx.Context.HandleError` of an error in the truncate group.
+fn handle_truncate_group<C: Columns + ?Sized>(ctx: &C, error: EvalError) -> Result<(), EvalError> {
+    match ctx.truncate_level() {
+        Level::Ignore => Ok(()),
+        Level::Warn => {
+            ctx.append_error_warning(&error.to_sql_error());
+            Ok(())
+        }
+        Level::Error => Err(error),
+    }
+}
+
 /// Go `types.Context.HandleTruncate`: applies this statement's level to a
 /// value that lost information during conversion. The best-effort value
 /// the caller already computed stands either way -- Go returns the
@@ -570,14 +582,7 @@ mod go_class_code_tests {
 /// differ.
 pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<(), EvalError> {
     let error = EvalError::TruncatedWrongValue(message.to_owned());
-    match ctx.truncate_level() {
-        ErrorLevel::Ignore => Ok(()),
-        ErrorLevel::Warn => {
-            ctx.append_error_warning(&error.to_sql_error());
-            Ok(())
-        }
-        ErrorLevel::Error => Err(error),
-    }
+    handle_truncate_group(ctx, error)
 }
 
 /// Go `errCtx(ctx).HandleError(errWrongValueForType.FastGenByArgs("string",
@@ -585,14 +590,7 @@ pub fn handle_truncate<C: Columns + ?Sized>(ctx: &C, message: &str) -> Result<()
 /// a strict DML fails.
 pub fn handle_wrong_value_for_type<C: Columns + ?Sized>(ctx: &C, value: &str, function: &'static str) -> Result<(), EvalError> {
     let error = EvalError::WrongValueForType { value_class: "string", value: value.to_owned(), function };
-    match ctx.truncate_level() {
-        ErrorLevel::Ignore => Ok(()),
-        ErrorLevel::Warn => {
-            ctx.append_error_warning(&error.to_sql_error());
-            Ok(())
-        }
-        ErrorLevel::Error => Err(error),
-    }
+    handle_truncate_group(ctx, error)
 }
 
 /// Go `handleAllowedPacketOverflowed` (`pkg/expression/errors.go:88-96`):
@@ -620,13 +618,13 @@ pub fn handle_allowed_packet_overflowed<C: Columns + ?Sized>(ctx: &C, expr_name:
     match ctx.truncate_level() {
         // `IgnoreTruncateErr` is Go's first disjunct, which warns as well
         // -- the source appends unconditionally on that arm.
-        ErrorLevel::Ignore | ErrorLevel::Warn => {
+        Level::Ignore | Level::Warn => {
             ctx.append_error_warning(
                 &EvalError::AllowedPacketOverflowed(message.clone()).to_sql_error(),
             );
             Ok(())
         }
-        ErrorLevel::Error => Err(EvalError::AllowedPacketOverflowed(message)),
+        Level::Error => Err(EvalError::AllowedPacketOverflowed(message)),
     }
 }
 
@@ -635,12 +633,12 @@ pub fn handle_allowed_packet_overflowed<C: Columns + ?Sized>(ctx: &C, expr_name:
 /// whether the statement survives differs.
 pub fn handle_division_by_zero<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalError> {
     match ctx.division_by_zero_level() {
-        ErrorLevel::Ignore => Ok(()),
-        ErrorLevel::Warn => {
+        Level::Ignore => Ok(()),
+        Level::Warn => {
             ctx.append_error_warning(&EvalError::DivisionByZero.to_sql_error());
             Ok(())
         }
-        ErrorLevel::Error => Err(EvalError::DivisionByZero),
+        Level::Error => Err(EvalError::DivisionByZero),
     }
 }
 
@@ -650,11 +648,11 @@ pub fn handle_division_by_zero<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalE
 pub fn handle_sleep_incorrect_argument<C: Columns + ?Sized>(ctx: &C) -> Result<(), EvalError> {
     let error = EvalError::IncorrectArguments("Incorrect arguments to sleep".to_owned());
     match ctx.bad_null_level() {
-        ErrorLevel::Ignore => Ok(()),
-        ErrorLevel::Warn => {
+        Level::Ignore => Ok(()),
+        Level::Warn => {
             ctx.append_error_warning(&error.to_sql_error());
             Ok(())
         }
-        ErrorLevel::Error => Err(error),
+        Level::Error => Err(error),
     }
 }

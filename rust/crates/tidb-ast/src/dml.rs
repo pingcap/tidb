@@ -547,15 +547,7 @@ fn restore_dml_hints(out: &mut String, hints: &[Hint], context: &RestoreContext)
 /// Unlike SELECT's tail loop, TiDB's DML parser accepts each clause at most
 /// once and in this grammar order.
 fn restore_dml_order_limit(out: &mut String, order_by: &[OrderItem], limit: &Option<Limit>, context: &RestoreContext) {
-    if !order_by.is_empty() {
-        out.push_str(" ORDER BY ");
-        for (index, item) in order_by.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            item.restore_into_with_context(out, context);
-        }
-    }
+    crate::select::restore_order_by(out, order_by, context);
     if let Some(limit) = limit {
         limit.restore_into_with_context(out, context);
     }

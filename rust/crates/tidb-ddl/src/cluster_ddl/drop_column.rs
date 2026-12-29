@@ -45,11 +45,13 @@ impl<E: ExecutorStore> Executor<'_, E> {
             )? {
                 return Ok(());
             }
-            check_visible_column_cnt(&stored, 0, 1)?;
+            if self.bctx.is_none() {
+                check_visible_column_cnt(&stored, 0, 1)?;
+            }
             self.table_job(ActionType::ACTION_DROP_COLUMN, &schema, &stored)
         };
         job.schema_state = SchemaState::PUBLIC;
-        self.do_ddl_job2(
+        self.submit_or_collect(
             job,
             JobArgsValue::TableColumn(Some(GoShared::new(tidb_model::TableColumnArgs {
                 col: Some(GoShared::new(tidb_model::ColumnInfo {

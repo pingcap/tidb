@@ -91,7 +91,7 @@ pub fn gen_hints_from_physical_plan(
     let mut visited_join_ids = HashSet::new();
     for (operator, store) in &flat {
         context.gen_hints_from_single(operator, *store, &mut hints);
-        if is_join(operator) {
+        if operator.join_type().is_some() {
             if let Some(hint) = context.gen_join_order_hint(operator, &mut visited_join_ids) {
                 hints.push(hint);
             }
@@ -109,7 +109,7 @@ pub fn gen_hints_from_physical_plan(
         // The definition itself and every coprocessor operator are skipped.
         for (operator, store) in cte_flat.iter().filter(|(_, store)| *store == Store::TiDb) {
             context.gen_hints_from_single(operator, *store, &mut hints);
-            if is_join(operator) {
+            if operator.join_type().is_some() {
                 if let Some(hint) = context.gen_join_order_hint(operator, &mut visited_join_ids) {
                     hints.push(hint);
                 }
@@ -175,39 +175,6 @@ fn flatten<'a>(
             }
         }
     }
-}
-
-fn is_join(plan: &PhysicalPlan) -> bool {
-    matches!(
-        plan,
-        PhysicalPlan::HashJoin(_)
-            | PhysicalPlan::MergeJoin(_)
-            | PhysicalPlan::IndexJoin(_)
-            | PhysicalPlan::IndexHashJoin(_)
-            | PhysicalPlan::Apply(_)
-    )
-}
-
-/// Go `PhysicalJoin.GetJoinType()`.
-fn join_type(plan: &PhysicalPlan) -> Option<LogicalJoinType> {
-    match plan {
-        PhysicalPlan::HashJoin(join) => Some(join.join_type),
-        PhysicalPlan::MergeJoin(join) => Some(join.join_type),
-        PhysicalPlan::IndexJoin(join) => Some(join.join_type),
-        PhysicalPlan::IndexHashJoin(join) => Some(join.physical_index_join.join_type),
-        PhysicalPlan::Apply(apply) => Some(apply.hash_join.join_type),
-        _ => None,
-    }
-}
-
-const fn is_semi_join(join_type: LogicalJoinType) -> bool {
-    matches!(
-        join_type,
-        LogicalJoinType::Semi
-            | LogicalJoinType::AntiSemi
-            | LogicalJoinType::LeftOuterSemi
-            | LogicalJoinType::AntiLeftOuterSemi
-    )
 }
 
 fn hint(name: &str, kind: HintKind) -> Hint {
@@ -415,7 +382,7 @@ impl HintContext<'_> {
             PhysicalPlan::HashJoin(join) => {
                 let children = plan.children();
                 // Semi joins do not support hash_join_[build|probe].
-                if is_semi_join(join.join_type) {
+                if join.join_type.is_semi_join() {
                     if let Some(join_hint) = self.gen_join_method_hint(
                         "HASH_JOIN",
                         plan.query_block_offset(),
@@ -694,7 +661,7 @@ fn extract_ordered_join_group<'a>(
     }
     // The only join types join reorder supports.
     if !matches!(
-        join_type(plan),
+        plan.join_type(),
         Some(LogicalJoinType::Inner | LogicalJoinType::LeftOuter | LogicalJoinType::RightOuter)
     ) {
         return Vec::new();
@@ -703,8 +670,8 @@ fn extract_ordered_join_group<'a>(
     if children.len() < 2 {
         return Vec::new();
     }
-    let child0_is_join = is_join(&children[0]);
-    let child1_is_join = is_join(&children[1]);
+    let child0_is_join = children[0].join_type().is_some();
+    let child1_is_join = children[1].join_type().is_some();
     let mut child_group = Vec::new();
     if child0_is_join {
         child_group = extract_ordered_join_group(&children[0], visited, depth + 1);

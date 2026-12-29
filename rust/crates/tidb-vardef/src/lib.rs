@@ -406,6 +406,11 @@ pub static GC_MAX_WAIT_TIME: AtomicI64 = AtomicI64::new(defaults::DEF_TIDB_GC_MA
 pub static AUTO_ANALYZE_CONCURRENCY: AtomicI64 =
     AtomicI64::new(defaults::DEF_TIDB_AUTO_ANALYZE_CONCURRENCY);
 
+/// Go `vardef.EnableDistTaskAutoAnalyze`, set by
+/// `tidb_enable_dist_task_auto_analyze`.
+pub static ENABLE_DIST_TASK_AUTO_ANALYZE: AtomicBool =
+    AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE);
+
 /// Go `vardef.EnableResourceControl`. The classic server initializes this
 /// process switch only when its global-variable cache is rebuilt, so the
 /// zero-value is intentionally disabled even though the SQL default is ON.
@@ -637,6 +642,11 @@ pub static IGNORE_INLIST_PLAN_DIGEST: AtomicBool = AtomicBool::new(defaults::DEF
 
 /// Go `vardef.EnableConnectionEventLog` (`tidb_enable_connection_event_log`).
 pub static ENABLE_CONNECTION_EVENT_LOG: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_CONNECTION_EVENT_LOG);
+/// Go `vardef.EnableAffinityTableGroup` (`tidb_enable_affinity_table_group`).
+pub static ENABLE_AFFINITY_TABLE_GROUP: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_AFFINITY_TABLE_GROUP);
+/// Go `vardef.AffinityTableGroupMaxGlobalID` (`tidb_affinity_table_group_max_global_id`).
+pub static AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID: AtomicI64 =
+    AtomicI64::new(defaults::DEF_TIDB_AFFINITY_TABLE_GROUP_MAX_GLOBAL_ID);
 
 /// Go `vardef.EnableDistTask` (`tidb_enable_dist_task`).
 pub static ENABLE_DIST_TASK: AtomicBool = AtomicBool::new(defaults::DEF_TIDB_ENABLE_DIST_TASK);

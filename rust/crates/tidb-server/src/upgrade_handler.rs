@@ -169,21 +169,14 @@ impl ClusterUpgrade {
 /// of each `WriteData` call in order -- `show` writes its report and then
 /// Go's `"success!"` -- or `WriteError`'s text.
 pub fn cluster_upgrade_response(
-    path: &str,
-    request: &str,
+    op: &str,
+    method: &str,
     upgrade: Option<&ClusterUpgrade>,
-) -> Option<Result<Vec<String>, String>> {
-    let route = &*crate::http_status::url_path(path);
-    let op = route.strip_prefix("/upgrade/")?;
-    if op.is_empty() || op.contains('/') {
-        return None;
+) -> Result<Vec<String>, String> {
+    if method != "POST" {
+        return Err("This API only support POST method".to_owned());
     }
-    if request.split_whitespace().next() != Some("POST") {
-        return Some(Err("This API only support POST method".to_owned()));
-    }
-    let Some(h) = upgrade else {
-        return Some(Err("the cluster upgrade handler is not initialized".to_owned()));
-    };
+    let h = upgrade.ok_or_else(|| "the cluster upgrade handler is not initialized".to_owned())?;
 
     let (result, has_done) = match op {
         "start" => match h.start_upgrade() {
@@ -195,7 +188,7 @@ pub fn cluster_upgrade_response(
             Err(error) => (Err(error), false),
         },
         "show" => (h.show_upgrade().map(Some), false),
-        _ => return Some(Err(format!("wrong operation:{op}"))),
+        _ => return Err(format!("wrong operation:{op}")),
     };
 
     let logger = tidb_logutil::bg_logger();
@@ -209,7 +202,7 @@ pub fn cluster_upgrade_response(
     let shown = match result {
         Err(error) => {
             logger.info("upgrade operation failed", &fields());
-            return Some(Err(error));
+            return Err(error);
         }
         Ok(shown) => shown,
     };
@@ -228,5 +221,5 @@ pub fn cluster_upgrade_response(
         data.push("\"success!\"".to_owned());
     }
     logger.info("upgrade operation success", &fields());
-    Some(Ok(data))
+    Ok(data)
 }

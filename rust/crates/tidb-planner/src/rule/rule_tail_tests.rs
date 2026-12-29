@@ -25,7 +25,7 @@
 
 use tidb_planner_core_base::PlanTree;
 use tidb_model::TableInfoHolder;
-use tidb_planner_property::ColumnSortItem;
+use tidb_planner_property::SortItem;
 
 use std::sync::Arc;
 use tidb_goruntime::sync::RwLock;
@@ -755,7 +755,7 @@ fn row_number_window(allocator: &PlanIdAllocator, name: &str, child: LogicalPlan
             },
         }],
     );
-    window.order_by = vec![ColumnSortItem::new(column(1), true)];
+    window.order_by = vec![SortItem::new(column(1), true)];
     window.frame = Some(WindowFrame {
         frame_type: FrameType::Rows,
         start: Some(FrameBound {

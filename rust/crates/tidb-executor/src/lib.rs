@@ -28,7 +28,7 @@
 //!
 //! THIS IS THE LIVE ENGINE. Every TCP connection through the convergence node
 //! and every in-process `tidb-session` query executes these operators — the
-//! same code on both paths (`tidb-session` -> `run_select_meta_stmt`). The
+//! same code on both paths (`tidb-session` -> `open_compiled_query`). The
 //! `Executor` trait is an INTERNAL contract: `driver::run_select*` is the only
 //! public entry, and no crate outside this one drives `Executor::next`.
 //!
@@ -68,7 +68,7 @@ pub mod admin;
 pub mod operate_ddl_jobs;
 pub mod builder;
 mod internal_exec;
-mod select;
+pub mod select;
 pub mod ddl_exec;
 pub mod stats_exec;
 /// The record sets a statement returns (Go `ExecStmt`'s `recordSet`).
@@ -212,7 +212,6 @@ pub mod remote_scan;
 pub mod selection;
 pub mod show_stats;
 pub mod shuffle;
-pub mod stats_lock;
 pub mod table_dual;
 pub mod table_reader;
 pub mod index_reader;
@@ -243,8 +242,8 @@ pub use driver::{
     plan_query_meta_stmt_with_subqueries, prepared_query_columns, PlannedResultColumns,
     run_delete_in, run_delete_on, run_delete_stmt, run_delete_stmt_with_physical, run_insert_in,
     run_insert_on, run_insert_reporting, run_insert_stmt, run_insert_stmt_with_physical,
-    run_query_meta_stmt_with_physical, run_select, run_select_meta_in, run_select_meta_on,
-    run_select_meta_stmt, run_select_meta_stmt_with_physical, run_select_on, run_set_opr_stmt,
+    run_select, run_select_meta_in, run_select_meta_on,
+    run_select_on, run_set_opr_stmt,
     run_update_in, run_update_on, run_update_stmt, run_update_stmt_with_physical,
     ImportSelectSource, SelectMeta,
 };
@@ -253,7 +252,7 @@ use tidb_driver_error::DriverError;
 use tidb_terror::MysqlError;
 use tidb_driver_error::ExecError;
 pub use foreign_key::update_fk_check_lock_stats;
-pub use explain::{get_brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_delete_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, explain_update_stmt, process_plan_info};
+pub use explain::{get_brief_binary_plan, calculate_plan_digest, gen_brief_plan, record_relevant_opt_vars_and_fixes, AnalyzedWrite, explain_analyze_delete_stmt, explain_analyze_insert_stmt, explain_connection_brief_plan, explain_connection_plan, query_plan_cost, explain_analyze_physical_plan, explain_analyze_select_stmt, explain_analyze_set_opr_stmt, explain_analyze_update_stmt, explain_dml_stmt, explain_insert_stmt, explain_mview_complete_delta_apply, explain_mview_delta_merge, explain_physical_plan, explain_select_stmt, explain_set_opr_stmt, process_plan_info};
 use tidb_sessionctx::explain_format::ExplainFormat;
 
 /// An adapter over `txn_store`: Go `sctx.Txn()`: the store the statement's session reads and writes

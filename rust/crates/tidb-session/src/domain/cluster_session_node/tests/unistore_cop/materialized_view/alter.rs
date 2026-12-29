@@ -164,19 +164,27 @@ fn test_alter_materialized_view_refresh_updates_next_unix_seconds_with_alter_pri
 #[test]
 fn test_materialized_view_base_modify_column_multi_schema_involving_schema_info() {
     tidb_ddl::worker::set_wait_time_when_error_occurred(std::time::Duration::from_micros(1));
-    let (_stack, _users, mut tk) = mview_test_kit();
+    let (stack, _users, mut tk) = mview_test_kit();
     must_exec_all(&mut tk, &[
-        "create table t_multi_schema (a int not null, b int not null)",
+        "create table t_multi_schema (a int not null, b int not null, c int not null)",
         "create materialized view log on t_multi_schema (a, b)",
         "create materialized view mv_multi_schema (a, b, cnt) as select a, b, count(1) from t_multi_schema group by a, b",
-        "alter table t_multi_schema modify column a bigint not null, modify column b bigint not null",
+        // "Only the first sub-job updates mv_a. The last one updates just the
+        // base table."
+        "create materialized view mv_a (a, cnt) as select a, count(1) from t_multi_schema group by a",
+        "alter table t_multi_schema modify column a bigint not null, modify column b bigint not null, modify column c bigint not null",
     ]);
     let history = last_history_jobs(&mut tk, 16)
         .into_iter()
         .find(|job| job.type_ == tidb_model::ActionType::ACTION_MULTI_SCHEMA_CHANGE && job.table_name.to_string() == "t_multi_schema")
         .expect("the multi-schema job");
+    assert_eq!(history_table_names(&stack, &history), ["$mlog$t_multi_schema", "mv_a", "mv_multi_schema", "t_multi_schema"]);
+    assert_eq!(
+        answer(&mut tk, &format!("select distinct table_name from information_schema.ddl_jobs where job_id = {}", history.id)),
+        r#"RS:[["t_multi_schema"]]"#
+    );
     let want: std::collections::BTreeSet<String> =
-        ["test\x00t_multi_schema", "test\x00$mlog$t_multi_schema", "test\x00mv_multi_schema"].iter().map(|s| (*s).to_owned()).collect();
+        ["test\x00t_multi_schema", "test\x00$mlog$t_multi_schema", "test\x00mv_multi_schema", "test\x00mv_a"].iter().map(|s| (*s).to_owned()).collect();
     assert_eq!(involving_tables(&history), want);
     for table in ["t_multi_schema", "$mlog$t_multi_schema", "mv_multi_schema"] {
         let create = show_create(&mut tk, table);
@@ -410,6 +418,7 @@ fn test_alter_table_with_materialized_view_dependencies() {
         answer(&mut tk, "admin show ddl jobs where JOB_TYPE='modify column'").strip_prefix("RS:").unwrap(),
     )
     .unwrap();
+    assert_eq!(jobs[0][2].as_deref(), Some("t"));
     let history = history_job(&mut tk, jobs[0][0].as_deref().unwrap());
     let want: std::collections::BTreeSet<String> =
         ["test\x00t", "test\x00$mlog$t", "test\x00mv", "test\x00mv_where", "test\x00mv_out_alias", "test\x00mv_sum"]
@@ -426,15 +435,10 @@ fn test_alter_table_with_materialized_view_dependencies() {
     assert_eq!(answer(&mut tk, "select k, cnt from mv_out_alias order by k"), r#"RS:[["1","1"],["2","1"]]"#);
     assert_eq!(answer(&mut tk, "select a, s, cnt from mv_sum order by a"), r#"RS:[["1","10","1"],["2","-1","1"]]"#);
 
-    exec_err_contains(&mut tk, "alter table t modify column b bigint not null", "does not support modifying columns used in WHERE clause");
+    exec_err_contains(&mut tk, "alter table t modify column b bigint not null", "materialized view result columns");
     exec_err_contains(&mut tk, "alter table t change column a a2 bigint", "does not support renaming");
     exec_err_contains(&mut tk, "alter table t modify column b smallint", "only supports no-reorg compatible type changes");
-    must_exec_all(&mut tk, &["drop materialized view mv_where"]);
-    exec_err_contains(
-        &mut tk,
-        "alter table t modify column b bigint not null",
-        "does not support modifying columns used in non-direct SELECT expressions",
-    );
+    must_exec_all(&mut tk, &["drop materialized view mv_sum", "alter table t modify column b bigint not null"]);
 
     must_exec_all(&mut tk, &[
         "create table t_change_ok (a int not null, b int not null)",
@@ -673,4 +677,95 @@ fn preparing_a_write_of_a_materialized_view_or_its_log_is_refused_like_go() {
     ] {
         assert_eq!(refused(&mut tk, sql), (1288, format!("The target table v of the {op} is not updatable")), "{sql}");
     }
+}
+
+#[test]
+fn test_materialized_view_modify_column_filter_only() {
+    let (stack, _users, mut tk) = mview_test_kit();
+    must_exec_all(&mut tk, &[
+        "create table t_filter (k int not null default 1, f int not null)",
+        "create materialized view log on t_filter (k, f)",
+        "create materialized view mv_filter (k, cnt) as select k, count(1) from t_filter where f > 0 group by k",
+        "create materialized view log on mv_filter (k, cnt)",
+        "create materialized view mv_child (k, cnt) as select k, count(1) from mv_filter where cnt > 0 group by k",
+        "alter table t_filter modify column f bigint not null",
+    ]);
+    for column in latest_table(&stack, "mv_filter").columns.iter_deref() {
+        assert!(column.read().field_type.has_flag(tidb_datatype::FieldTypeFlags::NO_DEFAULT_VALUE), "{}", column.read().name);
+    }
+    // "Only the base table and its log should be published for a filter-only
+    // change."
+    let job = latest_history_job(&mut tk);
+    assert_eq!(history_table_names(&stack, &job), ["$mlog$t_filter", "t_filter"]);
+    let version = {
+        let history = job.binlog_info.as_ref().unwrap().read();
+        let last = history.multiple_table_infos.iter_deref().last().unwrap();
+        assert_eq!(last.read().id, job.table_id);
+        history.schema_version
+    };
+    let domain = tk.domain_services().unwrap().domain.upgrade().unwrap();
+    let mut meta = domain.get_snapshot_meta(domain.transactions.fresh_timestamp().unwrap()).unwrap();
+    let diff = tidb_infoschema::cluster_catalog::with_meta_reader(&mut meta, |reader| reader.schema_diff(version))
+        .unwrap()
+        .expect("the ALTER's diff");
+    assert_eq!(diff.action_type, tidb_model::ActionType::ACTION_MODIFY_COLUMN);
+    let affected: Vec<i64> = diff.affected_options.iter_deref().map(|option| option.read().table_id).collect();
+    assert_eq!(affected, [latest_table(&stack, "$mlog$t_filter").id]);
+}
+
+#[test]
+fn test_materialized_view_schema_inference_isolation() {
+    let (stack, _users, mut tk) = mview_test_kit();
+    must_exec_all(&mut tk, &["create table t_schema_private (k int not null, v int not null, index idx_k(k))"]);
+    let candidate = latest_table(&stack, "t_schema_private").clone_like_go();
+    {
+        let column = candidate.columns.get(1).unwrap();
+        let mut column = column.write();
+        column.field_type.set_code(tidb_datatype::FieldTypeCode::LongLong);
+        column.field_type.set_flen(20);
+    }
+    let tidb_ast::Stmt::Query(query) =
+        tidb_parser::parse("select k, min(v), count(v), count(1) from test.t_schema_private group by k").unwrap()
+    else {
+        unreachable!()
+    };
+    let tidb_ast::QueryStmt::Select(select) = &*query else { unreachable!() };
+    let catalog = stack.factory.catalog.get_latest();
+    let types = tidb_executor::driver::infer_materialized_view_schema(
+        &tidb_sessionctx::StmtContext::for_query(),
+        &catalog,
+        select,
+        &candidate,
+    )
+    .unwrap();
+    let codes: Vec<_> = types.iter().map(tidb_datatype::FieldType::code).collect();
+    use tidb_datatype::FieldTypeCode::{Long, LongLong};
+    assert_eq!(codes, [Long, LongLong, LongLong, LongLong]);
+    // "Inference must not … publish candidate metadata to the domain or
+    // another session."
+    let current = latest_table(&stack, "t_schema_private");
+    assert_eq!(current.columns.get(1).unwrap().read().field_type.code(), Long);
+}
+
+/// `tidb_read_staleness` moves the session's reads, not the inference.
+#[test]
+fn test_materialized_view_schema_inference_with_read_staleness() {
+    let (_stack, _users, mut tk) = mview_test_kit();
+    let before_create = tk.domain_services().unwrap().domain.upgrade().unwrap().transactions.fresh_timestamp().unwrap();
+    must_exec_all(&mut tk, &[
+        "create table t_stale (k int not null, v int not null, index(k))",
+        "create materialized view log on t_stale (k, v)",
+        "create materialized view mv_stale (k, lo, cnt) as select k, min(v), count(1) from t_stale group by k",
+    ]);
+    let now = (before_create >> 18) / 1000 + 30;
+    let _now = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/injectNow", &format!("return({now})"));
+    let _safe_ts = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/expression/injectSafeTS", &format!("return({before_create})"));
+    must_exec_all(&mut tk, &["set tidb_read_staleness = -60", "alter table t_stale modify column v bigint not null"]);
+    assert_eq!(answer(&mut tk, "select @@tidb_read_staleness"), r#"RS:[["-60"]]"#);
+    assert!(answer(&mut tk, "select * from t_stale").starts_with("ERR 1146 "));
+    must_exec_all(&mut tk, &["set tidb_read_staleness = 0"]);
+    assert_eq!(
+        answer(&mut tk, "select table_name, column_name, data_type from information_schema.columns where table_schema = 'test' and table_name in ('t_stale', '$mlog$t_stale', 'mv_stale') and column_name in ('v', 'lo') order by table_name"),
+        r#"RS:[["$mlog$t_stale","v","bigint"],["mv_stale","lo","bigint"],["t_stale","v","bigint"]]"#
+    );
 }

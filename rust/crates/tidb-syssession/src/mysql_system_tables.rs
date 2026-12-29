@@ -28,11 +28,6 @@ use tidb_infoschema::cluster_catalog::ClusterCatalogError;
 /// Why a `mysql.*` row could not be read.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SystemTableError {
-    /// The schema or table is not in the loaded catalog at all.
-    Missing {
-        /// Fully qualified `mysql.<table>` name.
-        name: String,
-    },
     /// The table exists but does not carry a column this reader needs.
     MissingColumn {
         /// Fully qualified `mysql.<table>` name.
@@ -60,14 +55,13 @@ pub enum SystemTableError {
     },
     /// The snapshot read itself failed.
     Snapshot(String),
+    /// The statement that read the table failed.
+    Sql(tidb_terror::MysqlError),
 }
 
 impl fmt::Display for SystemTableError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Missing { name } => {
-                write!(formatter, "the cluster catalog has no table `{name}`")
-            }
             Self::MissingColumn { name, column } => {
                 write!(formatter, "`{name}` has no column `{column}`")
             }
@@ -86,6 +80,7 @@ impl fmt::Display for SystemTableError {
             Self::Snapshot(detail) => {
                 write!(formatter, "system-table snapshot read failed: {detail}")
             }
+            Self::Sql(error) => formatter.write_str(&error.error_string()),
         }
     }
 }

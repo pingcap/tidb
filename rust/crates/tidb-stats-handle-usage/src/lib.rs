@@ -144,7 +144,7 @@ pub struct SessionStatsItem {
 
 struct SessionStatsItemState {
     mapper: tidb_variable::table_delta::TableDeltas,
-    stats_usage: HashMap<TableItemID, SystemTime>,
+    stats_usage: StatsUsage,
     deleted: bool,
 }
 
@@ -153,7 +153,7 @@ impl SessionStatsItem {
         Self {
             state: Mutex::new(SessionStatsItemState {
                 mapper: Default::default(),
-                stats_usage: HashMap::new(),
+                stats_usage: StatsUsage::new(),
                 deleted: false,
             }),
         }
@@ -182,17 +182,8 @@ impl SessionStatsItem {
         items: impl IntoIterator<Item = TableItemID>,
         update_time: SystemTime,
     ) {
-        let mut state = self.state.lock().expect("session stats lock poisoned");
-        for item in items {
-            debug_assert!(
-                !item.is_index,
-                "predicate column should only be table column"
-            );
-            let current = state.stats_usage.entry(item).or_insert(update_time);
-            if *current < update_time {
-                *current = update_time;
-            }
-        }
+        let state = self.state.lock().expect("session stats lock poisoned");
+        state.stats_usage.merge_raw_data(items, update_time);
     }
 
     fn sweep_into(&self, delta: &TableDeltaMap, usage: &StatsUsage) -> bool {
@@ -200,7 +191,7 @@ impl SessionStatsItem {
             let mut state = self.state.lock().expect("session stats lock poisoned");
             (
                 std::mem::take(&mut state.mapper),
-                std::mem::take(&mut state.stats_usage),
+                state.stats_usage.get_usage_and_reset(),
                 state.deleted,
             )
         };

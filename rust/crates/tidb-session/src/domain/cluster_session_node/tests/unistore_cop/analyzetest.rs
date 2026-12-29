@@ -17,6 +17,7 @@
 //! testkit (whose statistics lease is zero).
 
 use super::*;
+use std::collections::HashMap;
 
 fn stack_and_session(connection: u64) -> (UnistoreClusterStack, Arc<ConfiguredUserStore>, Session) {
     stack_and_session_with_lease(connection, tidb_domain_core::node_config::StatsLease::Zero)
@@ -373,12 +374,18 @@ fn test_analyze_clustered_index_primary() {
     );
 }
 
-/// Go `TestSmallTableAnalyzeV2`. Its `calcSampleRateByStorageCount` enable
-/// names `pkg/executor`, not the failpoint's package
-/// (`executor/internal/pdhelper`), so in Go it changes nothing: no PD answers
-/// the region count and the pseudo row count sets the rate.
+/// Go `TestSmallTableAnalyzeV2`.
 #[test]
 fn test_small_table_analyze_v2() {
+    const PD_HELPER: &str = "github.com/pingcap/tidb/pkg/executor/internal/pdhelper/";
+    let _by_storage_count =
+        tidb_failpoint::enable_for_test(&format!("{PD_HELPER}calcSampleRateByStorageCount"), "return(true)");
+    let counts = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let counted = Arc::clone(&counts);
+    let _counted = tidb_failpoint::enable_call_for_test(&format!("{PD_HELPER}afterCountTableRows"), move |value| {
+        let (partition, count) = value.downcast_ref::<(String, i64)>().expect("a partition's count").clone();
+        counted.lock().unwrap().insert(partition, count);
+    });
     let _force_dynamic_prune =
         tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/planner/core/forceDynamicPrune", "return(true)");
     let (stack, _users, mut session) = stack_and_session(407);
@@ -399,6 +406,10 @@ fn test_small_table_analyze_v2() {
     rows(&mut session, "insert into small_table_inject_pd_with_partition values(1), (6), (11)");
     trigger_predicate_columns_collection(&stack, &mut session, "small_table_inject_pd_with_partition", &["a"]);
     rows(&mut session, "analyze table small_table_inject_pd_with_partition");
+    assert_eq!(
+        *counts.lock().unwrap(),
+        [("", 5), ("p0", 1), ("p1", 1), ("p2", 1)].map(|(name, count)| (name.to_owned(), count)).into()
+    );
     assert_eq!(
         joined(displayed(rows(&mut session, "show warnings"))),
         (0..3)
@@ -460,6 +471,70 @@ fn test_analyze_partition_verify() {
         };
         assert_eq!(row[6], want, "{row:?}");
     }
+}
+
+/// The version lookups of the storage handle in Go `TestLoadStats` and
+/// `TestDynamicExpandMustForceAllColumns`.
+#[test]
+fn analyzed_stats_versions_agree_with_the_table_stats() {
+    use tidb_stats_handle_storage::read::analyzed_stats_versions;
+    use tidb_stats_handle_storage::stats_read_writer::new_analyze_storage;
+    use tidb_stats_handle_types::stats_cache::PhysicalTableStatsGetter as _;
+    let (stack, _users, mut session) = stack_and_session(2188);
+    rows(
+        &mut session,
+        "create table t (a int, b int, key idx(b)) partition by range (a) \
+         (partition p0 values less than (10), partition p1 values less than (20))",
+    );
+    rows(&mut session, "insert into t values (1, 1), (2, 2), (11, 1), (12, 2)");
+    rows(&mut session, "analyze table t all columns");
+    let table = stack.factory.catalog.get_latest().table_info_by_name("test", "t").expect("t").1.read().clone_like_go();
+    let partitions = table.partition.as_ref().expect("partitions").read().definitions.snapshot();
+    let ids: Vec<i64> = std::iter::once(table.id).chain(partitions.iter().map(|definition| definition.id)).collect();
+    let last = ids[2];
+    let pool = stack.factory.advanced_sys_session_pool();
+    let stats_pool = tidb_domain_core::sys_session::StatsPool { session_pool: Some(&pool) };
+    let storage = new_analyze_storage(&stats_pool, Duration::ZERO);
+    let versions = |ids: &[i64]| {
+        let mut versions = HashMap::new();
+        tidb_stats_handle_util::call_with_sctx(
+            pool.as_ref(),
+            |sctx| {
+                versions = analyzed_stats_versions(sctx, ids)?;
+                Ok(())
+            },
+            &[],
+        )
+        .expect("the versions");
+        versions
+    };
+    assert_eq!(versions(&ids), ids.iter().map(|id| (*id, 2)).collect());
+    assert!(storage.analyze_version_matches(&ids, 2).expect("a match"));
+
+    // The version lookup must agree with the table stats when columns and
+    // indexes have different versions.
+    rows(&mut session, &format!("update mysql.stats_histograms set stats_ver = 1 where table_id = {last} and is_index = 0"));
+    let stats = storage.get_physical_table_stats(last, &table, "test").expect("its stats");
+    assert_eq!(i64::from(stats.hist_coll.stats_version), 2);
+    assert_eq!(versions(&[last]), HashMap::from([(last, 2)]));
+
+    // Only the last partition has v1 stats.
+    rows(&mut session, &format!("update mysql.stats_histograms set stats_ver = 1 where table_id = {last}"));
+    assert!(!storage.analyze_version_matches(&ids, 2).expect("another version"));
+    assert!(storage.analyze_version_matches(&ids[..2], 2).expect("a match"));
+
+    // Histogram rows alone do not give a table an analyzed version.
+    rows(&mut session, &format!("delete from mysql.stats_meta where table_id = {last}"));
+    assert!(versions(&[last]).is_empty());
+    assert!(storage.analyze_version_matches(&ids, 2).expect("no version"));
+
+    // Let BEGIN succeed, then fail the stats_meta read.
+    let _timeout = tidb_failpoint::enable_for_test(
+        "github.com/pingcap/tidb/pkg/statistics/handle/util/ExecRowsTimeout",
+        "1*off->1*return()",
+    );
+    let error = storage.analyze_version_matches(&ids, 2).expect_err("the read failed");
+    assert!(error.message.contains("inject timeout error"), "{}", error.message);
 }
 
 /// Go `TestIssue55438`.
@@ -820,7 +895,8 @@ fn special_index_ndv_has_its_own_analyze_job() {
 /// changes made while it ran (`injectBaseCount`, `injectBaseModifyCount`).
 #[test]
 fn test_auto_analyze_aware_global_variable_change() {
-    let (stack, _users, mut tk) = stack_and_session(2993);
+    let (mut stack, _users, mut tk) = stack_and_session(2993);
+    start_dist_task_loop(&mut stack);
     assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_enable_analyze_snapshot")), [["0"]]);
     // We want to test that HandleAutoAnalyze is aware of setting @@global.tidb_enable_analyze_snapshot to 1 and reads data from snapshot.
     rows(&mut tk, "set @@global.tidb_enable_analyze_snapshot = 1");
@@ -880,7 +956,8 @@ fn test_auto_analyze_aware_global_variable_change() {
 /// (for a table and a partitioned one) instead of asserting a column count.
 #[test]
 fn test_auto_analyze_handles_empty_existence_map_in_cache() {
-    let (stack, _users, mut tk) = stack_and_session(2994);
+    let (mut stack, _users, mut tk) = stack_and_session(2994);
+    start_dist_task_loop(&mut stack);
     rows(&mut tk, "create table t(a int, b int)");
     rows(&mut tk, "create table tp(a int, b int) partition by hash(a) partitions 2");
     rows(&mut tk, "insert into t values (1,1),(2,2)");
@@ -1029,7 +1106,7 @@ fn test_cleanup_predicate_columns() {
             .read()
             .clone_like_go()
     };
-    let service = crate::domain::cluster_session_node::statistics::analyze_plan_service(session.node().domain());
+    let service = crate::domain::cluster_session_node::statistics::analyze_handle(session.node().domain()).plan;
     let stale = table_info();
     let columns = service.get_predicate_columns(&stale).expect("predicate columns");
     assert_eq!(columns.len(), 1);

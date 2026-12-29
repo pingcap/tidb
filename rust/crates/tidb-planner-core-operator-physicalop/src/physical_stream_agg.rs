@@ -99,10 +99,10 @@ pub fn get_stream_aggs(
     // Go (5d9691285f3): the switch is read last because the getter records it
     // as relevant to the plan.
     let mut skip_scan = None;
-    if !ctx.disable_skip_scan
+    if !ctx.sctx.disable_skip_scan()
         && prop.index_join_prop.is_none()
         && !group_by_cols.is_empty()
-        && ctx.only_full_group_by
+        && ctx.sctx.only_full_group_by()
         && ctx.get_enable_skip_scan()
     {
         if let (target_col, scan_desc, true) = get_skip_scan_agg_requirement(&la.agg_funcs, &group_by_cols, desc) {
@@ -125,7 +125,10 @@ pub fn get_stream_aggs(
         if !prop.is_prefix(&child_prop) {
             continue;
         }
-        if la.has_distinct() && ctx.allow_distinct_agg_push_down && !la.distinct_args_meets_property() {
+        if la.has_distinct() {
+            tidb_variable::relevant_opt::record_relevant_opt_var(tidb_vardef::tidb_vars::TIDB_OPT_DISTINCT_AGG_PUSH_DOWN);
+        }
+        if la.has_distinct() && ctx.sctx.allow_distinct_agg_push_down() && !la.distinct_args_meets_property() {
             // if distinct agg push down is allowed, while the distinct args doesn't meet the required property, continue
             // to next possible property check.
             continue;
@@ -218,7 +221,7 @@ pub fn get_skip_scan_agg_requirement(
         if col.virtual_expr.is_some() {
             return (None, false, false);
         }
-        if group_by.iter().any(|group| group.unique_id == col.unique_id) {
+        if col.in_column_array(&group_by) {
             // Aggregates on grouping keys can use any representative row.
             continue;
         }

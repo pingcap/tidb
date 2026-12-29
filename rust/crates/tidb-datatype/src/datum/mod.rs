@@ -452,6 +452,19 @@ pub enum Datum {
 }
 
 impl Datum {
+    /// Go `Datum.Equals`: the same kind, bytes and collation; floats by their
+    /// bits, decimals and times by value.
+    #[must_use]
+    pub fn equals(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Real(left), Self::Real(right)) | (Self::Float32(left), Self::Float32(right)) => {
+                left.to_bits() == right.to_bits()
+            }
+            (Self::Time(left), Self::Time(right)) => left.compare(*right) == std::cmp::Ordering::Equal,
+            _ => self == other,
+        }
+    }
+
     /// Equivalent to Go `MinNotNullDatum`.
     pub const fn min_not_null_datum() -> Self {
         Self::MinNotNull
@@ -1374,7 +1387,7 @@ mod tests {
             Datum::Float32(1.0),
             Datum::new_string_datum(bytes),
             Datum::new_bytes_datum(bytes),
-            Datum::new_decimal(Decimal::from_signed_literal("1234.1234")),
+            Datum::new_decimal(Decimal::from_literal("1234.1234")),
             Datum::new_enum(enum_value, Collation::Binary),
         ];
         // Go's sizes on 64-bit: a 72-byte Datum and a 40-byte MyDecimal.
@@ -1410,7 +1423,7 @@ mod tests {
             Datum::Float32(-3.1111111),
             Datum::Real(4.123),
             Datum::Real(f64::INFINITY),
-            Datum::new_decimal(Decimal::from_signed_literal("6.6")),
+            Datum::new_decimal(Decimal::from_literal("6.6")),
             Datum::new_string_datum("abc"),
             Datum::new_collation_string_datum("", Collation::Binary),
             Datum::new_duration(MySqlDuration::from_nanoseconds(11_111, 0).unwrap()),

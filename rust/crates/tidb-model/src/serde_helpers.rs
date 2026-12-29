@@ -620,6 +620,21 @@ pub(crate) trait GoJsonMerge {
         D: Deserializer<'de>;
 }
 
+/// Go `json.Unmarshal(bytes, receiver)` of an object: the whole document is
+/// checked before a field is assigned, as Go's scanner does, `null` leaves
+/// the receiver as it is, and the fields before a failing one stay assigned.
+/// The raw members are kept (no `serde_json::Value`), so duplicate keys, a
+/// number above `u64` and the members after an error behave as in Go.
+pub(crate) fn go_json_unmarshal<T: GoJsonMerge>(receiver: &mut T, bytes: &[u8]) -> Result<(), serde_json::Error> {
+    let raw: &serde_json::value::RawValue = serde_json::from_slice(bytes)?;
+    if raw.get() == "null" {
+        return Ok(());
+    }
+    let mut deserializer = serde_json::Deserializer::from_str(raw.get());
+    receiver.go_json_merge(&mut deserializer).map_err(normalize_fatal_json_error)?;
+    deserializer.end()
+}
+
 /// Reproduces `ast.CIStr.UnmarshalJSON`: first merge the two-field `O`/`L`
 /// object into the existing receiver, then fall back to a single string and
 /// derive its lower-case form. A failed object attempt retains any members it
@@ -1578,6 +1593,18 @@ pub mod go_shared_bytes {
         let (bytes, capacity) = super::go_bytes::decode_with_capacity(&text)?;
         Ok(GoSharedSlice::from_vec_with_capacity(bytes, capacity))
     }
+
+    /// Decodes into a `[]byte` field, which `null` empties.
+    pub struct SharedBytesSeed<'a>(pub &'a mut GoSharedSlice<u8>);
+
+    impl<'de> serde::de::DeserializeSeed<'de> for SharedBytesSeed<'_> {
+        type Value = ();
+
+        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+            *self.0 = deserialize(deserializer)?;
+            Ok(())
+        }
+    }
 }
 
 /// Reproduces `encoding/json`'s float formatting, which `serde_json` does not:
@@ -1735,27 +1762,28 @@ pub fn is_false(value: &bool) -> bool {
 
 /// Serializes an integer-keyed map in Go's key order.
 ///
-/// `encoding/json` renders a `map[int64]bool`'s keys as strings and sorts them
-/// by that string form, so `{2, 10}` comes out as `10` then `2`. A `BTreeMap`
-/// orders numerically; sorting the rendered keys here restores Go's order.
-pub fn go_int_key_map<S>(
-    value: &std::collections::BTreeMap<i64, bool>,
+/// `encoding/json` renders a `map[int64]V`'s keys as strings and sorts them
+/// by that string form, so `{2, 10}` comes out as `10` then `2`.
+///
+/// # Errors
+/// The serializer's.
+pub fn go_int_key_map<'a, V, S>(
+    entries: impl IntoIterator<Item = (&'a i64, &'a V)>,
     serializer: S,
 ) -> Result<S::Ok, S::Error>
 where
+    V: serde::Serialize + 'a,
     S: Serializer,
 {
     use serde::ser::SerializeMap;
 
-    let mut rendered: Vec<(String, bool)> = value
-        .iter()
-        .map(|(key, flag)| (key.to_string(), *flag))
-        .collect();
-    rendered.sort_by(|left, right| left.0.cmp(&right.0));
+    let mut rendered: Vec<(String, &V)> =
+        entries.into_iter().map(|(key, value)| (key.to_string(), value)).collect();
+    rendered.sort_unstable_by(|left, right| left.0.cmp(&right.0));
 
     let mut map = serializer.serialize_map(Some(rendered.len()))?;
-    for (key, flag) in &rendered {
-        map.serialize_entry(key, flag)?;
+    for (key, value) in rendered {
+        map.serialize_entry(&key, value)?;
     }
     map.end()
 }

@@ -148,21 +148,6 @@ pub enum EvalError {
         /// The expression/function printed inside quotes.
         expression: String,
     },
-    /// A binary operation reached the evaluator with an operand pair that no
-    /// domain dispatch claims.
-    ///
-    /// This is deliberately an error rather than a panic. The catch-all it
-    /// replaces asserted that the dispatches above it were exhaustive, and
-    /// that assertion was FALSE TWICE in production paths -- once for
-    /// `Float32` (a `FLOAT` column compared with an integer) and once for
-    /// `Json` (`MIN` over a json column, TiDB issue 31640). Each time a
-    /// single user query aborted the whole process, killing every other
-    /// connection. A statement-level error is a far cheaper way to learn the
-    /// same fact.
-    ///
-    /// Both kinds are carried because the identity of the unhandled kind is
-    /// the entire diagnostic value; a fixed string names neither.
-    UnsupportedOperandPair(tidb_datatype::DatumKind, tidb_datatype::DatumKind),
     /// Go `types.VectorFloat32` returns a value-domain error for an invalid
     /// vector operation (for example unequal dimensions or an elementwise
     /// overflow). The text is the source operation's diagnostic, which SQL
@@ -176,8 +161,6 @@ pub enum EvalError {
     IntOverflow,
     /// A floating-point arithmetic result overflowed to infinity.
     FloatOverflow,
-    /// A fixed-point decimal operation exceeded MyDecimal's source buffer.
-    DecimalOverflow,
     /// A `NEXTVAL`/`LASTVAL`/`SETVAL` failed at runtime. Both cases carry the
     /// sequence's qualified name because both of TiDB's messages print it.
     Sequence(SequenceEvalError),
@@ -390,19 +373,7 @@ pub enum JsonError {
     ObjectKeyTooLong,
 }
 
-/// Go `errctx.Level`: what a statement does with an error group it can also
-/// tolerate. The default is Go's own zero value for a fresh statement
-/// context, which warns.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ErrorLevel {
-    /// The condition is neither reported nor recorded.
-    Ignore,
-    /// The condition becomes a warning and evaluation continues.
-    #[default]
-    Warn,
-    /// The condition fails the statement.
-    Error,
-}
+pub use tidb_errctx::Level;
 
 /// The session `time_zone` surfaced through [`Columns::time_zone`].
 ///
@@ -725,8 +696,8 @@ pub trait Columns {
     /// resolves it from the SQL mode: no `ERROR_FOR_DIVISION_BY_ZERO` ignores
     /// it entirely, a non-strict mode (or `IGNORE`) warns, and the default
     /// strict mode fails the statement.
-    fn division_by_zero_level(&self) -> ErrorLevel {
-        ErrorLevel::Warn
+    fn division_by_zero_level(&self) -> Level {
+        Level::Warn
     }
 
     /// Go `types.Flags`'s truncation bits, collapsed to the three outcomes
@@ -739,15 +710,15 @@ pub trait Columns {
     /// `!strictSQLMode || ignoreErr`, so the same condition fails a strict
     /// write. A resolver with no statement answers the read behaviour, which
     /// is Go's own zero value for a fresh `StmtCtx`.
-    fn truncate_level(&self) -> ErrorLevel {
-        ErrorLevel::Warn
+    fn truncate_level(&self) -> Level {
+        Level::Warn
     }
     /// Datatype flags for evaluation. Sessionless resolvers use SELECT's
     /// flags; statement contexts supply their own statement-class policy.
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
         tidb_datatype::DEFAULT_STATEMENT_FLAGS
-            .with_ignore_truncate_err(self.truncate_level() == ErrorLevel::Ignore)
-            .with_truncate_as_warning(self.truncate_level() == ErrorLevel::Warn)
+            .with_ignore_truncate_err(self.truncate_level() == Level::Ignore)
+            .with_truncate_as_warning(self.truncate_level() == Level::Warn)
             .with_ignore_zero_in_date_err(true)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
     }
@@ -763,12 +734,12 @@ pub trait Columns {
     /// level.
     fn handle_truncate_error(&self, error: tidb_terror::TerrorError) -> Result<(), EvalError> {
         match self.truncate_level() {
-            ErrorLevel::Ignore => Ok(()),
-            ErrorLevel::Warn => {
+            Level::Ignore => Ok(()),
+            Level::Warn => {
                 self.append_error_warning(&error.to_sql_error());
                 Ok(())
             }
-            ErrorLevel::Error => Err(EvalError::Conversion(error)),
+            Level::Error => Err(EvalError::Conversion(error)),
         }
     }
 
@@ -786,8 +757,8 @@ pub trait Columns {
 
     /// Go `errctx.ErrGroupBadNull`'s level for the running statement, which
     /// `SLEEP(NULL)` and negative durations are handled at.
-    fn bad_null_level(&self) -> ErrorLevel {
-        ErrorLevel::Error
+    fn bad_null_level(&self) -> Level {
+        Level::Error
     }
 
     /// Records a statement warning, which Go appends to `StmtCtx.warnings`.

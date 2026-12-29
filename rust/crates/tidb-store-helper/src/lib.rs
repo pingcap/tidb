@@ -343,13 +343,14 @@ pub fn get_regions_table_info(
 }
 
 /// Go `helper.RegionMetric`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct RegionMetric {
     /// Go `FlowBytes`.
     pub flow_bytes: u64,
     /// Go `MaxHotDegree`.
     pub max_hot_degree: i64,
     /// Go `Count`.
+    #[serde(rename = "region_count")]
     pub count: i64,
 }
 
@@ -674,7 +675,7 @@ pub fn find_table_index_of_region(
 }
 
 /// Go `helper.HotTableIndex`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct HotTableIndex {
     /// Go `RegionID`.
     pub region_id: u64,
@@ -690,6 +691,14 @@ pub struct HotTableIndex {
     pub index_name: String,
     /// Go `IndexID`.
     pub index_id: i64,
+}
+
+/// Go `Helper.ScrapeHotInfo`: PD's hot regions of one kind, each with the
+/// table or index its range covers.
+pub fn scrape_hot_info(store: &dyn RegionStore, hot_type: HotType, schemas: &[HelperSchema]) -> Result<Vec<HotTableIndex>, String> {
+    let client = try_get_pdhttp_client(store).ok_or_else(|| PD_HTTP_CLIENT_UNAVAILABLE.to_owned())?;
+    let region_metrics = fetch_hot_region(&client, hot_type)?;
+    fetch_region_table_index(store, &region_metrics, schemas)
 }
 
 /// Go `Helper.FetchRegionTableIndex`: each hot region with the table or

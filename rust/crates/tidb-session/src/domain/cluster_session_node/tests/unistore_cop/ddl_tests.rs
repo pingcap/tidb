@@ -137,7 +137,6 @@ fn a_cached_table_refuses_ddl_until_nocache_as_go_does() {
     );
     for (sql, operation) in [
         ("ALTER TABLE test.c1 ADD COLUMN c INT", "Alter Table"),
-        ("ALTER TABLE test.c1 CACHE, ADD COLUMN d INT", "Alter Table"),
         ("CREATE INDEX i2 ON test.c1 (b)", "Create Index"),
         ("DROP INDEX ib ON test.c1", "Drop Index"),
         ("TRUNCATE TABLE test.c1", "Truncate Table"),
@@ -518,7 +517,7 @@ fn ddl_notifier_table_store_delivers_in_order_and_cleans_up() {
             publisher.as_mut(),
             job_id,
             -1,
-            SchemaChangeEvent::create_table(tidb_model::TableInfo {
+            SchemaChangeEvent::new_create_table_event(tidb_model::TableInfo {
                 id: 999 + job_id,
                 name: tidb_ast::CiString::new(table_name),
                 ..tidb_model::TableInfo::default()
@@ -885,7 +884,7 @@ fn flashback_cluster_event_refreshes_statistics_versions_like_go() {
              WHERE table_id = {table_id}"
         ),
     ));
-    handle_stats_schema_change(&mut session, &SchemaChangeEvent::flashback_cluster());
+    handle_stats_schema_change(&mut session, &SchemaChangeEvent::new_flashback_cluster_event());
     let after = displayed(rows(
         &mut session,
         &format!(
@@ -939,7 +938,7 @@ fn delayed_create_and_add_column_events_preserve_newer_statistics_like_go() {
              FROM mysql.stats_meta WHERE table_id = {create_id}"
         ),
     ));
-    handle_stats_schema_change(&mut session, &SchemaChangeEvent::create_table(create_table));
+    handle_stats_schema_change(&mut session, &SchemaChangeEvent::new_create_table_event(create_table));
     assert_eq!(
         displayed(rows(
             &mut session,
@@ -1009,7 +1008,7 @@ fn delayed_create_and_add_column_events_preserve_newer_statistics_like_go() {
     for column in delayed_columns {
         handle_stats_schema_change(
             &mut session,
-            &SchemaChangeEvent::add_columns(column_table.clone_like_go(), vec![column]),
+            &SchemaChangeEvent::new_add_column_event(column_table.clone_like_go(), vec![column]),
         );
     }
     assert_eq!(
@@ -3488,6 +3487,34 @@ fn generated_columns_read_build_and_modify_as_go_on_the_production_node() {
     );
 }
 
+/// What folding or evaluating the WHERE of ADMIN SHOW DDL JOBS warns is the
+/// statement's, once. A query and its EXPLAIN warn of a truncation; SHOW and
+/// ADMIN ignore it. The answers are the Go oracle's.
+#[test]
+fn admin_show_ddl_jobs_keeps_its_warnings() {
+    let (stack, _users) = cop_backed_stack();
+    let mut tk = sql_kit::session(&stack, 1022);
+    sql_kit::exec_all(&mut tk, &["create table t(a int)"]);
+    let divided: &[[&str; 3]] = &[["Warning", "1365", "Division by 0"]];
+    let truncated: &[[&str; 3]] = &[["Warning", "1292", "Truncated incorrect DOUBLE value: 'a'"]];
+    let cases = [
+        ("admin show ddl jobs 1 where 1/0 is null and job_id < 0", 0, divided),
+        ("admin show ddl jobs 1 where job_id/0 is null", 1, divided),
+        ("show tables where 1/0 is null", 1, divided),
+        ("explain select 1/0", 2, divided),
+        ("admin show ddl jobs where 1 = 'a'", 0, &[]),
+        ("admin show ddl jobs 1 where job_id + 'a' is null", 0, &[]),
+        ("show tables where 1 = 'a'", 0, &[]),
+        ("show tables where concat(Tables_in_test, 'x') + 1 is not null", 1, &[]),
+        ("select * from t where 1 = 'a'", 0, truncated),
+        ("explain select * from t where 1 = 'a'", 1, truncated),
+    ];
+    for (sql, count, warnings) in cases {
+        assert_eq!(sql_kit::q(&mut tk, sql).len(), count, "{sql}");
+        assert_eq!(sql_kit::q(&mut tk, "show warnings"), warnings, "{sql}");
+    }
+}
+
 /// Go `finishDDLJob` files every finished job in the meta `DDLJobHistory`
 /// hash, and `information_schema.DDL_JOBS` / `ADMIN SHOW DDL JOBS` read it
 /// (running jobs first): on the production node each direct DDL leaves one
@@ -3505,15 +3532,14 @@ fn production_ddl_jobs_land_in_the_meta_history_as_go_files_them() {
         .node_conn()
         .execute_write("CREATE TABLE hist_db.t (a INT)")
         .unwrap();
-    // Go `buildIndexColumns`: an index may not name a column the same
-    // statement adds.
+    // A refused statement leaves no job.
     let error = session
         .node_conn()
-        .execute_write("ALTER TABLE hist_db.t ADD COLUMN b INT, ADD INDEX ib (b)")
+        .execute_write("ALTER TABLE hist_db.t ADD COLUMN b INT, ADD INDEX ib (nosuch)")
         .unwrap_err();
     assert_eq!(
         (error.code, error.message.as_str()),
-        (1072, "column does not exist: b")
+        (1072, "column does not exist: nosuch")
     );
     session
         .node_conn()
@@ -5782,13 +5808,17 @@ fn concurrent_create_tables_go_through_one_submit_loop() {
 }
 
 /// Go `executeFlashbackTable` / `executeRecoverTable` and `onRecoverTable`,
-/// pinned to gorun: a dropped table comes back under its id with fresh
-/// allocators over its recovered base (Go's mock store has already run the
-/// drop's delete range, so the rows are gone and the next AUTO_INCREMENT id
-/// is the persisted batch end's next), a second FLASHBACK is refused, `TO`
-/// renames, RECOVER finds the drop by name or BY JOB, and GC is on again.
+/// pinned to gorun: a dropped table comes back under its id with its rows
+/// (Go `TestFlashbackTable`, whose emulated GC is off as here) and fresh
+/// allocators over its recovered base (the next AUTO_INCREMENT id is the
+/// persisted batch end's next), a second FLASHBACK is refused, `TO` renames,
+/// RECOVER finds the drop by name or BY JOB, and GC is on again.
 #[test]
 fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
+    // The read-only job's transaction scan needs a status port.
+    let _fp = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/ddl/mockModifySchemaReadOnlyDDL", "return(true)");
     let (stack, _users) = cop_backed_stack();
     let mut session = stack
         .factory
@@ -5813,7 +5843,8 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     assert_eq!(query(&mut session, table_id), id);
     assert_eq!(query(&mut session, auto_increment), [["0"]]);
     query(&mut session, "insert into test.rt (v) values (30)");
-    assert_eq!(query(&mut session, "select id, v from test.rt"), [["30001", "30"]]);
+    let kept = [["1", "10"], ["2", "20"], ["30001", "30"]];
+    assert_eq!(query(&mut session, "select id, v from test.rt"), kept);
     assert_eq!(
         query_error(&mut session, "flashback table test.rt"),
         (
@@ -5825,7 +5856,7 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
     query(&mut session, "drop table test.rt");
     query(&mut session, "flashback table test.rt to rt2");
     assert_eq!(query(&mut session, "show tables in test"), [["rt2"]]);
-    assert_eq!(query(&mut session, "select id, v from test.rt2"), Vec::<Vec<String>>::new());
+    assert_eq!(query(&mut session, "select id, v from test.rt2"), kept);
     assert_eq!(
         query_error(&mut session, "flashback table test.rt to rt2"),
         (
@@ -5845,6 +5876,17 @@ fn flashback_and_recover_table_bring_a_dropped_table_back_as_go() {
          where table_name = 'rt2' and job_type = 'drop table' order by job_id desc limit 1",
     );
     let job = &job[0][0];
+    // Go refuses a read-only database before it submits a job.
+    query(&mut session, "alter database test read only = 1");
+    assert_eq!(
+        query_error(&mut session, &format!("recover table by job {job}")),
+        (3989, "Schema 'test' is in read only mode.".to_owned())
+    );
+    assert_eq!(
+        query(&mut session, "admin show ddl jobs 1")[0][3],
+        "modify schema read only"
+    );
+    query(&mut session, "alter database test read only = 0");
     query(&mut session, &format!("recover table by job {job}"));
     assert_eq!(query(&mut session, "show tables in test"), [["rt2"]]);
     assert_eq!(
@@ -5953,11 +5995,14 @@ fn test_flashback_table_foreign_keys() {
 
 /// Go `executeFlashbackDatabase` / `onRecoverSchema`, pinned to gorun: the
 /// dropped schema comes back with every table it had at its drop's
-/// snapshot (listed by the job on execute), each with fresh allocators over
-/// its recovered base; an existing name and an already recovered schema are
+/// snapshot (listed by the job on execute), each with its rows (Go
+/// `TestFlashbackSchema`, whose emulated GC is off as here) and fresh
+/// allocators over its recovered base; an existing name and an already recovered schema are
 /// refused, `TO` renames, and GC is on again afterwards.
 #[test]
 fn flashback_database_brings_a_dropped_schema_back_as_go() {
+    // As Go's: the emulated GC would delete what the recovery brings back.
+    tidb_ddl_util::emulator_gc_disable();
     let (stack, _users) = cop_backed_stack();
     let mut session = stack
         .factory
@@ -5987,7 +6032,7 @@ fn flashback_database_brings_a_dropped_schema_back_as_go() {
         [["0"]]
     );
     query(&mut session, "insert into d1.t (v) values (30)");
-    assert_eq!(query(&mut session, "select id, v from d1.t"), [["30001", "30"]]);
+    assert_eq!(query(&mut session, "select id, v from d1.t"), [["1", "10"], ["2", "20"], ["30001", "30"]]);
     assert_eq!(
         query_error(&mut session, "flashback database d1"),
         (1007, "Can't create database 'd1'; database exists".to_owned())
@@ -7164,8 +7209,10 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
             "return(true)",
         );
         let _assert = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed", "return(true)");
-        // not fail sql for timeout when pseudo=true
-        rows(&mut session, "select * from test.t where c > 1");
+        // not fail sql for timeout when pseudo=true. The load worker tries
+        // once more a tenth of a lease later, when the failpoint is off: of
+        // `b`, which the second half does not wait for.
+        rows(&mut session, "select * from test.t where b > 1");
     }
 
     evict();

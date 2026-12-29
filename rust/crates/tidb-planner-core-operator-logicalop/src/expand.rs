@@ -23,22 +23,13 @@
 //! normalised column adapters, and that contract now runs on the real operator
 //! as [`LogicalExpand::hash64`] and [`LogicalExpand::equals`]. The adapter
 //! module is gone; it had no consumer outside this crate.
-//!
-//! # Narrowings, by name
-//!
-//! * `ExtractFD` forwards to the schema producer's; `pkg/planner/funcdep` is
-//!   not transcreated (see [`crate::BaseLogicalPlan`]).
-//! * `GroupingMode tipb.GroupingMode`. `tidb-expr` models the same three modes
-//!   for the `GROUPING` function itself, but keeps them in a private module, so
-//!   [`GroupingMode`] here carries them again with the same wire discriminants.
-//!   Only two of the three are decisions in this file: `ModeNumericSet` reads
-//!   the id mapping, and everything else takes the bitmask.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use tidb_datatype::Datum;
 use tidb_expr::column::Column;
 use tidb_expr::grouping_sets::{GroupingSet, GroupingSets};
+use tidb_expr::GroupingMode;
 use tidb_expr::constant::Constant;
 use tidb_expr::expression::{CorrelatedColumn, Expression};
 use tidb_expr::schema::Schema;
@@ -46,21 +37,8 @@ use tidb_expr::simple_expr::extract_cor_columns;
 
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher, NIL_FLAG, NOT_NIL_FLAG};
 use crate::{schema_producer, BaseLogicalPlan};
-use tidb_planner_core_base::PlanError;
-
-/// Go `tipb.GroupingMode`, which `LogicalExpand.GroupingMode` carries.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub enum GroupingMode {
-    /// Go `tipb.GroupingMode_ModeBitAnd`: a grouping id is a bitmask over the
-    /// distinct group-by columns.
-    #[default]
-    BitAnd,
-    /// Go `tipb.GroupingMode_ModeNumericCmp`.
-    NumericCmp,
-    /// Go `tipb.GroupingMode_ModeNumericSet`: a grouping id is the grouping
-    /// set's own index, used when more than 64 sets make a bitmask impossible.
-    NumericSet,
-}
+use tidb_datatype::FieldName;
+use tidb_exprctx::EvalError;
 
 /// Go `logicalop.LogicalExpand` (`logical_expand.go:32`).
 #[derive(Clone, Debug, Default)]
@@ -71,10 +49,8 @@ pub struct LogicalExpand {
     /// projection below this operator materialises even for a bare column.
     /// Their ORDER is the bit order of every grouping id.
     pub distinct_group_by_col: Vec<Column>,
-    /// Go `DistinctGbyColNames`, as bare names — `types.FieldName` is carried
-    /// by [`tidb_planner_core_base::BasePlan`] elsewhere, and this list is used only
-    /// for building output names.
-    pub distinct_gby_col_names: Vec<String>,
+    /// Go `DistinctGbyColNames`.
+    pub distinct_gby_col_names: Vec<FieldName>,
     /// Go `DistinctGbyExprs`: the ORIGINAL group-by expressions, kept so
     /// `grouping(a+b)` can be resolved back to its projected column.
     pub distinct_gby_exprs: Vec<Expression>,
@@ -102,12 +78,12 @@ pub struct LogicalExpand {
     /// variant of a hot enum.
     pub gid: Option<Box<Column>>,
     /// Go `GIDName`.
-    pub gid_name: Option<String>,
+    pub gid_name: Option<FieldName>,
     /// Go `GPos`: the generated grouping-position column, present only when two
     /// grouping sets are duplicates of each other.
     pub gpos: Option<Box<Column>>,
     /// Go `GPosName`.
-    pub gpos_name: Option<String>,
+    pub gpos_name: Option<FieldName>,
 }
 
 impl LogicalExpand {
@@ -137,40 +113,24 @@ impl LogicalExpand {
         predicates
     }
 
-    /// Go `LogicalExpand.PruneColumns(parentUsedCols)`'s LOCAL half
-    /// (`logical_expand.go:95`): the distinct group-by columns are APPENDED to
-    /// the parent's set before it reaches the child.
+    /// Go `LogicalExpand.PruneColumns(parentUsedCols)`, but for the walk into
+    /// the child, which takes the columns this returns: the parent's and the
+    /// distinct group-by columns, which the aggregate above reads and the
+    /// level projections name. This operator's schema and output names lose
+    /// every other column.
     ///
-    /// They must survive: the aggregate above reads them, and the level
-    /// projections below name them.
+    /// The level projections are generated after column pruning, so there is
+    /// nothing to rebuild.
     #[must_use]
-    pub fn prune_columns_local(&self, parent_used_cols: &[Column]) -> Vec<Column> {
-        let mut used = parent_used_cols.to_vec();
-        used.extend(self.distinct_group_by_col.iter().cloned());
-        used
-    }
-
-    /// The rest of `LogicalExpand.PruneColumns` (`logical_expand.go:99`): this
-    /// operator's OWN schema loses every column the widened set does not name.
-    ///
-    /// Go deletes from `p.Schema()` and `p.OutputNames()` in lockstep, walking
-    /// backwards so the indices stay valid. Returns the removed positions, in
-    /// descending order, so the driver can delete the matching output names —
-    /// the names live on [`tidb_planner_core_base::BasePlan`], not here.
-    ///
-    /// Note that the level projections are NOT rebuilt: Go's comment says they
-    /// are generated after column pruning, "so when do the rule_column_pruning
-    /// here, we just prune the schema is enough".
-    pub fn prune_schema(schema: &mut Schema, used_cols: &[Column]) -> Vec<usize> {
-        let used = schema_producer::get_used_list(used_cols, schema);
-        let mut pruned = Vec::new();
-        for i in (0..used.len()).rev() {
-            if !used[i] {
-                pruned.push(i);
-                schema.columns.remove(i);
-            }
+    pub fn prune_columns(&mut self, own_schema: &mut Schema, mut parent_used_cols: Vec<Column>) -> Vec<Column> {
+        parent_used_cols.extend(self.distinct_group_by_col.iter().cloned());
+        let used = schema_producer::get_used_list(&parent_used_cols, own_schema);
+        let pruned: Vec<usize> = (0..used.len()).rev().filter(|&i| !used[i]).collect();
+        for &i in &pruned {
+            own_schema.columns.remove(i);
         }
-        pruned
+        self.base.base.delete_output_names(&pruned);
+        parent_used_cols
     }
 
     /// Go `LogicalExpand.BuildKeyInfo(selfSchema, _)`
@@ -359,16 +319,10 @@ impl LogicalExpand {
     /// Returns the substituted column and whether it was found; an unfound
     /// expression comes back unchanged, as in Go.
     #[must_use]
-    pub fn try_substitute_expr_with_grouping_set_col(
-        &self,
-        expr: &Expression,
-    ) -> (Expression, bool) {
-        match self.find_distinct_gby_expr(expr) {
-            Some(i) => (
-                Expression::Column(self.distinct_group_by_col[i].clone()),
-                true,
-            ),
-            None => (expr.clone(), false),
+    pub fn try_substitute_expr_with_grouping_set_col(&self, expr: Expression) -> (Expression, bool) {
+        match self.find_distinct_gby_expr(&expr) {
+            Some(i) => (Expression::Column(self.distinct_group_by_col[i].clone()), true),
+            None => (expr, false),
         }
     }
 
@@ -382,13 +336,13 @@ impl LogicalExpand {
     /// order by grouping(year)`, `year` has already become the grouping-set
     /// column through the first select item.
     ///
-    /// Go raises `plannererrors.ErrFieldInGroupingNotGroupBy` naming the
-    /// argument's index; that error code is not transcreated, so the message
-    /// carries the same `#index`.
+    /// # Errors
+    ///
+    /// Go `plannererrors.ErrFieldInGroupingNotGroupBy`, naming the argument.
     pub fn resolve_grouping_func_args_in_group_by(
         &self,
         grouping_func_args: &[Expression],
-    ) -> Result<Vec<Column>, PlanError> {
+    ) -> Result<Vec<Column>, EvalError> {
         let distinct_ids: BTreeSet<i64> = self
             .distinct_group_by_col
             .iter()
@@ -404,11 +358,7 @@ impl LogicalExpand {
                 Expression::Column(col) if distinct_ids.contains(&col.unique_id) => {
                     rewritten.push(col.clone());
                 }
-                _ => {
-                    return Err(PlanError::internal(format!(
-                        "ErrFieldInGroupingNotGroupBy: #{arg_idx}"
-                    )))
-                }
+                _ => return Err(EvalError::FieldInGroupingNotGroupBy(arg_idx)),
             }
         }
         Ok(rewritten)
@@ -549,17 +499,13 @@ fn hash_column_option(hasher: &mut impl Hasher, column: Option<&Column>) {
 
 fn columns_equal(left: &[Column], right: &[Column]) -> bool {
     left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            left.id == right.id && left.unique_id == right.unique_id && left.index == right.index
-        })
+        && left.iter().zip(right).all(|(left, right)| left.equals(right))
 }
 
 fn column_options_equal(left: Option<&Column>, right: Option<&Column>) -> bool {
     match (left, right) {
         (None, None) => true,
-        (Some(left), Some(right)) => {
-            columns_equal(std::slice::from_ref(left), std::slice::from_ref(right))
-        }
+        (Some(left), Some(right)) => left.equals(right),
         _ => false,
     }
 }

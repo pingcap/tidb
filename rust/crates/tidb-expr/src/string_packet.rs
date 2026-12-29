@@ -95,10 +95,9 @@ pub(crate) fn space(vals: &[Datum], ctx: &dyn crate::Columns) -> Result<Datum, E
     let [value] = vals else {
         return Err(EvalError::Unsupported("bad SPACE arity"));
     };
-    if *value == Datum::Null {
+    let Some(width) = crate::arg_eval_type::eval_int(value)? else {
         return Ok(Datum::Null);
-    }
-    let width = crate::cast::to_i64_signed(value);
+    };
     let Some(width) = space_output_len(width, ctx)? else {
         return Ok(Datum::Null);
     };
@@ -139,12 +138,8 @@ pub(crate) fn pad(
     if vals.len() != 3 {
         return Err(EvalError::Unsupported("bad LPAD/RPAD arguments"));
     }
-    let len = match &vals[1] {
-        Datum::Null => return Ok(Datum::Null),
-        // go's ETInt argument cast warns on the failed string scan exactly
-        // like an explicit CAST (oracle g-err3: lpad(1, 'x', 2) / rpad(1,
-        // 'x', 2) answer '' with `Truncated incorrect INTEGER value: 'x'`).
-        value => crate::cast::to_i64_signed_with_warnings(value, ctx)?,
+    let Some(len) = crate::arg_eval_type::eval_int(&vals[1])? else {
+        return Ok(Datum::Null);
     };
     // The packet check comes FIRST in both signatures, before the negative /
     // MaxBlobWidth rejections, and is the only one of the three that warns.
@@ -437,6 +432,7 @@ mod space_tests {
     /// `errors.New` input is a test harness error path, not a SQL value.
     #[test]
     fn space_matches_go_source_scalar_vectors() {
+        use crate::arg_eval_type::int_argument;
         let cases = [
             (Datum::Int(0), Datum::new_string_datum(String::new())),
             (Datum::Int(3), Datum::new_string_datum("   ".to_string())),
@@ -455,17 +451,17 @@ mod space_tests {
             (Datum::Null, Datum::Null),
         ];
         for (input, want) in cases {
-            assert_eq!(space(&[input], &NoColumns), Ok(want));
+            assert_eq!(space(&[int_argument(input)], &NoColumns), Ok(want));
         }
 
         // EvalInt's decimal and FLOAT tie rules are intentionally different
         // in TiDB; retain that distinction at this function boundary.
         assert_eq!(
-            space(&[Datum::Decimal(Decimal::from_literal("2.5"))], &NoColumns),
+            space(&[int_argument(Datum::Decimal(Decimal::from_literal("2.5")))], &NoColumns),
             Ok(Datum::new_string_datum("   ".to_string()))
         );
         assert_eq!(
-            space(&[Datum::Real(2.5)], &NoColumns),
+            space(&[int_argument(Datum::Real(2.5))], &NoColumns),
             Ok(Datum::new_string_datum("  ".to_string()))
         );
         assert_eq!(

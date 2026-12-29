@@ -101,8 +101,8 @@ fn do_submit_task(
     // Go `kv.IsUserKS(se.GetStore())`: the keyspace of the session that
     // planned the import.
     let keyspace = plan.keyspace.clone();
-    let running_on_user_ks = tidb_kv::is_user_keyspace(kernel_type(), &keyspace);
-    let in_job_txn = !tidb_config_kerneltype::is_next_gen() || tidb_kv::is_system_keyspace(kernel_type(), &keyspace);
+    let running_on_user_ks = tidb_kv::is_user_ks(&keyspace);
+    let in_job_txn = !tidb_config_kerneltype::is_next_gen() || tidb_kv::is_system_ks(&keyspace);
     let submit = |se: &dyn tidb_dxf_storage::SessionContext, job_id: i64, logical: &mut LogicalPlan, manager: &tidb_dxf_storage::TaskManager| {
         logical.job_id = job_id;
         let plan_ctx = tidb_dxf_planner::PlanCtx {
@@ -202,14 +202,6 @@ fn do_submit_task(
     }
     tidb_logutil::bg_logger().info("job submitted to task queue", &fields);
     Ok((job_id, task))
-}
-
-pub(crate) fn kernel_type() -> tidb_kv::KernelType {
-    if tidb_config_kerneltype::is_next_gen() {
-        tidb_kv::KernelType::NextGen
-    } else {
-        tidb_kv::KernelType::Classic
-    }
 }
 
 /// Go `executor.cancelAndWaitImportJob`: the job's task is cancelled and

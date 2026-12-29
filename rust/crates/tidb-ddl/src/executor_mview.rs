@@ -55,16 +55,8 @@ pub(crate) fn create_materialized_view_log_job(
     context: &dyn DdlSessionContext,
 ) -> Result<(crate::JobWrapper, String), MysqlError> {
     check_materialized_view_enabled(context)?;
-    let (schema_name, table_name) = match stmt.table.as_slice() {
-        [schema, table] => (schema.to_string(), table.to_string()),
-        [table] => {
-            if current_db.is_empty() {
-                return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-            }
-            (current_db.to_owned(), table.to_string())
-        }
-        _ => return Err(MysqlError::unknown("invalid materialized view log table name".to_owned())),
-    };
+    let (schema_name, table_name) = crate::cluster_ddl::split_name(&stmt.table, current_db, "materialized view log table")
+        .map_err(|error| error.to_mysql_error())?;
     let (schema, base) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &table_name)
         .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
@@ -138,16 +130,8 @@ fn materialized_view_schema(
     path: &[tidb_ast::Name],
     current_db: &str,
 ) -> Result<(String, String), MysqlError> {
-    let (schema, table) = match path {
-        [schema, table] => (schema.to_string(), table.to_string()),
-        [table] => {
-            if current_db.is_empty() {
-                return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-            }
-            (current_db.to_owned(), table.to_string())
-        }
-        _ => return Err(MysqlError::unknown("invalid materialized view table name".to_owned())),
-    };
+    let (schema, table) = crate::cluster_ddl::split_name(path, current_db, "materialized view table")
+        .map_err(|error| error.to_mysql_error())?;
     if catalog.schema_by_name(&schema).is_none() {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema.into()]),
@@ -649,7 +633,7 @@ impl tidb_ast::Visitor for MviewCurrentTimeChecker {
 
 /// Go `dbterror.ErrGeneralUnsupportedDDL.GenWithStack(message)`: `message`
 /// in place of the template.
-fn general_unsupported(message: impl Into<String>) -> MysqlError {
+pub(crate) fn general_unsupported(message: impl Into<String>) -> MysqlError {
     MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(message.into()))
 }
 
@@ -659,9 +643,27 @@ fn unsupported_aggregate(name: &str) -> MysqlError {
     general_unsupported(format!("unsupported aggregate function in CREATE MATERIALIZED VIEW: agg {name}"))
 }
 
+/// Go master `validateCreateMaterializedViewQuery`'s check of an AVG
+/// argument's type.
+fn check_mview_avg_column(field_type: &tidb_datatype::FieldType) -> Result<(), MysqlError> {
+    use tidb_datatype::FieldTypeCode as Code;
+    match field_type.code() {
+        Code::Tiny | Code::Short | Code::Int24 | Code::Long | Code::LongLong | Code::NewDecimal => Ok(()),
+        // A fixed-scale floating-point SUM is rounded before the next FAST refresh.
+        Code::Float | Code::Double if field_type.decimal() != tidb_datatype::UNSPECIFIED_LENGTH => {
+            Err(general_unsupported("CREATE MATERIALIZED VIEW AVG does not support FLOAT(M,D) or DOUBLE(M,D)"))
+        }
+        Code::Float | Code::Double => Ok(()),
+        code => Err(general_unsupported_ddl(format!(
+            "CREATE MATERIALIZED VIEW AVG does not support column type {}",
+            code.mysql_type()
+        ))),
+    }
+}
+
 /// Go master `extractSingleTableNameAndAliasFromSelect`: the table path and
 /// its alias.
-fn extract_single_table_name_and_alias_from_select(
+pub(crate) fn extract_single_table_name_and_alias_from_select(
     select: &tidb_ast::SelectStmt,
 ) -> Result<(Vec<String>, Option<String>), MysqlError> {
     let single = || general_unsupported("CREATE MATERIALIZED VIEW only supports a single base table");
@@ -726,7 +728,7 @@ fn resolve_mview_column_name(
 
 /// Go master `collectColumnNamesInExpr`: the column references in `expr`
 /// (not under a subquery).
-fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<tidb_ast::NamePath> {
+pub(crate) fn collect_column_names_in_expr(expr: &tidb_ast::Expr) -> Vec<tidb_ast::NamePath> {
     struct ColumnNameCollector(Vec<tidb_ast::NamePath>);
     impl tidb_ast::Visitor for ColumnNameCollector {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
@@ -788,85 +790,31 @@ fn resolve_group_by_items(select: &mut tidb_ast::SelectStmt, base: &tidb_model::
     }
 }
 
-/// Go master `buildMViewSingleTableExpr`'s column scope: the base table's
-/// columns, named by the alias when there is one.
-struct MViewBaseColumns<'a> {
-    context: tidb_expr::column_resolver::ContextResolver<'a>,
-    schema: String,
-    table: String,
-    columns: &'a [tidb_model::ColumnInfo],
-}
-
-impl tidb_expr::column_resolver::ColumnResolver for MViewBaseColumns<'_> {
-    fn resolve(&self, path: &[tidb_ast::Name]) -> Option<(usize, tidb_datatype::FieldType, i64)> {
-        let lower = |name: &str| tidb_hack::go_to_lower(name);
-        let (schema, table, column) = match path {
-            [column] => (None, None, column),
-            [table, column] => (None, Some(table), column),
-            [schema, table, column] => (Some(schema), Some(table), column),
-            _ => return None,
-        };
-        if schema.is_some_and(|schema| lower(schema) != lower(&self.schema))
-            || table.is_some_and(|table| lower(table) != lower(&self.table))
-        {
-            return None;
-        }
-        let column = lower(column);
-        self.columns
-            .iter()
-            .enumerate()
-            .find(|(_, base)| base.name.lowercase() == column)
-            .map(|(offset, base)| (offset, base.field_type.clone(), base.id))
+/// Go master `buildMViewSingleTableExpr`: `expr` over the base table's public
+/// columns, named by the alias when there is one. `disable_constant_folding`
+/// is Go's `expression.WithDisableConstantFolding()`.
+pub(crate) fn build_mview_single_table_expr(
+    build_ctx: &tidb_metabuild::Context,
+    base_schema: &str,
+    base_table: &str,
+    from_alias: Option<&str>,
+    base: &tidb_model::TableInfo,
+    expr: &tidb_ast::Expr,
+    disable_constant_folding: bool,
+) -> Result<tidb_expr::expression::Expression, tidb_expr::simple_expr::SimpleExprError> {
+    let table = tidb_ast::CiString::new(from_alias.filter(|alias| !alias.is_empty()).unwrap_or(base_table));
+    let columns: Vec<tidb_model::ColumnInfo> = base.cols().iter_deref().map(|column| column.read().clone()).collect();
+    let context = tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx());
+    let ids = tidb_exprctx::SimplePlanColumnIdAllocator::new(0);
+    let zone = tidb_expr::column_resolver::ColumnResolver::time_zone(&context);
+    let default = tidb_table::table_from_meta::eval_field_default_value(base, &zone);
+    let mut options = tidb_expr::simple_expr::BuildOptions::new()
+        .with_source_table(tidb_expr::simple_expr::SourceTable(&default))
+        .with_table_info(&context, &ids, base_schema, &table, &columns)?;
+    if disable_constant_folding {
+        options = options.with_disable_constant_folding();
     }
-    /// The planner has built the statement, so the column has a default; its
-    /// value does not decide what the view supports.
-    fn resolve_default_in_query(
-        &self,
-        path: &[tidb_ast::Name],
-    ) -> Option<Result<tidb_expr::expression::Expression, tidb_exprctx::EvalError>> {
-        let (_, field_type, _) = self.resolve(path)?;
-        Some(Ok(tidb_expr::expression::Expression::Constant(tidb_expr::constant::Constant::new(
-            tidb_datatype::Datum::Null,
-            field_type,
-        ))))
-    }
-    fn time_zone(&self) -> tidb_datatype::SessionTimeZone {
-        self.context.time_zone()
-    }
-    fn date_modes(&self) -> tidb_datatype::DateModes {
-        self.context.date_modes()
-    }
-    fn connection_charset_info(&self) -> (&str, &str) {
-        self.context.connection_charset_info()
-    }
-    fn like_default_escape(&self) -> u8 {
-        self.context.like_default_escape()
-    }
-    fn no_unsigned_subtraction(&self) -> bool {
-        self.context.no_unsigned_subtraction()
-    }
-    fn comparison_context(&self) -> Option<&dyn tidb_exprctx::context::Columns> {
-        self.context.comparison_context()
-    }
-    fn div_precision_increment(&self) -> u32 {
-        self.context.div_precision_increment()
-    }
-    fn current_database(&self) -> Option<String> {
-        self.context.current_database()
-    }
-    fn fold_constant(
-        &self,
-        expression: &mut tidb_expr::expression::Expression,
-        mode: tidb_expr::constant_fold::ConstantFoldMode,
-    ) {
-        self.context.fold_constant(expression, mode);
-    }
-    fn eval_constant(
-        &self,
-        expression: &tidb_expr::expression::Expression,
-    ) -> Result<tidb_datatype::Datum, tidb_exprctx::EvalError> {
-        self.context.eval_constant(expression)
-    }
+    tidb_expr::simple_expr::build_simple_expr(&context, expr, &options)
 }
 
 /// Go master `validateCreateMaterializedViewQuery`: the single-table
@@ -921,6 +869,8 @@ pub(crate) fn validate_create_materialized_view_query(
     let mut group_by_not_null: Vec<bool> = Vec::new();
     let mut count_expr_cols: Vec<String> = Vec::new();
     let mut nullable_sum_cols: Vec<String> = Vec::new();
+    let mut sum_expr_cols: Vec<String> = Vec::new();
+    let mut avg_expr_cols: Vec<String> = Vec::new();
     let mut used_cols: Vec<String> = Vec::new();
     let use_col = |used: &mut Vec<String>, name: &str| {
         if !used.iter().any(|seen| seen == name) {
@@ -941,13 +891,7 @@ pub(crate) fn validate_create_materialized_view_query(
     }
 
     if let Some(condition) = &select.where_clause {
-        let scope = MViewBaseColumns {
-            context: tidb_expr::column_resolver::ContextResolver(build_ctx.get_expr_ctx().get_eval_ctx()),
-            schema: base_schema.to_owned(),
-            table: alias.filter(|alias| !alias.is_empty()).unwrap_or(base_table).to_owned(),
-            columns: &base_columns,
-        };
-        let built = tidb_expr::column_resolver::rewrite_expr_resolved(condition, &scope)
+        let built = build_mview_single_table_expr(build_ctx, base_schema, base_table, alias, base, condition, false)
             .map_err(|_| general_unsupported("CREATE MATERIALIZED VIEW WHERE clause is not supported"))?;
         if tidb_expr::expr_util::predicates::check_non_deterministic(&built) {
             return Err(general_unsupported("CREATE MATERIALIZED VIEW WHERE clause must be deterministic"));
@@ -991,7 +935,7 @@ pub(crate) fn validate_create_materialized_view_query(
             }
             tidb_ast::Expr::Aggregate { name, written, args, .. } => {
                 let agg = name.to_ascii_lowercase();
-                if !matches!(agg.as_str(), "count" | "sum" | "min" | "max") {
+                if !matches!(agg.as_str(), "count" | "sum" | "min" | "max" | "avg") {
                     return Err(unsupported_aggregate(written.as_deref().unwrap_or(name)));
                 }
                 if agg == "count" {
@@ -1023,10 +967,11 @@ pub(crate) fn validate_create_materialized_view_query(
                     ));
                 };
                 let name = resolve(path)?;
+                let column = base_column(&name);
+                let code = column.field_type.code();
                 if agg == "sum" {
                     has_sum = true;
-                    let column = base_column(&name);
-                    let code = column.field_type.code();
+                    use_col(&mut sum_expr_cols, &name);
                     if code.is_type_time() || code == tidb_datatype::FieldTypeCode::Duration {
                         return Err(general_unsupported(
                             "CREATE MATERIALIZED VIEW does not support SUM on DATE/DATETIME/TIMESTAMP/TIME column",
@@ -1035,6 +980,9 @@ pub(crate) fn validate_create_materialized_view_query(
                     if !column.field_type.has_flag(tidb_datatype::FieldTypeFlags::NOT_NULL) {
                         use_col(&mut nullable_sum_cols, &name);
                     }
+                } else if agg == "avg" {
+                    check_mview_avg_column(&column.field_type)?;
+                    use_col(&mut avg_expr_cols, &name);
                 } else {
                     has_min_or_max = true;
                 }
@@ -1051,6 +999,11 @@ pub(crate) fn validate_create_materialized_view_query(
     if let Some(column) = nullable_sum_cols.iter().find(|column| !count_expr_cols.contains(column)) {
         return Err(general_unsupported(format!(
             "CREATE MATERIALIZED VIEW SUM on nullable column {column} requires matching COUNT({column}) in SELECT list"
+        )));
+    }
+    if let Some(column) = avg_expr_cols.iter().find(|column| !sum_expr_cols.contains(column)) {
+        return Err(general_unsupported_ddl(format!(
+            "unsupported aggregate function: CREATE MATERIALIZED VIEW AVG on column {column} requires matching SUM({column}) in SELECT list"
         )));
     }
     let mut group_by_infos = Vec::with_capacity(select.group_by.len());
@@ -1074,6 +1027,7 @@ pub(crate) fn validate_create_materialized_view_query(
     if let Some(column) = used_cols.iter().find(|column| !mlog_columns.contains(column)) {
         return Err(general_unsupported(format!("materialized view log does not contain column {column}")));
     }
+    tidb_mviewutil::check_virtual_column_defaults(&base_columns, &used_cols)?;
     Ok(MViewQueryAnalysis { group_by_infos, group_by_cols, has_sum, has_min_or_max })
 }
 
@@ -1133,16 +1087,8 @@ pub(crate) fn create_materialized_view_plan(
     context: &dyn DdlSessionContext,
 ) -> Result<CreateMaterializedViewPlan, MysqlError> {
     check_materialized_view_enabled(context)?;
-    let (schema_name, view_name) = match stmt.view_name.as_slice() {
-        [schema, view] => (schema.to_string(), view.to_string()),
-        [view] => {
-            if current_db.is_empty() {
-                return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-            }
-            (current_db.to_owned(), view.to_string())
-        }
-        _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
-    };
+    let (schema_name, view_name) = crate::cluster_ddl::split_name(&stmt.view_name, current_db, "materialized view")
+        .map_err(|error| error.to_mysql_error())?;
     let Some(schema) = catalog.schema_by_name(&schema_name) else {
         return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS.gen_with_stack_by_args(&[schema_name.into()]),
@@ -1259,16 +1205,7 @@ pub(crate) fn create_materialized_view_job(
     }
     let field_types: Vec<tidb_datatype::FieldType> = field_types
         .into_iter()
-        .map(|mut field_type| {
-            field_type.del_flag(
-                tidb_datatype::FieldTypeFlags::PRI_KEY
-                    | tidb_datatype::FieldTypeFlags::UNIQUE_KEY
-                    | tidb_datatype::FieldTypeFlags::MULTIPLE_KEY
-                    | tidb_datatype::FieldTypeFlags::AUTO_INCREMENT
-                    | tidb_datatype::FieldTypeFlags::ON_UPDATE_NOW,
-            );
-            field_type
-        })
+        .map(crate::cluster_ddl::materialized_view::materialized_view_output_field_type)
         .collect();
     let columns: Vec<tidb_ast::ColumnDef> =
         stmt.cols.iter().map(|name| tidb_ddl_build::materialized_view::built_type_column_def(name)).collect();
@@ -1469,16 +1406,8 @@ pub(crate) fn drop_materialized_view_target(
     stmt: &tidb_ast::DropMaterializedViewStmt,
     current_db: &str,
 ) -> Result<Result<(String, String), String>, MysqlError> {
-    let (schema, view) = match stmt.view_name.as_slice() {
-        [schema, view] => (schema.to_string(), view.to_string()),
-        [view] => {
-            if current_db.is_empty() {
-                return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-            }
-            (current_db.to_owned(), view.to_string())
-        }
-        _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
-    };
+    let (schema, view) = crate::cluster_ddl::split_name(&stmt.view_name, current_db, "materialized view")
+        .map_err(|error| error.to_mysql_error())?;
     if catalog.schema_by_name(&schema).is_none() {
         if stmt.if_exists {
             return Ok(Err(format!("{schema}.{view}")));
@@ -1582,16 +1511,8 @@ pub(crate) fn alter_materialized_view_steps(
     current_db: &str,
     context: &dyn DdlSessionContext,
 ) -> Result<Vec<AlterMaterializedViewStep>, MysqlError> {
-    let (schema_name, view) = match stmt.view_name.as_slice() {
-        [schema, view] => (schema.to_string(), view.to_string()),
-        [view] => {
-            if current_db.is_empty() {
-                return Err(MysqlError::from_terror(&tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[])));
-            }
-            (current_db.to_owned(), view.to_string())
-        }
-        _ => return Err(MysqlError::unknown("invalid materialized view name".to_owned())),
-    };
+    let (schema_name, view) = crate::cluster_ddl::split_name(&stmt.view_name, current_db, "materialized view")
+        .map_err(|error| error.to_mysql_error())?;
     let (schema, table) = crate::executor::get_schema_and_table_by_ident(catalog, &schema_name, &view)
         .map_err(|error| MysqlError::from_terror(&error))?;
     let schema = schema.read().clone();
@@ -1865,12 +1786,12 @@ pub(crate) fn refresh_materialized_view_complete_out_of_place_cutover_job(
 
 /// Go master `pkg/ddl/mview_worker_test.go`'s cutover involving-schema test.
 #[cfg(test)]
-mod mview_worker_tests {
+pub(crate) mod mview_worker_tests {
     use tidb_model::table::{MaterializedViewBaseInfo, MaterializedViewInfo, MaterializedViewLogInfo, MaterializedViewShadowInfo};
     use tidb_model::{GoShared, SchemaState, TableInfo};
 
     /// Go `infoschema.MockInfoSchema(tables)`: the tables, public, in `test`.
-    fn mock_info_schema(tables: Vec<TableInfo>) -> super::SessionExtendedInfoSchema {
+    pub(crate) fn mock_info_schema(tables: Vec<TableInfo>) -> super::SessionExtendedInfoSchema {
         let mut db = tidb_model::db::DBInfo { id: 1, name: tidb_ast::CiString::new("test"), state: SchemaState::PUBLIC, ..Default::default() };
         for mut table in tables {
             table.state = SchemaState::PUBLIC;

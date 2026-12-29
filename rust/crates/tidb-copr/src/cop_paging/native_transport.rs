@@ -749,21 +749,14 @@ impl<S: NativeCopStore + ?Sized> tidb_kv::Response for NativeCopResponse<S> {
     fn cop_info(&self) -> Option<tidb_kv::CopInfo> {
         let tasks = self.remain_tasks.len();
         let use_row_hints = opt_row_hint(self.shared.metadata.request_source.internal);
-        let small = if use_row_hints {
-            self.remain_tasks.iter().filter(|task| task.is_small()).count()
+        let (small, mut extra) = if use_row_hints {
+            crate::region_task::RegionTaskEnvelope::small_task_concurrency(&self.remain_tasks, tidb_kv::rpc::go_max_procs())
         } else {
-            0
+            (0, 0)
         };
-        let mut extra = crate::region_task::RegionTaskEnvelope::small_concurrency(
-            small,
-            tidb_kv::rpc::go_max_procs(),
-        );
         let mut concurrency = usize::try_from(self.shared.metadata.concurrency)
             .unwrap_or(1)
-            .min(tasks);
-        if tasks - small.min(tasks) < concurrency {
-            concurrency = tasks - small.min(tasks);
-        }
+            .min(tasks - small);
         concurrency = concurrency.max(1);
         // issue56916 is about the cooldown of the runaway checker may block
         // the SQL execution. A read the runaway checker cooled down runs
@@ -851,21 +844,8 @@ impl<S: NativeCopStore + ?Sized> super::cop_iterator::CopWorkerSource for Native
         &self.shared.metadata.request_source
     }
 
-    fn concurrency(&self) -> usize {
-        if self.cooled_down() {
-            return 1;
-        }
-        usize::try_from(self.shared.metadata.concurrency)
-            .unwrap_or(1)
-            .max(1)
-    }
-
     fn task(&self) -> &crate::region_task::RegionTaskEnvelope {
         self.remain_tasks.front().expect("a worker's source owns a task")
-    }
-
-    fn use_row_hints(&self) -> bool {
-        opt_row_hint(self.shared.metadata.request_source.internal)
     }
 
     fn start_worker(&mut self) {

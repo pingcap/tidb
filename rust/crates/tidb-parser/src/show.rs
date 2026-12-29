@@ -51,7 +51,7 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_show_inspection(&mut self) -> PResult<AdminStmt> {
         self.expect_kw(kw::SHOW)?;
         if self.is_kw(kw::RAW) || self.is_kw(kw::IMPORT) {
-            return self.parse_show_import();
+            return self.parse_show_import_stmt();
         }
         if self.is_kw(kw::CREATE) {
             return self.parse_show_create();
@@ -162,7 +162,7 @@ impl<'sql> Parser<'sql> {
             return self.parse_show_columns();
         }
         if self.is_kw(kw::INDEX) || self.is_kw(kw::INDEXES) || self.is_kw(kw::KEYS) {
-            return self.parse_show_index();
+            return self.parse_show_index_stmt();
         }
         if self.is_kw(kw::MATERIALIZED) {
             return self.parse_show_materialized_view();
@@ -172,14 +172,10 @@ impl<'sql> Parser<'sql> {
 
     /// Go `"SHOW" CharsetKw ShowLikeOrWhereOpt`.
     fn parse_show_charset(&mut self) -> PResult<Option<AdminStmt>> {
-        if self.is_kw(kw::CHARSET) {
-            self.advance();
-        } else if self.is_kw(kw::CHARACTER) || self.is_kw(kw::CHAR) {
-            self.advance();
-            self.expect_kw(kw::SET)?;
-        } else {
+        if ![kw::CHARSET, kw::CHARACTER, kw::CHAR].into_iter().any(|word| self.is_kw(word)) {
             return Ok(None);
         }
+        self.parse_charset_kw()?;
         self.show_with_like_or_where(ShowStmtType::Charset).map(Some)
     }
 
@@ -188,10 +184,10 @@ impl<'sql> Parser<'sql> {
     pub(crate) fn parse_show_like_or_where(&mut self, show: &mut ShowStmt) -> PResult<()> {
         if self.is_kw(kw::LIKE) {
             self.advance();
-            show.pattern = Some(self.parse_expr(prec::UNARY)?);
+            show.pattern = Some(self.parse_expression(prec::UNARY)?);
         } else if self.is_kw(kw::WHERE) {
             self.advance();
-            show.r#where = Some(self.parse_expr(prec::NONE)?);
+            show.r#where = Some(self.parse_expression(prec::NONE)?);
         }
         Ok(())
     }
@@ -315,6 +311,8 @@ impl<'sql> Parser<'sql> {
         } else if self.is_kw(kw::FULL) && self.is_kw_at(1, kw::PROCESSLIST) {
             full = true;
             (ShowStmtType::ProcessList, 2, false, false)
+        } else if self.is_kw(kw::AFFINITY) && self.is_kw_at(1, kw::TABLE) {
+            return self.parse_show_affinity_table_group().map(Some);
         } else if self.is_kw(kw::AFFINITY) {
             (ShowStmtType::Affinity, 1, false, true)
         } else {
@@ -334,7 +332,7 @@ impl<'sql> Parser<'sql> {
         Ok(Some(show))
     }
 
-    fn parse_show_import(&mut self) -> PResult<AdminStmt> {
+    fn parse_show_import_stmt(&mut self) -> PResult<AdminStmt> {
         let raw = if self.is_kw(kw::RAW) {
             self.advance();
             true
@@ -505,7 +503,7 @@ impl<'sql> Parser<'sql> {
         show.table = Some(self.parse_table_name()?);
         if self.is_kw(kw::WHERE) {
             self.advance();
-            show.r#where = Some(self.parse_expr(prec::NONE)?);
+            show.r#where = Some(self.parse_expression(prec::NONE)?);
         }
         Ok(AdminStmt::Show(Box::new(show)))
     }
@@ -547,6 +545,11 @@ impl<'sql> Parser<'sql> {
             self.expect_kw(kw::GROUP)?;
             let mut show = show_stmt(ShowStmtType::CreateResourceGroup);
             show.resource_group_name = self.parse_resource_group_name()?;
+            show
+        } else if self.is_kw(kw::AFFINITY) {
+            self.expect_affinity_table_group()?;
+            let mut show = show_stmt(ShowStmtType::CreateAffinityTableGroup);
+            show.affinity_table_group_name = self.parse_identifier()?;
             show
         } else if self.is_kw(kw::MATERIALIZED) {
             // Go `SHOW CREATE MATERIALIZED VIEW [LOG ON] TableName`.
@@ -631,7 +634,7 @@ impl<'sql> Parser<'sql> {
 
     /// Go `ShowIndexKwd FromOrIn TableName` or `ShowIndexKwd FromOrIn
     /// Identifier FromOrIn Identifier`, whose second name is the schema.
-    fn parse_show_index(&mut self) -> PResult<AdminStmt> {
+    fn parse_show_index_stmt(&mut self) -> PResult<AdminStmt> {
         if !(self.is_kw(kw::INDEX) || self.is_kw(kw::INDEXES) || self.is_kw(kw::KEYS)) {
             return Err(self.err_here("expected INDEX, INDEXES, or KEYS"));
         }
@@ -712,7 +715,7 @@ impl<'sql> Parser<'sql> {
         self.advance();
         if self.is_kw(kw::WHERE) {
             self.advance();
-            show.r#where = Some(self.parse_expr(prec::NONE)?);
+            show.r#where = Some(self.parse_expression(prec::NONE)?);
         }
         Ok(AdminStmt::Show(Box::new(show)))
     }

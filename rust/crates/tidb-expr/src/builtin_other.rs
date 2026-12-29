@@ -161,9 +161,7 @@ impl InHashSet {
     }
 
     pub(crate) fn contains_decimal(&self, value: &tidb_datatype::MyDecimal) -> Result<bool, EvalError> {
-        let key = value.to_hash_key().map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
-            EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
-        })?;
+        let key = value.to_hash_key().map_err(|error| EvalError::Conversion(error.to_error()))?;
         Ok(self.bytes.contains(key.as_slice()))
     }
 
@@ -229,9 +227,7 @@ fn in_key(
             EvalType::Decimal => InKey::Bytes(
                 tidb_datatype::MyDecimal::from_uint(value.value())
                     .to_hash_key()
-                    .map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
-                        EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
-                    })?
+                    .map_err(|error| EvalError::Conversion(error.to_error()))?
                     .to_vec(),
             ),
             _ => return Ok(None),
@@ -243,9 +239,7 @@ fn in_key(
             EvalType::Decimal => InKey::Bytes(
                 tidb_datatype::MyDecimal::from_uint(value.value())
                     .to_hash_key()
-                    .map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
-                        EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
-                    })?
+                    .map_err(|error| EvalError::Conversion(error.to_error()))?
                     .to_vec(),
             ),
             _ => return Ok(None),
@@ -260,10 +254,8 @@ fn in_key(
         Datum::Decimal(value) => InKey::Bytes(
             value
                 .to_hash_key()
-                .map_err(|tidb_datatype::DecimalCodecError::BadNumber| {
-                    EvalError::Conversion(tidb_datatype::types_errors::ERR_BAD_NUMBER.clone())
-                })?
-                .0,
+                .map_err(|error| EvalError::Conversion(error.to_error()))?
+                .into_vec(),
         ),
         Datum::Time(value) => InKey::Time(value.core_time()),
         Datum::Duration(value) => InKey::Duration(value.nanoseconds()),

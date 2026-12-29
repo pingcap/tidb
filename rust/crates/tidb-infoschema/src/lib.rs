@@ -368,6 +368,9 @@ pub struct InfoSchema {
     /// Go `infoschema`'s resource groups by lowercase name, `default`
     /// always among them.
     resource_groups: HashMap<String, tidb_model::ResourceGroupInfo>,
+    /// Go `affinityTableGroupMap`: every affinity table group by lowercase
+    /// name, those in a non-public state too.
+    affinity_table_groups: HashMap<String, tidb_model::AffinityTableGroupInfo>,
     /// Go infoSchema masking policies, shared by session views of this version.
     masking_policies: Arc<masking_policy::MaskingPolicyCache>,
     /// Go infoSchema.ts, the snapshot used to build this image.
@@ -819,6 +822,7 @@ impl SessionExtendedInfoSchema {
             } else { databases.push(database); }
         }
         let mut schema = Self::init_with_db_infos(databases, self.policies().cloned().collect(), self.resource_groups().cloned().collect(), self.schema_meta_version());
+        schema.schema_mut().affinity_table_groups = self.schema.affinity_table_groups.clone();
         schema.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
         schema.set_schema_ts(self.schema_ts());
         schema.set_schema_commit_ts(self.schema_commit_ts());
@@ -1095,6 +1099,7 @@ impl SessionExtendedInfoSchema {
                 v1_metadata_by_id: None,
                 policies: HashMap::new(),
                 resource_groups: HashMap::new(),
+                affinity_table_groups: HashMap::new(),
                 masking_policies: Arc::default(),
                 schema_ts: 0,
                 uses_infoschema_v2: false,
@@ -1542,6 +1547,41 @@ impl SessionExtendedInfoSchema {
         self.bump_version();
     }
 
+    /// Go `infoSchemaMisc.AffinityTableGroupByName`: the group, which may be
+    /// in a non-public state.
+    #[must_use]
+    pub fn affinity_table_group_by_name(&self, name: &tidb_ast::CiString) -> Option<&tidb_model::AffinityTableGroupInfo> {
+        self.schema.affinity_table_groups.get(name.lowercase())
+    }
+
+    /// Go `infoSchemaMisc.AllAffinityTableGroups`: every group, including
+    /// those in a non-public state.
+    pub fn all_affinity_table_groups(&self) -> impl Iterator<Item = &tidb_model::AffinityTableGroupInfo> {
+        self.schema.affinity_table_groups.values()
+    }
+
+    /// Go `Builder.WithAffinityTableGroups`: the groups of a full load.
+    #[must_use]
+    pub fn with_affinity_table_groups(mut self, groups: Vec<tidb_model::AffinityTableGroupInfo>) -> Self {
+        for group in groups {
+            self.schema_mut().affinity_table_groups.insert(group.name.lowercase().to_owned(), group);
+        }
+        self
+    }
+
+    /// Go `applyAffinityTableGroup`: the group `id` as meta holds it now. A
+    /// group being dropped stays visible with its state until its meta is
+    /// removed.
+    pub fn apply_affinity_table_group(&mut self, id: i64, group: Option<tidb_model::AffinityTableGroupInfo>) {
+        self.bump_metadata_version();
+        let groups = &mut self.schema_mut().affinity_table_groups;
+        groups.retain(|_, held| held.id != id);
+        if let Some(group) = group {
+            groups.insert(group.name.lowercase().to_owned(), group);
+        }
+        self.bump_version();
+    }
+
     /// Go `infoSchemaMisc.setPolicy`: a policy loaded from meta, as stored
     /// (the references to it are by id).
     pub fn set_policy(&mut self, policy: tidb_model::PolicyInfo) {
@@ -1782,6 +1822,7 @@ impl SessionExtendedInfoSchema {
             self.schema_meta_version(),
         );
         copied.inherit_loader_state(self);
+        copied.schema_mut().affinity_table_groups = self.schema.affinity_table_groups.clone();
         copied.schema_mut().masking_policies = Arc::new(self.schema.masking_policies.clone_for_builder());
         copied
     }
@@ -2180,18 +2221,10 @@ impl SessionExtendedInfoSchema {
         }
     }
 
-    fn lower_cow(s: &str) -> std::borrow::Cow<'_, str> {
-        if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
-            std::borrow::Cow::Borrowed(s)
-        } else {
-            std::borrow::Cow::Owned(s.go_to_lower())
-        }
-    }
-
     /// The table `database`.`name`, case-insensitively.
     pub fn get_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        let db = Self::lower_cow(database);
-        let tbl = Self::lower_cow(name);
+        let db = tidb_hack::go_to_lower_cow(database);
+        let tbl = tidb_hack::go_to_lower_cow(name);
         self.table_handle_ref_by_strs(&db, &tbl).map(|entry| &**entry)
     }
 
@@ -2200,8 +2233,8 @@ impl SessionExtendedInfoSchema {
     /// `SessionExtendedInfoSchema.TableByName`).
     #[must_use]
     pub fn shared_table_in(&self, database: &str, name: &str) -> Option<&TableEntry> {
-        let db = Self::lower_cow(database);
-        let tbl = Self::lower_cow(name);
+        let db = tidb_hack::go_to_lower_cow(database);
+        let tbl = tidb_hack::go_to_lower_cow(name);
         self.shared_table_handle_ref_by_strs(&db, &tbl)
             .map(|entry| &**entry)
     }
@@ -2258,7 +2291,7 @@ impl SessionExtendedInfoSchema {
     /// [`Self::table_handle_by_key`] by names, lowercased without a copy
     /// when they already are.
     pub fn table_handle_by_name(&self, database: &str, table: &str) -> Option<Arc<TableEntry>> {
-        self.table_handle_ref_by_strs(&Self::lower_cow(database), &Self::lower_cow(table))
+        self.table_handle_ref_by_strs(&tidb_hack::go_to_lower_cow(database), &tidb_hack::go_to_lower_cow(table))
             .cloned()
     }
 
@@ -2903,7 +2936,6 @@ pub fn register_performance_schema(tables: fn() -> HashMap<String, Arc<TableEntr
 #[cfg(test)]
 mod pr_t3_tests {
     use super::SessionExtendedInfoSchema;
-    use tidb_hack::GoToLower;
 
     /// The read-only schema map is computed once per image: a writer's
     /// image (ALTER DATABASE ... READ ONLY through `edit_schema_by_id`) and
@@ -2928,20 +2960,6 @@ mod pr_t3_tests {
         let mut unique = unique;
         assert!(unique.edit_schema_by_id(2, |database| database.read_only = false));
         assert!(unique.read_only_stored_schemas().is_empty(), "an image edited in place recomputes");
-    }
-
-    #[test]
-    fn lower_cow_borrows_ascii_lowercase_and_matches_go_to_lower_for_non_ascii() {
-        for ascii_lower in ["", "sbtest", "sbtest1", "orders_01"] {
-            let cow = SessionExtendedInfoSchema::lower_cow(ascii_lower);
-            assert!(matches!(cow, std::borrow::Cow::Borrowed(_)), "{ascii_lower}");
-            assert_eq!(cow.as_ref(), ascii_lower.go_to_lower());
-        }
-        for mixed_or_unicode in ["SBTEST", "SbTest1", "ÄBC", "Σ", "İstanbul", "Über_Table"] {
-            let cow = SessionExtendedInfoSchema::lower_cow(mixed_or_unicode);
-            assert!(matches!(cow, std::borrow::Cow::Owned(_)), "{mixed_or_unicode}");
-            assert_eq!(cow.as_ref(), mixed_or_unicode.go_to_lower());
-        }
     }
 }
 

@@ -46,9 +46,6 @@ pub enum TransactionControl {
     RollbackToSavepoint(String),
     /// `RELEASE SAVEPOINT name`: forget a mark, keeping its writes.
     ReleaseSavepoint(String),
-    /// A transaction-control statement this node cannot honor yet (named
-    /// for its diagnostic), e.g. `START TRANSACTION ... AS OF TIMESTAMP`.
-    Unsupported(&'static str),
 }
 
 /// Classifies whether `sql` is a transaction-control statement.
@@ -77,18 +74,7 @@ pub fn classify_transaction_control_stmt(statement: &Stmt) -> Option<Transaction
     };
     // Matched in place: a BEGIN or COMMIT copies no node.
     match &**session {
-        SessionStmt::Begin(begin) => {
-            if begin.as_of.is_some() {
-                // `START TRANSACTION READ ONLY AS OF TIMESTAMP <expr>` pins a
-                // specific historical snapshot, a distinct feature this slice
-                // does not own.
-                Some(TransactionControl::Unsupported(
-                    "START TRANSACTION ... AS OF TIMESTAMP",
-                ))
-            } else {
-                Some(TransactionControl::Begin { mode: begin.mode.clone() })
-            }
-        }
+        SessionStmt::Begin(begin) => Some(TransactionControl::Begin { mode: begin.mode.clone() }),
         // Go's executor never reads the completion type: `COMMIT AND CHAIN`
         // and `ROLLBACK RELEASE` end the transaction like the bare forms.
         SessionStmt::Commit(_) => Some(TransactionControl::Commit),
@@ -114,6 +100,10 @@ mod tests {
 
     #[test]
     fn begin_and_start_transaction_open_a_transaction() {
+        assert!(matches!(
+            classify_transaction_control("START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-01-01 00:00:00'"),
+            Some(TransactionControl::Begin { .. })
+        ));
         assert_eq!(
             classify_transaction_control("BEGIN"),
             Some(TransactionControl::Begin {
@@ -197,15 +187,5 @@ mod tests {
     #[test]
     fn unparseable_sql_is_left_for_the_query_path() {
         assert_eq!(classify_transaction_control("NOT VALID SQL @@"), None);
-    }
-
-    #[test]
-    fn a_time_travel_transaction_is_recognized_but_unsupported() {
-        assert!(matches!(
-            classify_transaction_control(
-                "START TRANSACTION READ ONLY AS OF TIMESTAMP '2020-01-01 00:00:00'"
-            ),
-            Some(TransactionControl::Unsupported(_))
-        ));
     }
 }

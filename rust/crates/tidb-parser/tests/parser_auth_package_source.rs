@@ -18,7 +18,7 @@
 use tidb_parser_format::{RestoreCtx, RestoreFlags};
 use tidb_mysql::{AuthCachingSha2Password, AuthTiDBSM3Password};
 use tidb_parser::auth::{
-    check_hashing_password, check_hashing_password_bytes, check_scrambled_password,
+    check_hashing_password, check_scrambled_password,
     decode_password, encode_password, encode_password_bytes, new_hash_password,
     new_hash_password_bytes, sha1_hash, sm3_hash, AuthError, RoleIdentity, Sm3, UserIdentity,
     HOST_NAME_MAX_LENGTH, USER_NAME_MAX_LENGTH,
@@ -99,7 +99,7 @@ fn test_check_scramble() {
 #[test]
 fn test_check_sha_password_good() {
     assert!(
-        check_hashing_password(&hex_decode(SHA2_VECTOR), "foobar", AuthCachingSha2Password,)
+        check_hashing_password(&hex_decode(SHA2_VECTOR), b"foobar", AuthCachingSha2Password,)
             .unwrap()
     );
 }
@@ -108,7 +108,7 @@ fn test_check_sha_password_good() {
 fn test_check_sha_password_bad() {
     assert!(!check_hashing_password(
         &hex_decode(SHA2_VECTOR),
-        "not_foobar",
+        b"not_foobar",
         AuthCachingSha2Password,
     )
     .unwrap());
@@ -117,11 +117,11 @@ fn test_check_sha_password_bad() {
 #[test]
 fn test_check_sha_password_short() {
     assert_eq!(
-        check_hashing_password(b"aaaaaaaa", "not_foobar", AuthCachingSha2Password),
+        check_hashing_password(b"aaaaaaaa", b"not_foobar", AuthCachingSha2Password),
         Err(AuthError::HashParts)
     );
     assert_eq!(
-        check_hashing_password(b"$A$005$short", "not_foobar", AuthCachingSha2Password),
+        check_hashing_password(b"$A$005$short", b"not_foobar", AuthCachingSha2Password),
         Err(AuthError::HashParts)
     );
     let mut zero_iterations = b"$A$000$".to_vec();
@@ -129,7 +129,7 @@ fn test_check_sha_password_short() {
     assert_eq!(
         check_hashing_password(
             &zero_iterations,
-            "not_foobar",
+            b"not_foobar",
             AuthCachingSha2Password,
         ),
         Err(AuthError::Iterations)
@@ -142,7 +142,7 @@ fn test_check_sha_password_digest_type_incompatible() {
     assert_eq!(
         check_hashing_password(
             &hex_decode(&incompatible),
-            "not_foobar",
+            b"not_foobar",
             AuthCachingSha2Password,
         ),
         Err(AuthError::DigestType)
@@ -153,7 +153,7 @@ fn test_check_sha_password_digest_type_incompatible() {
 fn test_check_sha_password_iterations_invalid() {
     let invalid = SHA2_VECTOR.replacen("303035", "303047", 1);
     assert_eq!(
-        check_hashing_password(&hex_decode(&invalid), "not_foobar", AuthCachingSha2Password,),
+        check_hashing_password(&hex_decode(&invalid), b"not_foobar", AuthCachingSha2Password,),
         Err(AuthError::Iterations)
     );
 }
@@ -164,15 +164,15 @@ fn test_check_sha_password_iterations_invalid() {
 fn test_check_sha_password_10k_rounds_mysql() {
     let hash = hex_decode("24412430304124486E7F14660B5C7E5F0F5F4173051401605F4F1A73486F7A515950515A756B4730346F3875347154467470763061733772574C414235573473436531594C43");
     assert!(hash.starts_with(b"$A$00A$"));
-    assert!(check_hashing_password(&hash, "test123", AuthCachingSha2Password).unwrap());
-    assert!(!check_hashing_password(&hash, "test124", AuthCachingSha2Password).unwrap());
+    assert!(check_hashing_password(&hash, b"test123", AuthCachingSha2Password).unwrap());
+    assert!(!check_hashing_password(&hash, b"test124", AuthCachingSha2Password).unwrap());
 }
 
 #[test]
 fn test_new_sha2_password() {
     let password_hash = new_hash_password("testpwd", AuthCachingSha2Password).unwrap();
     assert!(
-        check_hashing_password(password_hash.as_bytes(), "testpwd", AuthCachingSha2Password,)
+        check_hashing_password(password_hash.as_bytes(), b"testpwd", AuthCachingSha2Password,)
             .unwrap()
     );
     // 10,000 rounds, stored as rounds/ITERATION_MULTIPLIER in hex.
@@ -189,7 +189,7 @@ fn hashing_password_preserves_the_full_go_string_byte_domain() {
     let password_hash =
         new_hash_password_bytes(password, AuthCachingSha2Password).expect("random salt");
     assert!(
-        check_hashing_password_bytes(&password_hash, password, AuthCachingSha2Password,).unwrap()
+        check_hashing_password(&password_hash, password, AuthCachingSha2Password,).unwrap()
     );
 }
 
@@ -214,20 +214,20 @@ fn test_sm3() {
 #[test]
 fn test_check_sm3_password_good() {
     assert!(
-        check_hashing_password(&hex_decode(SM3_VECTOR), "foobar", AuthTiDBSM3Password,).unwrap()
+        check_hashing_password(&hex_decode(SM3_VECTOR), b"foobar", AuthTiDBSM3Password,).unwrap()
     );
 }
 
 #[test]
 fn test_check_sm3_password_bad() {
     let password_hash = hex_decode("24412430303524031a69251c34295c4b35167c7f1e5a7b6309134956387565426743446d3643446176712f6c4b63323667346e48624872776f39512e4342416a693656676f2f");
-    assert!(!check_hashing_password(&password_hash, "not_foobar", AuthTiDBSM3Password).unwrap());
+    assert!(!check_hashing_password(&password_hash, b"not_foobar", AuthTiDBSM3Password).unwrap());
 }
 
 #[test]
 fn test_check_sm3_password_short() {
     assert_eq!(
-        check_hashing_password(b"aaaaaaaa", "not_foobar", AuthTiDBSM3Password),
+        check_hashing_password(b"aaaaaaaa", b"not_foobar", AuthTiDBSM3Password),
         Err(AuthError::HashParts)
     );
 }
@@ -238,7 +238,7 @@ fn test_check_sm3_password_digest_type_incompatible() {
     assert_eq!(
         check_hashing_password(
             &hex_decode(&incompatible),
-            "not_foobar",
+            b"not_foobar",
             AuthTiDBSM3Password,
         ),
         Err(AuthError::DigestType)
@@ -249,7 +249,7 @@ fn test_check_sm3_password_digest_type_incompatible() {
 fn test_check_sm3_password_iterations_invalid() {
     let invalid = SHA2_VECTOR.replacen("303035", "303047", 1);
     assert_eq!(
-        check_hashing_password(&hex_decode(&invalid), "not_foobar", AuthTiDBSM3Password,),
+        check_hashing_password(&hex_decode(&invalid), b"not_foobar", AuthTiDBSM3Password,),
         Err(AuthError::Iterations)
     );
 }
@@ -258,7 +258,7 @@ fn test_check_sm3_password_iterations_invalid() {
 fn test_new_sm3_password() {
     let password_hash = new_hash_password("testpwd", AuthTiDBSM3Password).unwrap();
     assert!(
-        check_hashing_password(password_hash.as_bytes(), "testpwd", AuthTiDBSM3Password,).unwrap()
+        check_hashing_password(password_hash.as_bytes(), b"testpwd", AuthTiDBSM3Password,).unwrap()
     );
     let salt = &password_hash.as_bytes()[7..27];
     assert!(salt

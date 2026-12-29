@@ -912,7 +912,7 @@ fn sysbench_statement_shapes_cost_on_a_goroutine() {
 
 /// Runs `run` `loops` times: its mean time, instructions (the whole
 /// process's, see [`tidb_jemalloc::process_instructions`]) and allocations.
-fn statement_cost(loops: usize, mut run: impl FnMut(usize)) -> String {
+pub(crate) fn statement_cost(loops: usize, mut run: impl FnMut(usize)) -> String {
     let (instructions, allocations) = (tidb_jemalloc::process_instructions(), tidb_jemalloc::thread_allocations());
     let started = std::time::Instant::now();
     (0..loops).for_each(&mut run);
