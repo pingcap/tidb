@@ -341,6 +341,7 @@ impl<'a> FlatPhysicalPlan<'a> {
         idx
     }
 
+    /// Go `flattenRecursively`'s children, by operator.
     fn flatten_plan_children(
         &mut self,
         plan: &'a PhysicalPlan,

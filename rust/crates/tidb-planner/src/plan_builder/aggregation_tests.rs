@@ -493,10 +493,10 @@ fn test_a_having_column_reference_becomes_a_column_marker() {
     let gby_exprs = builder
         .resolve_gby_exprs(&select.group_by, &fields, &names)
         .expect("GROUP BY resolves");
-    let aggregates = builder
+    builder
         .resolve_having(&plan, &mut having, &mut fields, &gby_exprs)
         .expect("HAVING resolves");
-    assert!(aggregates.is_empty());
+    assert_eq!(fields.len(), 1, "HAVING appends no field");
     // `x` is the select list's field 0, so the marker is `#col#0`.
     let Expr::Binary(_, left, _) = &having else {
         panic!("expected a comparison, got {having:?}");
@@ -531,10 +531,9 @@ fn test_a_having_group_by_column_resolves_through_the_source_plan() {
     let gby_exprs = builder
         .resolve_gby_exprs(&select.group_by, &fields, &names)
         .expect("GROUP BY resolves");
-    let aggregates = builder
+    builder
         .resolve_having(&plan, &mut having, &mut fields, &gby_exprs)
         .expect("HAVING resolves a grouped column");
-    assert!(aggregates.is_empty(), "HAVING has no aggregate call");
     assert_eq!(
         fields.len(),
         old_len + 1,
@@ -964,7 +963,7 @@ fn test_resolve_from_select_fields_precedence() {
         ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: false,
-            window_spec_column: false,
+            auxiliary_col_in_order_by: false,
             expr: Expr::Column(tidb_ast::name_path(["b"])),
             column_reference: true,
             alias: Some("x".to_owned()),
@@ -974,7 +973,7 @@ fn test_resolve_from_select_fields_precedence() {
         ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: false,
-            window_spec_column: false,
+            auxiliary_col_in_order_by: false,
             expr: Expr::Column(tidb_ast::name_path(["c"])),
             column_reference: true,
             alias: None,
@@ -984,7 +983,7 @@ fn test_resolve_from_select_fields_precedence() {
         ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: false,
-            window_spec_column: false,
+            auxiliary_col_in_order_by: false,
             expr: Expr::Column(tidb_ast::name_path(["hidden"])),
             column_reference: true,
             alias: None,
@@ -1101,7 +1100,7 @@ fn test_an_aggregate_order_by_term_is_appended_as_a_hidden_field() {
     let mut fields =
         PlanBuilder::<TestCatalog>::expand_fields(&select.fields, &schema, &names);
     assert_eq!(fields.len(), 2, "two select fields before ORDER BY");
-    builder.resolve_order_by(&plan, &select.order_by, &mut fields).expect("ORDER BY resolves");
+    builder.resolve_order_by(&plan, &mut select.order_by.clone(), &mut fields).expect("ORDER BY resolves");
     assert_eq!(
         fields.len(),
         4,

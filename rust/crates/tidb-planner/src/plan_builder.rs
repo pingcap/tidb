@@ -23,18 +23,10 @@
 //!   `unfoldWildStar` (4115), `buildSelect` (4254), `buildTableDual` (4658),
 //!   `buildDataSource` (4927).
 //!
-//! This is the piece the rest of `pkg/planner/core` was ported AGAINST: the
-//! logical tree (batch 7a), the plan-aware expression rewriter (batch 5) and
-//! the access paths all had a shape but no producer. It is a SEED of the two
-//! Go files above — the SELECT spine lands, and the boundaries below name
-//! every clause that does not.
-//!
 //! # 1. The catalogue seam
 //!
-//! [`catalog::TableSource`] is the ONLY way a table reaches this crate.
-//! `tidb-planner` has no `tidb-model`/`tidb-meta` dependency and must not gain
-//! one; see [`catalog`]'s header for the method set and why each method is
-//! there.
+//! [`catalog::TableSource`] is the ONLY way a table reaches this crate; see
+//! [`catalog`]'s header for the method set and why each method is there.
 //!
 //! # 2. The marker scheme
 //!
@@ -42,11 +34,8 @@
 //! their keys are AST node ADDRESSES, and Rust AST values are cloned and
 //! moved. [`marker`] ratifies the replacement: the producing pass substitutes
 //! a reserved `#kind#index` column INTO the clause, and the reading pass
-//! decodes it. Every later batch uses that and no other mechanism; the spec,
-//! the collision bound and the instruction to 6c/6e are all in [`marker`]'s
-//! header. It is harvested from `tidb-executor`'s
-//! `driver/agg_build.rs:787` `substitute_aggregates`, which already shipped
-//! on it.
+//! decodes it. Its spec and collision bound are in
+//! [`marker`]'s header.
 //!
 //! Consequently [`PlanBuilder`] carries NO `col_mapper`, `agg_mapper`,
 //! `having_map`, `order_map`, `total_map`, `window_agg_map` or
@@ -101,68 +90,6 @@
 //! (and `From<EvalError>`) lets every builder body use `?` over both. Rewrite
 //! failures remain message-only, while evaluation failures retain their typed
 //! variant when the executor must preserve a MySQL error identity.
-//!
-//! # Boundaries, by exact Go symbol
-//!
-//! Each is a symbol whose dependency is genuinely absent, not a body skipped.
-//!
-//! * `PlanBuilder.Build` and every non-SELECT statement builder
-//!   (`planbuilder.go`: `buildInsert`, `buildDDL`, `buildShow`,
-//!   `buildExplain`, `buildSimple`, ...). Out of scope for this batch by
-//!   construction; the SELECT path is what the logical tree needs.
-//! * The UPDATE/DELETE column machinery
-//!   (`logical_plan_builder.go:5808-6494`, `6705`) and
-//!   `ExtractTableList`/`tableListExtractor` (`:7450-7666`). Explicitly out of
-//!   scope; both are DML/privilege surfaces with no logical-tree consumer.
-//! * `buildWindowFunctions` (`:7064`) and the whole window stage landed in 6e
-//!   ([`window`]), whose own section 3 names what INSIDE that stage is still
-//!   refused — chiefly the `windowAggMap` half of `resolveWindowFunction`
-//!   (`:3048`).
-//!   `buildSetOpr` (`:2108`) and `buildCte`/`buildWith` (`:7714`, `:7994`)
-//!   landed in 6d ([`set_opr`], [`cte`]).
-//!   `buildJoin` (`:723`) landed in 6b ([`from`]); `buildAggregation` (`:255`),
-//!   `resolveHavingAndOrderBy` (`:2905`), `buildDistinct` (`:1966`) and
-//!   `buildExpand` (`:144`) landed in 6c ([`aggregation`], [`expand`],
-//!   [`only_full_group_by`]).
-//! * `expression.EvalBool` on a folded predicate
-//!   (`buildSelection`'s always-false arm). The rewriter hands back a folded
-//!   [`Constant`](tidb_expr::constant::Constant), whose truth
-//!   [`constant_is_always_false`] reads under the statement context. A
-//!   constant that is NOT materialised (a parameter marker, a
-//!   non-deterministic builtin) is kept as a condition, which is Go's
-//!   `useCache` arm.
-//! * The unconsumed `hint.PlanHints` families.
-//!   Query-block hint handling, view-hint inheritance, table-syntax index
-//!   hints, and the consumed query-block hint families have ordinary planner
-//!   owners; the remaining catalogue fields stay explicit dependencies rather
-//!   than empty stubs.
-//! * `tableHasDirtyContent` and `addExtraPhysTblIDColumn4DS`. The transaction
-//!   membuffer needs a handle this crate does not hold.
-//!
-//! # Narrowings, by name
-//!
-//! * `visitInfo` (`planbuilder.go:220`) — DROPPED, not narrowed. It is the
-//!   privilege-check record. There is no privilege model anywhere in the
-//!   workspace, so carrying an always-empty vector would be a stub that later
-//!   readers would mistake for coverage.
-//! * `rewriterPool` / `rewriterCounter` (`:229`) — DROPPED. A free-list of
-//!   `*expressionRewriter` to dodge Go's allocator. Rust constructs a rewriter
-//!   by value; pooling would be a pessimisation with no semantic content.
-//! * `isCreateView` / `capFlag`'s `canExpandAST` (`:267`) — DROPPED. It
-//!   gates a statement kind this batch does not build. `inUpdateStmt` /
-//!   `inDeleteStmt` (`:234`) are `in_update_or_delete_stmt` and
-//!   `in_delete_stmt`.
-//! * `partitionedTable []table.PartitionedTable`, `hintProcessor`,
-//!   `renamingViewName`, `nonViableFTSMatch`, `predicateMatchSeen`,
-//!   — no reader on the SELECT spine; each belongs to a boundary above.
-//! * `allowBuildCastArray` has one SELECT-side reader while resolving virtual
-//!   generated expressions. ARRAY cast construction remains an expression
-//!   dependency; ordinary generated expressions use the same rewrite path as
-//!   Go, while an ARRAY target is still rejected by `tidb-expr`.
-//! * `outerCTEs []*cteInfo` becomes [`OuterCte`], which 6d completed: the
-//!   seed and recursive plans, the storage ID, the shared `CTEClass` and every
-//!   recursion flag are all there now. The two fields that stay narrowed
-//!   (`ConsumerCount` and `limitLP`) are named in [`cte`]'s own narrowings.
 
 use tidb_model::TableInfoHolder;
 pub mod aggregation;
@@ -190,6 +117,7 @@ mod having_window_order_by_resolver;
 pub mod marker;
 pub mod only_full_group_by;
 mod projection_group_check;
+mod scalar_subquery;
 pub mod set_opr;
 #[cfg(test)]
 mod set_opr_tests;
@@ -233,7 +161,7 @@ use tidb_exprctx::EvalError;
 use tidb_planner_core_base::ColumnIdAllocator;
 use crate::expression_rewriter::{
     ClauseCode, CompareOp, ExprRewriterPlanCtx, ExpressionRewriter,
-    RewriteError, RewriterEnv, RewriterHints, RewriterSessionFlags, ScalarSubqueryOutcome,
+    RewriteError, RewriterEnv, RewriterHints, RewriterSessionFlags,
     SubQueryCtx,
 };
 use tidb_planner_core_operator_logicalop::data_source::{
@@ -408,13 +336,9 @@ pub struct ProjectionField {
     /// Go `SelectField.AuxiliaryColInAgg`: a hidden column an aggregate of
     /// HAVING or ORDER BY reads, which the new ONLY_FULL_GROUP_BY check skips.
     pub auxiliary_col_in_agg: bool,
-    /// A column a window SPEC (partition/order) references was already
-    /// projected by the select list, so this hidden duplicate exists only to
-    /// bind the spec's reference during resolution. Go resolves spec columns
-    /// in place (the `havingWindowAndOrderbyExprResolver` column arm maps them
-    /// without appending a field), so its window-stage projection never emits
-    /// such a row; `build_projection` skips them for the same result.
-    pub window_spec_column: bool,
+    /// Go `AuxiliaryColInOrderBy`: a hidden source column an ORDER BY item
+    /// reads outside any aggregate.
+    pub auxiliary_col_in_order_by: bool,
 }
 
 /// Go `PlanBuilder.currentBlockExpand` / `outerBlockExpand`, narrowed to the
@@ -573,10 +497,6 @@ fn index_merge_hints_from_plan(plan: &tidb_hint::PlanHints) -> Vec<IndexMergeHin
 /// Go `schemaTableKey` (`planbuilder.go`), the recursion guard's key.
 pub type SchemaTableKey = (String, String);
 
-/// Go `PlanBuilder` (`planbuilder.go:219`), on the SELECT path.
-///
-/// The dropped fields are listed in this module's narrowings, each with the
-/// reason it is absent rather than empty.
 /// Which separately evaluated subquery Go's `handleScalarSubquery` /
 /// `handleExistSubquery` tail is lowering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2721,392 +2641,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         }
     }
 
-    /// Go `expressionRewriter.buildSubquery` plus
-    /// `handleScalarSubquery`, integrated into the SELECT builder. Each
-    /// scalar subquery is planned with the current plan as its enclosing
-    /// scope, replaced by the Apply output column, and the resulting logical
-    /// Apply becomes the next expression sibling's input. `markers` bind what
-    /// the caller already took out of `expr` (aggregates, hidden ORDER BY
-    /// columns, window results).
-    fn lower_scalar_subqueries(
-        &mut self,
-        plan: LogicalPlan,
-        expr: &mut Cow<'_, Expr>,
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-    ) -> Result<(LogicalPlan, bool), PlanError> {
-        self.lower_scalar_subqueries_below(plan, expr, markers, false)
-    }
-
-    /// [`Self::lower_scalar_subqueries`]; `below_expression` says that `expr`
-    /// is an operand, so no `IN` in it decides a filter by itself.
-    fn lower_scalar_subqueries_below(
-        &mut self,
-        plan: LogicalPlan,
-        expr: &mut Cow<'_, Expr>,
-        caller_markers: &BTreeMap<MarkerKind, Vec<Column>>,
-        below_expression: bool,
-    ) -> Result<(LogicalPlan, bool), PlanError> {
-        // An expression without a subquery has nothing to lower.
-        if !window::has_subquery(expr) {
-            return Ok((plan, false));
-        }
-        struct Lowerer<'builder, 'plan, S: TableSource> {
-            builder: &'builder mut PlanBuilder<'plan, S>,
-            plan: Option<LogicalPlan>,
-            error: Option<PlanError>,
-            changed: bool,
-            /// Go `er.astNodeStack`, reduced to whether each expression on
-            /// the way down is a parenthesis or an `AND`/`OR` (`.0`), and
-            /// whether it keeps its argument in observable state (`.1`, Go
-            /// `enterMaskingStateWrite`).
-            connectives: Vec<(bool, bool)>,
-            markers: &'builder BTreeMap<MarkerKind, Vec<Column>>,
-        }
-
-        impl<S: TableSource> tidb_ast::Visitor for Lowerer<'_, '_, S> {
-            fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-                if self.error.is_some() {
-                    return true;
-                }
-                let Some(expr) = node.downcast_mut::<Expr>() else {
-                    return false;
-                };
-                let connective = matches!(
-                    expr,
-                    Expr::Paren(_) | Expr::Binary(tidb_ast::BinaryOp::LogicAnd | tidb_ast::BinaryOp::LogicOr, ..)
-                );
-                // Go `enterMaskingStateWrite`: "A scalar subquery in the
-                // argument is a stored value and masks its own result, as in
-                // SET and DO."
-                let state_write = match expr {
-                    Expr::Assign { .. } => true,
-                    Expr::Func { name, args, .. } => {
-                        !args.is_empty()
-                            && crate::expression_rewriter::leave::masking_state_write_func_args(name).is_some()
-                    }
-                    _ => false,
-                };
-                if state_write {
-                    self.builder.mask_scalar_subquery_value += 1;
-                }
-                self.connectives.push((connective, state_write));
-                // Go's `expressionRewriter` lowers a direct subquery, a
-                // quantified comparison, an IN, and an EXISTS into an Apply or
-                // semi-join. A SELECT field reaches all four here; the filter
-                // clauses use [`PlanBuilder::lower_filter_subquery`].
-                enum Form {
-                    Scalar,
-                    Compare {
-                        op: tidb_ast::BinaryOp,
-                        left: Box<Expr>,
-                        all: bool,
-                    },
-                    In {
-                        left: Box<Expr>,
-                        not: bool,
-                    },
-                    Exists {
-                        not: bool,
-                    },
-                }
-                // Go's two outcomes for a handled subquery: the Apply-bearing
-                // plan with its result column on `ctxStack`, or the folded
-                // constant Go pushes instead when it evaluates the child
-                // itself. The outer plan is carried in both.
-                enum Lowered {
-                    Applied(LogicalPlan),
-                    Evaluated {
-                        outer: LogicalPlan,
-                        value: Expression,
-                    },
-                }
-                let (query, form) = match expr {
-                    _ if expr.in_subquery().is_some() => {
-                        let (left, subquery, not) = expr.in_subquery().expect("just matched");
-                        ((**subquery).clone(), Form::In { left: left.clone(), not })
-                    }
-                    Expr::Subquery(query) => ((**query).clone(), Form::Scalar),
-                    Expr::CompareSubquery {
-                        op,
-                        left,
-                        all,
-                        subquery,
-                    } => (
-                        (**subquery).clone(),
-                        Form::Compare {
-                            op: *op,
-                            left: left.clone(),
-                            all: *all,
-                        },
-                    ),
-                    Expr::Exists { subquery, not } => {
-                        ((**subquery).clone(), Form::Exists { not: *not })
-                    }
-                    _ => return false,
-                };
-                let Some(mut outer) = self.plan.take() else {
-                    self.error = Some(PlanError::internal("subquery lowering lost its outer plan"));
-                    return true;
-                };
-                // The comparison/IN handlers take their left operand already
-                // rewritten, so build it before the rewriter borrows the
-                // builder. Go visits that operand with the same rewriter
-                // first, so a subquery inside it is lowered against the
-                // enclosing plan before the quantified one
-                // (`(select c1 from t2 limit 1) = any (select c1 from t1)`).
-                let rewritten_left = match &form {
-                    Form::Compare { left, .. } | Form::In { left, .. } => {
-                        match self.builder.rewrite_quantified_left(outer, left, self.markers) {
-                            Ok((lowered, left)) => {
-                                outer = lowered;
-                                Some(left)
-                            }
-                            Err(error) => {
-                                self.error = Some(error);
-                                return true;
-                            }
-                        }
-                    }
-                    Form::Scalar | Form::Exists { .. } => None,
-                };
-                let subquery_ctx = match &form {
-                    Form::Scalar => SubQueryCtx::Scalar,
-                    Form::Compare { .. } => SubQueryCtx::Compare,
-                    Form::In { .. } => SubQueryCtx::In,
-                    Form::Exists { .. } => SubQueryCtx::Exists,
-                };
-                let (inner, hint_flags) =
-                    match self
-                        .builder
-                        .build_expression_subquery(&outer, &query, subquery_ctx)
-                    {
-                        Ok((inner, hint_flags)) => (inner, hint_flags),
-                        Err(error) => {
-                            self.error = Some(error);
-                            return true;
-                        }
-                    };
-                // Go `handleScalarSubquery` / `maskSubqueryResult`.
-                let masked = match &form {
-                    Form::Scalar => self.builder.mask_scalar_subquery(inner, &outer),
-                    Form::Compare { .. } | Form::In { .. } => self.builder.mask_subquery_result(inner, &outer),
-                    Form::Exists { .. } => Ok(inner),
-                };
-                let inner = match masked {
-                    Ok(inner) => inner,
-                    Err(error) => {
-                        self.error = Some(error);
-                        return true;
-                    }
-                };
-                let mut rewriter = self.builder.expression_rewriter();
-                rewriter.as_scalar = true;
-                let lowered = match form {
-                    Form::Scalar => {
-                        match rewriter.handle_scalar_subquery(outer, inner, hint_flags) {
-                            Ok(ScalarSubqueryOutcome::Applied(plan)) => Lowered::Applied(plan),
-                            Ok(ScalarSubqueryOutcome::EvaluateSeparately { outer, inner }) => {
-                                match self.builder.evaluate_subquery(
-                                    &inner,
-                                    SubqueryKind::Scalar,
-                                    false,
-                                ) {
-                                    Ok(value) => Lowered::Evaluated { outer, value },
-                                    Err(error) => {
-                                        self.error = Some(error);
-                                        return true;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                self.error = Some(error.into());
-                                return true;
-                            }
-                        }
-                    }
-                    Form::Compare { op, all, .. } => {
-                        let left = rewritten_left.expect("comparison left rewritten");
-                        let Some(op) = compare_op_from_binary(op) else {
-                            self.error = Some(PlanError::internal(
-                                "invalid quantified comparison operator",
-                            ));
-                            return true;
-                        };
-                        rewriter.ctx_stack_append(left.clone(), FieldName::default());
-                        match rewriter
-                            .handle_compare_subquery(outer, &left, inner, op, all, hint_flags)
-                        {
-                            Ok(plan) => Lowered::Applied(plan),
-                            Err(error) => {
-                                self.error = Some(error.into());
-                                return true;
-                            }
-                        }
-                    }
-                    Form::In { not, .. } => {
-                        let left = rewritten_left.expect("IN left rewritten");
-                        rewriter.ctx_stack_append(left.clone(), FieldName::default());
-                        // Go `canTreatInSubqueryAsExistsForFilter`: in a
-                        // WHERE/HAVING chain of only `AND`/`OR`/parentheses the
-                        // `IN` behaves like `EXISTS` for the filter.
-                        let treat_as_exists = matches!(
-                            self.builder.cur_clause,
-                            ClauseCode::Where | ClauseCode::Having
-                        ) && self
-                            .connectives
-                            .split_last()
-                            .is_some_and(|(_, ancestors)| ancestors.iter().all(|c| c.0));
-                        match rewriter.handle_in_subquery(
-                            outer,
-                            &left,
-                            inner,
-                            not,
-                            true,
-                            hint_flags,
-                            treat_as_exists,
-                        ) {
-                            Ok(plan) => Lowered::Applied(plan),
-                            Err(error) => {
-                                self.error = Some(error.into());
-                                return true;
-                            }
-                        }
-                    }
-                    Form::Exists { not } => {
-                        match rewriter.handle_exist_subquery(outer, inner, not, hint_flags) {
-                            Ok(ScalarSubqueryOutcome::Applied(plan)) => Lowered::Applied(plan),
-                            Ok(ScalarSubqueryOutcome::EvaluateSeparately { outer, inner }) => {
-                                match self.builder.evaluate_subquery(
-                                    &inner,
-                                    SubqueryKind::Exists,
-                                    not,
-                                ) {
-                                    Ok(value) => Lowered::Evaluated { outer, value },
-                                    Err(error) => {
-                                        self.error = Some(error);
-                                        return true;
-                                    }
-                                }
-                            }
-                            Err(error) => {
-                                self.error = Some(error.into());
-                                return true;
-                            }
-                        }
-                    }
-                };
-                let (applied, evaluated) = match lowered {
-                    Lowered::Applied(plan) => (plan, None),
-                    Lowered::Evaluated { outer, value } => (outer, Some(value)),
-                };
-                if let Some(value) = evaluated {
-                    // Go `er.ctxStackAppend(newCols[0], types.EmptyName)`: the
-                    // folded constant IS the expression. Publish it under a
-                    // `#const#N` marker so the enclosing predicate's rewrite
-                    // resolves it through [`PlanScopeResolver`] exactly like a
-                    // column marker resolves to the Apply output.
-                    // The rewriter's hint warnings flush on drop, before the
-                    // builder is written.
-                    drop(rewriter);
-                    let index = self.builder.subquery_constants.len();
-                    self.builder.subquery_constants.push(value);
-                    *expr = PlanMarker::new(MarkerKind::Constant, index).as_expr();
-                    self.plan = Some(applied);
-                    self.changed = true;
-                    return true;
-                }
-                // Go `handleScalarSubquery` publishes the Apply's last column,
-                // or -- for a subquery of several columns -- `row(...)` over
-                // the inner columns, which the enclosing predicate compares
-                // as a row.
-                let columns = match rewriter.ctx_stack.pop() {
-                    Some(Expression::Column(column)) => vec![column],
-                    Some(Expression::ScalarFunction(row))
-                        if row.func_name.lowercase() == "row"
-                            && row
-                                .args
-                                .iter()
-                                .all(|arg| matches!(arg, Expression::Column(_))) =>
-                    {
-                        row.into_inner()
-                            .args
-                            .into_iter()
-                            .filter_map(|arg| match arg {
-                                Expression::Column(column) => Some(column),
-                                _ => None,
-                            })
-                            .collect()
-                    }
-                    _ => {
-                        self.error = Some(PlanError::internal(
-                            "subquery lowering did not publish its result column",
-                        ));
-                        return true;
-                    }
-                };
-                let mut markers = Vec::with_capacity(columns.len());
-                for column in &columns {
-                    let Some(index) = applied.schema().and_then(|schema| {
-                        schema
-                            .columns
-                            .iter()
-                            .position(|candidate| candidate.unique_id == column.unique_id)
-                    }) else {
-                        self.error = Some(PlanError::internal(
-                            "subquery result is absent from its schema",
-                        ));
-                        return true;
-                    };
-                    markers.push(PlanMarker::new(MarkerKind::Column, index).as_expr());
-                }
-                *expr = if markers.len() == 1 {
-                    markers.pop().expect("one marker")
-                } else {
-                    tidb_ast::Expr::Row(markers)
-                };
-                self.plan = Some(applied);
-                self.changed = true;
-                true
-            }
-
-            fn leave(&mut self, node: &mut dyn std::any::Any) -> bool {
-                if node.is::<Expr>() {
-                    if self.connectives.pop().is_some_and(|(_, state_write)| state_write) {
-                        self.builder.mask_scalar_subquery_value -= 1;
-                    }
-                }
-                true
-            }
-        }
-
-        let mut connectives = Vec::with_capacity(16);
-        if below_expression {
-            connectives.push((false, false));
-        }
-        let mut lowerer = Lowerer {
-            builder: self,
-            plan: Some(plan),
-            error: None,
-            changed: false,
-            connectives,
-            markers: caller_markers,
-        };
-        let value_ctx = lowerer.builder.mask_scalar_subquery_value;
-        use tidb_ast::Visitable as _;
-        expr.to_mut().accept(&mut lowerer);
-        // A failed lowering stops entering expressions it still leaves.
-        lowerer.builder.mask_scalar_subquery_value = value_ctx;
-        if let Some(error) = lowerer.error {
-            return Err(error);
-        }
-        Ok((
-            lowerer
-                .plan
-                .expect("scalar-subquery lowering retains an outer plan"),
-            lowerer.changed,
-        ))
-    }
-
     /// Go `getInsertColExpr`'s default arm (`planbuilder.go:4307`): an
     /// INSERT value rewritten over Go's `mockTablePlan`, a dual carrying the
     /// target table's `schema` and `names` -- or over a fresh, column-less
@@ -3305,87 +2839,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         let rewritten = self.rewrite_operand_with_plan(&left, &outer, &markers)?;
         Ok((outer, rewritten))
     }
-
-    /// Go's filter-context arms of `expressionRewriter.Enter`: a direct
-    /// quantified, IN, or EXISTS predicate replaces the outer plan with the
-    /// semi-apply/join produced by the corresponding handler.
-    fn lower_filter_subquery(
-        &mut self,
-        outer: LogicalPlan,
-        expression: &Expr,
-        markers: &BTreeMap<MarkerKind, Vec<Column>>,
-        conditions: &mut Vec<Expression>,
-    ) -> Result<(LogicalPlan, bool), PlanError> {
-        if let Some((left, subquery, not)) = expression.in_subquery() {
-            let (outer, left) = self.rewrite_quantified_left(outer, left, markers)?;
-            let (inner, hint_flags) =
-                self.build_expression_subquery(&outer, subquery, SubQueryCtx::In)?;
-            let inner = self.mask_subquery_result(inner, &outer)?;
-            let mut rewriter = self.expression_rewriter();
-            rewriter.ctx_stack_append(left.clone(), FieldName::default());
-            let plan = rewriter.handle_in_subquery(outer, &left, inner, not, false, hint_flags, true)?;
-            return Ok((plan, true));
-        }
-        match expression {
-            Expr::CompareSubquery {
-                op,
-                left,
-                all,
-                subquery,
-            } => {
-                let (outer, left) = self.rewrite_quantified_left(outer, left, markers)?;
-                let (inner, hint_flags) =
-                    self.build_expression_subquery(&outer, subquery, SubQueryCtx::Compare)?;
-                let inner = self.mask_subquery_result(inner, &outer)?;
-                let op = match op {
-                    tidb_ast::BinaryOp::Eq => CompareOp::Eq,
-                    tidb_ast::BinaryOp::NullEq => CompareOp::NullEq,
-                    tidb_ast::BinaryOp::Ge => CompareOp::Ge,
-                    tidb_ast::BinaryOp::Gt => CompareOp::Gt,
-                    tidb_ast::BinaryOp::Le => CompareOp::Le,
-                    tidb_ast::BinaryOp::Lt => CompareOp::Lt,
-                    tidb_ast::BinaryOp::Ne => CompareOp::Ne,
-                    _ => {
-                        return Err(PlanError::internal(
-                            "invalid quantified comparison operator",
-                        ))
-                    }
-                };
-                let mut rewriter = self.expression_rewriter();
-                rewriter.as_scalar = false;
-                rewriter.ctx_stack_append(left.clone(), FieldName::default());
-                let plan =
-                    rewriter.handle_compare_subquery(outer, &left, inner, op, *all, hint_flags)?;
-                // Go's = ANY / != ALL handlers force scalar mode and publish
-                // an auxiliary boolean. buildSelection must still filter it.
-                if rewriter.as_scalar {
-                    let condition = rewriter.ctx_stack.pop().ok_or_else(|| {
-                        PlanError::internal("quantified subquery did not publish its predicate")
-                    })?;
-                    conditions.push(condition);
-                }
-                Ok((plan, true))
-            }
-            Expr::Exists { subquery, not } => {
-                let (inner, hint_flags) =
-                    self.build_expression_subquery(&outer, subquery, SubQueryCtx::Exists)?;
-                let mut rewriter = self.expression_rewriter();
-                rewriter.as_scalar = false;
-                match rewriter.handle_exist_subquery(outer, inner, *not, hint_flags)? {
-                    ScalarSubqueryOutcome::Applied(plan) => Ok((plan, true)),
-                    ScalarSubqueryOutcome::EvaluateSeparately { outer, inner } => {
-                        // Go pushes the evaluated 1/0 (or, under non-eval
-                        // EXPLAIN, the `ScalarSubQueryExpr`) onto `ctxStack`;
-                        // `buildSelection` folds a constant only after every
-                        // conjunct is rewritten (`logical_plan_builder.go:1386`).
-                        conditions.push(self.evaluate_subquery(&inner, SubqueryKind::Exists, *not)?);
-                        Ok((outer, true))
-                    }
-                }
-            }
-            _ => Ok((outer, false)),
-        }
-    }
 }
 
 // ***** the SELECT spine *****
@@ -3567,49 +3020,55 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
     }
 
-    /// Go master `checkLockClauseTables`' `checkMViewLockTarget`: a locking
-    /// SELECT refuses a materialized view, its log or its shadow table among
-    /// its lock targets -- the `OF` targets it resolves, else every table
+    /// Go `checkLockClauseTables`: binds each `OF` target to the table of the
+    /// FROM clause it names, and refuses a materialized view, its log or its
+    /// shadow table among the lock targets -- the bound ones, else every table
     /// the SELECT itself reads (not a derived table's or a CTE body's).
-    /// An `OF` target that names no table is left to the lock build's
-    /// unknown-table error, which Go raises first.
-    fn check_lock_clause_mview_targets(&self, select: &SelectStmt) -> Result<(), PlanError> {
-        let (Some(_), Some(from)) = (&select.lock, &select.from) else {
-            return Ok(());
+    fn check_lock_clause_tables<'t>(&self, select: &'t SelectStmt) -> Result<Vec<&'t TableRef>, PlanError> {
+        let Some(lock) = &select.lock else {
+            return Ok(Vec::new());
         };
         let mut refs = Vec::new();
-        update::collect_tables(&from.left, &mut refs);
-        if let Some(right) = &from.right {
-            update::collect_tables(right, &mut refs);
+        for node in select.from.iter().flat_map(|from| std::iter::once(&from.left).chain(from.right.as_ref())) {
+            update::collect_tables(node, &mut refs);
         }
-        // A reference's table, none for a CTE.
-        let info_of = |table: &TableRef| {
-            self.resolve_ctx.read().table_name(table).and_then(|named| named.table_info.clone())
-        };
-        let check = |info: &Option<tidb_model::GoShared<tidb_model::TableInfo>>, name: &str| match info {
-            Some(info) => crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), name, "SELECT"),
-            None => Ok(()),
-        };
-        let check_all = || {
-            refs.iter()
-                .try_for_each(|table| check(&info_of(table), table.name.last().map_or("", |part| part.as_str())))
-        };
-        let of = &select.lock.as_ref().expect("a locking SELECT").of;
-        if of.is_empty() {
-            return check_all();
-        }
-        let mut targets = Vec::with_capacity(of.len());
-        for target in of {
-            let Some((table, _)) = self.lock_target(&refs, target) else {
-                return Ok(());
+        let mut targets = Vec::with_capacity(lock.of.len());
+        let mut warned = BTreeSet::new();
+        for target in &lock.of {
+            let Some((table, compatible)) = self.lock_target(&refs, target) else {
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_UNKNOWN_TABLE
+                        .gen_with_stack_by_args(&[target.join(".").into(), "locking clause".into()]),
+                ));
             };
-            targets.push((info_of(table), target.last().map_or("", |part| part.as_str())));
+            if let (true, Some(alias)) = (compatible, &table.alias) {
+                if warned.insert((tidb_hack::go_to_lower(&target.join(".")), tidb_hack::go_to_lower(alias))) {
+                    self.ctx.append_warning(1105, &format!(
+                        "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit.",
+                    ));
+                }
+            }
+            targets.push(table);
         }
-        targets.iter().try_for_each(|(info, name)| check(info, name))?;
-        if targets.iter().all(|(info, _)| info.is_none()) {
-            return check_all();
+        // Whether `table` is resolved: a CTE reference is not.
+        let check_mview_lock_target = |table: &TableRef, name: &tidb_ast::NamePath| {
+            let Some(info) = self.resolve_ctx.read().table_name(table).and_then(|named| named.table_info.clone()) else {
+                return Ok(false);
+            };
+            let name = name.last().map_or("", |part| part.as_str());
+            crate::util::check_mview_updatable(&crate::util::MViewSessionVars::of(self.ctx), &info.read(), name, "SELECT")?;
+            Ok::<_, PlanError>(true)
+        };
+        let mut has_resolved_lock_target = false;
+        for (table, name) in targets.iter().zip(&lock.of) {
+            has_resolved_lock_target |= check_mview_lock_target(table, name)?;
         }
-        Ok(())
+        if !has_resolved_lock_target {
+            for table in &refs {
+                check_mview_lock_target(table, &table.name)?;
+            }
+        }
+        Ok(targets)
     }
 
     /// Go `resolveCtx.AddTableName`.
@@ -4770,7 +4229,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             fields.push(ProjectionField {
                 default_name: None,
                 auxiliary_col_in_agg: false,
-                window_spec_column: false,
+                auxiliary_col_in_order_by: false,
                 expr: Expr::Column(path),
                 column_reference: true,
                 alias: None,
@@ -4846,7 +4305,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         fields, index, expr,
                     )),
                     auxiliary_col_in_agg: false,
-                    window_spec_column: false,
+                    auxiliary_col_in_order_by: false,
                     expr: expr.clone(),
                     column_reference: matches!(
                         inner_from_parentheses_and_unary_plus(expr),
@@ -4910,7 +4369,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         fields, index, expr,
                     )),
                     auxiliary_col_in_agg: false,
-                    window_spec_column: false,
+                    auxiliary_col_in_order_by: false,
                     expr: expr.clone(),
                     column_reference: matches!(
                         inner_from_parentheses_and_unary_plus(expr),
@@ -4935,12 +4394,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// the caller ([`Self::resolve_order_by`]) that appends the hidden fields
     /// past it.
     ///
-    /// `order_by_range` is the `[from, to)` slice of fields
-    /// [`Self::resolve_order_by`] appended. Go resolves those with its
-    /// dedicated `orderByResolver` (`curClause = orderByClause`), so an
-    /// unknown name there is reported `in 'order clause'` rather than
-    /// `in 'field list'`.
-    ///
     /// `consider_window`: `buildSelect` builds the projection a second time
     /// once the window operators exist. `expand_generate_column` is set when
     /// the SELECT has an ORDER BY.
@@ -4953,7 +4406,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         plan: LogicalPlan,
         fields: &[ProjectionField],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
-        order_by_range: Option<(usize, usize)>,
         consider_window: bool,
         expand_generate_column: bool,
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
@@ -4968,7 +4420,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             plan,
             fields,
             markers,
-            order_by_range,
             consider_window,
             expand_generate_column,
         );
@@ -4982,7 +4433,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         plan: LogicalPlan,
         fields: &[ProjectionField],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
-        order_by_range: Option<(usize, usize)>,
         consider_window: bool,
         expand_generate_column: bool,
     ) -> Result<(LogicalPlan, Vec<Expression>), PlanError> {
@@ -4997,19 +4447,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let mut projection_columns = Vec::with_capacity(fields.len());
         let mut projection_names = Vec::with_capacity(fields.len());
         for (field_index, field) in fields.iter().enumerate() {
-            self.cur_clause = match order_by_range {
-                Some((from, to)) if (from..to).contains(&field_index) => ClauseCode::OrderBy,
-                _ => self.select_list_clause,
-            };
+            self.cur_clause = self.select_list_clause;
             // `:1786` "When `considerWindow` is true, all the non-window fields
             // have been built, so we just use the schema columns": the child's
             // column at the same index. Go tests `ast.HasWindowFlag`; the
             // window stage has replaced each call with a marker.
             if consider_window {
-                // Go never appends a field for a window SPEC's column.
-                if field.window_spec_column {
-                    continue;
-                }
                 if !window::expr_carries_window_marker(&field.expr) {
                     let mut column = plan
                         .schema()
@@ -5143,7 +4586,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // "delay the only-full-group-by-check in create view statement to
         // later query."
         if !self.is_create_view && self.ctx.new_only_full_group_by_check() && self.ctx.only_full_group_by() {
-            projection_group_check::check(self.ctx, self.column_ids, &mut projection, fields, order_by_range)?;
+            projection_group_check::check(self.ctx, self.column_ids, &mut projection, fields)?;
         }
         Ok((LogicalPlan::Projection(Box::new(projection)), exprs))
     }
@@ -5688,23 +5131,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildSelect` past its `WITH` prologue: the FROM / WHERE /
     /// GROUP BY / SELECT / HAVING / ORDER BY / LIMIT spine itself.
     fn build_select_body(&mut self, select: &SelectStmt) -> Result<(LogicalPlan, u64), PlanError> {
-        // `:4392` the recursive-CTE guard for the window stage, which Go makes
-        // BEFORE `resolveWindowFunction` — see [`window`] for the rest.
-        let has_window_func_field = window::detect_select_window(select);
-        if (has_window_func_field || !select.windows.is_empty())
-            && self.building_recursive_part_for_cte
-        {
-            return Err(PlanError::from(
-                tidb_plannererrors::ERR_CTERECURSIVE_FORBIDS_AGGREGATION
-                    .fast_gen_by_args(&[(self.gen_cte_table_name_for_error()).into()]),
-            ));
-        }
-
         // `:4342` FROM.
         // `buildTableRefs` (`:420`) is the FROM clause's own entry point; the
         // `None` arm is its `buildTableDual`.
         let mut plan = self.build_table_refs(select.from.as_ref())?;
-        self.check_lock_clause_mview_targets(select)?;
+        let lock_targets = self.check_lock_clause_tables(select)?;
         let (_, source_names) = snapshot_schema_and_names(&plan);
 
         // `:4348` `unfoldWildStar`, then `:4360` `resolveGbyExprs` — GROUP BY
@@ -5741,28 +5172,40 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             self.rewrite_gby_exprs_with_plan(&gby_exprs, plan, &markers)?;
         plan = gby_plan;
 
-        // `:4405` resolveHavingAndOrderBy: HAVING first (it may append
-        // auxiliary aggregate fields the ORDER BY half then sees), then
-        // `:4414` resolveCorrelatedAggregates.
-        let mut having = select.having.clone();
-        let having_aggs = match having.as_mut() {
-            Some(having) => {
-                self.resolve_having(&plan, having, &mut fields, &gby_exprs)?
-            }
-            None => Vec::new(),
-        };
+        // `:4392` "Some SQL statements define WINDOW but do not use them. But we
+        // also need to check the window specification list."
+        let has_window_func_field = window::detect_select_window(select);
+        let mut windows = select.windows.clone();
         let mut order_items: Vec<tidb_ast::OrderItem> = select.order_by.clone();
-        // Go `resolveHavingAndOrderBy`: "fetch correlated column from sub-query
-        // item in order-by clause". An item that only contains a subquery gets
-        // none, so what that one reads must be in the select list.
+        if has_window_func_field || !windows.is_empty() {
+            if self.building_recursive_part_for_cte {
+                return Err(PlanError::from(
+                    tidb_plannererrors::ERR_CTERECURSIVE_FORBIDS_AGGREGATION
+                        .fast_gen_by_args(&[(self.gen_cte_table_name_for_error()).into()]),
+                ));
+            }
+            // Resolving leaves markers where the window functions were.
+            let subqueries = window::window_subqueries(&fields, &windows, &order_items);
+            self.resolve_window_function(&plan, &mut windows, &mut order_items, &mut fields)?;
+            let columns = self.subquery_outer_columns(&plan, &subqueries?)?;
+            window::append_auxiliary_fields(&mut fields, &columns);
+        }
+
+        // `:4405` resolveHavingAndOrderBy, then `:4414`
+        // resolveCorrelatedAggregates.
+        let mut having = select.having.clone();
+        let having_from = fields.len();
+        if let Some(having) = having.as_mut() {
+            self.resolve_having(&plan, having, &mut fields, &gby_exprs)?;
+        }
+        let order_by_from = fields.len();
+        self.resolve_order_by(&plan, &mut order_items, &mut fields)?;
+        let order_by_to = fields.len();
+        // "This part is used to fetch correlated column from sub-query item in
+        // order-by clause": an item that only holds a subquery gets no field,
+        // so what that one reads must be in the select list.
         let order_by_columns = self.order_by_subquery_columns(&plan, &order_items)?;
-        // Go `resolveWindowFunction`'s `appendAuxiliaryFieldsForSubqueries`,
-        // whose fields are appended with that pass's others below.
-        let subquery_columns = if has_window_func_field || !select.windows.is_empty() {
-            self.subquery_outer_columns(&plan, &fields, &select.windows, &order_items)?
-        } else {
-            Vec::new()
-        };
+        window::append_auxiliary_fields(&mut fields, &order_by_columns);
         // Go `correlatedAggMap`: each lifted aggregate's auxiliary field, by
         // its `correlatedAggMapper` slot.
         let correlated_agg_base = self.correlated_agg_columns.len();
@@ -5775,18 +5218,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             &plan.schema_shared().cloned().unwrap_or_default(),
         )?;
         let correlated_agg_fields = correlated_agg_from..fields.len();
-        // 6a's ORDER BY half, which appends its own hidden fields past the
-        // select list. Go resolves them with `orderByResolver`, so record the
-        // slice they occupy and build it with the OrderBy clause.
-        let order_by_from = fields.len();
-        let order_by = self.resolve_order_by(&plan, &order_items, &mut fields)?;
-        let order_by_to = fields.len();
-        window::append_auxiliary_fields(&mut fields, &order_by_columns);
-        let mut windows = select.windows.clone();
-        if has_window_func_field || !windows.is_empty() {
-            self.resolve_window_function(&plan, &mut windows, &mut fields)?;
-            window::append_auxiliary_fields(&mut fields, &subquery_columns);
-        }
         // Go's `oldLen`, the third result of `buildProjection` (`:1767`): the
         // select list WITHOUT the auxiliary fields every resolver above
         // appended. `:4620`'s trailing projection trims back to it. Auxiliary
@@ -5805,49 +5236,20 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
 
         if let Some(lock) = &select.lock {
-            plan = self.build_select_lock(plan, lock.into())?;
             if lock.of.is_empty() {
                 if let Some(from) = &select.from {
                     self.append_lock_visits_for_from(from);
                 }
             }
-            if !lock.of.is_empty() {
-                let mut refs = Vec::new();
-                for node in select.from.iter().flat_map(|from| std::iter::once(&from.left).chain(from.right.as_ref())) {
-                    update::collect_tables(node, &mut refs);
-                }
-                // Go `StmtCtx.LockTableIDs`.
-                let mut table_ids = std::collections::BTreeSet::new();
-                let mut warned = std::collections::BTreeSet::new();
-                for target in &lock.of {
-                    let Some((table, compatible)) = self.lock_target(&refs, target) else {
-                        return Err(PlanError::from(
-                            tidb_plannererrors::ERR_UNKNOWN_TABLE
-                                .gen_with_stack_by_args(&[
-                                    (target.join(".")).into(),
-                                    "locking clause".into(),
-                                ]),
-                        ));
-                    };
-                    if let (true, Some(alias)) = (compatible, &table.alias) {
-                        if warned.insert((target.clone(), tidb_hack::go_to_lower(alias))) {
-                            self.ctx.append_warning(1105, &format!(
-                                "FOR UPDATE OF references the base table name while the table is aliased. Use the alias '{alias}' in OF to make the lock target explicit.",
-                            ));
-                        }
-                    }
-                    // "CTE has no *model.HintedTable, we need to skip it."
-                    table_ids.extend(self.append_lock_visit_for(table));
-                }
-                // "empty for lock all tables"
-                if !table_ids.is_empty() {
-                    let LogicalPlan::Lock(operator) = &mut plan else {
-                        unreachable!()
-                    };
-                    operator
-                        .tbl_id2_handle
-                        .retain(|id, _| table_ids.contains(id));
-                }
+            // Go `StmtCtx.LockTableIDs`: "CTE has no *model.HintedTable, we
+            // need to skip it."
+            let table_ids: BTreeSet<i64> =
+                lock_targets.into_iter().filter_map(|table| self.append_lock_visit_for(table)).collect();
+            plan = self.build_select_lock(plan, lock.into())?;
+            // "If `LockTableIDs` map is empty, it will lock all records from
+            // all tables."
+            if let (false, LogicalPlan::Lock(operator)) = (table_ids.is_empty(), &mut plan) {
+                operator.tbl_id2_handle.retain(|id, _| table_ids.contains(id));
             }
         }
         // A derived SELECT does not expose its base-table handles to its
@@ -5859,7 +5261,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // anywhere in the select list, HAVING or ORDER BY", which after the
         // resolutions above is exactly "some clause produced an aggregate or a
         // GROUP BY was written".
-        let mut select_aggs = self.extract_agg_funcs_in_select_fields(&mut fields);
+        let mut agg_funcs = self.extract_agg_funcs_in_select_fields(&mut fields);
         // Each lifted aggregate's position in `aggFuncList`: its auxiliary
         // field now holds the `#agg#k` marker extraction bound.
         let correlated_agg_slots: Vec<(usize, usize)> = correlated_agg_fields
@@ -5878,50 +5280,21 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             })
             .collect();
         let has_agg =
-            !select_aggs.is_empty() || !having_aggs.is_empty() || !select.group_by.is_empty();
+            !agg_funcs.is_empty() || !select.group_by.is_empty();
         if has_agg && self.building_recursive_part_for_cte {
             return Err(PlanError::from(
                 tidb_plannererrors::ERR_CTERECURSIVE_FORBIDS_AGGREGATION
                     .fast_gen_by_args(&[(self.gen_cte_table_name_for_error()).into()]),
             ));
         }
-        let mut having_field_base = fields.len();
         if has_agg {
-            // `agg_funcs` is Go's `aggFuncList`, and the marker index of every
-            // substitution above is a position in it: the select-list
-            // extractor numbered from 0, and HAVING's aggregates follow.
-            let having_offset = select_aggs.len();
-            let agg_funcs: Vec<Expr> = {
-                select_aggs.extend(having_aggs.iter().cloned());
-                // Go builds an aggregate's arguments before
-                // `correlatedAggMapper` holds this block's: a subquery there
-                // evaluates its aggregates itself.
-                for agg in &mut select_aggs {
-                    if agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0 {
-                        self.restore_correlated_aggs(agg, correlated_agg_base);
-                    }
+            // Go builds an aggregate's arguments before `correlatedAggMapper`
+            // holds this block's: a subquery there evaluates its aggregates
+            // itself.
+            for agg in &mut agg_funcs {
+                if agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0 {
+                    self.restore_correlated_aggs(agg, correlated_agg_base);
                 }
-                select_aggs
-            };
-            // Go `havingWindowAndOrderbyExprResolver.Leave` (`:2788`) appends
-            // one AUXILIARY `sel_agg_<n>` field per HAVING aggregate, so that
-            // the PROJECTION computes it and the Selection above can read it
-            // as a column. The field's expression is the `#agg#k` marker the
-            // aggregation just bound, which is the same node Go's `havingMap`
-            // pointed at.
-            having_field_base = fields.len();
-            for (index, _) in having_aggs.iter().enumerate() {
-                let position = fields.len();
-                fields.push(ProjectionField {
-                    default_name: None,
-                    auxiliary_col_in_agg: false,
-                    window_spec_column: false,
-                    expr: PlanMarker::new(MarkerKind::Agg, having_offset + index).as_expr(),
-                    column_reference: false,
-                    alias: Some(format!("sel_agg_{position}")),
-                    text: None,
-                    hidden: true,
-                });
             }
 
             let mut group_by_items = group_by_items;
@@ -5932,35 +5305,25 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 plan = expanded;
                 group_by_items = new_items;
             }
-            // Go `havingMap` / `orderMap`: an aggregate only HAVING uses, or
-            // only an ORDER BY auxiliary field holds, takes its arguments as
-            // that clause does; any other is a result. Only a scalar subquery
-            // in an argument reads the clause, so a statement without one
-            // computes none.
+            // Go `havingMap` / `orderMap`: an aggregate of HAVING's or of ORDER
+            // BY's own fields takes its arguments as that clause does; any
+            // other is a result. Only a scalar subquery in an argument reads
+            // the clause, so a statement without one computes none.
             let arg_clauses: Vec<ClauseCode> = if agg_funcs
                 .iter()
                 .any(|agg| agg.flags() & tidb_ast::FLAG_HAS_SUBQUERY != 0)
             {
-                let mut seen = vec![(false, false); having_offset];
-                for (position, field) in fields.iter_mut().enumerate().take(having_field_base) {
-                    let in_order = (order_by_from..order_by_to).contains(&position);
-                    aggregation::visit_exprs(&mut field.expr, &mut |node| {
-                        if let Some(index) = PlanMarker::index_of_kind(node, MarkerKind::Agg) {
-                            if let Some(seen) = seen.get_mut(index) {
-                                if in_order {
-                                    seen.0 = true;
-                                } else {
-                                    seen.1 = true;
-                                }
-                            }
+                let mut clauses = vec![ClauseCode::FieldList; agg_funcs.len()];
+                for (range, clause) in
+                    [(having_from..order_by_from, ClauseCode::Having), (order_by_from..order_by_to, ClauseCode::OrderBy)]
+                {
+                    for field in &fields[range] {
+                        if let Some(index) = PlanMarker::index_of_kind(&field.expr, MarkerKind::Agg) {
+                            clauses[index] = clause;
                         }
-                        false
-                    });
+                    }
                 }
-                seen.into_iter()
-                    .map(|(in_order, elsewhere)| if in_order && !elsewhere { ClauseCode::OrderBy } else { ClauseCode::FieldList })
-                    .chain(std::iter::repeat_n(ClauseCode::Having, agg_funcs.len() - having_offset))
-                    .collect()
+                clauses
             } else {
                 Vec::new()
             };
@@ -5983,11 +5346,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     *entry = tidb_expr::column::CorrelatedColumn::new(column.clone());
                 }
             }
-            // `Agg` is bound over the WHOLE list — the select list's markers
-            // index its head, and the auxiliary `sel_agg_<n>` fields appended
-            // above index its tail.
-            markers.insert(MarkerKind::Agg, columns.clone());
-            markers.insert(MarkerKind::Having, columns[having_offset..].to_vec());
+            markers.insert(MarkerKind::Agg, columns);
         }
 
         // `:4523` the projection.
@@ -5995,7 +5354,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             plan,
             &fields,
             &markers,
-            Some((order_by_from, order_by_to)),
             false,
             !select.order_by.is_empty(),
         )?;
@@ -6008,21 +5366,9 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             .unwrap_or_default();
         markers.insert(MarkerKind::Column, projection_columns.clone());
         markers.insert(MarkerKind::OrderBy, projection_columns.clone());
-        if has_agg {
-            // HAVING is built ABOVE the projection, so its aggregate markers
-            // must now name the projection column that carries each one; the
-            // auxiliary field the resolver appended IS that column.
-            let having_columns: Vec<Column> = (0..having_aggs.len())
-                .filter_map(|index| {
-                    let mut column = projection_columns.get(having_field_base + index).cloned()?;
-                    column.index = (having_field_base + index) as i64;
-                    Some(column)
-                })
-                .collect();
-            if having_columns.len() == having_aggs.len() {
-                markers.insert(MarkerKind::Having, having_columns);
-            }
-        }
+        // HAVING is built ABOVE the projection, so its aggregates are the
+        // projection's columns too.
+        markers.insert(MarkerKind::Having, projection_columns.clone());
 
         // `:4533` HAVING, as a Selection ABOVE the Projection — see
         // [`aggregation`]'s section 2.
@@ -6051,7 +5397,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             // projection."
             if has_window_func_field {
                 (plan, projection_exprs) =
-                    self.build_projection(plan, &fields, &markers, None, true, false)?;
+                    self.build_projection(plan, &fields, &markers, true, false)?;
                 let projection_columns = plan
                     .schema()
                     .map(|schema| schema.columns.clone())
@@ -6065,7 +5411,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         if select.distinct {
             plan = self.build_distinct(plan, old_len);
         }
-        if !order_by.is_empty() {
+        if !order_items.is_empty() {
             // Go `buildSelect`: "flag it if cte contain order by".
             self.mark_cte_recursive_forbidden_operator();
             // Go `buildSelect` (`logical_plan_builder.go:4583`): a derived
@@ -6077,21 +5423,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 || select.limit.is_some()
                 || !self.ctx.remove_orderby_in_subquery();
             if keep_order_by {
-                let items: Vec<tidb_ast::OrderItem> = order_by
-                    .into_iter()
-                    .zip(&order_items)
-                    .map(|(expr, original)| tidb_ast::OrderItem {
-                        expr,
-                        desc: original.desc,
-                    })
-                    .collect();
                 let distinct = (select.distinct && self.ctx.only_full_group_by()).then_some(
                     aggregation::DistinctFields {
                         exprs: projection_exprs.get(..old_len).unwrap_or(&projection_exprs),
-                        written: &order_items,
+                        written: &select.order_by,
                     },
                 );
-                plan = self.build_sort(plan, &items, &markers, distinct.as_ref())?;
+                plan = self.build_sort(plan, &order_items, &markers, distinct.as_ref())?;
             }
         }
         if let Some(limit) = &select.limit {

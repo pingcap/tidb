@@ -817,45 +817,20 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Ok((arena, groups))
     }
 
-    /// Go `appendAuxiliaryFieldsForSubqueries`: the columns of `plan` that
-    /// the subqueries written beside a window function read. The window stage
-    /// is built above the select list's projection, so that projection must
-    /// carry them.
-    ///
-    /// Go rewrites each subquery expression against `plan` for this, without
-    /// a window map: a window call that is a quantified form's left operand
-    /// is refused here.
+    /// The columns of `plan` that `subqueries` read (Go
+    /// `appendAuxiliaryFieldsForSubqueries`).
     ///
     /// # Errors
     ///
-    /// 3593 for such an operand, and the subquery's own build errors.
+    /// The subqueries' own build errors.
     pub(super) fn subquery_outer_columns(
         &mut self,
         plan: &LogicalPlan,
-        fields: &[ProjectionField],
-        windows: &[(String, WindowDef)],
-        order_by: &[tidb_ast::OrderItem],
+        subqueries: &[HeldSubquery],
     ) -> Result<Vec<FieldName>, PlanError> {
-        let specs = windows.iter().flat_map(|(_, def)| {
-            def.spec
-                .partition_by
-                .iter()
-                .chain(&def.spec.order_by)
-                .map(|item| &item.expr)
-        });
-        let holders = fields
-            .iter()
-            .map(|field| &field.expr)
-            .filter(|expr| has_window_flag(expr))
-            .chain(specs)
-            .chain(order_by.iter().map(|item| &item.expr).filter(|expr| has_window_flag(expr)));
-        let mut subqueries = Vec::new();
-        for holder in holders {
-            collect_subqueries(holder, &mut subqueries)?;
-        }
         let mut columns = Vec::new();
         for HeldSubquery { query, ctx } in subqueries {
-            self.outer_columns_of(plan, &query, ctx, &mut columns)?;
+            self.outer_columns_of(plan, query, *ctx, &mut columns)?;
         }
         Ok(columns)
     }
@@ -1913,6 +1888,34 @@ pub(super) struct HeldSubquery {
     pub ctx: SubQueryCtx,
 }
 
+/// The subqueries inside the select fields and ORDER BY items that hold a
+/// window function, and inside every `WINDOW` definition.
+///
+/// # Errors
+///
+/// 3593 for a window call that is a quantified form's left operand, which Go
+/// rewrites without a window map.
+pub(super) fn window_subqueries(
+    fields: &[ProjectionField],
+    windows: &[(String, WindowDef)],
+    order_by: &[tidb_ast::OrderItem],
+) -> Result<Vec<HeldSubquery>, PlanError> {
+    let specs = windows
+        .iter()
+        .flat_map(|(_, def)| def.spec.partition_by.iter().chain(&def.spec.order_by).map(|item| &item.expr));
+    let holders = fields
+        .iter()
+        .map(|field| &field.expr)
+        .filter(|expr| has_window_flag(expr))
+        .chain(specs)
+        .chain(order_by.iter().map(|item| &item.expr).filter(|expr| has_window_flag(expr)));
+    let mut subqueries = Vec::new();
+    for holder in holders {
+        collect_subqueries(holder, &mut subqueries)?;
+    }
+    Ok(subqueries)
+}
+
 /// Go `subqueryExprExtractor`: the queries of the subquery expressions in
 /// `expr`, a quantified form's left operand included.
 pub(super) fn collect_subqueries(expr: &Expr, out: &mut Vec<HeldSubquery>) -> Result<(), PlanError> {
@@ -1999,7 +2002,7 @@ pub(super) fn append_auxiliary_fields(fields: &mut Vec<ProjectionField>, columns
         fields.push(ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: false,
-            window_spec_column: false,
+            auxiliary_col_in_order_by: false,
             expr: super::having_window_order_by_resolver::source_column(column),
             column_reference: true,
             alias: None,

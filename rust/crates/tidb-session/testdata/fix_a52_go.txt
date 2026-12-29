@@ -1,0 +1,181 @@
+## the_window_functions_resolve_before_having_and_order_by
+create table t(a int, b int, c int)
+insert into t values (1,2,3),(2,3,4),(3,1,9)
+select sum(a) over (order by zz) from t having yy > 1
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select sum(a) over (order by zz) from t order by yy
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select a from t having yy > 1 window w as (order by zz)
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select a from t window w as (order by zz) order by yy
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select a, sum(b) over (partition by zz) from t group by a having sum(yy) > 1
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.b' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select a, sum(sum(b)) over (order by zz) from t group by a having xx > 1 order by yy
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select a from t having row_number() over () > 1 window w as (order by zz)
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select a from t having yy order by sum(b) over (order by zz)
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select a from t having row_number() over () > 1 order by sum(b) over (order by zz)
+=> ERR 1054 Unknown column 'zz' in 'window order by'
+select sum(a) over (order by c) s from t having s > 1
+=> ERR 3594 You cannot use the alias 's' of an expression containing a window function in this context.'
+select a, sum(b) over (order by a) s from t having sum(s) > 1
+=> ERR 8123 In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'a'; this is incompatible with sql_mode=only_full_group_by
+select a, sum(b) over (order by a) s from t order by sum(s)
+=> ERR 3029 Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select a, sum(b) over (order by a) s from t group by a, b having max(b) > 1 order by max(c), row_number() over (order by max(c) desc), s
+=> ROWS 1|2;2|5
+select a from t order by row_number() over (order by b), c
+=> ROWS 3;1;2
+select a from t order by row_number() over (order by b) + (select max(x.c) from t x where x.a = t.b), c
+=> ROWS 3;1;2
+select a, count(*) over w from t window w as (order by b) order by (select max(x.c) from t x where x.a <= t.c), a
+=> ROWS 1|2;2|3;3|1
+select a, rank() over (order by (select max(x.c) from t x where x.a <= t.b)) r from t having a > 1 order by c desc
+=> ROWS 3|1;2|2
+select distinct a from t order by row_number() over (order by b)
+=> ERR 3065 Expression #1 of ORDER BY clause is not in SELECT list, references column '' which is not in SELECT list; this is incompatible with DISTINCT
+select distinct a, sum(b) over (order by a) s from t order by s desc
+=> ROWS 3|6;2|5;1|2
+select distinct sum(b) over (order by a) s from t order by max(a)
+=> ERR 3029 Expression #1 of ORDER BY contains aggregate function and applies to the result of a non-aggregated query
+select (select sum(t.a)), sum(b) over (order by yy) from t
+=> ERR 1054 Unknown column 'yy' in 'window order by'
+select a, (select sum(t.b) from t x limit 1) from t group by a having sum(c) > 3 order by min(c), row_number() over (order by a)
+=> ROWS 2|3;3|1
+explain format='brief' select a, sum(max(b)) over (order by a) s from t group by a having min(c) > 1 order by max(c), row_number() over (order by a desc)
+=> ROWS Projection|6400.00|root||test.t.a, Column#12->Column#14;└─Sort|6400.00|root||Column#8, Column#11;  └─Window|6400.00|root||sum(cast(Column#6, decimal(10,0) BINARY))->Column#12 over(order by test.t.a range between unbounded preceding and current row);    └─Sort|6400.00|root||test.t.a;      └─Window|6400.00|root||row_number()->Column#11 over(order by test.t.a desc rows between current row and current row);        └─Sort|6400.00|root||test.t.a:desc;          └─Selection|6400.00|root||gt(Column#7, 1);            └─HashAgg|8000.00|root||group by:test.t.a, funcs:max(Column#15)->Column#6, funcs:min(Column#16)->Column#7, funcs:max(Column#17)->Column#8, funcs:firstrow(test.t.a)->test.t.a;              └─TableReader|8000.00|root||data:HashAgg;                └─HashAgg|8000.00|cop[tikv]||group by:test.t.a, funcs:max(test.t.b)->Column#15, funcs:min(test.t.c)->Column#16, funcs:max(test.t.c)->Column#17;                  └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select a from t order by c, row_number() over (order by b)
+=> ROWS Projection|10000.00|root||test.t.a;└─Sort|10000.00|root||test.t.c, Column#7;  └─Window|10000.00|root||row_number()->Column#7 over(order by test.t.b rows between current row and current row);    └─Sort|10000.00|root||test.t.b;      └─TableReader|10000.00|root||data:TableFullScan;        └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+with recursive r as (select 1 n union all select sum(n) over () + 1 from r where zz < 3) select * from r
+=> ERR 3575 Recursive Common Table Expression 'r' can contain neither aggregation nor window functions in recursive query block
+with recursive r as (select 1 n union all select sum(n) over () + 1 from r where n < 3) select * from r
+=> ERR 3575 Recursive Common Table Expression 'r' can contain neither aggregation nor window functions in recursive query block
+with recursive r as (select 1 n union all select sum(n) over () + 1 from nosuch) select * from r
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+with recursive r as (select 1 n union all select zz, sum(n) over () + 1 from r) select * from r
+=> ERR 3575 Recursive Common Table Expression 'r' can contain neither aggregation nor window functions in recursive query block
+set @@tidb_enable_new_only_full_group_by_check = 1
+select sum(a) from t order by b
+=> ROWS 6
+select sum(a) from t order by b, sum(c)
+=> ROWS 6
+select sum(a), row_number() over (order by sum(b)) from t order by c
+=> ROWS 6|1
+select sum(a), row_number() over (order by b) from t
+=> ERR 8123 In aggregated query without GROUP BY, expression #3 of SELECT list contains nonaggregated column 'test.t.b'; this is incompatible with sql_mode=only_full_group_by
+select sum(a) from t order by row_number() over (order by b)
+=> ERR 8123 In aggregated query without GROUP BY, expression #2 of SELECT list contains nonaggregated column 'test.t.b'; this is incompatible with sql_mode=only_full_group_by
+select a, sum(b) from t group by a order by c
+=> ERR 1055 Expression #3 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+select max(b) from t group by a order by row_number() over (order by c)
+=> ERR 1055 Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t.c' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+set @@tidb_enable_new_only_full_group_by_check = 0
+select sum(a) from t order by b
+=> ROWS 6
+select sum(a) from t order by row_number() over (order by b)
+=> ROWS 6
+explain format='brief' select a, sum(a) over w from t window w as (partition by b order by c)
+=> ROWS Projection|10000.00|root||test.t.a, Column#7->Column#9;└─Shuffle|10000.00|root||execution info: concurrency:5, data sources:[TableReader];  └─Window|10000.00|root||sum(cast(test.t.a, decimal(10,0) BINARY))->Column#7 over(partition by test.t.b order by test.t.c range between unbounded preceding and current row);    └─Sort|10000.00|root||test.t.b, test.t.c;      └─ShuffleReceiver|10000.00|root||;        └─TableReader|10000.00|root||data:TableFullScan;          └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select a, sum(a) over w from t window w as (partition by b order by c) order by c, b
+=> ROWS Projection|10000.00|root||test.t.a, Column#7->Column#9;└─Sort|10000.00|root||test.t.c, test.t.b;  └─Shuffle|10000.00|root||execution info: concurrency:5, data sources:[TableReader];    └─Window|10000.00|root||sum(cast(test.t.a, decimal(10,0) BINARY))->Column#7 over(partition by test.t.b order by test.t.c range between unbounded preceding and current row);      └─Sort|10000.00|root||test.t.b, test.t.c;        └─ShuffleReceiver|10000.00|root||;          └─TableReader|10000.00|root||data:TableFullScan;            └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select sum(a) over w, a + 1 from t window w as (partition by b), v as (order by c) order by b desc, sum(c) over v
+=> ROWS Projection|10000.00|root||Column#10->Column#11, Column#7->Column#12;└─Sort|10000.00|root||test.t.b:desc, Column#9;  └─Shuffle|10000.00|root||execution info: concurrency:5, data sources:[Window];    └─Window|10000.00|root||sum(cast(test.t.a, decimal(10,0) BINARY))->Column#10 over(partition by test.t.b);      └─Sort|10000.00|root||test.t.b;        └─ShuffleReceiver|10000.00|root||;          └─Window|10000.00|root||sum(cast(test.t.c, decimal(10,0) BINARY))->Column#9 over(order by test.t.c range between unbounded preceding and current row);            └─Sort|10000.00|root||test.t.c;              └─Projection|10000.00|root||plus(test.t.a, 1)->Column#7, test.t.a, test.t.b, test.t.c;                └─TableReader|10000.00|root||data:TableFullScan;                  └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select b, sum(sum(a)) over w from t group by b, c window w as (partition by c order by b)
+=> ROWS Projection|8000.00|root||test.t.b, Column#8->Column#10;└─Shuffle|8000.00|root||execution info: concurrency:5, data sources:[HashAgg];  └─Window|8000.00|root||sum(Column#6)->Column#8 over(partition by test.t.c order by test.t.b range between unbounded preceding and current row);    └─Sort|8000.00|root||test.t.c, test.t.b;      └─ShuffleReceiver|8000.00|root||;        └─HashAgg|8000.00|root||group by:test.t.b, test.t.c, funcs:sum(Column#11)->Column#6, funcs:firstrow(test.t.b)->test.t.b, funcs:firstrow(test.t.c)->test.t.c;          └─TableReader|8000.00|root||data:HashAgg;            └─HashAgg|8000.00|cop[tikv]||group by:test.t.b, test.t.c, funcs:sum(test.t.a)->Column#11;              └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select distinct sum(a) over w from t window w as (partition by b order by c)
+=> ROWS HashAgg|10000.00|root||group by:Column#7, funcs:firstrow(Column#7)->Column#7;└─Shuffle|10000.00|root||execution info: concurrency:5, data sources:[TableReader];  └─Window|10000.00|root||sum(cast(test.t.a, decimal(10,0) BINARY))->Column#7 over(partition by test.t.b order by test.t.c range between unbounded preceding and current row);    └─Sort|10000.00|root||test.t.b, test.t.c;      └─ShuffleReceiver|10000.00|root||;        └─TableReader|10000.00|root||data:TableFullScan;          └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+select b, rank() over w + 1 from t window w as (order by c desc) order by c
+=> ROWS 2|4;3|3;1|2
+select b, rank() over w + 1 from t window w as (order by c desc) order by 1 + rank() over w, a
+=> ROWS 1|2;3|3;2|4
+explain format='brief' select a, max(b) from t group by a having min(c) > 1 and max(b) > 0 order by max(c)
+=> ROWS Projection|6400.00|root||test.t.a, Column#6->Column#10;└─Sort|6400.00|root||Column#8;  └─Selection|6400.00|root||gt(Column#6, 0), gt(Column#7, 1);    └─HashAgg|8000.00|root||group by:test.t.a, funcs:max(Column#11)->Column#6, funcs:min(Column#12)->Column#7, funcs:max(Column#13)->Column#8, funcs:firstrow(test.t.a)->test.t.a;      └─TableReader|8000.00|root||data:HashAgg;        └─HashAgg|8000.00|cop[tikv]||group by:test.t.a, funcs:max(test.t.b)->Column#11, funcs:min(test.t.c)->Column#12, funcs:max(test.t.c)->Column#13;          └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo
+explain format='brief' select a, (select max(t.b)) from t group by a
+=> ROWS Projection|8000.00|root||test.t.a, Column#7->Column#9;└─Apply|8000.00|root||CARTESIAN left outer join, left side:HashAgg;  ├─HashAgg(Build)|8000.00|root||group by:test.t.a, funcs:max(test.t.b)->Column#6, funcs:firstrow(test.t.a)->test.t.a;  │ └─TableReader|10000.00|root||data:TableFullScan;  │   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  └─Projection(Probe)|8000.00|root||Column#6->Column#7;    └─TableDual|8000.00|root||rows:1
+explain format='brief' select a, (select max(t.b + c)) from t group by a order by c
+=> ERR 1055 Expression #1 of ORDER BY is not in GROUP BY clause and contains nonaggregated column '' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+explain format='brief' select a, (select max(t.b)) from t group by a having (select max(t.b)) > 1
+=> ROWS Projection|8000.00|root||test.t.a, Column#7->Column#10;└─Apply|8000.00|root||CARTESIAN inner join;  ├─Apply(Build)|8000.00|root||CARTESIAN left outer join, left side:HashAgg;  │ ├─HashAgg(Build)|8000.00|root||group by:test.t.a, funcs:max(test.t.b)->Column#6, funcs:firstrow(test.t.a)->test.t.a;  │ │ └─TableReader|10000.00|root||data:TableFullScan;  │ │   └─TableFullScan|10000.00|cop[tikv]|table:t|keep order:false, stats:pseudo;  │ └─Projection(Probe)|8000.00|root||Column#6->Column#7;  │   └─TableDual|8000.00|root||rows:1;  └─Selection(Probe)|6400.00|root||gt(Column#6, 1);    └─TableDual|8000.00|root||rows:1
+select a, (select max(t.b)) from t group by a order by a
+=> ROWS 1|2;2|3;3|1
+set @@tidb_enable_new_only_full_group_by_check = 1
+select a, (select max(t.b)) from t group by a order by a
+=> ROWS 1|2;2|3;3|1
+select (select max(t.b)) from t
+=> ROWS 3
+## the_lock_clause_names_its_tables_before_the_other_clauses
+create table t(a int, b int, c int)
+create table s(a int)
+create view v as select a from t
+insert into t values (1,2,3),(2,3,4),(3,1,9)
+select a from t where zz = 1 for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from t where a = 1 order by zz for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from t having zz for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a, count(*) from t having zz for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from t group by zz for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a, zz from t for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from t for update of x, y
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from nosuch for update of x
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+select a from t, nosuch for update of x
+=> ERR 1146 Table 'test.nosuch' doesn't exist
+select t.a from t, s for update of t, y
+=> ERR 1109 Unknown table 'y' in locking clause
+select x.a from t x where zz for update of t
+=> ERR 1054 Unknown column 'zz' in 'where clause'
+select a from t x for update of t
+=> ROWS 1;2;3
+show warnings
+=> ROWS Warning|1105|FOR UPDATE OF references the base table name while the table is aliased. Use the alias 'x' in OF to make the lock target explicit.
+select a from t x for update of t, x, T
+=> ROWS 1;2;3
+show warnings
+=> ROWS Warning|1105|FOR UPDATE OF references the base table name while the table is aliased. Use the alias 'x' in OF to make the lock target explicit.
+select a from t x for update of t, y
+=> ERR 1109 Unknown table 'y' in locking clause
+show warnings
+=> ROWS Warning|1105|FOR UPDATE OF references the base table name while the table is aliased. Use the alias 'x' in OF to make the lock target explicit.;Error|1109|Unknown table 'y' in locking clause
+select x.a from t x, s y for update of t, s
+=> ROWS 
+show warnings
+=> ROWS Warning|1105|FOR UPDATE OF references the base table name while the table is aliased. Use the alias 'x' in OF to make the lock target explicit.;Warning|1105|FOR UPDATE OF references the base table name while the table is aliased. Use the alias 'y' in OF to make the lock target explicit.
+select a from (select a from t where zz for update of x) d
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from t where a in (select a from t where zz for update of x)
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from (select a from t for update of x) d where yy
+=> ERR 1109 Unknown table 'x' in locking clause
+select d.a from (select a from t) d for update of t
+=> ERR 1109 Unknown table 't' in locking clause
+select d.a from (select a from t) d for update of d
+=> ERR 1109 Unknown table 'd' in locking clause
+select a from t union select a from s where zz for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+with c as (select a from t) select a from c for update of c
+=> ROWS 1;2;3
+with c as (select a from t) select a from c for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+with c as (select a from t) select c.a from c, s where zz for update of s, x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from v for update of v
+=> ROWS 1;2;3
+select a from v for update of t
+=> ERR 1109 Unknown table 't' in locking clause
+select 1 for update of x
+=> ERR 1109 Unknown table 'x' in locking clause
+select a from t for update of test.t
+=> ROWS 1;2;3
+select a from t for update of nodb.t
+=> ERR 1109 Unknown table 'nodb.t' in locking clause
+select a from t x for update of nodb.x
+=> ERR 1109 Unknown table 'nodb.x' in locking clause

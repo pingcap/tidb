@@ -58,10 +58,6 @@ pub(super) struct HavingWindowAndOrderbyExprResolver<'a> {
     in_agg: bool,
     /// Go `inWindowFunc || inWindowSpec`.
     in_window: bool,
-    /// Whether this walks a `WINDOW name AS (...)` definition.
-    in_named_spec: bool,
-    /// HAVING's aggregates, in the order of their markers.
-    having_aggs: Vec<Expr>,
 }
 
 impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
@@ -81,8 +77,6 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
             in_expr: false,
             in_agg: false,
             in_window: false,
-            in_named_spec: false,
-            having_aggs: Vec::new(),
         }
     }
 
@@ -126,12 +120,11 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
     }
 
     fn lift_aggregate(&mut self, node: &mut Expr) {
-        if self.clause == ClauseCode::Having {
-            let marker = PlanMarker::new(MarkerKind::Having, self.having_aggs.len());
-            self.having_aggs.push(marker::substitute(node, marker));
-            return;
-        }
-        let kind = if self.clause == ClauseCode::OrderBy { MarkerKind::OrderBy } else { MarkerKind::Column };
+        let kind = match self.clause {
+            ClauseCode::Having => MarkerKind::Having,
+            ClauseCode::OrderBy => MarkerKind::OrderBy,
+            _ => MarkerKind::Column,
+        };
         let index = self.fields.len();
         let aggregate = marker::substitute(node, PlanMarker::new(kind, index));
         self.append(aggregate, Some(format!("sel_agg_{index}")));
@@ -317,7 +310,7 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
         self.fields.push(ProjectionField {
             default_name: None,
             auxiliary_col_in_agg: self.in_agg && alias.is_none(),
-            window_spec_column: self.in_named_spec && alias.is_none(),
+            auxiliary_col_in_order_by: !self.in_agg && self.clause == ClauseCode::OrderBy && alias.is_none(),
             column_reference: matches!(expr, Expr::Column(_)),
             expr,
             alias,
@@ -344,8 +337,7 @@ pub(super) fn source_column(name: &FieldName) -> Expr {
 }
 
 impl<S: TableSource> PlanBuilder<'_, S> {
-    /// Go `resolveHavingAndOrderBy`'s HAVING half. Returns the aggregates
-    /// lifted out of it, which the block's aggregation computes.
+    /// Go `resolveHavingAndOrderBy`'s HAVING half.
     ///
     /// # Errors
     ///
@@ -357,16 +349,12 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         having: &mut Expr,
         fields: &mut Vec<ProjectionField>,
         gby_exprs: &[Expr],
-    ) -> Result<Vec<Expr>, PlanError> {
-        let mut resolver =
-            HavingWindowAndOrderbyExprResolver::new(plan, fields, gby_exprs, &self.outer_names, ClauseCode::Having);
-        resolver.resolve(having)?;
-        Ok(resolver.having_aggs)
+    ) -> Result<(), PlanError> {
+        HavingWindowAndOrderbyExprResolver::new(plan, fields, gby_exprs, &self.outer_names, ClauseCode::Having)
+            .resolve(having)
     }
 
-    /// Go `resolveHavingAndOrderBy`'s ORDER BY half, with the items
-    /// `resolveWindowFunction` resolves (the ones that hold a window
-    /// function).
+    /// Go `resolveHavingAndOrderBy`'s ORDER BY half.
     ///
     /// # Errors
     ///
@@ -374,30 +362,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     pub(super) fn resolve_order_by(
         &self,
         plan: &LogicalPlan,
-        items: &[tidb_ast::OrderItem],
+        items: &mut [tidb_ast::OrderItem],
         fields: &mut Vec<ProjectionField>,
-    ) -> Result<Vec<Expr>, PlanError> {
+    ) -> Result<(), PlanError> {
         let mut resolver =
             HavingWindowAndOrderbyExprResolver::new(plan, fields, &[], &self.outer_names, ClauseCode::OrderBy);
-        items
-            .iter()
-            .map(|item| {
-                let mut expr = item.expr.clone();
-                // A position is `build_sort`'s.
-                if item_position(&expr).is_none() {
-                    resolver.in_expr = false;
-                    resolver.resolve(&mut expr)?;
-                }
-                Ok(expr)
-            })
-            .collect()
+        for item in items {
+            // A position is `build_sort`'s.
+            if item_position(&item.expr).is_none() {
+                resolver.in_expr = false;
+                resolver.resolve(&mut item.expr)?;
+            }
+        }
+        Ok(())
     }
 
     /// Go `resolveWindowFunction`: the select fields that hold a window
-    /// function, then every `WINDOW` definition, used or not.
-    ///
-    /// Go runs this before `resolveHavingAndOrderBy`; only the order of the
-    /// hidden fields differs.
+    /// function, then every `WINDOW` definition, used or not, then the ORDER
+    /// BY items that hold one.
     ///
     /// # Errors
     ///
@@ -406,6 +388,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         &self,
         plan: &LogicalPlan,
         windows: &mut [(String, WindowDef)],
+        order_by: &mut [tidb_ast::OrderItem],
         fields: &mut Vec<ProjectionField>,
     ) -> Result<(), PlanError> {
         let select_len = fields.len();
@@ -421,9 +404,13 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             resolver.fields[position].expr = expr;
         }
         resolver.in_window = true;
-        resolver.in_named_spec = true;
         for (_, def) in windows {
             resolver.resolve_window_spec(def)?;
+        }
+        resolver.in_window = false;
+        resolver.clause = ClauseCode::OrderBy;
+        for item in order_by.iter_mut().filter(|item| has_window_flag(&item.expr)) {
+            resolver.resolve(&mut item.expr)?;
         }
         Ok(())
     }

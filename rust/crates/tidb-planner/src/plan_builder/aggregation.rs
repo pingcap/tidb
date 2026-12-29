@@ -42,12 +42,12 @@
 //! | Go map | [`MarkerKind`] | index means | bound by |
 //! | --- | --- | --- | --- |
 //! | `aggMapper` / `totalMap` | [`Agg`](MarkerKind::Agg) | position in the extracted aggregate list | [`agg_marker_columns`] |
-//! | `havingMap` | [`Having`](MarkerKind::Having) | position in the extracted aggregate list | [`agg_marker_columns`] |
+//! | `havingMap` | [`Having`](MarkerKind::Having) | select-list field index | the projection's schema |
 //! | `colMapper` | [`Column`](MarkerKind::Column) | select-list field index | the projection's schema |
 //! | `orderMap` | [`OrderBy`](MarkerKind::OrderBy) | select-list field index | the projection's schema |
 //! | `correlatedAggMapper` | [`CorrelatedAgg`](MarkerKind::CorrelatedAgg) | index into [`PlanBuilder::correlated_agg_columns`] | that vector |
 //!
-//! The `Agg`/`Having` binding is the one that needs a word. Go's map value
+//! The `Agg` binding is the one that needs a word. Go's map value
 //! starts as the aggregate's position in `aggFuncList` and is REMAPPED after
 //! the aggregation is built:
 //!
@@ -344,7 +344,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             fields.push(ProjectionField {
                 default_name: None,
                 auxiliary_col_in_agg: false,
-                window_spec_column: false,
+                auxiliary_col_in_order_by: false,
                 expr: agg.clone(),
                 column_reference: false,
                 alias: Some(format!("sel_subq_agg_{position}")),
@@ -949,7 +949,7 @@ pub fn aggregate_anywhere(expr: &Expr) -> bool {
 
 // ***** buildAggregation *****
 
-/// The [`MarkerKind::Agg`] / [`MarkerKind::Having`] column vector: Go's
+/// The [`MarkerKind::Agg`] column vector: Go's
 /// `for agg, idx := range totalMap { totalMap[agg] = aggIndexMap[idx] }`
 /// (`logical_plan_builder.go:4514`) composed with the aggregation's schema.
 ///

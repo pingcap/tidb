@@ -1242,32 +1242,7 @@ fn rewrite_leaf_literal(
     resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
     match expr {
-        Expr::ParamMarker { order, state, .. } => {
-            // Go ParamMarkerExpression reads the marker's current Datum at
-            // construction; runtime Constant evaluation reads this execution's
-            // parameter context. Standalone resolvers can supply an uninstalled
-            // marker directly without changing its absolute order.
-            let installed = state.read(|state| {
-                state
-                    .value
-                    .as_ref()
-                    .and_then(|value| value.downcast_ref::<Datum>())
-                    .filter(|_| state.in_execute)
-                    .cloned()
-            });
-            let datum = match installed {
-                Some(value) => value,
-                None => resolver.param_value(*order)?,
-            };
-            let value = tidb_expr::expr_util::ParamMarkerValue {
-                datum,
-                order: i64::try_from(*order)
-                    .map_err(|_| EvalError::Unsupported("prepared parameter index overflow"))?,
-            };
-            Ok(Expression::Constant(
-                tidb_expr::expr_util::param_marker_expression(&value, true, false, None),
-            ))
-        }
+        Expr::ParamMarker { order, state, .. } => rewrite_param_marker(order, state, resolver),
         // Go's `ast.NewValueExpr` hands the scanned literal to
         // `types.NewDatum`, whose int64/uint64 split puts a literal above
         // `math.MaxInt64` in `KindUint64` -- the signedness lives in the datum
@@ -1303,26 +1278,7 @@ fn rewrite_leaf_literal(
             Datum::Null,
             tidb_expr::result_type::null_literal_type(),
         ))),
-        // Go `expressionRewriter.Leave`'s `*driver.ValueExpr` arm: the value's
-        // own type, NotNull by its kind, and the datum re-collated by that
-        // type (`v.Datum.SetValue(v.Datum.GetValue(), retType)`).
-        Expr::Value(value) => {
-            let value = tidb_expr::ValueExprDatum::of(value)
-                .ok_or(EvalError::Unsupported("value expression holds no datum"))?;
-            let mut field_type = value.field_type.clone();
-            if value.datum.is_null() {
-                field_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            } else if !value.system_variable {
-                field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            }
-            let datum = match &value.datum {
-                Datum::String(text) => {
-                    Datum::new_collation_string_datum(text.bytes().to_vec(), field_type.collation())
-                }
-                other => other.clone(),
-            };
-            Ok(Expression::Constant(Constant::new(datum, field_type)))
-        }
+        Expr::Value(value) => rewrite_value_expr(value),
         // Go `ast.NewValueExpr(value, "", "")`, a value the parser built
         // rather than a SQL literal (`SET NAMES`' charset): no introducer
         // and no connection charset.
@@ -1334,37 +1290,7 @@ fn rewrite_leaf_literal(
             let (charset, collation) = resolver.parser_charset_info();
             Ok(Expression::Constant(string_constant(bytes, charset, collation)))
         }
-        // Go's parser folds a decimal literal into a `*MyDecimal` value whose
-        // type `DefaultTypeForValue` derives from the printed literal.
-        //
-        // `parse_mysql` is `MyDecimal.FromString`, which is exactly what
-        // `ast.NewDecimal` (`types/parser_driver/value_expr.go`) calls, and
-        // the distinction from `from_literal` is load-bearing: `FromString`
-        // honours the FIXED WORD BUFFER, so a literal with more fraction
-        // digits than a `MyDecimal` can hold comes back TRUNCATED with
-        // `ErrTruncated`, which Go swallows. `from_literal` kept all 91
-        // digits of `expression/issues`'s
-        // `select 0.000...0`, and the chunk cell that value was appended to
-        // holds 30 -- an unrepresentable value reaching a fixed cell, which
-        // panicked. TiDB records that statement's value as 72 fraction
-        // digits, which is what the word buffer leaves for a zero integer
-        // part.
-        Expr::Decimal(text) => {
-            let (value, err) = tidb_datatype::Decimal::parse_mysql(text);
-            // Go's other disposition: a value the buffer cannot hold AT ALL
-            // (`ErrDataOutOfRange`) becomes `mysql.DefaultDecimal`, the
-            // 65-nine saturation value, rather than the partial parse.
-            let value = if matches!(err, Some(tidb_datatype::DecimalParseError::Overflow)) {
-                tidb_datatype::Decimal::parse_mysql(DEFAULT_DECIMAL_LITERAL).0
-            } else {
-                value
-            };
-            let ft = decimal_literal_type(&value);
-            Ok(Expression::Constant(Constant::new(
-                Datum::Decimal(value),
-                ft,
-            )))
-        }
+        Expr::Decimal(text) => rewrite_decimal_literal(text),
         // `0x41` / `x'4142'`: Go keeps the raw bytes as a `HexLiteral`, which
         // prints as a string but converts to a number by its byte value.
         Expr::Hex(digits) => {
@@ -1385,182 +1311,274 @@ fn rewrite_leaf_literal(
                 ft,
             )))
         }
-        // Go `parseCharsetIntroducer` retains the binary literal Datum and
-        // annotates only its FieldType. Keeping the wrapper at this boundary
-        // lets DDL constant evaluation remain byte-authoritative while live
-        // expression consumers still see the explicit charset/collation and
-        // UnderScoreCharset/Binary flags.
-        Expr::CharsetBinary { charset, value } => {
-            let mut rewritten = rewrite_leaf(value, resolver)?;
-            let lower = charset.to_ascii_lowercase();
-            let collation = tidb_charset::get_default_collation(&lower)
-                .map_err(|_| EvalError::Unsupported("unknown character introducer"))?;
-            let Expression::Constant(constant) = &mut rewritten else {
-                return Err(EvalError::Unsupported(
-                    "character introducer requires a literal",
-                ));
-            };
-            let field_type = constant.ret_type.as_deref_mut().ok_or(EvalError::Unsupported(
-                "character-introduced literal has no type",
-            ))?;
-            field_type.set_charset_name(lower);
-            field_type.set_collation_name(&collation);
-            field_type.add_flags(tidb_datatype::FieldTypeFlags::UNDERSCORE_CHARSET);
-            if collation == "binary" {
-                field_type.add_flags(tidb_datatype::FieldTypeFlags::BINARY);
-            }
-            Ok(rewritten)
-        }
-        Expr::UserVar(name) => {
-            // A rebuild would read the value an assignment left behind.
-            skip_alternative_logical_plans(resolver);
-            use tidb_variable::user_vars::UserVarsReader;
-            let name = tidb_hack::go_to_lower(name);
-            let declared = resolver
-                .user_vars()
-                .and_then(|vars| vars.get_user_var_type(&name))
-                .unwrap_or_else(|| {
-                    let mut field = FieldType::new(FieldTypeCode::VarString);
-                    field.set_flen(65_535);
-                    field
-                });
-            let mut function = tidb_expr::builtin_other::build_get_var_function(
-                &tidb_expr::builtin::ResolverBuildContext(resolver),
-                constant_string(&name),
-                declared,
-            )?;
-            tidb_expr::collation_derive::set_coercibility(
-                &mut function,
-                tidb_expr::expr_collation::Coercibility::IMPLICIT,
-            );
-            Ok(function)
-        }
-        // Go rewriteUserVariable publishes the RHS type while building the
-        // plan, even if no rows execute or the RHS later evaluates to NULL.
-        Expr::Assign { name, value } => {
-            skip_alternative_logical_plans(resolver);
-            let name = tidb_hack::go_to_lower(name);
-            let value = rewrite_expr_resolved(value, resolver)?;
-            resolver.record_masking_state_write(&value, "user variable assignment");
-            let declared = value
-                .static_type()
-                .cloned()
-                .ok_or(EvalError::Unsupported("user variable RHS has no type"))?;
-            let args = vec![constant_string(&name), value];
-            let function =
-                class_function(tidb_expr::builtin::funcs("setvar").expect("setvar"), "setvar", args, resolver)?;
-            if let Some(vars) = resolver.user_vars() {
-                vars.set_user_var_type(&name, declared);
-            }
-            Ok(function)
-        }
-        // Go `expression_rewriter`'s `case *ast.SetCollationExpr`: the
-        // collation is written onto the argument's own result type and its
-        // coercibility is raised to EXPLICIT, so it outranks every column and
-        // literal in the enclosing aggregation. A collation that does not
-        // belong to the value's charset is error 1253, which is what makes
-        // `SELECT 'a' COLLATE latin1_bin` fail (a bare literal is utf8mb4).
-        Expr::Collate { expr: collated, collation } => {
-            let arg = rewrite_expr_resolved(collated, resolver)?;
-            let name = collation.to_ascii_lowercase();
-            let Some(collation) = tidb_charset::Collation::from_name(&name) else {
-                return Err(EvalError::UnknownCollation(name));
-            };
-            let wraps_cast = matches!(arg, Expression::Column(_))
-                || arg.static_type().is_some_and(|ft| ft.code() == FieldTypeCode::Json);
-            let source = resolver
-                .masking_sources()
-                .map(|_| tidb_expr::substitute_source::clone_constants(std::slice::from_ref(&arg)));
-            let reapply = move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, arg: Expression| {
-                apply_explicit_collation(
-                    &tidb_expr::column_resolver::ContextResolver(builder.fold_context()),
-                    arg,
-                    collation,
-                    true,
-                )
-            };
-            // Go `deferCollation` needs the argument back when the collation
-            // does not belong to its charset.
-            let kept = resolver.masking_sources().map(|_| arg.clone());
-            let mut built = match apply_explicit_collation(resolver, arg, collation, false) {
-                Ok(built) => built,
-                Err(mismatch @ EvalError::CollationCharsetMismatch { .. }) => {
-                    // Go: "The collation may be valid for what a masking
-                    // policy returns."
-                    let deferred = match (resolver.masking_sources(), kept, source) {
-                        (Some(sources), Some(arg), Some(source)) => defer_collation(
-                            resolver,
-                            sources,
-                            expr,
-                            arg,
-                            source,
-                            mismatch.clone(),
-                            reapply,
-                        ),
-                        _ => None,
-                    };
-                    return deferred.ok_or(mismatch);
-                }
-                Err(error) => return Err(error),
-            };
-            // Go: "A masking policy may replace the argument: the collation is
-            // then applied again to what the expression becomes."
-            if let (Some(sources), Expression::ScalarFunction(function)) = (resolver.masking_sources(), &mut built) {
-                if wraps_cast {
-                    // "The cast is built for the length of the original argument."
-                    if let Some(source) = source {
-                        sources.set(
-                            function,
-                            source,
-                            std::sync::Arc::new(move |builder, args: Vec<Expression>| {
-                                reapply(builder, args.into_iter().next().expect("one argument"))
-                            }),
-                        );
-                    }
-                } else {
-                    // "Building the function again derives its collation from
-                    // its arguments."
-                    sources.wrap(function, std::sync::Arc::new(reapply));
-                }
-            }
-            Ok(built)
-        }
-        // A charset introducer (`_binary'a'`, `_latin1'x'`): Go's parser gives
-        // the literal that charset and its legacy default collation, and marks
-        // the result as explicitly introduced.
-        Expr::CharsetString { charset, value } => {
-            let charset = charset.to_ascii_lowercase();
-            let mut collation_name = tidb_charset::get_default_collation_legacy(&charset)
-                .map_err(|_| EvalError::Unsupported("unknown character introducer"))?;
-            // Go `adjustUTF8MB4Collation`: a `_utf8mb4` introducer takes the
-            // session's `default_collation_for_utf8mb4`.
-            if charset == "utf8mb4" {
-                collation_name = resolver.default_collation_for_utf8mb4();
-            }
-            let collation = tidb_charset::Collation::from_name(&collation_name)
-                .ok_or(EvalError::Unsupported("unknown character introducer"))?;
-            let bytes = tidb_hack::raw_bytes::str_to_bytes(value).into_owned();
-            let mut ft = FieldType::new(FieldTypeCode::VarString);
-            ft.set_flen(bytes.len() as i64);
-            ft.set_charset_name(charset);
-            ft.set_collation_name(collation_name);
-            // Go `DefaultTypeForValue` adds NotNull for every non-nil value,
-            // an introduced literal included: a view body is stored with its
-            // strings as `_UTF8MB4'..'`, and its columns stay NOT NULL.
-            ft.add_flags(
-                tidb_datatype::FieldTypeFlags::UNDERSCORE_CHARSET
-                    | tidb_datatype::FieldTypeFlags::NOT_NULL,
-            );
-            let datum = if collation == tidb_charset::Collation::Binary {
-                ft.add_flags(tidb_datatype::FieldTypeFlags::BINARY);
-                Datum::Bytes(bytes)
-            } else {
-                Datum::new_collation_string_datum(bytes, collation)
-            };
-            Ok(Expression::Constant(Constant::new(datum, ft)))
-        }
+        Expr::CharsetBinary { charset, value } => rewrite_charset_binary(charset, value, resolver),
+        Expr::UserVar(name) => rewrite_get_user_variable(name, resolver),
+        Expr::Assign { name, value } => rewrite_set_user_variable(name, value, resolver),
+        Expr::Collate { expr: collated, collation } => rewrite_set_collation(expr, collated, collation, resolver),
+        Expr::CharsetString { charset, value } => rewrite_charset_string(charset, value, resolver),
         _ => unreachable!("dispatched by rewrite_leaf"),
     }
+}
+
+/// Go `expressionRewriter.Leave`, its `*driver.ParamMarkerExpr` arm.
+fn rewrite_param_marker(order: &usize, state: &tidb_ast::ParamSlot, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    // Go ParamMarkerExpression reads the marker's current Datum at
+    // construction; runtime Constant evaluation reads this execution's
+    // parameter context. Standalone resolvers can supply an uninstalled
+    // marker directly without changing its absolute order.
+    let installed = state.read(|state| {
+        state
+            .value
+            .as_ref()
+            .and_then(|value| value.downcast_ref::<Datum>())
+            .filter(|_| state.in_execute)
+            .cloned()
+    });
+    let datum = match installed {
+        Some(value) => value,
+        None => resolver.param_value(*order)?,
+    };
+    let value = tidb_expr::expr_util::ParamMarkerValue {
+        datum,
+        order: i64::try_from(*order)
+            .map_err(|_| EvalError::Unsupported("prepared parameter index overflow"))?,
+    };
+    Ok(Expression::Constant(
+        tidb_expr::expr_util::param_marker_expression(&value, true, false, None),
+    ))
+}
+
+/// Go `expressionRewriter.Leave`'s `*driver.ValueExpr` arm: the value's
+/// own type, NotNull by its kind, and the datum re-collated by that
+/// type (`v.Datum.SetValue(v.Datum.GetValue(), retType)`).
+fn rewrite_value_expr(value: &tidb_ast::ValueExpr) -> Result<Expression, EvalError> {
+    let value = tidb_expr::ValueExprDatum::of(value)
+        .ok_or(EvalError::Unsupported("value expression holds no datum"))?;
+    let mut field_type = value.field_type.clone();
+    if value.datum.is_null() {
+        field_type.del_flag(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    } else if !value.system_variable {
+        field_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    }
+    let datum = match &value.datum {
+        Datum::String(text) => {
+            Datum::new_collation_string_datum(text.bytes().to_vec(), field_type.collation())
+        }
+        other => other.clone(),
+    };
+    Ok(Expression::Constant(Constant::new(datum, field_type)))
+}
+
+/// Go's parser folds a decimal literal into a `*MyDecimal` value whose
+/// type `DefaultTypeForValue` derives from the printed literal.
+///
+/// `parse_mysql` is `MyDecimal.FromString`, which is exactly what
+/// `ast.NewDecimal` (`types/parser_driver/value_expr.go`) calls, and
+/// the distinction from `from_literal` is load-bearing: `FromString`
+/// honours the FIXED WORD BUFFER, so a literal with more fraction
+/// digits than a `MyDecimal` can hold comes back TRUNCATED with
+/// `ErrTruncated`, which Go swallows. `from_literal` kept all 91
+/// digits of `expression/issues`'s
+/// `select 0.000...0`, and the chunk cell that value was appended to
+/// holds 30 -- an unrepresentable value reaching a fixed cell, which
+/// panicked. TiDB records that statement's value as 72 fraction
+/// digits, which is what the word buffer leaves for a zero integer
+/// part.
+fn rewrite_decimal_literal(text: &str) -> Result<Expression, EvalError> {
+    let (value, err) = tidb_datatype::Decimal::parse_mysql(text);
+    // Go's other disposition: a value the buffer cannot hold AT ALL
+    // (`ErrDataOutOfRange`) becomes `mysql.DefaultDecimal`, the
+    // 65-nine saturation value, rather than the partial parse.
+    let value = if matches!(err, Some(tidb_datatype::DecimalParseError::Overflow)) {
+        tidb_datatype::Decimal::parse_mysql(DEFAULT_DECIMAL_LITERAL).0
+    } else {
+        value
+    };
+    let ft = decimal_literal_type(&value);
+    Ok(Expression::Constant(Constant::new(
+        Datum::Decimal(value),
+        ft,
+    )))
+}
+
+/// Go `parseCharsetIntroducer` retains the binary literal Datum and
+/// annotates only its FieldType. Keeping the wrapper at this boundary
+/// lets DDL constant evaluation remain byte-authoritative while live
+/// expression consumers still see the explicit charset/collation and
+/// UnderScoreCharset/Binary flags.
+fn rewrite_charset_binary(charset: &str, value: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    let mut rewritten = rewrite_leaf(value, resolver)?;
+    let lower = charset.to_ascii_lowercase();
+    let collation = tidb_charset::get_default_collation(&lower)
+        .map_err(|_| EvalError::Unsupported("unknown character introducer"))?;
+    let Expression::Constant(constant) = &mut rewritten else {
+        return Err(EvalError::Unsupported(
+            "character introducer requires a literal",
+        ));
+    };
+    let field_type = constant.ret_type.as_deref_mut().ok_or(EvalError::Unsupported(
+        "character-introduced literal has no type",
+    ))?;
+    field_type.set_charset_name(lower);
+    field_type.set_collation_name(&collation);
+    field_type.add_flags(tidb_datatype::FieldTypeFlags::UNDERSCORE_CHARSET);
+    if collation == "binary" {
+        field_type.add_flags(tidb_datatype::FieldTypeFlags::BINARY);
+    }
+    Ok(rewritten)
+}
+
+/// Go `rewriteUserVariable`, for a read.
+fn rewrite_get_user_variable(name: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    // A rebuild would read the value an assignment left behind.
+    skip_alternative_logical_plans(resolver);
+    use tidb_variable::user_vars::UserVarsReader;
+    let name = tidb_hack::go_to_lower(name);
+    let declared = resolver
+        .user_vars()
+        .and_then(|vars| vars.get_user_var_type(&name))
+        .unwrap_or_else(|| {
+            let mut field = FieldType::new(FieldTypeCode::VarString);
+            field.set_flen(65_535);
+            field
+        });
+    let mut function = tidb_expr::builtin_other::build_get_var_function(
+        &tidb_expr::builtin::ResolverBuildContext(resolver),
+        constant_string(&name),
+        declared,
+    )?;
+    tidb_expr::collation_derive::set_coercibility(
+        &mut function,
+        tidb_expr::expr_collation::Coercibility::IMPLICIT,
+    );
+    Ok(function)
+}
+
+/// Go rewriteUserVariable publishes the RHS type while building the
+/// plan, even if no rows execute or the RHS later evaluates to NULL.
+fn rewrite_set_user_variable(name: &str, value: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    skip_alternative_logical_plans(resolver);
+    let name = tidb_hack::go_to_lower(name);
+    let value = rewrite_expr_resolved(value, resolver)?;
+    resolver.record_masking_state_write(&value, "user variable assignment");
+    let declared = value
+        .static_type()
+        .cloned()
+        .ok_or(EvalError::Unsupported("user variable RHS has no type"))?;
+    let args = vec![constant_string(&name), value];
+    let function =
+        class_function(tidb_expr::builtin::funcs("setvar").expect("setvar"), "setvar", args, resolver)?;
+    if let Some(vars) = resolver.user_vars() {
+        vars.set_user_var_type(&name, declared);
+    }
+    Ok(function)
+}
+
+/// Go `expression_rewriter`'s `case *ast.SetCollationExpr`: the
+/// collation is written onto the argument's own result type and its
+/// coercibility is raised to EXPLICIT, so it outranks every column and
+/// literal in the enclosing aggregation. A collation that does not
+/// belong to the value's charset is error 1253, which is what makes
+/// `SELECT 'a' COLLATE latin1_bin` fail (a bare literal is utf8mb4).
+fn rewrite_set_collation(expr: &Expr, collated: &Expr, collation: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    let arg = rewrite_expr_resolved(collated, resolver)?;
+    let name = collation.to_ascii_lowercase();
+    let Some(collation) = tidb_charset::Collation::from_name(&name) else {
+        return Err(EvalError::UnknownCollation(name));
+    };
+    let wraps_cast = matches!(arg, Expression::Column(_))
+        || arg.static_type().is_some_and(|ft| ft.code() == FieldTypeCode::Json);
+    let source = resolver
+        .masking_sources()
+        .map(|_| tidb_expr::substitute_source::clone_constants(std::slice::from_ref(&arg)));
+    let reapply = move |builder: &dyn tidb_expr::expr_util::FunctionBuilder, arg: Expression| {
+        apply_explicit_collation(
+            &tidb_expr::column_resolver::ContextResolver(builder.fold_context()),
+            arg,
+            collation,
+            true,
+        )
+    };
+    // Go `deferCollation` needs the argument back when the collation
+    // does not belong to its charset.
+    let kept = resolver.masking_sources().map(|_| arg.clone());
+    let mut built = match apply_explicit_collation(resolver, arg, collation, false) {
+        Ok(built) => built,
+        Err(mismatch @ EvalError::CollationCharsetMismatch { .. }) => {
+            // Go: "The collation may be valid for what a masking
+            // policy returns."
+            let deferred = match (resolver.masking_sources(), kept, source) {
+                (Some(sources), Some(arg), Some(source)) => defer_collation(
+                    resolver,
+                    sources,
+                    expr,
+                    arg,
+                    source,
+                    mismatch.clone(),
+                    reapply,
+                ),
+                _ => None,
+            };
+            return deferred.ok_or(mismatch);
+        }
+        Err(error) => return Err(error),
+    };
+    // Go: "A masking policy may replace the argument: the collation is
+    // then applied again to what the expression becomes."
+    if let (Some(sources), Expression::ScalarFunction(function)) = (resolver.masking_sources(), &mut built) {
+        if wraps_cast {
+            // "The cast is built for the length of the original argument."
+            if let Some(source) = source {
+                sources.set(
+                    function,
+                    source,
+                    std::sync::Arc::new(move |builder, args: Vec<Expression>| {
+                        reapply(builder, args.into_iter().next().expect("one argument"))
+                    }),
+                );
+            }
+        } else {
+            // "Building the function again derives its collation from
+            // its arguments."
+            sources.wrap(function, std::sync::Arc::new(reapply));
+        }
+    }
+    Ok(built)
+}
+
+/// A charset introducer (`_binary'a'`, `_latin1'x'`): Go's parser gives
+/// the literal that charset and its legacy default collation, and marks
+/// the result as explicitly introduced.
+fn rewrite_charset_string(charset: &str, value: &str, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    let charset = charset.to_ascii_lowercase();
+    let mut collation_name = tidb_charset::get_default_collation_legacy(&charset)
+        .map_err(|_| EvalError::Unsupported("unknown character introducer"))?;
+    // Go `adjustUTF8MB4Collation`: a `_utf8mb4` introducer takes the
+    // session's `default_collation_for_utf8mb4`.
+    if charset == "utf8mb4" {
+        collation_name = resolver.default_collation_for_utf8mb4();
+    }
+    let collation = tidb_charset::Collation::from_name(&collation_name)
+        .ok_or(EvalError::Unsupported("unknown character introducer"))?;
+    let bytes = tidb_hack::raw_bytes::str_to_bytes(value).into_owned();
+    let mut ft = FieldType::new(FieldTypeCode::VarString);
+    ft.set_flen(bytes.len() as i64);
+    ft.set_charset_name(charset);
+    ft.set_collation_name(collation_name);
+    // Go `DefaultTypeForValue` adds NotNull for every non-nil value,
+    // an introduced literal included: a view body is stored with its
+    // strings as `_UTF8MB4'..'`, and its columns stay NOT NULL.
+    ft.add_flags(
+        tidb_datatype::FieldTypeFlags::UNDERSCORE_CHARSET
+            | tidb_datatype::FieldTypeFlags::NOT_NULL,
+    );
+    let datum = if collation == tidb_charset::Collation::Binary {
+        ft.add_flags(tidb_datatype::FieldTypeFlags::BINARY);
+        Datum::Bytes(bytes)
+    } else {
+        Datum::new_collation_string_datum(bytes, collation)
+    };
+    Ok(Expression::Constant(Constant::new(datum, ft)))
 }
 
 /// [`rewrite_leaf`]'s arms for the operators that have more than a call's
@@ -1896,40 +1914,10 @@ fn finish_function_call(
 /// dispatcher that recurses pays almost nothing.
 #[inline(never)]
 fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    if let Some((name, args)) = func_call_with_own_grammar(expr, resolver)? {
+        return finish_function_call(name, args, resolver);
+    }
     match expr {
-        // Go's parser keeps `EXTRACT(unit FROM value)` as a two-argument
-        // `extract` call: `parseExtractFunc` builds `FuncCallExpr{FnName:
-        // ast.Extract, Args: [TimeUnitExpr, value]}` and the rewriter turns
-        // the unit into a VARCHAR constant (`expression_rewriter.go:1838`).
-        // EXTRACT's evaluator selects the value's datetime/duration signature
-        // from this unit and the second argument's static type.
-        Expr::Extract { unit, value, .. } => {
-            let unit = keyword_constant(unit);
-            let value = rewrite_expr_resolved(value, resolver)?;
-            let class = tidb_expr::builtin::funcs("extract").expect("builtin_time.go registers EXTRACT");
-            // Go `funcCallToExpression`: every argument is one column.
-            check_args_not_multi_column_row([&value])?;
-            class_function(class, "extract", vec![unit, value], resolver)
-        }
-        // The first GET_FORMAT argument is grammar, not an expression. Go's
-        // parser turns it into the signature's first ETString constant and
-        // collapses TIMESTAMP into DATETIME before evaluation.
-        Expr::GetFormat { selector, expr, .. } => {
-            let selector = match selector {
-                GetFormatSelector::Date => "DATE",
-                GetFormatSelector::Time => "TIME",
-                GetFormatSelector::Datetime => "DATETIME",
-            };
-            let args = vec![
-                keyword_constant(selector),
-                rewrite_expr_resolved(expr, resolver)?,
-            ];
-            let class =
-                tidb_expr::builtin::funcs("get_format").expect("builtin_time.go registers GET_FORMAT");
-            // Go `funcCallToExpression`: every argument is one column.
-            check_args_not_multi_column_row(&args)?;
-            class_function(class, "get_format", args, resolver)
-        }
         // Go parses POSITION with its own `substr IN str` grammar into an
         // ordinary `position(substr, str)` call (`parsePositionFunc`), which
         // `funcs` builds with `locateFunctionClass` -- through the same
@@ -1943,57 +1931,8 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             },
             resolver,
         ),
-        // `TIMESTAMPDIFF(unit, a, b)`'s unit is a dedicated AST field rather
-        // than an argument expression (see `tidb_ast::Expr::TimestampDiff`),
-        // but the shared implementation `time_fn::dispatch` already takes the
-        // unit as its first VALUE — so the unit becomes a constant argument
-        // and the one implementation runs unchanged.
-        // `TIMESTAMPADD(unit, n, datetime)` is the same shape as
-        // `TIMESTAMPDIFF` below: the unit is a dedicated AST field, and
-        // `builtinTimestampAddSig.evalString` reads it as its first VALUE
-        // (`b.args[0].EvalString`), so a constant argument reproduces Go's
-        // own argument list exactly.
-        Expr::TimestampAdd {
-            unit,
-            interval,
-            expr,
-            ..
-        } => {
-            let args = vec![
-                keyword_constant(unit),
-                rewrite_expr_resolved(interval, resolver)?,
-                rewrite_expr_resolved(expr, resolver)?,
-            ];
-            let class = tidb_expr::builtin::funcs("timestampadd")
-                .expect("builtin_time.go registers TIMESTAMPADD");
-            // Go `funcCallToExpression`: every argument is one column.
-            check_args_not_multi_column_row(&args)?;
-            class_function(class, "timestampadd", args, resolver)
-        }
-        Expr::TimestampDiff { unit, expr1, expr2, .. } => {
-            let args = vec![
-                keyword_constant(unit),
-                rewrite_expr_resolved(expr1, resolver)?,
-                rewrite_expr_resolved(expr2, resolver)?,
-            ];
-            let class = tidb_expr::builtin::funcs("timestampdiff")
-                .expect("builtin_time.go registers TIMESTAMPDIFF");
-            // Go `funcCallToExpression`: every argument is one column.
-            check_args_not_multi_column_row(&args)?;
-            class_function(class, "timestampdiff", args, resolver)
-        }
         // An ordinary builtin call: its function class builds the node.
         Expr::Func { name, args, .. } => func_call_to_expression(name, args, resolver),
-        // Go builds one `builtinCast*As*Sig` per target type, so the cast
-        // node becomes a one-argument function whose RESULT type carries the
-        // target -- `CONVERT(x, t)` and `BINARY x` are the same node.
-        // `DATE 'lit'` / `TIMESTAMP 'lit'` (and `{d ...}` / `{ts ...}`) share
-        // the `Cast` node with `CAST(x AS DATE)` but are a DIFFERENT function
-        // class in Go, with their own regex gate, their own hard errors and
-        // their own fractional precision. Folding them here -- where Go also
-        // resolves them, in `getFunction` -- is what keeps them from being
-        // lowered into the never-failing, fraction-dropping cast below.
-        // See `tidb_expr::time_literal`.
         Expr::Cast(cast)
             if matches!(
                 cast.style,
@@ -2002,144 +1941,9 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
                     | tidb_ast::CastStyle::TimestampLiteral
             ) =>
         {
-            let text = literal_text(&cast.expr, resolver)?;
-            let zone = resolver.time_zone();
-            let modes = resolver.date_modes();
-            if cast.style == tidb_ast::CastStyle::TimeLiteral {
-                let (duration, mut ret_type) =
-                    tidb_expr::time_literal::time_literal(&text, &zone, modes)?;
-                // Go folds the literal call (`foldConstant`), and a non-null
-                // folded value carries the NotNull flag.
-                ret_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-                return Ok(Expression::Constant(Constant::new(
-                    Datum::Duration(duration),
-                    ret_type,
-                )));
-            }
-            let (time, mut ret_type) = match cast.style {
-                tidb_ast::CastStyle::DateLiteral => {
-                    tidb_expr::time_literal::date_literal(&text, &zone, modes)?
-                }
-                _ => tidb_expr::time_literal::timestamp_literal(&text, &zone, modes)?,
-            };
-            ret_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
-            // The folded constant carries Go's OWN result type -- `TypeDate`
-            // or `TypeDatetime` with the literal's fsp -- over the same
-            // `Datum::Time` cell a `date`/`datetime` COLUMN reads out of a
-            // chunk row (`tidb_chunk::row::Row::get_datum`). It used to fold
-            // to a `VarString`, which is why every consumer that asks Go's
-            // question "is any argument temporal?" answered no for a literal
-            // and yes for a column: `GREATEST(date 'lit', 19910101, ...)`
-            // compared as TEXT and printed `20050505` where TiDB prints
-            // `2005-05-05`, and `GREATEST(date 'lit', timestamp 'lit')`
-            // dropped the widened `00:00:00`. Typing it here fixes them all
-            // at once, in the same place Go sets the type
-            // (`dateLiteralFunctionClass.getFunction`), rather than teaching
-            // each consumer about literals.
-            Ok(Expression::Constant(Constant::new(
-                Datum::Time(time),
-                ret_type,
-            )))
+            rewrite_time_literal(cast, resolver)
         }
-        Expr::Cast(cast) => {
-            if cast.style == tidb_ast::CastStyle::JsonSumCrc32 {
-                return rewrite_json_sum_crc32(cast, resolver);
-            }
-            if cast.array && !resolver.allow_build_cast_array() {
-                return Err(EvalError::NotImplemented(
-                    "Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions"
-                        .into(),
-                ));
-            }
-            check_time_precision(cast)?;
-            let target_tp = resolved_cast_target(cast, resolver)?;
-            let target_tp = target_tp.with_array(cast.array);
-            let arg = rewrite_expr_resolved(&cast.expr, resolver)?;
-            // Go `Leave(*ast.FuncCastExpr)`.
-            check_args_not_multi_column_row([&arg])?;
-            // The parser's `ExplicitCharSet`: a `CHARACTER SET` clause, which
-            // the `BINARY` suffix is not.
-            let explicit_charset = matches!(
-                &cast.cast_type,
-                tidb_ast::CastType::Char { charset: Some(charset), .. } if charset != "BINARY"
-            );
-            // Go: "Building the cast completes its type, for example with the
-            // length of its argument. ... the type must stay as written": a
-            // masked argument is cast again to the written type.
-            with_masking_rebuild(vec![arg], resolver, move |args, resolver| {
-                let arg = args.into_iter().next().expect("a cast has one argument");
-                build_explicit_cast(&resolver, arg, target_tp.clone(), explicit_charset)
-            })
-        }
-        // `CONVERT(expr USING charset)` -- Go `convertFunctionClass`. The
-        // target charset is a build-time keyword, so it becomes a constant
-        // argument of the one-argument `convert_using` signature and the
-        // RESULT type carries the charset the value is retagged with.
-        Expr::ConvertUsing { expr, charset, .. } => {
-            let args = vec![
-                rewrite_expr_resolved(expr, resolver)?,
-                constant_string(charset),
-            ];
-            let class = tidb_expr::builtin::funcs("convert").expect("convert is registered");
-            // Go `funcCallToExpression`: every argument is one column.
-            check_args_not_multi_column_row(&args)?;
-            // Go names the function `convert`, which a masking projection
-            // needs to build it again.
-            class_function(class, "convert", args, resolver)
-        }
-        // Go `weightStringFunctionClass`: the `AS CHAR(n)`/`AS BINARY(n)`
-        // clause is not syntax sugar over a cast -- it becomes the second and
-        // third ARGUMENTS of the builtin, which `verifyArgs` requires to be
-        // constants, and only then does `getFunction` pick the padding.
-        Expr::WeightString { expr, as_type, .. } => {
-            let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
-            if let Some((kind, length)) = as_type {
-                args.push(constant_string(match kind {
-                    tidb_ast::WeightStringType::Char => "CHAR",
-                    tidb_ast::WeightStringType::Binary => "BINARY",
-                }));
-                args.push(Expression::Constant(Constant::new(
-                    Datum::Int(i64::try_from(*length).unwrap_or(i64::MAX)),
-                    FieldType::new(FieldTypeCode::LongLong),
-                )));
-            }
-            let class =
-                tidb_expr::builtin::funcs("weight_string").expect("weight_string is registered");
-            // Go `funcCallToExpression`: every argument is one column.
-            check_args_not_multi_column_row(&args)?;
-            class_function(class, "weight_string", args, resolver)
-        }
-        // Go's parser builds `trim(str)`, `trim(str, remstr)` or
-        // `trim(str, remstr, direction)` (`parseTrimFunc`): the direction is
-        // an integer constant (`TrimBothDefault` 0, `TrimBoth` 1,
-        // `TrimLeading` 2, `TrimTrailing` 3), the removal string defaults to
-        // a space when only a direction is written, and `trimFunctionClass`
-        // picks the signature by argument count.
-        Expr::Trim {
-            expr,
-            remstr,
-            direction,
-            ..
-        } => {
-            let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
-            match (remstr, direction) {
-                (Some(remstr), _) => args.push(rewrite_expr_resolved(remstr, resolver)?),
-                (None, Some(_)) => args.push(constant_string(" ")),
-                (None, None) => {}
-            }
-            if let Some(direction) = direction {
-                let code = match direction {
-                    tidb_ast::TrimDirection::Both => 1,
-                    tidb_ast::TrimDirection::Leading => 2,
-                    tidb_ast::TrimDirection::Trailing => 3,
-                };
-                args.push(Expression::Constant(Constant::new(
-                    Datum::Int(code),
-                    FieldType::new(FieldTypeCode::Tiny),
-                )));
-            }
-            finish_function_call("trim", args, resolver)
-        }
+        Expr::Cast(cast) => rewrite_func_cast_expr(cast, resolver),
         Expr::Row(items) => {
             let args = items
                 .iter()
@@ -2216,6 +2020,221 @@ fn rewrite_leaf_call(expr: &Expr, resolver: &impl ColumnResolver) -> Result<Expr
             "expression form is not yet supported by the rewriter",
         )),
     }
+}
+
+/// The calls Go's parser builds from a grammar of their own: the function's
+/// name and its arguments, as in the `FuncCallExpr` Go keeps.
+#[inline(never)]
+fn func_call_with_own_grammar(
+    expr: &Expr,
+    resolver: &impl ColumnResolver,
+) -> Result<Option<(&'static str, Vec<Expression>)>, EvalError> {
+    Ok(Some(match expr {
+        // Go's parser keeps `EXTRACT(unit FROM value)` as a two-argument
+        // `extract` call: `parseExtractFunc` builds `FuncCallExpr{FnName:
+        // ast.Extract, Args: [TimeUnitExpr, value]}` and the rewriter turns
+        // the unit into a VARCHAR constant (`expression_rewriter.go:1838`).
+        // EXTRACT's evaluator selects the value's datetime/duration signature
+        // from this unit and the second argument's static type.
+        Expr::Extract { unit, value, .. } => {
+            ("extract", vec![keyword_constant(unit), rewrite_expr_resolved(value, resolver)?])
+        }
+        // The first GET_FORMAT argument is grammar, not an expression. Go's
+        // parser turns it into the signature's first ETString constant and
+        // collapses TIMESTAMP into DATETIME before evaluation.
+        Expr::GetFormat { selector, expr, .. } => {
+            let selector = match selector {
+                GetFormatSelector::Date => "DATE",
+                GetFormatSelector::Time => "TIME",
+                GetFormatSelector::Datetime => "DATETIME",
+            };
+            let args = vec![
+                keyword_constant(selector),
+                rewrite_expr_resolved(expr, resolver)?,
+            ];
+            ("get_format", args)
+        }
+        // `TIMESTAMPDIFF(unit, a, b)`'s unit is a dedicated AST field rather
+        // than an argument expression (see `tidb_ast::Expr::TimestampDiff`),
+        // but the shared implementation `time_fn::dispatch` already takes the
+        // unit as its first VALUE — so the unit becomes a constant argument
+        // and the one implementation runs unchanged.
+        // `TIMESTAMPADD(unit, n, datetime)` is the same shape as
+        // `TIMESTAMPDIFF` below: the unit is a dedicated AST field, and
+        // `builtinTimestampAddSig.evalString` reads it as its first VALUE
+        // (`b.args[0].EvalString`), so a constant argument reproduces Go's
+        // own argument list exactly.
+        Expr::TimestampAdd {
+            unit,
+            interval,
+            expr,
+            ..
+        } => {
+            let args = vec![
+                keyword_constant(unit),
+                rewrite_expr_resolved(interval, resolver)?,
+                rewrite_expr_resolved(expr, resolver)?,
+            ];
+            ("timestampadd", args)
+        }
+        Expr::TimestampDiff { unit, expr1, expr2, .. } => {
+            let args = vec![
+                keyword_constant(unit),
+                rewrite_expr_resolved(expr1, resolver)?,
+                rewrite_expr_resolved(expr2, resolver)?,
+            ];
+            ("timestampdiff", args)
+        }
+        // `CONVERT(expr USING charset)` -- Go `convertFunctionClass`. The
+        // target charset is a build-time keyword, so it becomes a constant
+        // argument of the one-argument `convert_using` signature and the
+        // RESULT type carries the charset the value is retagged with.
+        Expr::ConvertUsing { expr, charset, .. } => {
+            let args = vec![
+                rewrite_expr_resolved(expr, resolver)?,
+                constant_string(charset),
+            ];
+            // Go names the function `convert`, which a masking projection
+            // needs to build it again.
+            ("convert", args)
+        }
+        // Go `weightStringFunctionClass`: the `AS CHAR(n)`/`AS BINARY(n)`
+        // clause is not syntax sugar over a cast -- it becomes the second and
+        // third ARGUMENTS of the builtin, which `verifyArgs` requires to be
+        // constants, and only then does `getFunction` pick the padding.
+        Expr::WeightString { expr, as_type, .. } => {
+            let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
+            if let Some((kind, length)) = as_type {
+                args.push(constant_string(match kind {
+                    tidb_ast::WeightStringType::Char => "CHAR",
+                    tidb_ast::WeightStringType::Binary => "BINARY",
+                }));
+                args.push(Expression::Constant(Constant::new(
+                    Datum::Int(i64::try_from(*length).unwrap_or(i64::MAX)),
+                    FieldType::new(FieldTypeCode::LongLong),
+                )));
+            }
+            ("weight_string", args)
+        }
+        // Go's parser builds `trim(str)`, `trim(str, remstr)` or
+        // `trim(str, remstr, direction)` (`parseTrimFunc`): the direction is
+        // an integer constant (`TrimBothDefault` 0, `TrimBoth` 1,
+        // `TrimLeading` 2, `TrimTrailing` 3), the removal string defaults to
+        // a space when only a direction is written, and `trimFunctionClass`
+        // picks the signature by argument count.
+        Expr::Trim {
+            expr,
+            remstr,
+            direction,
+            ..
+        } => {
+            let mut args = vec![rewrite_expr_resolved(expr, resolver)?];
+            match (remstr, direction) {
+                (Some(remstr), _) => args.push(rewrite_expr_resolved(remstr, resolver)?),
+                (None, Some(_)) => args.push(constant_string(" ")),
+                (None, None) => {}
+            }
+            if let Some(direction) = direction {
+                let code = match direction {
+                    tidb_ast::TrimDirection::Both => 1,
+                    tidb_ast::TrimDirection::Leading => 2,
+                    tidb_ast::TrimDirection::Trailing => 3,
+                };
+                args.push(Expression::Constant(Constant::new(
+                    Datum::Int(code),
+                    FieldType::new(FieldTypeCode::Tiny),
+                )));
+            }
+            ("trim", args)
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// `DATE 'lit'` / `TIMESTAMP 'lit'` (and `{d ...}` / `{ts ...}`) share
+/// the `Cast` node with `CAST(x AS DATE)` but are a DIFFERENT function
+/// class in Go, with their own regex gate, their own hard errors and
+/// their own fractional precision. Folding them here -- where Go also
+/// resolves them, in `getFunction` -- is what keeps them from being
+/// lowered into the never-failing, fraction-dropping cast below.
+/// See `tidb_expr::time_literal`.
+#[inline(never)]
+fn rewrite_time_literal(cast: &tidb_ast::CastExpr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    let text = literal_text(&cast.expr, resolver)?;
+    let zone = resolver.time_zone();
+    let modes = resolver.date_modes();
+    if cast.style == tidb_ast::CastStyle::TimeLiteral {
+        let (duration, mut ret_type) =
+            tidb_expr::time_literal::time_literal(&text, &zone, modes)?;
+        // Go folds the literal call (`foldConstant`), and a non-null
+        // folded value carries the NotNull flag.
+        ret_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+        return Ok(Expression::Constant(Constant::new(
+            Datum::Duration(duration),
+            ret_type,
+        )));
+    }
+    let (time, mut ret_type) = match cast.style {
+        tidb_ast::CastStyle::DateLiteral => {
+            tidb_expr::time_literal::date_literal(&text, &zone, modes)?
+        }
+        _ => tidb_expr::time_literal::timestamp_literal(&text, &zone, modes)?,
+    };
+    ret_type.add_flags(tidb_datatype::FieldTypeFlags::NOT_NULL);
+    // The folded constant carries Go's OWN result type -- `TypeDate`
+    // or `TypeDatetime` with the literal's fsp -- over the same
+    // `Datum::Time` cell a `date`/`datetime` COLUMN reads out of a
+    // chunk row (`tidb_chunk::row::Row::get_datum`). It used to fold
+    // to a `VarString`, which is why every consumer that asks Go's
+    // question "is any argument temporal?" answered no for a literal
+    // and yes for a column: `GREATEST(date 'lit', 19910101, ...)`
+    // compared as TEXT and printed `20050505` where TiDB prints
+    // `2005-05-05`, and `GREATEST(date 'lit', timestamp 'lit')`
+    // dropped the widened `00:00:00`. Typing it here fixes them all
+    // at once, in the same place Go sets the type
+    // (`dateLiteralFunctionClass.getFunction`), rather than teaching
+    // each consumer about literals.
+    Ok(Expression::Constant(Constant::new(
+        Datum::Time(time),
+        ret_type,
+    )))
+}
+
+/// Go builds one `builtinCast*As*Sig` per target type, so the cast
+/// node becomes a one-argument function whose RESULT type carries the
+/// target -- `CONVERT(x, t)` and `BINARY x` are the same node.
+///
+/// Go `expressionRewriter.Leave`, its `*ast.FuncCastExpr` arm.
+#[inline(never)]
+fn rewrite_func_cast_expr(cast: &tidb_ast::CastExpr, resolver: &impl ColumnResolver) -> Result<Expression, EvalError> {
+    if cast.style == tidb_ast::CastStyle::JsonSumCrc32 {
+        return rewrite_json_sum_crc32(cast, resolver);
+    }
+    if cast.array && !resolver.allow_build_cast_array() {
+        return Err(EvalError::NotImplemented(
+            "Use of CAST( .. AS .. ARRAY) outside of functional index in CREATE(non-SELECT)/ALTER TABLE or in general expressions"
+                .into(),
+        ));
+    }
+    check_time_precision(cast)?;
+    let target_tp = resolved_cast_target(cast, resolver)?;
+    let target_tp = target_tp.with_array(cast.array);
+    let arg = rewrite_expr_resolved(&cast.expr, resolver)?;
+    // Go `Leave(*ast.FuncCastExpr)`.
+    check_args_not_multi_column_row([&arg])?;
+    // The parser's `ExplicitCharSet`: a `CHARACTER SET` clause, which
+    // the `BINARY` suffix is not.
+    let explicit_charset = matches!(
+        &cast.cast_type,
+        tidb_ast::CastType::Char { charset: Some(charset), .. } if charset != "BINARY"
+    );
+    // Go: "Building the cast completes its type, for example with the
+    // length of its argument. ... the type must stay as written": a
+    // masked argument is cast again to the written type.
+    with_masking_rebuild(vec![arg], resolver, move |args, resolver| {
+        let arg = args.into_iter().next().expect("a cast has one argument");
+        build_explicit_cast(&resolver, arg, target_tp.clone(), explicit_charset)
+    })
 }
 
 /// Go `funcCallToExpression`.

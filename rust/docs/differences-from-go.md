@@ -99,6 +99,17 @@ Rules for performance work:
   DELETE of one must leave the other's copy in the new partition alone. `dataEqRec` tells them
   apart by the stored columns only, so a row that differs just in an omitted NULL column loses
   its copy. Rust compares the missing column too.
+- An ORDER BY item that holds a window function and, outside of it, an aggregate, as in
+  `ORDER BY MAX(c) + SUM(MIN(c)) OVER (ORDER BY a)`, fails with 1111: `resolveWindowFunction`
+  keeps that aggregate in its own map, which `buildSort` is not given. Rust sorts by it.
+- `SELECT ... FROM t FOR SHARE OF t` with `tidb_enable_noop_functions = OFF` fails with 1109
+  "Unknown table 't' in locking clause": after `checkSelectNoopFuncs` refuses the statement,
+  `checkLockClauseTables` still runs without the tables and replaces the error. Rust reports
+  the refusal, 1235.
+- With `tidb_opt_enable_no_decorrelate_in_select = ON`, a subquery's aggregate over outer
+  columns only is no longer evaluated by the outer query (`resolveCorrelatedAggregates` skips
+  a subquery marked `noDecorrelate`), so `SELECT (SELECT COUNT(t.a)) FROM t` returns one row
+  per row of `t`, not one row. An optimizer switch must not change a result; Rust returns one.
 - `GREATEST(d, e)` with an impossible date in `d` (stored under `ALLOW_INVALID_DATES`) and
   NULL in `e` fails with 1292: `vecEvalTime` converts the row's left-over value too. Rust
   answers NULL, as Go does with `tidb_enable_vectorized_expression = 0`.
