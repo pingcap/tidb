@@ -699,23 +699,80 @@ func sliceSlotOverwritten(containers []ssa.Value, idx ssa.Value, origStore, read
 	return useInvalidatedByStoreOrder(origStore, readInstr, isOverwrite)
 }
 
-// enqueueValidAddrLoads checks ordering/overwrites on the actual value loads
-// (*ssa.UnOp MUL) of an address (FieldAddr/IndexAddr) rather than the address
-// creation instruction itself, so `p := &c.fn; *p = cb; defer (*p)()` works.
-func enqueueValidAddrLoads(addr ssa.Value, isInvalid func(ssa.Instruction) bool, enqueue func(ssa.Value)) {
-	refs := addr.Referrers()
-	if refs == nil {
-		return
+// enqueueValidAddrLoads follows local aliases of a callback address (FieldAddr/IndexAddr)
+// and same-package helper pointer parameters, checking ordering/overwrites on the actual
+// value loads (*ssa.UnOp MUL) rather than address creation or inert address passing.
+func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruction) bool, enqueue func(ssa.Value)) {
+	type workItem struct {
+		val       ssa.Value
+		depth     int
+		isInvalid func(ssa.Instruction) bool
 	}
-	for _, r := range *refs {
-		switch x := r.(type) {
-		case *ssa.UnOp:
-			if x.Op == token.MUL && x.X == addr && !isInvalid(x) {
-				enqueue(x)
-			}
-		case *ssa.Call, *ssa.Defer, *ssa.Go:
-			if !isInvalid(x) {
-				enqueue(addr)
+	bestDepth := map[ssa.Value]int{addr: depth}
+	queue := []workItem{{val: addr, depth: depth, isInvalid: isInvalid}}
+
+	push := func(v ssa.Value, d int, inv func(ssa.Instruction) bool) {
+		if v == nil {
+			return
+		}
+		if prev, ok := bestDepth[v]; ok && prev <= d {
+			return
+		}
+		bestDepth[v] = d
+		queue = append(queue, workItem{val: v, depth: d, isInvalid: inv})
+	}
+
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		refs := cur.val.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, r := range *refs {
+			switch x := r.(type) {
+			case *ssa.Phi:
+				push(x, cur.depth, cur.isInvalid)
+			case *ssa.ChangeType:
+				push(x, cur.depth, cur.isInvalid)
+			case *ssa.Store:
+				// Storing the pointer itself into a local pointer variable (e.g., var p *func(); p = &c.fn).
+				if x.Val == cur.val {
+					if alloc, ok := x.Addr.(*ssa.Alloc); ok {
+						if arefs := alloc.Referrers(); arefs != nil {
+							for _, ar := range *arefs {
+								if loadPtr, ok := ar.(*ssa.UnOp); ok && loadPtr.Op == token.MUL && loadPtr.X == alloc {
+									push(loadPtr, cur.depth, cur.isInvalid)
+								}
+							}
+						}
+					}
+				}
+			case *ssa.UnOp:
+				if x.Op == token.MUL && x.X == cur.val && !cur.isInvalid(x) {
+					enqueue(x)
+				}
+			case *ssa.Call, *ssa.Defer, *ssa.Go:
+				if cur.depth >= maxDepth || cur.isInvalid(x) {
+					continue
+				}
+				common := callCommonOf(x)
+				callee := common.StaticCallee()
+				if callee == nil || len(callee.Blocks) == 0 {
+					continue
+				}
+				for i, arg := range common.Args {
+					if arg == cur.val && i < len(callee.Params) {
+						param := callee.Params[i]
+						helperInvalid := func(read ssa.Instruction) bool {
+							return useInvalidatedByStoreOrder(nil, read, func(instr ssa.Instruction) bool {
+								st, ok := instr.(*ssa.Store)
+								return ok && st.Addr == param
+							})
+						}
+						push(param, cur.depth+1, helperInvalid)
+					}
+				}
 			}
 		}
 	}
@@ -737,7 +794,7 @@ func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instructio
 		switch x := r.(type) {
 		case *ssa.FieldAddr:
 			if x.X == base && x.Field == field {
-				enqueueValidAddrLoads(x, func(read ssa.Instruction) bool {
+				enqueueValidAddrLoads(x, depth, func(read ssa.Instruction) bool {
 					return structSlotOverwritten(base, field, origStore, read)
 				}, enqueue)
 			}
@@ -801,7 +858,7 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, origStore ssa.Instruc
 				}
 				_, otherIsConst := x.Index.(*ssa.Const)
 				if !idxIsConst || !otherIsConst || mapKeysMatch(idx, x.Index) {
-					enqueueValidAddrLoads(x, func(read ssa.Instruction) bool {
+					enqueueValidAddrLoads(x, depth, func(read ssa.Instruction) bool {
 						return sliceSlotOverwritten(containers, idx, origStore, read)
 					}, enqueue)
 				}

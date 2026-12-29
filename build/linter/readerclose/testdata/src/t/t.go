@@ -757,3 +757,63 @@ func goodWrapSlicePhi(ctx context.Context, s Storage, b bool) ([]objectio.Reader
 	}
 	return wrapSlicePhi(r, b), nil
 }
+
+func goodCallbackAddrPhi(ctx context.Context, s Storage, b bool) error {
+	r, err := s.Open(ctx, "cb_addr_phi.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	var p *func()
+	if b {
+		p = &c.fn
+	} else {
+		p = &c.fn
+	}
+	defer (*p)()
+	return nil
+}
+
+func ignoreCallbackPtr(_ *func()) {}
+
+func overwriteCallbackPtr(p *func()) {
+	*p = func() {}
+	(*p)()
+}
+
+func callCallbackPtr(p *func()) {
+	(*p)()
+}
+
+func badCallbackAddrIgnored(ctx context.Context, s Storage) error {
+	r1, err := s.Open(ctx, "cb_addr_ignored.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c1 := struct{ fn func() }{}
+	p1 := &c1.fn
+	*p1 = func() { _ = r1.Close() }
+	ignoreCallbackPtr(p1)
+
+	r2, err := s.Open(ctx, "cb_addr_ow_helper.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c2 := struct{ fn func() }{}
+	p2 := &c2.fn
+	*p2 = func() { _ = r2.Close() }
+	overwriteCallbackPtr(p2)
+	return nil
+}
+
+func goodCallbackAddrCalledByHelper(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_addr_helper_ok.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{}
+	p := &c.fn
+	*p = func() { _ = r.Close() }
+	defer callCallbackPtr(p)
+	return nil
+}
