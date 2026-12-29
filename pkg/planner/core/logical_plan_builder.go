@@ -4575,6 +4575,10 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	if isForUpdateReadSelectLock(b.ctx, sel.LockInfo) {
 		b.isForUpdateRead = true
 	}
+	if l := sel.LockInfo; l != nil &&
+		(l.LockType == ast.SelectLockForUpdateSkipLocked || l.LockType == ast.SelectLockForShareSkipLocked) {
+		b.ctx.GetSessionVars().StmtCtx.HasSkipLockedRead = true
+	}
 
 	if hints := b.TableHints(); hints != nil && hints.CTEMerge {
 		// Verify Merge hints in the current query,

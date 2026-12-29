@@ -158,3 +158,10 @@ func TestExploreVarsRegistry(t *testing.T) {
 	require.Equal(t, []string{vardef.TiDBOptHashJoinCostFactor}, explorable)
 	require.Equal(t, []uint64{fixcontrol.Fix44855}, fixes)
 }
+
+func TestPlanGenerationKeepsTrimFixControl(t *testing.T) {
+	// Bindings carry no fix-control, and no hint brings back the ORDER BY items 72585 trims, so a
+	// plan explored with 72585 flipped could not be reproduced by its binding.
+	_, fixes := explorableVarsAndFixes(nil, []uint64{fixcontrol.Fix72585})
+	require.Empty(t, fixes)
+}

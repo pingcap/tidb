@@ -608,6 +608,10 @@ type StatementContext struct {
 	// acquired in this case.
 	ForShareLockEnabledByNoop bool
 
+	// HasSkipLockedRead indicates whether the statement has a `for update/share skip locked` clause. It takes no
+	// locks, but its SelectLock still reads at the for-update ts.
+	HasSkipLockedRead bool
+
 	// IgnoreCalcFoundRows indicates that SQL_CALC_FOUND_ROWS is ignored for this
 	// statement because its shape has no native count plan and
 	// tidb_enable_noop_functions is ON or WARN.

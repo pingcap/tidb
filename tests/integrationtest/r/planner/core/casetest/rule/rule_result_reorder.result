@@ -135,14 +135,13 @@ create table t1 (a int primary key, b int, c int, d int, key(b));
 create table t2 (a int primary key, b int, c int, d int, key(b));
 explain format='plan_tree' select * from t1 where t1.a in (select b from t2);
 id	task	access object	operator info
-Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
-└─MergeJoin	root		inner join, left key:planner__core__casetest__rule__rule_result_reorder.t1.a, right key:planner__core__casetest__rule__rule_result_reorder.t2.b
-  ├─StreamAgg(Build)	root		group by:planner__core__casetest__rule__rule_result_reorder.t2.b, funcs:firstrow(planner__core__casetest__rule__rule_result_reorder.t2.b)->planner__core__casetest__rule__rule_result_reorder.t2.b
-  │ └─IndexReader	root		index:StreamAgg
-  │   └─StreamAgg	cop[tikv]		group by:planner__core__casetest__rule__rule_result_reorder.t2.b, 
-  │     └─IndexFullScan	cop[tikv]	table:t2, index:b(b)	keep order:true, stats:pseudo
-  └─TableReader(Probe)	root		data:TableFullScan
-    └─TableFullScan	cop[tikv]	table:t1	keep order:true, stats:pseudo
+IndexJoin	root		inner join, inner:StreamAgg, outer key:planner__core__casetest__rule__rule_result_reorder.t1.a, inner key:planner__core__casetest__rule__rule_result_reorder.t2.b, equal cond:eq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.b)
+├─TableReader(Build)	root		data:TableFullScan
+│ └─TableFullScan	cop[tikv]	table:t1	keep order:true, stats:pseudo
+└─StreamAgg(Probe)	root		group by:planner__core__casetest__rule__rule_result_reorder.t2.b, funcs:firstrow(planner__core__casetest__rule__rule_result_reorder.t2.b)->planner__core__casetest__rule__rule_result_reorder.t2.b
+  └─IndexReader	root		index:Selection
+    └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_result_reorder.t2.b))
+      └─IndexRangeScan	cop[tikv]	table:t2, index:b(b)	range: decided by [eq(planner__core__casetest__rule__rule_result_reorder.t2.b, planner__core__casetest__rule__rule_result_reorder.t1.a)], keep order:true, stats:pseudo
 explain format='plan_tree' select * from t1 where t1.a not in (select b from t2);
 id	task	access object	operator info
 Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
@@ -153,14 +152,15 @@ Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__cor
     └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select * from t1 where t1.a in (select b from t2 where t2.c>t1.c);
 id	task	access object	operator info
-Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
-└─HashJoin	root		semi join, left side:TableReader, equal:[eq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.b)], other cond:gt(planner__core__casetest__rule__rule_result_reorder.t2.c, planner__core__casetest__rule__rule_result_reorder.t1.c)
-  ├─TableReader(Build)	root		data:Selection
-  │ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_result_reorder.t2.b)), not(isnull(planner__core__casetest__rule__rule_result_reorder.t2.c))
-  │   └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
-  └─TableReader(Probe)	root		data:Selection
-    └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_result_reorder.t1.c))
-      └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+IndexHashJoin	root		semi join, inner:IndexLookUp, left side:TableReader, outer key:planner__core__casetest__rule__rule_result_reorder.t1.a, inner key:planner__core__casetest__rule__rule_result_reorder.t2.b, equal cond:eq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.b), other cond:gt(planner__core__casetest__rule__rule_result_reorder.t2.c, planner__core__casetest__rule__rule_result_reorder.t1.c)
+├─TableReader(Build)	root		data:Selection
+│ └─Selection	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_result_reorder.t1.c))
+│   └─TableFullScan	cop[tikv]	table:t1	keep order:true, stats:pseudo
+└─IndexLookUp(Probe)	root		
+  ├─Selection(Build)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_result_reorder.t2.b))
+  │ └─IndexRangeScan	cop[tikv]	table:t2, index:b(b)	range: decided by [eq(planner__core__casetest__rule__rule_result_reorder.t2.b, planner__core__casetest__rule__rule_result_reorder.t1.a)], keep order:false, stats:pseudo
+  └─Selection(Probe)	cop[tikv]		not(isnull(planner__core__casetest__rule__rule_result_reorder.t2.c))
+    └─TableRowIDScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
 explain format='plan_tree' select * from t1 where t1.a not in (select b from t2 where t2.c>t1.c);
 id	task	access object	operator info
 Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
@@ -241,9 +241,8 @@ Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__cor
       └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
 explain format='plan_tree' select t1.* from t1 left outer join t2 on t1.a=t2.a;
 id	task	access object	operator info
-Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
-└─TableReader	root		data:TableFullScan
-  └─TableFullScan	cop[tikv]	table:t1	keep order:false, stats:pseudo
+TableReader	root		data:TableFullScan
+└─TableFullScan	cop[tikv]	table:t1	keep order:true, stats:pseudo
 explain format='plan_tree' select t1.* from t1 join t2 on t1.a!=t2.a;
 id	task	access object	operator info
 Projection	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
@@ -291,22 +290,20 @@ Sort	root		Column, Column, Column, Column
         └─TableFullScan	cop[tikv]	table:t2	keep order:false, stats:pseudo
 explain format='plan_tree' select * from t1 where a > 10 intersect select * from t2 where b > 20;
 id	task	access object	operator info
-Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
-└─IndexJoin	root		semi join, inner:TableReader, left side:TableReader, outer key:planner__core__casetest__rule__rule_result_reorder.t1.a, inner key:planner__core__casetest__rule__rule_result_reorder.t2.a, equal cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.a), other cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t2.b), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t2.c), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.d, planner__core__casetest__rule__rule_result_reorder.t2.d)
-  ├─TableReader(Build)	root		data:TableRangeScan
-  │ └─TableRangeScan	cop[tikv]	table:t1	range:(10,+inf], keep order:false, stats:pseudo
-  └─TableReader(Probe)	root		data:Selection
-    └─Selection	cop[tikv]		gt(planner__core__casetest__rule__rule_result_reorder.t2.b, 20)
-      └─TableRangeScan	cop[tikv]	table:t2	range: decided by [planner__core__casetest__rule__rule_result_reorder.t1.a], keep order:false, stats:pseudo
+IndexJoin	root		semi join, inner:TableReader, left side:TableReader, outer key:planner__core__casetest__rule__rule_result_reorder.t1.a, inner key:planner__core__casetest__rule__rule_result_reorder.t2.a, equal cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.a), other cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t2.b), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t2.c), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.d, planner__core__casetest__rule__rule_result_reorder.t2.d)
+├─TableReader(Build)	root		data:TableRangeScan
+│ └─TableRangeScan	cop[tikv]	table:t1	range:(10,+inf], keep order:true, stats:pseudo
+└─TableReader(Probe)	root		data:Selection
+  └─Selection	cop[tikv]		gt(planner__core__casetest__rule__rule_result_reorder.t2.b, 20)
+    └─TableRangeScan	cop[tikv]	table:t2	range: decided by [planner__core__casetest__rule__rule_result_reorder.t1.a], keep order:false, stats:pseudo
 explain format='plan_tree' select * from t1 where a > 10 except select * from t2 where b > 20;
 id	task	access object	operator info
-Sort	root		planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t1.d
-└─IndexJoin	root		anti semi join, inner:TableReader, left side:TableReader, outer key:planner__core__casetest__rule__rule_result_reorder.t1.a, inner key:planner__core__casetest__rule__rule_result_reorder.t2.a, equal cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.a), other cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t2.b), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t2.c), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.d, planner__core__casetest__rule__rule_result_reorder.t2.d)
-  ├─TableReader(Build)	root		data:TableRangeScan
-  │ └─TableRangeScan	cop[tikv]	table:t1	range:(10,+inf], keep order:false, stats:pseudo
-  └─TableReader(Probe)	root		data:Selection
-    └─Selection	cop[tikv]		gt(planner__core__casetest__rule__rule_result_reorder.t2.b, 20)
-      └─TableRangeScan	cop[tikv]	table:t2	range: decided by [planner__core__casetest__rule__rule_result_reorder.t1.a], keep order:false, stats:pseudo
+IndexJoin	root		anti semi join, inner:TableReader, left side:TableReader, outer key:planner__core__casetest__rule__rule_result_reorder.t1.a, inner key:planner__core__casetest__rule__rule_result_reorder.t2.a, equal cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.a, planner__core__casetest__rule__rule_result_reorder.t2.a), other cond:nulleq(planner__core__casetest__rule__rule_result_reorder.t1.b, planner__core__casetest__rule__rule_result_reorder.t2.b), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.c, planner__core__casetest__rule__rule_result_reorder.t2.c), nulleq(planner__core__casetest__rule__rule_result_reorder.t1.d, planner__core__casetest__rule__rule_result_reorder.t2.d)
+├─TableReader(Build)	root		data:TableRangeScan
+│ └─TableRangeScan	cop[tikv]	table:t1	range:(10,+inf], keep order:true, stats:pseudo
+└─TableReader(Probe)	root		data:Selection
+  └─Selection	cop[tikv]		gt(planner__core__casetest__rule__rule_result_reorder.t2.b, 20)
+    └─TableRangeScan	cop[tikv]	table:t2	range: decided by [planner__core__casetest__rule__rule_result_reorder.t1.a], keep order:false, stats:pseudo
 explain format='plan_tree' select sum(b) over(partition by a) as sum_b from t1;
 id	task	access object	operator info
 Projection	root		Column

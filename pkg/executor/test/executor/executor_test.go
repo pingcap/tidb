@@ -653,7 +653,7 @@ func TestUnreasonablyClose(t *testing.T) {
 		"select /*+ hash_agg() */ count(f) from t group by a",
 		"select /*+ stream_agg() */ count(f) from t",
 		"select * from t order by a, f",
-		"select * from t order by a, f limit 1",
+		"select * from t order by b, a limit 1",
 		"select * from t limit 1",
 		"select (select t1.a from t t1 where t1.a > t2.a) as a from t t2;",
 		"select a + 1 from t",
