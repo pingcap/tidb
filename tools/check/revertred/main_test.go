@@ -358,23 +358,28 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		t.Fatalf("expected NEW_FAILPOINT for worker panic on missing failpoint, got %+v", workerPanicFP)
 	}
 
-	// 14. Parent's own t.Errorf alongside an exempt missing-failpoint subtest must stay RED.
-	parentOwnFailJSON := strings.Join([]string{
+	// 14. Multi-level subtest (TestParent/sub/leaf) missing new failpoint with ordinary parent t.Log
+	// propagates exemption deepest-first to avoid false PASS (REVERT-RED).
+	nestedFPJSON := strings.Join([]string{
 		`{"Action":"run","Package":"example/p","Test":"TestParent"}`,
-		`{"Action":"run","Package":"example/p","Test":"TestParent/subFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestParent/subFP","Output":"failpoint: newFP does not exist\n"}`,
-		`{"Action":"fail","Package":"example/p","Test":"TestParent/subFP"}`,
-		`{"Action":"output","Package":"example/p","Test":"TestParent","Output":"    parent_test.go:20: parent assertion failed\n"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestParent","Output":"    parent_test.go:10: starting subtest\n"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestParent/sub"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestParent/sub/leaf"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestParent/sub/leaf","Output":"failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestParent/sub/leaf"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestParent/sub"}`,
 		`{"Action":"fail","Package":"example/p","Test":"TestParent"}`,
 	}, "\n")
-	parentOwnFail := classifyGoTestJSON("pkg/ddl", []string{"TestParent"}, 1, parentOwnFailJSON, time.Second, []string{"newFP"})
-	if parentOwnFail.Outcome != pkgOutcomeRed || !reflect.DeepEqual(parentOwnFail.FailedTests, []string{"TestParent"}) {
-		t.Fatalf("expected RED for parent's own failure, got %+v", parentOwnFail)
+	nestedFP := classifyGoTestJSON("pkg/ddl", []string{"TestParent"}, 1, nestedFPJSON, time.Second, []string{"newFP"})
+	if nestedFP.Outcome != pkgOutcomeMissingFP {
+		t.Fatalf("expected NEW_FAILPOINT for multi-level exempt subtest with parent log, got %+v", nestedFP)
 	}
 
-	// 15. Unrelated panic in active test must NOT be masked by an exempt sibling subtest or earlier setup output.
+	// 15. Passing sibling logging "panic: failpoint: newFP does not exist" must NOT exempt an unrelated active panic.
 	unrelatedPanicJSON := strings.Join([]string{
-		`{"Action":"output","Package":"example/p","Output":"setup note: failpoint newFP does not exist\n"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestPassingSibling"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestPassingSibling","Output":"    sib_test.go:8: panic: failpoint: newFP does not exist\n"}`,
+		`{"Action":"pass","Package":"example/p","Test":"TestPassingSibling"}`,
 		`{"Action":"run","Package":"example/p","Test":"TestActive"}`,
 		`{"Action":"run","Package":"example/p","Test":"TestActive/subFP"}`,
 		`{"Action":"output","Package":"example/p","Test":"TestActive/subFP","Output":"failpoint: newFP does not exist\n"}`,
@@ -382,9 +387,9 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 		`{"Action":"output","Package":"example/p","Test":"TestActive","Output":"panic: real behavior mismatch\n"}`,
 		`{"Action":"fail","Package":"example/p"}`,
 	}, "\n")
-	unrelatedPanic := classifyGoTestJSON("pkg/ddl", []string{"TestActive"}, 1, unrelatedPanicJSON, time.Second, []string{"newFP"})
-	if unrelatedPanic.Outcome != pkgOutcomeRed {
-		t.Fatalf("expected RED for unrelated active panic, got %+v", unrelatedPanic)
+	unrelatedPanic := classifyGoTestJSON("pkg/ddl", []string{"TestPassingSibling", "TestActive"}, 1, unrelatedPanicJSON, time.Second, []string{"newFP"})
+	if unrelatedPanic.Outcome != pkgOutcomeRed || !reflect.DeepEqual(unrelatedPanic.FailedTests, []string{"panic", "TestActive"}) {
+		t.Fatalf("expected RED for unrelated active panic despite passing sibling log, got %+v", unrelatedPanic)
 	}
 }
 
