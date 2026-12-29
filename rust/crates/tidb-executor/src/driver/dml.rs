@@ -288,16 +288,7 @@ fn build_dml_visit_info(
     let collect = super::planner_bridge::BuildVisits::Collect(&mut visits);
     let state = tidb_planner::optimize::PlanState::default();
     let parts = state.parts(hooks, catalog, current_db, ctx);
-    match dml {
-        tidb_ast::DmlStmt::Update(update) => optimize_dml(&parts, DmlWrite::Update(update), collect).map(drop)?,
-        tidb_ast::DmlStmt::Delete(delete) => optimize_dml(&parts, DmlWrite::Delete(delete), collect).map(drop)?,
-        // Go `buildInsert`: the source, then the VALUES lists and the ON
-        // DUPLICATE assignments.
-        tidb_ast::DmlStmt::Insert(insert) => {
-            tidb_planner::dml_optimize::optimize_insert(&parts, insert, collect).map(drop)?;
-        }
-        _ => {}
-    }
+    tidb_planner::dml_optimize::optimize_write(&parts, dml, collect)?;
     Ok(visits)
 }
 

@@ -222,6 +222,26 @@ fn deleted_tables(targets: &[DeleteTarget]) -> BTreeMap<i64, FkPlanSpec> {
         .collect()
 }
 
+/// Go `planner.Optimize` for an INSERT, UPDATE or DELETE; `None` for any
+/// other statement.
+///
+/// # Errors
+///
+/// [`optimize_insert`]'s or [`optimize_dml`]'s.
+pub fn optimize_write(
+    parts: &BuilderParts<'_>,
+    dml: &tidb_ast::DmlStmt,
+    visits: BuildVisits<'_>,
+) -> Result<Option<PhysicalPlan>, DriverError> {
+    match dml {
+        tidb_ast::DmlStmt::Insert(insert) => optimize_insert(parts, insert, visits),
+        tidb_ast::DmlStmt::Update(update) => optimize_dml(parts, DmlWrite::Update(update), visits),
+        tidb_ast::DmlStmt::Delete(delete) => optimize_dml(parts, DmlWrite::Delete(delete), visits),
+        _ => return Ok(None),
+    }
+    .map(Some)
+}
+
 /// Go `planner.Optimize` for an UPDATE or DELETE: its fast point plan, else
 /// the plan its builder makes, whose privileges are then checked. The scalar
 /// subqueries the read evaluated are in `parts.registry` for EXPLAIN. PREPARE,

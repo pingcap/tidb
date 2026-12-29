@@ -1807,7 +1807,6 @@ pub fn cached_dml_physical_plan(
     ctx: &StmtContext,
     cacheability: crate::plan_cache_rebuild::PlanCacheabilityContext,
 ) -> Result<Option<(tidb_planner_core_operator_physicalop::PhysicalPlan, bool)>, DriverError> {
-    use crate::{dml_optimize::DmlWrite, optimize::BuildVisits};
     let Stmt::Dml(dml) = statement else {
         return Ok(None);
     };
@@ -1817,14 +1816,8 @@ pub fn cached_dml_physical_plan(
         use_plan_cache: true,
         ..state.parts(hooks, catalog, current_database, ctx)
     };
-    let optimize_dml = |write| crate::dml_optimize::optimize_dml(&parts, write, BuildVisits::Check);
-    let root = match dml.as_ref() {
-        tidb_ast::DmlStmt::Insert(insert) => {
-            crate::dml_optimize::optimize_insert(&parts, insert, BuildVisits::Check)?
-        }
-        tidb_ast::DmlStmt::Update(update) => optimize_dml(DmlWrite::Update(update))?,
-        tidb_ast::DmlStmt::Delete(delete) => optimize_dml(DmlWrite::Delete(delete))?,
-        _ => return Ok(None),
+    let Some(root) = crate::dml_optimize::optimize_write(&parts, dml, crate::optimize::BuildVisits::Check)? else {
+        return Ok(None);
     };
     let cacheable = !ctx.skip_plan_cache() && keeps_plan(&root, ctx, cacheability);
     Ok(Some((root, cacheable)))
