@@ -373,6 +373,8 @@ func (e *IndexNestedLoopHashJoin) Close() error {
 		close(e.joinChkResourceCh[i])
 	}
 	e.joinChkResourceCh = nil
+	e.WorkerWg.Wait()
+	releaseSharedBuilds(e.InnerCtx.ReaderBuilder)
 	e.Finished.Store(false)
 	e.prepared = false
 	e.ctxWithCancel = nil

@@ -642,18 +642,25 @@ type HashJoinV2Exec struct {
 
 	IsGA bool
 
-	// ReuseHashTable is set for a join in the recursive part of a CTE whose build side is the same in
-	// every iteration (see PhysicalHashJoin.CanReuseHashTableInRecursiveCTE). The CTE executor closes
-	// and opens the recursive part between iterations: with keepHashTableOnClose set, Close keeps the
-	// hash table, and the next Open neither opens the build side nor builds again.
+	// ReuseHashTable is set for a join that is executed many times by its parent while its build side
+	// stays the same: in the recursive part of a CTE (PhysicalHashJoin.CanReuseHashTableInRecursiveCTE)
+	// or on the inner side of an Apply (PhysicalHashJoin.CanReuseHashTableUnderApply). The parent closes
+	// and opens the join between executions: with keepHashTableOnClose set, Close keeps the hash table,
+	// and the next Open neither opens the build side nor builds again.
 	ReuseHashTable       bool
 	keepHashTableOnClose bool
-	// hashTableComplete is true once the whole build side is in the in-memory hash table and all of
-	// the probe side has been joined with it.
+	// hashTableComplete is true once the whole build side is in the in-memory hash table. It stays
+	// false if the build was cut short by a Close, an error or a spill.
 	hashTableComplete atomic.Bool
+	// probeDone is true once all of the probe side has been joined with a complete hash table and
+	// the workers of the join have stopped.
+	probeDone atomic.Bool
 	// hashTableKept is true between a Close that kept the hash table and the Close after it.
 	hashTableKept   bool
 	buildSideOpened bool
+	// sharedHashTable is true if the hash table belongs to a SharedHashTable: this executor only
+	// probes it, at the same time as other executors, and never releases it.
+	sharedHashTable bool
 
 	isMemoryClearedForTest bool
 
@@ -701,12 +708,17 @@ func (e *HashJoinV2Exec) Close() error {
 		e.ProbeSideTupleFetcher.probeChkResourceCh = nil
 		e.waiterWg.Wait()
 	}
-	keep := e.ReuseHashTable && e.keepHashTableOnClose && e.prepared && e.hashTableComplete.Load()
+	keep := e.sharedHashTable || (e.ReuseHashTable && e.keepHashTableOnClose && (e.prepared || e.hashTableKept) && e.hashTableComplete.Load() &&
+		!e.inRestore && (e.spillHelper == nil || !e.spillHelper.isSpillTriggered()))
 	if (e.prepared || e.hashTableKept) && !keep && e.hashTableContext != nil {
 		e.hashTableContext.reset()
+		e.hashTableComplete.Store(false)
+	}
+	if keep {
+		// The parent may have closed the join before the probe side was read to its end.
+		e.resetProbeStatus()
 	}
 	e.hashTableKept = keep
-	e.hashTableComplete.Store(false)
 	if e.ReuseHashTable {
 		// A Close that returns an error is followed by the Close of the whole statement, with no Open
 		// in between: leave nothing for it to close a second time.
@@ -750,16 +762,50 @@ func (e *HashJoinV2Exec) Close() error {
 // for the next iteration, when the recursive CTE has no next iteration. The join stays open; it
 // returns no more rows.
 func (e *HashJoinV2Exec) ReleaseHashTableAfterLastIteration() {
-	// The table is complete once the workers of the join have stopped: nothing reads it anymore.
-	if e.ReuseHashTable && e.hashTableComplete.CompareAndSwap(true, false) && e.hashTableContext != nil {
+	// A shared hash table belongs to the executor that built it. For any other one, the workers of
+	// the join have stopped once the probe is done: nothing reads the table anymore.
+	if e.ReuseHashTable && !e.sharedHashTable && e.probeDone.CompareAndSwap(true, false) && e.hashTableContext != nil {
 		e.hashTableContext.reset()
+		e.hashTableComplete.Store(false)
 	}
 }
 
-// SetKeepHashTableOnClose tells a join with ReuseHashTable whether the next Close ends an iteration of
-// the recursive CTE (keep the hash table) or the execution (release it).
+// SetKeepHashTableOnClose tells a join with ReuseHashTable whether the next Close ends one execution by
+// its parent (keep the hash table) or the statement (release it).
 func (e *HashJoinV2Exec) SetKeepHashTableOnClose(keep bool) {
 	e.keepHashTableOnClose = keep
+}
+
+// ReleaseKeptHashTable releases a hash table that an earlier Close kept. The join is closed already.
+func (e *HashJoinV2Exec) ReleaseKeptHashTable() {
+	if e.sharedHashTable {
+		return
+	}
+	if e.hashTableKept && e.hashTableContext != nil {
+		e.hashTableContext.reset()
+	}
+	e.hashTableKept = false
+	e.hashTableComplete.Store(false)
+}
+
+// KeepHashTablesOnClose calls SetKeepHashTableOnClose on every join with ReuseHashTable in the tree.
+func KeepHashTablesOnClose(e exec.Executor, keep bool) {
+	if hashJoin, ok := e.(*HashJoinV2Exec); ok && hashJoin.ReuseHashTable {
+		hashJoin.SetKeepHashTableOnClose(keep)
+	}
+	for _, child := range e.AllChildren() {
+		KeepHashTablesOnClose(child, keep)
+	}
+}
+
+// ReleaseKeptHashTables calls ReleaseKeptHashTable on every join with ReuseHashTable in the tree.
+func ReleaseKeptHashTables(e exec.Executor) {
+	if hashJoin, ok := e.(*HashJoinV2Exec); ok && hashJoin.ReuseHashTable {
+		hashJoin.ReleaseKeptHashTable()
+	}
+	for _, child := range e.AllChildren() {
+		ReleaseKeptHashTables(child)
+	}
 }
 
 // Open implements the Executor Open interface.
@@ -784,17 +830,23 @@ func (e *HashJoinV2Exec) Open(ctx context.Context) error {
 func (e *HashJoinV2Exec) OpenSelf() error {
 	e.prepared = false
 	e.inRestore = false
-	e.hashTableComplete.Store(false)
+	e.probeDone.Store(false)
+	if !e.hashTableKept {
+		e.hashTableComplete.Store(false)
+	}
 	needScanRowTableAfterProbeDone := e.ProbeWorkers[0].JoinProbe.NeedScanRowTable()
 	e.HashJoinCtxV2.needScanRowTableAfterProbeDone = needScanRowTableAfterProbeDone
-	if e.hashTableKept {
+	// A shared hash table stays in the tracker of the executor that built it.
+	switch {
+	case e.sharedHashTable:
+	case e.hashTableKept:
 		// The rows of the kept hash table were written with the current meta.
 		// Take the hash table out of the tracker before it is reset, and put it back after.
 		e.hashTableContext.memoryTracker.Detach()
-	} else if e.RightAsBuildSide {
+	case e.RightAsBuildSide:
 		e.hashTableMeta = newTableMeta(e.BuildWorkers[0].BuildKeyColIdx, e.BuildWorkers[0].BuildTypes,
 			e.BuildKeyTypes, e.ProbeKeyTypes, e.RUsedInOtherCondition, e.RUsed, needScanRowTableAfterProbeDone)
-	} else {
+	default:
 		e.hashTableMeta = newTableMeta(e.BuildWorkers[0].BuildKeyColIdx, e.BuildWorkers[0].BuildTypes,
 			e.BuildKeyTypes, e.ProbeKeyTypes, e.LUsedInOtherCondition, e.LUsed, needScanRowTableAfterProbeDone)
 	}
@@ -805,7 +857,7 @@ func (e *HashJoinV2Exec) OpenSelf() error {
 		e.memTracker = memory.NewTracker(e.ID(), -1)
 	}
 	e.memTracker.AttachTo(e.Ctx().GetSessionVars().StmtCtx.MemTracker)
-	if e.hashTableKept {
+	if e.hashTableKept && !e.sharedHashTable {
 		e.hashTableContext.memoryTracker.AttachTo(e.memTracker)
 	}
 
@@ -1196,11 +1248,12 @@ func (e *HashJoinV2Exec) startBuildAndProbe(ctx context.Context) {
 		if !e.ProbeSideTupleFetcher.buildSuccess {
 			return
 		}
-		if e.ReuseHashTable && !e.inRestore && !e.spillHelper.isSpillTriggered() && !e.finished.Load() {
+		if e.ReuseHashTable && !e.inRestore && !e.spillHelper.isSpillTriggered() && e.hashTableComplete.Load() {
 			// Everything is in memory and nothing is left to restore: leave the hash table as it is, so
-			// that Close can keep it for the next iteration of the recursive CTE.
-			e.resetProbeStatus()
-			e.hashTableComplete.Store(true)
+			// that Close can keep it for the next execution.
+			if !e.finished.Load() {
+				e.probeDone.Store(true)
+			}
 			return
 		}
 		e.collectSpillStats()
@@ -1250,8 +1303,7 @@ func (e *HashJoinV2Exec) startProbeWithKeptHashTable(ctx context.Context) {
 	e.fetchAndProbeHashTable(ctx)
 	e.waiterWg.Wait()
 	if e.ProbeSideTupleFetcher.buildSuccess && !e.finished.Load() {
-		e.resetProbeStatus()
-		e.hashTableComplete.Store(true)
+		e.probeDone.Store(true)
 	}
 }
 
@@ -1459,6 +1511,14 @@ func (e *HashJoinV2Exec) fetchAndBuildHashTableImpl(ctx context.Context) {
 	}
 	if e.hashStateStats != nil {
 		e.hashStateStats.AddRows(e.hashTableContext.hashStateRows())
+	}
+	if e.ReuseHashTable && !e.inRestore && !e.finished.Load() {
+		select {
+		case <-e.closeCh:
+		default:
+			// The build side was read to its end: nothing stopped the fetch early.
+			e.hashTableComplete.Store(true)
+		}
 	}
 }
 

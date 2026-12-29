@@ -15,14 +15,30 @@
 package rule
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/domain"
+	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
 	"github.com/stretchr/testify/require"
 )
+
+// setTableRowCount analyzes a table and then makes the optimizer see it at the given size: every value
+// keeps its share of the rows, so a table with few distinct values has many duplicates of each. The
+// correlate round wins on cost when the join it replaces has to read rows that the Apply does not:
+// the Apply stops at the first match of each outer row, and pays for the requests it sends.
+func setTableRowCount(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, table string, count int64) {
+	tk.MustExec("analyze table " + table + " all columns")
+	tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr(table))
+	require.NoError(t, err)
+	statsTbl := dom.StatsHandle().GetPhysicalTableStats(tbl.Meta().ID, tbl.Meta())
+	require.False(t, statsTbl.Pseudo)
+	statsTbl.RealtimeCount = count
+}
 
 // TestCorrelateNullSemantics verifies that CorrelateSolver does not break
 // 3-valued NULL semantics for scalar IN (LeftOuterSemiJoin).
@@ -56,12 +72,11 @@ func TestCorrelateNullSemantics(t *testing.T) {
 	tk.MustQuery("select tnn.a in (select snn.a from snn) as r from tnn order by tnn.a").Check(testkit.Rows("1", "1", "0"))
 }
 
-// TestCorrelateAlternativeChoosesApply verifies that the correlate alternative
-// round produces an Apply plan that wins the cost comparison for a non-correlated
-// IN subquery when an outer WHERE predicate reduces the estimated row count.
-// Without alternative plans, the InnerJoin+Agg rewrite produces IndexJoin+StreamAgg.
-// With alternative plans, the correlate round produces Apply+Limit which is cheaper
-// (avoids the StreamAgg overhead and uses Limit 1 for early exit on the inner side).
+// TestCorrelateAlternativeChoosesApply verifies that the correlate alternative round produces an Apply
+// plan for a non-correlated IN subquery and that the plan with the lower cost wins.
+// An index join sends the keys of all the outer rows in one batch, while the Apply sends the requests
+// of its inner side once for every outer row: for this subquery, which reads one table through an
+// index, the index join is never worse, and it is chosen. The Apply wins when the joins cost more.
 func TestCorrelateAlternativeChoosesApply(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
@@ -81,11 +96,21 @@ func TestCorrelateAlternativeChoosesApply(t *testing.T) {
 	require.True(t, explainContains(rows, "IndexJoin"),
 		"without alternative plans, expected IndexJoin in plan:\n%s", joinExplainRows(rows))
 
-	// With alternative plans: correlate round produces Apply (cheaper than IndexJoin+StreamAgg).
+	// With alternative plans the index join still wins: the Apply pays a request for every outer row.
 	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
 	rows = tk.MustQuery("explain format = 'brief' " + sql).Rows()
+	require.True(t, explainContains(rows, "IndexJoin"),
+		"with alternative plans, expected IndexJoin in plan:\n%s", joinExplainRows(rows))
+	require.False(t, explainContains(rows, "Apply"), joinExplainRows(rows))
+	tk.MustQuery(sql).Check(testkit.Rows("1 1"))
+
+	// With costly joins the correlate round wins the cost comparison and produces Apply.
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_merge_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_index_join_cost_factor = 1000")
+	rows = tk.MustQuery("explain format = 'brief' " + sql).Rows()
 	require.True(t, explainContains(rows, "Apply"),
-		"with alternative plans, expected Apply in plan:\n%s", joinExplainRows(rows))
+		"with alternative plans and costly joins, expected Apply in plan:\n%s", joinExplainRows(rows))
 
 	// Verify correct results in both modes.
 	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = OFF")
@@ -94,8 +119,11 @@ func TestCorrelateAlternativeChoosesApply(t *testing.T) {
 	tk.MustQuery(sql).Check(testkit.Rows("1 1"))
 }
 
+// TestCorrelateNotIn verifies that the correlate round wins for a NOT IN subquery over large tables
+// when few outer rows remain: the join has to read all the entries, the Apply probes for each file.
 func TestCorrelateNotIn(t *testing.T) {
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table files (id int primary key, state int not null, key(state))")
 	tk.MustExec("create table batches (id int primary key, file_id int not null, key(file_id))")
@@ -103,13 +131,15 @@ func TestCorrelateNotIn(t *testing.T) {
 	tk.MustExec("insert into files values (1,1),(2,1),(3,1),(4,2)")
 	tk.MustExec("insert into batches values (10,1),(20,2),(40,4)")
 	tk.MustExec("insert into entries values (10,1),(10,1),(20,2),(40,1)")
+	setTableRowCount(t, tk, dom, "files", 4)
+	setTableRowCount(t, tk, dom, "batches", 10000000)
+	setTableRowCount(t, tk, dom, "entries", 100000000)
 
 	// File 1 matches twice, file 2 has only a different transaction type,
 	// and file 3 has no batches.
 	const query = `select f.id from files f
 		where f.state = 1 and f.id not in (
-			select f2.id from files f2
-			join batches b on b.file_id = f2.id
+			select b.file_id from batches b
 			join entries e on e.batch_id = b.id
 			where e.txn_type = 1
 		) limit 1000`
@@ -323,7 +353,8 @@ func TestCorrelateNotInEligibility(t *testing.T) {
 
 // TestCorrelateInOrIn covers the two nullable membership checks in issue #73614.
 func TestCorrelateInOrIn(t *testing.T) {
-	tk := testkit.NewTestKit(t, testkit.CreateMockStore(t))
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
 	tk.MustExec("create table tasks(id int primary key, g int, key(g))")
 	tk.MustExec("create table parts(id int primary key, task_id int, key(task_id))")
@@ -333,6 +364,11 @@ func TestCorrelateInOrIn(t *testing.T) {
 	tk.MustExec("insert into parts values (1,1),(2,2),(3,null),(4,1)")
 	tk.MustExec("insert into a values (1),(3),(4)")
 	tk.MustExec("insert into b values (2)")
+	// Few tasks against large tables: the joins read all of a and b, the Applies probe for each task.
+	setTableRowCount(t, tk, dom, "tasks", 4)
+	setTableRowCount(t, tk, dom, "parts", 10000000)
+	setTableRowCount(t, tk, dom, "a", 100000000)
+	setTableRowCount(t, tk, dom, "b", 100000000)
 	const pred = `(t.id in (select p.task_id from a join parts p on p.id=a.part_id)
 		or t.id in (select p.task_id from b join parts p on p.id=b.part_id))`
 	const sql = "select t.id from tasks t where t.g=7 and " + pred + " order by t.id desc"
@@ -519,10 +555,14 @@ func TestCorrelateParallelApply(t *testing.T) {
 
 	sql := "select * from t1 where b = 1 and a in (select a from t2)"
 
-	// Enable correlate alternative + parallel apply.
+	// Enable correlate alternative + parallel apply. The joins are made costly so that the correlate
+	// round wins (see TestCorrelateAlternativeChoosesApply).
 	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
 	tk.MustExec("set tidb_enable_parallel_apply = ON")
 	tk.MustExec("set tidb_executor_concurrency = 5")
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_merge_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_index_join_cost_factor = 1000")
 
 	// Verify the plan contains Apply (correlate alternative won).
 	rows := tk.MustQuery("explain format = 'brief' " + sql).Rows()
@@ -611,10 +651,12 @@ func TestCorrelateLimitedSubqueryKeepsRows(t *testing.T) {
 	tk.MustExec("create table t2 (a int not null, b int, key(a))")
 	tk.MustExec("insert into t1 values (1,1),(2,2),(3,3)")
 	tk.MustExec("insert into t2 values (1,10),(2,20)")
+	// Three outer rows: the Apply pays a request for each of them.
+	tk.MustExec("analyze table t1 all columns")
 	tk.MustExec("set tidb_opt_enable_alternative_logical_plans = ON")
-	tk.MustExec("set tidb_opt_hash_join_cost_factor = 1000")
-	tk.MustExec("set tidb_opt_merge_join_cost_factor = 1000")
-	tk.MustExec("set tidb_opt_index_join_cost_factor = 1000")
+	tk.MustExec("set tidb_opt_hash_join_cost_factor = 100000")
+	tk.MustExec("set tidb_opt_merge_join_cost_factor = 100000")
+	tk.MustExec("set tidb_opt_index_join_cost_factor = 100000")
 	// The correlate round clones the subquery's DataSource before its stats are
 	// derived; the clone's access paths must still get their ranges, or the
 	// probe side becomes a TableDual and the semi join returns no rows.

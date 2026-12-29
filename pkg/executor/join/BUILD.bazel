@@ -28,6 +28,7 @@ go_library(
         "outer_join_probe.go",
         "row_table_builder.go",
         "semi_join_probe.go",
+        "shared_hash_table.go",
         "tagged_ptr.go",
     ],
     importpath = "github.com/pingcap/tidb/pkg/executor/join",

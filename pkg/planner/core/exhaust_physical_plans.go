@@ -233,7 +233,7 @@ func getHashJoin(ge base.GroupExpression, p *logicalop.LogicalJoin, prop *proper
 			expCntScale := prop.ExpectedCnt / p.StatsInfo().RowCount
 			chReqProps[1-innerIdx].ExpectedCnt = outerStats.RowCount * expCntScale
 		}
-		hashJoin := physicalop.NewPhysicalHashJoin(p, innerIdx, useOuterToBuild, p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCnt), chReqProps[0], chReqProps[1])
+		hashJoin := physicalop.NewPhysicalHashJoin(p, innerIdx, useOuterToBuild, p.StatsInfo().ScaleByExpectCnt(p.SCtx().GetSessionVars(), prop.ExpectedCntOfOneExecution()), chReqProps[0], chReqProps[1])
 		hashJoin.SetSchema(p.Schema())
 		return hashJoin
 	}
@@ -526,6 +526,7 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 		InnerJoinKeys:   innerJoinKeys,
 		OuterJoinKeys:   outerJoinKeys,
 		AvgInnerRowCnt:  avgInnerRowCnt,
+		OuterRowCnt:     buildRows,
 		TableRangeScan:  true,
 	}
 	// for normal index path
@@ -534,6 +535,7 @@ func enumerateIndexJoinByOuterIdx(super base.LogicalPlan, prop *property.Physica
 		InnerJoinKeys:   innerJoinKeys,
 		OuterJoinKeys:   outerJoinKeys,
 		AvgInnerRowCnt:  avgInnerRowCnt,
+		OuterRowCnt:     buildRows,
 		TableRangeScan:  false,
 	}
 	indexJoins := constructIndexJoinStatic(p, prop, outerIdx, indexJoinPropTS, outerStats)
@@ -630,19 +632,21 @@ func checkIndexJoinInnerTaskWithAgg(la *logicalop.LogicalAggregation, indexJoinP
 		}
 	}
 
-	var dataSourceSchema *expression.Schema
-	var iterChild base.LogicalPlan = la
-	for iterChild != nil {
-		if ds, ok := iterChild.(*logicalop.DataSource); ok {
-			dataSourceSchema = ds.Schema()
-			break
+	// The keys come from the tables below the aggregation. An inner join below it reads the keys from
+	// one of its sides (see admitIndexJoinInnerChildPattern), so every table of the subtree counts.
+	var dataSourceSchemas []*expression.Schema
+	var collect func(p base.LogicalPlan)
+	collect = func(p base.LogicalPlan) {
+		if ds, ok := p.(*logicalop.DataSource); ok {
+			dataSourceSchemas = append(dataSourceSchemas, ds.Schema())
+			return
 		}
-		if iterChild.Children() == nil || len(iterChild.Children()) != 1 {
-			return false
+		for _, child := range p.Children() {
+			collect(child)
 		}
-		iterChild = iterChild.Children()[0]
 	}
-	if dataSourceSchema == nil {
+	collect(la)
+	if len(dataSourceSchemas) == 0 {
 		return false
 	}
 
@@ -651,8 +655,11 @@ func checkIndexJoinInnerTaskWithAgg(la *logicalop.LogicalAggregation, indexJoinP
 	// and the newly generated keys will not cause the split.
 	innerKeysFromDataSource := make(map[int64]struct{}, len(indexJoinProp.InnerJoinKeys))
 	for _, key := range indexJoinProp.InnerJoinKeys {
-		if expression.ExprFromSchema(key, dataSourceSchema) {
-			innerKeysFromDataSource[key.UniqueID] = struct{}{}
+		for _, dataSourceSchema := range dataSourceSchemas {
+			if expression.ExprFromSchema(key, dataSourceSchema) {
+				innerKeysFromDataSource[key.UniqueID] = struct{}{}
+				break
+			}
 		}
 	}
 	if len(innerKeysFromDataSource) > len(groupByCols) {

@@ -2154,7 +2154,7 @@ func (b *executorBuilder) buildHashJoinV2FromChildExecs(leftExec, rightExec exec
 		},
 		IsGA: physicalop.IsGAForHashJoinV2(v.JoinType, v.LeftJoinKeys, v.IsNullEQ, v.LeftNAJoinKeys),
 	}
-	e.ReuseHashTable = v.CanReuseHashTableInRecursiveCTE()
+	e.ReuseHashTable = v.CanReuseHashTableInRecursiveCTE() || v.CanReuseHashTableUnderApply()
 	e.HashJoinCtxV2.SessCtx = b.sctx
 	e.HashJoinCtxV2.JoinType = v.JoinType
 	e.HashJoinCtxV2.Concurrency = v.Concurrency
@@ -4019,6 +4019,7 @@ func (b *executorBuilder) newDataReaderBuilder(p base.PhysicalPlan) (*dataReader
 		plan:            p,
 		executorBuilder: &builderForDataReader,
 		once:            &dataReaderBuilderOnce{},
+		sharedBuilds:    &join.SharedHashTables{},
 	}, nil
 }
 
@@ -5432,6 +5433,15 @@ type dataReaderBuilder struct {
 	indexJoinKeyUniqueIDs []int64
 	indexJoinPlanID       int
 	once                  *dataReaderBuilderOnce
+	// sharedBuilds holds the hash tables that the executors built for the batches of one index join share.
+	sharedBuilds *join.SharedHashTables
+}
+
+// ReleaseSharedBuilds implements join.SharedBuildReleaser.
+func (builder *dataReaderBuilder) ReleaseSharedBuilds() {
+	if builder.sharedBuilds != nil {
+		builder.sharedBuilds.Release()
+	}
 }
 
 type dataReaderBuilderOnce struct {
@@ -5464,6 +5474,7 @@ func (builder *dataReaderBuilder) cloneForIndexJoinBuild() *dataReaderBuilder {
 		indexJoinKeyUniqueIDs: builder.indexJoinKeyUniqueIDs,
 		indexJoinPlanID:       builder.indexJoinPlanID,
 		once:                  builder.once,
+		sharedBuilds:          builder.sharedBuilds,
 	}
 }
 
@@ -5552,12 +5563,19 @@ func (builder *dataReaderBuilder) buildHashJoinForIndexJoin(ctx context.Context,
 		}
 	}()
 
+	otherIdx := 1 - childIdx
+	if builder.sharedBuilds != nil && v.CanShareHashTableInIndexJoin(otherIdx) {
+		joinExec, shared, err := builder.buildSharedHashJoinForIndexJoin(ctx, v, childIdx, lookUpContents, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
+		if err != nil || shared {
+			return joinExec, err
+		}
+	}
+
 	childExecs[childIdx], err = builder.buildExecutorForIndexJoinInternal(ctx, v.Children()[childIdx], lookUpContents, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
 	if err != nil {
 		return nil, err
 	}
 
-	otherIdx := 1 - childIdx
 	childExecs[otherIdx] = builder.executorBuilder.build(v.Children()[otherIdx])
 	if builder.executorBuilder.err != nil {
 		err = builder.executorBuilder.err
@@ -5576,6 +5594,55 @@ func (builder *dataReaderBuilder) buildHashJoinForIndexJoin(ctx context.Context,
 	}
 	joinExec = pendingJoinExec
 	return joinExec, nil
+}
+
+// buildSharedHashJoinForIndexJoin builds the hash join for one batch of the index join so that it
+// probes the hash table that all the batches share. The child that does not read the batch is read
+// once, by the first batch that gets here. shared is false if the hash table can not be shared.
+func (builder *dataReaderBuilder) buildSharedHashJoinForIndexJoin(ctx context.Context, v *physicalop.PhysicalHashJoin, lookupIdx int,
+	lookUpContents []*join.IndexJoinLookUpContent, indexRanges []*ranger.Range, keyOff2IdxOff []int,
+	cwc *physicalop.ColWithCmpFuncManager, canReorderHandles bool, memTracker *memory.Tracker, interruptSignal *atomic.Value,
+) (joinExec exec.Executor, shared bool, err error) {
+	buildIdx := 1 - lookupIdx
+	noRows := func(p base.PhysicalPlan) exec.Executor {
+		return &TableDualExec{BaseExecutorV2: exec.NewBaseExecutorV2(builder.sctx.GetSessionVars(), p.Schema(), p.ID())}
+	}
+	sharedTable := builder.sharedBuilds.Get(v.ID())
+	shared, err = sharedTable.Prepare(ctx, func() (*join.HashJoinV2Exec, error) {
+		childExecs := make([]exec.Executor, 2)
+		childExecs[lookupIdx] = noRows(v.Children()[lookupIdx])
+		childExecs[buildIdx] = builder.executorBuilder.build(v.Children()[buildIdx])
+		if builder.executorBuilder.err != nil {
+			return nil, builder.executorBuilder.err
+		}
+		owner := builder.executorBuilder.buildHashJoinV2FromChildExecs(childExecs[0], childExecs[1], v)
+		if builder.executorBuilder.err != nil {
+			return nil, builder.executorBuilder.err
+		}
+		return owner, nil
+	})
+	if err != nil || !shared {
+		return nil, false, err
+	}
+
+	childExecs := make([]exec.Executor, 2)
+	childExecs[lookupIdx], err = builder.buildExecutorForIndexJoinInternal(ctx, v.Children()[lookupIdx], lookUpContents, indexRanges, keyOff2IdxOff, cwc, canReorderHandles, memTracker, interruptSignal)
+	if err != nil {
+		return nil, true, err
+	}
+	childExecs[buildIdx] = noRows(v.Children()[buildIdx])
+	built := builder.executorBuilder.buildHashJoinV2FromChildExecs(childExecs[0], childExecs[1], v)
+	if builder.executorBuilder.err != nil {
+		terror.Log(exec.Close(childExecs[lookupIdx]))
+		return nil, true, builder.executorBuilder.err
+	}
+	hashJoin := built
+	sharedTable.Attach(hashJoin)
+	if err = hashJoin.OpenSelf(); err != nil {
+		terror.Log(exec.Close(hashJoin))
+		return nil, true, err
+	}
+	return hashJoin, true, nil
 }
 
 func (builder *dataReaderBuilder) buildIndexJoinHashJoinExecFromChildExecs(childExecs []exec.Executor, v *physicalop.PhysicalHashJoin) (exec.Executor, error) {

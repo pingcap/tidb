@@ -103,6 +103,14 @@ type PhysicalHashJoin struct {
 	StoreTp        kv.StoreType
 	MppShuffleJoin bool
 
+	// ReusableBuildCost is the cost of building the hash table when an Apply or an index join above
+	// executes this join many times and the hash table is built once (see CanReuseHashTableUnderApply
+	// and BuildsOnceInIndexJoin). It is zero for other joins. The plan cost of the join holds
+	// AmortizedBuildCost in its place: the parent takes that out before it multiplies the cost of its
+	// inner side by the executions, and adds ReusableBuildCost once.
+	ReusableBuildCost  costusage.CostVer2 `plan-cache-clone:"shallow"`
+	AmortizedBuildCost costusage.CostVer2 `plan-cache-clone:"shallow"`
+
 	// for runtime filter
 	runtimeFilterList []*RuntimeFilter `plan-cache-clone:"must-nil"` // plan with runtime filter is not cached
 }
@@ -301,6 +309,80 @@ func returnsSameRowsEveryTime(p base.PhysicalPlan) bool {
 		}
 	}
 	return true
+}
+
+// CanReuseHashTableUnderApply returns true if this join is on the inner side of an Apply, probes with
+// a side that depends on the outer row of the Apply and builds from a side that does not. The Apply
+// executes its inner side once per outer row: the executor then builds the hash table for the first
+// outer row only and keeps it for the later ones.
+func (p *PhysicalHashJoin) CanReuseHashTableUnderApply() bool {
+	// Other join types mark the rows of the hash table that were matched.
+	if p.JoinType != base.InnerJoin {
+		return false
+	}
+	if !p.SCtx().GetSessionVars().UseHashJoinV2 || !joinversion.IsHashJoinV2Supported() || !p.CanUseHashJoinV2() {
+		return false
+	}
+	if p.StoreTp == kv.TiFlash {
+		return false
+	}
+	build, probe := p.BuildAndProbeChildren()
+	for i, child := range p.Children() {
+		// A build side that looks up the outer rows of an index join changes with every batch.
+		if prop := p.childReqProp(i); child == build && prop != nil && prop.IndexJoinProp != nil {
+			return false
+		}
+	}
+	// Correlated columns exist only below an Apply.
+	return len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) == 0 &&
+		len(coreusage.ExtractCorrelatedCols4PhysicalPlan(probe)) > 0
+}
+
+// CanShareHashTableInIndexJoin returns true if this join is on the inner side of an index join and the
+// executors built for the batches of the index join can share one hash table. buildIdx is the child
+// that does not read the batch: it must be the build side, and must not depend on an Apply either.
+func (p *PhysicalHashJoin) CanShareHashTableInIndexJoin(buildIdx int) bool {
+	// Other join types mark the rows of the hash table that were matched.
+	if p.JoinType != base.InnerJoin || p.StoreTp == kv.TiFlash {
+		return false
+	}
+	if !p.SCtx().GetSessionVars().UseHashJoinV2 || !joinversion.IsHashJoinV2Supported() || !p.CanUseHashJoinV2() {
+		return false
+	}
+	build, _ := p.BuildAndProbeChildren()
+	return build == p.Children()[buildIdx] && len(coreusage.ExtractCorrelatedCols4PhysicalPlan(build)) == 0
+}
+
+// BuildsOnceInIndexJoin returns true if this join is on the inner side of an index join, probes with
+// the side that looks up the outer rows of the index join and builds from the other side. The index
+// join then builds the hash table once and shares it between its batches of outer rows.
+func (p *PhysicalHashJoin) BuildsOnceInIndexJoin() bool {
+	return p.IndexJoinOuterRowsForBuildOnce() > 0
+}
+
+// childReqProp is GetChildReqProps for a join that may have been built without the properties.
+func (p *PhysicalHashJoin) childReqProp(idx int) *property.PhysicalProperty {
+	if idx >= len(p.childrenReqProps) {
+		return nil
+	}
+	return p.childrenReqProps[idx]
+}
+
+// IndexJoinOuterRowsForBuildOnce returns the row count of the outer side of the index join if
+// BuildsOnceInIndexJoin, and 0 otherwise.
+func (p *PhysicalHashJoin) IndexJoinOuterRowsForBuildOnce() float64 {
+	buildIdx := 0
+	if build, _ := p.BuildAndProbeChildren(); build == p.Children()[1] {
+		buildIdx = 1
+	}
+	buildProp, probeProp := p.childReqProp(buildIdx), p.childReqProp(1-buildIdx)
+	if buildProp == nil || probeProp == nil || buildProp.IndexJoinProp != nil || probeProp.IndexJoinProp == nil {
+		return 0
+	}
+	if !p.CanShareHashTableInIndexJoin(buildIdx) {
+		return 0
+	}
+	return max(probeProp.IndexJoinProp.OuterRowCnt, 1)
 }
 
 // ContainsCTETable returns true if the plan reads the working table of a recursive CTE.

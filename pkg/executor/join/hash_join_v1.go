@@ -1292,6 +1292,7 @@ type NestedLoopApplyExec struct {
 
 // Close implements the Executor interface.
 func (e *NestedLoopApplyExec) Close() error {
+	ReleaseKeptHashTables(e.InnerExec)
 	e.innerRows = nil
 	e.memTracker = nil
 	if e.RuntimeStats() != nil {
@@ -1415,7 +1416,13 @@ func (e *NestedLoopApplyExec) fetchSelectedOuterRow(ctx context.Context, chk *ch
 // fetchAllInners reads all data from the inner table and stores them in a List.
 func (e *NestedLoopApplyExec) fetchAllInners(ctx context.Context) error {
 	err := exec.Open(ctx, e.InnerExec)
-	defer func() { terror.Log(exec.Close(e.InnerExec)) }()
+	defer func() {
+		// A hash join of the inner side whose build side does not depend on the outer row keeps its
+		// hash table for the next outer row. Close releases it.
+		KeepHashTablesOnClose(e.InnerExec, true)
+		terror.Log(exec.Close(e.InnerExec))
+		KeepHashTablesOnClose(e.InnerExec, false)
+	}()
 	if err != nil {
 		return err
 	}

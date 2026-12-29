@@ -300,6 +300,9 @@ func (e *ParallelNestedLoopApplyExec) Close() error {
 	// Wait all workers to finish before Close() is called.
 	// Otherwise we may got data race.
 	err := exec.Close(e.outerExec)
+	for _, innerExec := range e.innerExecs {
+		forEachReusingHashJoin(innerExec, (*join.HashJoinV2Exec).ReleaseKeptHashTable)
+	}
 
 	if e.RuntimeStats() != nil {
 		runtimeStats := join.NewJoinRuntimeStats()
@@ -721,7 +724,12 @@ func (e *ParallelNestedLoopApplyExec) fetchAllInners(ctx context.Context, id int
 	}
 
 	err = exec.Open(ctx, e.innerExecs[id])
-	defer func() { terror.Log(exec.Close(e.innerExecs[id])) }()
+	defer func() {
+		// See NestedLoopApplyExec.fetchAllInners: each worker keeps the hash tables of its own inner side.
+		setKeepHashTableOnClose(e.innerExecs[id], true)
+		terror.Log(exec.Close(e.innerExecs[id]))
+		setKeepHashTableOnClose(e.innerExecs[id], false)
+	}()
 	if err != nil {
 		return err
 	}

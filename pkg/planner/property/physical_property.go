@@ -448,6 +448,8 @@ type IndexJoinRuntimeProp struct {
 	// deeper side like through join, the deeper DS's countAfterAccess should be
 	// thought twice.
 	AvgInnerRowCnt float64
+	// OuterRowCnt is the row count of the outer side of the index join.
+	OuterRowCnt float64
 	// since tableRangeScan and indexRangeScan can't be told which one is better at
 	// copTask phase because of the latter attached operators into cop and the single
 	// and double reader cost consideration. Therefore, we introduce another bool to
@@ -479,6 +481,16 @@ func SortItemsFromCols(cols []*expression.Column, desc bool) []SortItem {
 		items = append(items, SortItem{Col: col, Desc: desc})
 	}
 	return items
+}
+
+// ExpectedCntOfOneExecution is ExpectedCnt for an operator on the inner side of an index join: the
+// index join executes its inner side for the outer rows it has, and one outer row matches
+// AvgInnerRowCnt rows, however many rows the operator would return for all the outer rows.
+func (p *PhysicalProperty) ExpectedCntOfOneExecution() float64 {
+	if p.IndexJoinProp != nil && p.IndexJoinProp.AvgInnerRowCnt > 0 {
+		return min(p.ExpectedCnt, p.IndexJoinProp.AvgInnerRowCnt)
+	}
+	return p.ExpectedCnt
 }
 
 // IsSubsetOf check if the keys can match the needs of partition.
@@ -712,6 +724,7 @@ func (p *PhysicalProperty) HashCode() []byte {
 			p.hashcode = append(p.hashcode, col.HashCode()...)
 		}
 		p.hashcode = codec.EncodeFloat(p.hashcode, p.IndexJoinProp.AvgInnerRowCnt)
+		p.hashcode = codec.EncodeFloat(p.hashcode, p.IndexJoinProp.OuterRowCnt)
 		if p.IndexJoinProp.TableRangeScan {
 			p.hashcode = codec.EncodeInt(p.hashcode, 1)
 		} else {
