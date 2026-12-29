@@ -496,6 +496,20 @@ func TestAlterMaterializedViewLogPurgeScheduleUTC(t *testing.T) {
 	initialPurgeScheduleSQLMode := info.PurgeScheduleSQLMode
 
 	tk.MustExec("set time_zone = '+08:00'")
+	// The result type is DATETIME, but evaluating the interval fails.
+	const badTime = "date_add(now(), interval json_length('invalid') second)"
+	for _, schedule := range []string{
+		"next " + badTime,
+		"start with " + badTime + " next now()",
+		"start with now() next " + badTime,
+	} {
+		tk.MustGetErrCode("alter materialized view log on t purge "+schedule, mysql.ErrInvalidJSONText)
+	}
+	_, unchanged := getMLog()
+	require.Equal(t, info.PurgeNext, unchanged.PurgeNext)
+	require.Empty(t, unchanged.PurgeStartWith)
+	tk.MustQuery("select @@time_zone").Check(testkit.Rows("+08:00"))
+
 	tk.MustExec("alter materialized view log on t purge")
 	_, info = getMLog()
 	require.Equal(t, initialPurgeScheduleSQLMode, info.PurgeScheduleSQLMode)

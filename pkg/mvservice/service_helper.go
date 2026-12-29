@@ -1959,9 +1959,9 @@ func execRestrictedSQLWithSession(ctx context.Context, sctx sessionctx.Context, 
 }
 
 // RegisterMVService constructs MVService and registers a local DDL handler for
-// MV-related create/drop events.
-// onDDLHandled is invoked on the stats owner when such an event is observed, and
-// callers may use it to fan out the metadata change to other TiDB nodes.
+// MV-related DDL events.
+// The stats owner calls onDDLHandled for events that trigger a metadata reload.
+// Callers may use it to notify other TiDB nodes.
 // isAutoAnalyzeStopped prevents queued analysis from starting during domain shutdown.
 func RegisterMVService(
 	ctx context.Context,
@@ -1993,7 +1993,7 @@ func RegisterMVService(
 		if event != nil && event.GetType() == meta.ActionDropSchema {
 			return ddl.HandleMVScheduleEvent(ctx, sctx, event)
 		}
-		if !shouldHandleMVCreateEvent(event) {
+		if !shouldHandleMVDDLEvent(event) {
 			return nil
 		}
 		if err := ddl.HandleMVScheduleEvent(ctx, sctx, event); err != nil {
@@ -2006,7 +2006,7 @@ func RegisterMVService(
 	return mvService
 }
 
-func shouldHandleMVCreateEvent(event *notifier.SchemaChangeEvent) bool {
+func shouldHandleMVDDLEvent(event *notifier.SchemaChangeEvent) bool {
 	if event == nil {
 		return false
 	}

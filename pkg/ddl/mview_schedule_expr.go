@@ -107,6 +107,22 @@ func BuildAndValidateMViewScheduleExpr(sctx sessionctx.Context, expr ast.ExprNod
 	return exprSQL, nil
 }
 
+// Reject evaluation errors before any ALTER action publishes metadata. The
+// worker evaluates the schedule again after schema sync so NOW() stays current.
+func (e *executor) validateAlterMVSchedule(startExpr, nextExpr string, sqlMode mysql.SQLMode) error {
+	if startExpr == "" && nextExpr == "" {
+		return nil
+	}
+	sctx, err := e.sessPool.Get()
+	if err != nil {
+		return errors.Trace(err)
+	}
+	defer e.sessPool.Put(sctx)
+	// Only the worker should log a NULL result when it updates NEXT.
+	_, _, err = deriveMaterializedScheduleNextUnixSecondsForDDL(e.ctx, sess.NewSession(sctx), "", "", startExpr, nextExpr, sqlMode, nil)
+	return err
+}
+
 func deriveMaterializedScheduleNextUnixSecondsForDDL(
 	ctx context.Context,
 	ddlSess *sess.Session,
@@ -123,6 +139,11 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 	if startExpr == "" && nextExpr == "" {
 		return nil, true, nil
 	}
+	logNull := func(clause string) {
+		if logNullUpdate != nil {
+			logNullUpdate(schemaName, tableName, clause, startExpr, nextExpr)
+		}
+	}
 	restore := expression.SetMaterializedScheduleEvalSession(ddlSess.Session(), scheduleSQLMode)
 	defer restore()
 
@@ -138,7 +159,7 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 			return nil, false, errors.Trace(err)
 		}
 		if startAt == nil {
-			logNullUpdate(schemaName, tableName, "START WITH", startExpr, nextExpr)
+			logNull("START WITH")
 			return nil, true, nil
 		}
 		if nextExpr == "" {
@@ -157,7 +178,7 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 				return nil, false, errors.Trace(err)
 			}
 			if nextAt == nil {
-				logNullUpdate(schemaName, tableName, "NEXT", startExpr, nextExpr)
+				logNull("NEXT")
 				return nil, true, nil
 			}
 			nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)
@@ -173,7 +194,7 @@ func deriveMaterializedScheduleNextUnixSecondsForDDL(
 			return nil, false, errors.Trace(err)
 		}
 		if nextAt == nil {
-			logNullUpdate(schemaName, tableName, "NEXT", startExpr, nextExpr)
+			logNull("NEXT")
 			return nil, true, nil
 		}
 		nextUnixSeconds, err := expression.MaterializedScheduleTimeToUnixSeconds(nextAt)

@@ -1029,7 +1029,11 @@ func (e *executor) AlterMaterializedView(ctx sessionctx.Context, s *ast.AlterMat
 				return errors.Trace(err)
 			}
 		case ast.AlterMaterializedViewActionRefresh:
-			if _, _, _, err := buildMViewRefreshMeta(ctx, action.Refresh); err != nil {
+			_, start, next, err := buildMViewRefreshMeta(ctx, action.Refresh)
+			if err != nil {
+				return err
+			}
+			if err := e.validateAlterMVSchedule(start, next, sessionVars.SQLMode); err != nil {
 				return err
 			}
 		case ast.AlterMaterializedViewActionAttributes:
@@ -1129,7 +1133,11 @@ func (e *executor) AlterMaterializedViewLog(ctx sessionctx.Context, s *ast.Alter
 	for _, action := range s.Actions {
 		switch action.Tp {
 		case ast.AlterMaterializedViewLogActionPurge:
-			if _, _, _, err := buildMLogPurgeMeta(ctx, action.Purge); err != nil {
+			_, start, next, err := buildMLogPurgeMeta(ctx, action.Purge)
+			if err != nil {
+				return err
+			}
+			if err := e.validateAlterMVSchedule(start, next, sessionVars.SQLMode); err != nil {
 				return err
 			}
 		case ast.AlterMaterializedViewLogActionAddColumn:

@@ -385,6 +385,20 @@ func TestAlterMaterializedViewRefreshScheduleUTC(t *testing.T) {
 	initialRefreshScheduleSQLMode := info.RefreshScheduleSQLMode
 
 	tk.MustExec("set time_zone = '+08:00'")
+	// The result type is DATETIME, but evaluating the interval fails.
+	const badTime = "date_add(now(), interval json_length('invalid') second)"
+	for _, schedule := range []string{
+		"next " + badTime,
+		"start with " + badTime + " next now()",
+		"start with now() next " + badTime,
+	} {
+		tk.MustGetErrCode("alter materialized view mv refresh "+schedule, mysql.ErrInvalidJSONText)
+	}
+	_, unchanged := getMView()
+	require.Equal(t, info.RefreshNext, unchanged.RefreshNext)
+	require.Empty(t, unchanged.RefreshStartWith)
+	tk.MustQuery("select @@time_zone").Check(testkit.Rows("+08:00"))
+
 	tk.MustExec("alter materialized view mv refresh")
 	_, info = getMView()
 	require.Equal(t, initialRefreshScheduleSQLMode, info.RefreshScheduleSQLMode)

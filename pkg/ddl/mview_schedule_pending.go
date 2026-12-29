@@ -148,7 +148,7 @@ func migratePendingMVSchedule(ctx context.Context, se *sess.Session, kind string
 // The definition is already public and synchronized. Finish this attempt
 // before releasing the job to the next ALTER, independently of the history
 // transaction. A failed attempt leaves the durable notifier event as fallback.
-func (w *worker) applyMVScheduleAfterSync(job *model.Job) {
+func (w *worker) applyMVScheduleAfterSchemaSync(job *model.Job) {
 	spec := refreshScheduleSpec(job.TableID)
 	if job.Type == model.ActionAlterMaterializedViewLogPurge {
 		spec = purgeScheduleSpec(job.TableID)

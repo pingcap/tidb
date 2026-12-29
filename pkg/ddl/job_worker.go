@@ -692,7 +692,7 @@ func (w *worker) transitOneJobStep(
 			}
 			switch job.Type {
 			case model.ActionAlterMaterializedViewRefresh, model.ActionAlterMaterializedViewLogPurge:
-				w.applyMVScheduleAfterSync(job)
+				w.applyMVScheduleAfterSchemaSync(job)
 			case model.ActionMViewRefreshOutOfPlaceCutover:
 				w.cleanupMViewOutOfPlaceCutoverAfterCommit(jobCtx, job)
 			case model.ActionAlterTableAffinity:
