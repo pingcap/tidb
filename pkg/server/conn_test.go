@@ -702,7 +702,7 @@ func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Serv
 
 	extensions, err := extension.GetExtensions()
 	require.NoError(t, err)
-	tc, err := srv.driver.OpenCtx(cc.connectionID, cc.capability, uint8(cc.collation), "", nil, extensions.NewSessionExtensions())
+	tc, err := srv.driver.OpenCtx(cc.connectionID, cc.capability, cc.collation, "", nil, extensions.NewSessionExtensions())
 	require.NoError(t, err)
 	cc.SetCtx(tc)
 	tc.Session.SetSessionManager(srv)
@@ -718,12 +718,12 @@ func newRunningResetTestConn(t *testing.T, store kv.Storage, user string) (*Serv
 	return srv, cc, clientPipe
 }
 
-func startResetTestRun(t *testing.T, cc *clientConn, clientPipe net.Conn) <-chan struct{} {
+func startResetTestRun(ctx context.Context, t *testing.T, cc *clientConn, clientPipe net.Conn) <-chan struct{} {
 	t.Helper()
 	runDone := make(chan struct{})
 	go func() {
 		defer close(runDone)
-		cc.Run(context.Background())
+		cc.Run(ctx)
 	}()
 	t.Cleanup(func() {
 		_ = clientPipe.Close()
@@ -772,10 +772,14 @@ func waitForRunDone(t *testing.T, runDone <-chan struct{}) {
 	}
 }
 
-func requireConnClosedAndRemoved(t *testing.T, srv *Server, connID uint64, clientPipe net.Conn, runDone <-chan struct{}) {
+func requireConnClosedWithoutReply(t *testing.T, srv *Server, connID uint64, clientPipe net.Conn, runDone <-chan struct{}) {
 	t.Helper()
-	require.NoError(t, clientPipe.SetReadDeadline(time.Now().Add(3*time.Second)))
-	_, err := clientPipe.Read(make([]byte, 1))
+	if err := clientPipe.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil && errors.Cause(err) != io.ErrClosedPipe {
+		require.NoError(t, err)
+	}
+	buf := make([]byte, 1)
+	n, err := clientPipe.Read(buf)
+	require.Zero(t, n, "expected no MySQL packet before connection close")
 	require.ErrorIs(t, err, io.EOF)
 	waitForRunDone(t, runDone)
 	srv.rwlock.RLock()
@@ -816,15 +820,17 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		probe.MustQuery("SELECT IS_FREE_LOCK('reset_db_fail_lock')").Check(testkit.Rows("0"))
 
 		connID := cc.connectionID
-		runDone := startResetTestRun(t, cc, clientPipe)
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 
-		pkt := readMySQLPacket(t, clientPipe)
-		require.GreaterOrEqual(t, len(pkt), 9)
-		require.Equal(t, byte(mysql.ErrHeader), pkt[0])
-		require.Equal(t, uint16(mysql.ErrDBaccessDenied), binary.LittleEndian.Uint16(pkt[1:3]))
-
-		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		requireConnClosedWithoutReply(t, srv, connID, clientPipe, runDone)
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "Access denied")
 
 		probe.MustExec("BEGIN PESSIMISTIC")
 		probe.MustQuery("SELECT * FROM repro.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
@@ -865,16 +871,17 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 
 		probe.MustExec("ALTER USER 'holder_lock'@'localhost' ACCOUNT LOCK")
 		connID := cc.connectionID
-		runDone := startResetTestRun(t, cc, clientPipe)
+		core, logs := observer.New(zap.WarnLevel)
+		ctx := logutil.WithLogger(context.Background(), zap.New(core))
+		runDone := startResetTestRun(ctx, t, cc, clientPipe)
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 
-		pkt := readMySQLPacket(t, clientPipe)
-		require.GreaterOrEqual(t, len(pkt), 9)
-		require.Equal(t, byte(mysql.ErrHeader), pkt[0])
-		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
-		require.Contains(t, string(pkt[9:]), "Could not reset connection")
-
-		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		requireConnClosedWithoutReply(t, srv, connID, clientPipe, runDone)
+		entries := logs.FilterMessage("command dispatched failed").All()
+		require.Len(t, entries, 1)
+		fields := entries[0].ContextMap()
+		require.Equal(t, mysql.Command2Str[mysql.ComResetConnection], fields["command"])
+		require.Contains(t, fields["err"], "Could not reset connection")
 
 		probe.MustExec("BEGIN PESSIMISTIC")
 		probe.MustQuery("SELECT * FROM repro2.t WHERE id=1 FOR UPDATE NOWAIT").Check(testkit.Rows("1 10"))
@@ -912,16 +919,10 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 
 		probe.MustExec("ALTER USER 'holder_tlock'@'localhost' ACCOUNT LOCK")
 		connID := cc.connectionID
-		runDone := startResetTestRun(t, cc, clientPipe)
+		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 
-		pkt := readMySQLPacket(t, clientPipe)
-		require.GreaterOrEqual(t, len(pkt), 9)
-		require.Equal(t, byte(mysql.ErrHeader), pkt[0])
-		require.Equal(t, uint16(mysql.ErrUnknown), binary.LittleEndian.Uint16(pkt[1:3]))
-		require.Contains(t, string(pkt[9:]), "Could not reset connection")
-
-		requireConnClosedAndRemoved(t, srv, connID, clientPipe, runDone)
+		requireConnClosedWithoutReply(t, srv, connID, clientPipe, runDone)
 
 		probe.MustExec("INSERT INTO repro3.t VALUES (2, 20)")
 	})
@@ -932,17 +933,17 @@ func TestFailedResetConnectionClosesConnAndReleasesResources(t *testing.T) {
 		probe.MustExec("CREATE USER 'holder_ok'@'localhost'")
 
 		_, cc, clientPipe := newRunningResetTestConn(t, store, "holder_ok")
-		runDone := startResetTestRun(t, cc, clientPipe)
+		runDone := startResetTestRun(context.Background(), t, cc, clientPipe)
 
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComResetConnection})
 		pkt := readMySQLPacket(t, clientPipe)
 		require.NotEmpty(t, pkt)
-		require.Equal(t, byte(mysql.OKHeader), pkt[0])
+		require.Equal(t, mysql.OKHeader, pkt[0])
 
 		writeMySQLCommandPacket(t, clientPipe, []byte{mysql.ComPing})
 		pkt = readMySQLPacket(t, clientPipe)
 		require.NotEmpty(t, pkt)
-		require.Equal(t, byte(mysql.OKHeader), pkt[0])
+		require.Equal(t, mysql.OKHeader, pkt[0])
 
 		require.NoError(t, clientPipe.Close())
 		waitForRunDone(t, runDone)
