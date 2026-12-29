@@ -581,7 +581,9 @@ const TIMING_DEPENDENT_RECORDINGS: &[&str] = &[
 /// refusal; Go master (72f98c5258b) makes `tidb_paging_size_bytes`
 /// GLOBAL-only, so neither a SET_VAR hint nor a session SET changes it; Go
 /// master (07bf72745e) caps a union IndexMerge's rows at the sum of its
-/// partial paths (0.20 where the recording has 8.08). An entry starting with
+/// partial paths (0.20 where the recording has 8.08); Go master (95f8ee9f55)
+/// lets one ALTER TABLE add a column after one it adds, so the statement after
+/// it finds that column there. An entry starting with
 /// `[topic]` matches that topic's statement only. Exact: a statement that
 /// stops diverging leaves the list.
 const STALE_RECORDINGS: &[&str] = &[
@@ -597,6 +599,8 @@ const STALE_RECORDINGS: &[&str] = &[
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=0;",
     "[sessionctx/setvar] set @@tidb_paging_size_bytes=4194304;",
     "[explain_indexmerge_stats] desc select /*+ USE_INDEX_MERGE(t, aid_c1, aid_c2) */ * from t where (aid = 1 and c1='aaa') or (aid = 2 and c2='bbb');",
+    "[ddl/multi_schema_change] alter table t add column b int after a, add column c int after b;",
+    "[ddl/multi_schema_change] alter table t add column c int after b, add column b int;",
 ];
 
 /// Whether a divergence `headline` (`--- [topic] statement`) is the stale
