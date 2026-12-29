@@ -19,6 +19,7 @@ go_test(
     name = "readerclose_test",
     timeout = "short",
     srcs = ["analyzer_test.go"],
+    data = glob(["testdata/**"]),
     embed = [":readerclose"],
     flaky = True,
     deps = [

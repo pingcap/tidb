@@ -15,6 +15,7 @@
 package readerclose
 
 import (
+	"go/constant"
 	"go/token"
 	"go/types"
 	"strings"
@@ -56,6 +57,7 @@ func run(pass *analysis.Pass) (any, error) {
 		allowedFiles[pass.Fset.PositionFor(f.Pos(), false).Filename] = struct{}{}
 	}
 
+	seen := make(map[*ssa.Function]struct{}, len(ssaRes.SrcFuncs)+1)
 	for _, fn := range ssaRes.SrcFuncs {
 		if fn.Synthetic != "" || fn.Pos() == token.NoPos {
 			continue
@@ -63,76 +65,108 @@ func run(pass *analysis.Pass) (any, error) {
 		if _, ok := allowedFiles[pass.Fset.PositionFor(fn.Pos(), false).Filename]; !ok {
 			continue
 		}
-		analyzeFunc(pass, fn)
+		seen[fn] = struct{}{}
+		analyzeFunc(pass, fn, allowedFiles)
+	}
+	// Also inspect the synthetic package initializer (package-level var initializers).
+	if ssaRes.Pkg != nil {
+		if initFn := ssaRes.Pkg.Func("init"); initFn != nil {
+			if _, already := seen[initFn]; !already {
+				analyzeFunc(pass, initFn, allowedFiles)
+			}
+		}
 	}
 	return nil, nil
 }
 
-func analyzeFunc(pass *analysis.Pass, fn *ssa.Function) {
+func reportOpenedReader(pass *analysis.Pass, pos token.Pos, allowedFiles map[string]struct{}) {
+	if pos == token.NoPos {
+		return
+	}
+	if _, ok := allowedFiles[pass.Fset.PositionFor(pos, false).Filename]; !ok {
+		return
+	}
+	pass.Reportf(
+		pos,
+		"opened objectio.Reader must be closed (e.g., via defer r.Close()) or returned/transferred",
+	)
+}
+
+func analyzeFunc(pass *analysis.Pass, fn *ssa.Function, allowedFiles map[string]struct{}) {
 	for _, block := range fn.Blocks {
 		for _, instr := range block.Instrs {
-			call, ok := instr.(*ssa.Call)
-			if !ok {
-				continue
-			}
-			// Skip calls to Close itself or type conversions.
-			readerVal, found := extractOpenedReader(call)
-			if !found {
-				continue
-			}
-			if readerVal == nil {
-				// Return value was completely discarded (e.g. `_, err := store.Open(...)`).
-				pass.Reportf(
-					call.Pos(),
-					"opened objectio.Reader must be closed (e.g., via defer r.Close()) or returned/transferred",
-				)
-				continue
-			}
-			if !isHandled(readerVal, 0, true) {
-				pass.Reportf(
-					call.Pos(),
-					"opened objectio.Reader must be closed (e.g., via defer r.Close()) or returned/transferred",
-				)
+			switch ins := instr.(type) {
+			case *ssa.Defer:
+				if signatureReturnsReader(ins.Call.Signature()) {
+					reportOpenedReader(pass, ins.Pos(), allowedFiles)
+				}
+			case *ssa.Go:
+				if signatureReturnsReader(ins.Call.Signature()) {
+					reportOpenedReader(pass, ins.Pos(), allowedFiles)
+				}
+			case *ssa.Call:
+				readers := extractOpenedReaders(ins)
+				for _, readerVal := range readers {
+					if readerVal == nil || !isHandled(readerVal, 0, true, nil) {
+						reportOpenedReader(pass, ins.Pos(), allowedFiles)
+						break
+					}
+				}
 			}
 		}
 	}
 }
 
-// extractOpenedReader checks whether call returns an objectio.Reader (directly
-// or as an element of a tuple) and returns the SSA value representing it.
-// If the return type includes objectio.Reader but the caller discarded it,
-// returns (nil, true).
-func extractOpenedReader(call *ssa.Call) (ssa.Value, bool) {
+func signatureReturnsReader(sig *types.Signature) bool {
+	if sig == nil || sig.Results() == nil {
+		return false
+	}
+	results := sig.Results()
+	for i := range results.Len() {
+		if isObjectIOReader(results.At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+// extractOpenedReaders returns one entry per objectio.Reader result produced by
+// call (directly or as elements of a tuple). A nil entry means that specific
+// reader result was discarded by the caller (no *ssa.Extract referrer).
+func extractOpenedReaders(call *ssa.Call) []ssa.Value {
 	t := call.Type()
 	if t == nil {
-		return nil, false
+		return nil
 	}
 	if isObjectIOReader(t) {
-		return call, true
+		return []ssa.Value{call}
 	}
 	tuple, ok := t.(*types.Tuple)
 	if !ok {
-		return nil, false
+		return nil
 	}
-	readerIdx := -1
+	var readerIndices []int
 	for i := range tuple.Len() {
 		if isObjectIOReader(tuple.At(i).Type()) {
-			readerIdx = i
-			break
+			readerIndices = append(readerIndices, i)
 		}
 	}
-	if readerIdx < 0 {
-		return nil, false
+	if len(readerIndices) == 0 {
+		return nil
 	}
-	// Look for the *ssa.Extract instruction for readerIdx.
+	extracts := make(map[int]ssa.Value, len(readerIndices))
 	if refs := call.Referrers(); refs != nil {
 		for _, r := range *refs {
-			if ext, ok := r.(*ssa.Extract); ok && ext.Index == readerIdx {
-				return ext, true
+			if ext, ok := r.(*ssa.Extract); ok {
+				extracts[ext.Index] = ext
 			}
 		}
 	}
-	return nil, true
+	res := make([]ssa.Value, 0, len(readerIndices))
+	for _, idx := range readerIndices {
+		res = append(res, extracts[idx])
+	}
+	return res
 }
 
 func isObjectIOReader(t types.Type) bool {
@@ -153,7 +187,9 @@ const maxDepth = 4
 // isHandled returns true if v (or a wrapper holding v) is closed, stored into
 // escaping state, passed to a same-package function that closes/stores it, or
 // (when allowReturn is true) returned to the caller.
-func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
+// When inspecting a callee (depth > 0), onParamStore resolves stores into
+// callee parameters against the caller's argument bindings.
+func isHandled(start ssa.Value, depth int, allowReturn bool, onParamStore func(paramIdx int) bool) bool {
 	if start == nil || depth > maxDepth {
 		return false
 	}
@@ -191,9 +227,10 @@ func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
 
 			case *ssa.MapUpdate:
 				if ins.Value == cur {
-					if escapesContainer(ins.Map, visited) {
+					if escapesContainer(ins.Map, visited, onParamStore) {
 						return true
 					}
+					enqueueMapLookups(ins.Map, ins.Key, enqueue)
 					enqueue(ins.Map)
 				}
 
@@ -201,12 +238,12 @@ func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
 				if ins.Val != cur {
 					continue
 				}
-				if addrEscapes(ins.Addr, visited) {
+				if addrEscapes(ins.Addr, visited, onParamStore) {
 					return true
 				}
 				// If stored into a local variable or local struct/slice allocation,
-				// continue tracking the base local container.
-				enqueue(localBaseAlloc(ins.Addr))
+				// continue tracking the base local container(s).
+				enqueueLocalStoreTargets(ins.Addr, enqueue)
 
 			case *ssa.ChangeInterface:
 				enqueue(ins)
@@ -241,13 +278,15 @@ func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
 				enqueue(ins)
 
 			case *ssa.MakeClosure:
-				for i, b := range ins.Bindings {
-					if b != cur {
-						continue
-					}
-					if fn, ok := ins.Fn.(*ssa.Function); ok && i < len(fn.FreeVars) {
-						if isHandled(fn.FreeVars[i], depth+1, false) {
-							return true
+				if closureMayBeCalled(ins) {
+					for i, b := range ins.Bindings {
+						if b != cur {
+							continue
+						}
+						if fn, ok := ins.Fn.(*ssa.Function); ok && i < len(fn.FreeVars) {
+							if isHandled(fn.FreeVars[i], depth+1, false, nil) {
+								return true
+							}
 						}
 					}
 				}
@@ -255,17 +294,17 @@ func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
 				enqueue(ins)
 
 			case *ssa.Defer:
-				if handleCallCommon(&ins.Call, cur, depth) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, onParamStore) {
 					return true
 				}
 
 			case *ssa.Go:
-				if handleCallCommon(&ins.Call, cur, depth) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, onParamStore) {
 					return true
 				}
 
 			case *ssa.Call:
-				if handleCallCommon(&ins.Call, cur, depth) {
+				if handleCallCommon(&ins.Call, cur, depth, visited, enqueue, onParamStore) {
 					return true
 				}
 				// If cur is passed as an argument to a constructor/wrapper call (e.g.,
@@ -276,14 +315,240 @@ func isHandled(start ssa.Value, depth int, allowReturn bool) bool {
 				// For method calls where cur is the receiver (e.g., pr.NumRows(),
 				// pr.MetaData()), only propagate if the return type itself has Close().
 				if isMethodRecv(&ins.Call, cur) {
-					enqueueCallResults(ins, enqueue, true)
+					enqueueCallResults(ins, enqueue, true, nil)
 				} else if isPassedAsArg(&ins.Call, cur) {
-					enqueueCallResults(ins, enqueue, false)
+					var allowedResults map[int]bool
+					if callee := ins.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 && depth < maxDepth {
+						allowedResults = computeCalleeFlowResults(callee, &ins.Call, cur, depth+1)
+					}
+					enqueueCallResults(ins, enqueue, false, allowedResults)
 				}
 			}
 		}
 	}
 	return false
+}
+
+// closureMayBeCalled checks whether closure c is invoked directly, deferred,
+// launched in a goroutine, or passed as an argument to a call (e.g., eg.Go / terror.Call).
+func closureMayBeCalled(c ssa.Value) bool {
+	visited := map[ssa.Value]bool{c: true}
+	queue := []ssa.Value{c}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		refs := cur.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, instr := range *refs {
+			switch ins := instr.(type) {
+			case *ssa.Call, *ssa.Defer, *ssa.Go:
+				return true
+			case *ssa.Store:
+				if ins.Val == cur {
+					if base := localBaseAlloc(ins.Addr); base != nil && !visited[base] {
+						visited[base] = true
+						queue = append(queue, base)
+					}
+				}
+			case *ssa.UnOp:
+				if !visited[ins] {
+					visited[ins] = true
+					queue = append(queue, ins)
+				}
+			case *ssa.Phi:
+				if !visited[ins] {
+					visited[ins] = true
+					queue = append(queue, ins)
+				}
+			case *ssa.ChangeType:
+				if !visited[ins] {
+					visited[ins] = true
+					queue = append(queue, ins)
+				}
+			case *ssa.MakeInterface:
+				if !visited[ins] {
+					visited[ins] = true
+					queue = append(queue, ins)
+				}
+			}
+		}
+	}
+	return false
+}
+
+// enqueueMapLookups enqueues lookup results on map m matching storedKey, as well
+// as value elements from range iterations over m.
+func enqueueMapLookups(m ssa.Value, storedKey ssa.Value, enqueue func(ssa.Value)) {
+	maps := []ssa.Value{m}
+	if unop, ok := m.(*ssa.UnOp); ok && unop.Op == token.MUL {
+		if alloc, ok := unop.X.(*ssa.Alloc); ok {
+			if arefs := alloc.Referrers(); arefs != nil {
+				for _, r := range *arefs {
+					if load, ok := r.(*ssa.UnOp); ok && load.Op == token.MUL && load != m {
+						maps = append(maps, load)
+					}
+				}
+			}
+		}
+	}
+	for _, mv := range maps {
+		refs := mv.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, r := range *refs {
+			switch ins := r.(type) {
+			case *ssa.Lookup:
+				if ins.X != mv || !mapKeysMatch(storedKey, ins.Index) {
+					continue
+				}
+				if ins.CommaOk {
+					if lrefs := ins.Referrers(); lrefs != nil {
+						for _, lr := range *lrefs {
+							if ext, ok := lr.(*ssa.Extract); ok && ext.Index == 0 {
+								enqueue(ext)
+							}
+						}
+					}
+				} else {
+					enqueue(ins)
+				}
+			case *ssa.Range:
+				if ins.X != mv {
+					continue
+				}
+				if rrefs := ins.Referrers(); rrefs != nil {
+					for _, rr := range *rrefs {
+						if next, ok := rr.(*ssa.Next); ok {
+							if nrefs := next.Referrers(); nrefs != nil {
+								for _, nr := range *nrefs {
+									if ext, ok := nr.(*ssa.Extract); ok && ext.Index == 2 {
+										enqueue(ext)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+func mapKeysMatch(a, b ssa.Value) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	ca, oka := a.(*ssa.Const)
+	cb, okb := b.(*ssa.Const)
+	if oka && okb && ca.Value != nil && cb.Value != nil && ca.Value.Kind() == cb.Value.Kind() {
+		return constant.Compare(ca.Value, token.EQL, cb.Value)
+	}
+	return false
+}
+
+// computeCalleeFlowResults returns the set of return indices of callee that
+// can carry cur (for any parameter receiving cur).
+func computeCalleeFlowResults(callee *ssa.Function, common *ssa.CallCommon, cur ssa.Value, depth int) map[int]bool {
+	allowed := make(map[int]bool)
+	for i, arg := range common.Args {
+		if arg == cur && i < len(callee.Params) {
+			for idx := range paramFlowsToReturns(callee.Params[i], depth) {
+				allowed[idx] = true
+			}
+		}
+	}
+	return allowed
+}
+
+func paramFlowsToReturns(param *ssa.Parameter, depth int) map[int]bool {
+	flows := make(map[int]bool)
+	if param == nil || depth > maxDepth {
+		return flows
+	}
+	visited := map[ssa.Value]bool{param: true}
+	queue := []ssa.Value{param}
+	enqueue := func(v ssa.Value) {
+		if v != nil && !visited[v] {
+			visited[v] = true
+			queue = append(queue, v)
+		}
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		refs := cur.Referrers()
+		if refs == nil {
+			continue
+		}
+		for _, instr := range *refs {
+			switch ins := instr.(type) {
+			case *ssa.Return:
+				for idx, res := range ins.Results {
+					if res == cur {
+						flows[idx] = true
+					}
+				}
+			case *ssa.Store:
+				if ins.Val == cur {
+					enqueueLocalStoreTargets(ins.Addr, enqueue)
+				}
+			case *ssa.MapUpdate:
+				if ins.Value == cur {
+					enqueueMapLookups(ins.Map, ins.Key, enqueue)
+					enqueue(ins.Map)
+				}
+			case *ssa.ChangeInterface:
+				enqueue(ins)
+			case *ssa.MakeInterface:
+				enqueue(ins)
+			case *ssa.ChangeType:
+				enqueue(ins)
+			case *ssa.TypeAssert:
+				if ins.CommaOk {
+					if arefs := ins.Referrers(); arefs != nil {
+						for _, ar := range *arefs {
+							if ext, ok := ar.(*ssa.Extract); ok && ext.Index == 0 {
+								enqueue(ext)
+							}
+						}
+					}
+				} else {
+					enqueue(ins)
+				}
+			case *ssa.Phi:
+				enqueue(ins)
+			case *ssa.UnOp:
+				enqueue(ins)
+			case *ssa.Field:
+				enqueue(ins)
+			case *ssa.FieldAddr:
+				enqueue(ins)
+			case *ssa.IndexAddr:
+				enqueue(ins)
+			case *ssa.Slice:
+				enqueue(ins)
+			case *ssa.MakeClosure:
+				enqueue(ins)
+			case *ssa.Call:
+				if isMethodRecv(&ins.Call, cur) {
+					enqueueCallResults(ins, enqueue, true, nil)
+				} else if isPassedAsArg(&ins.Call, cur) {
+					var subAllowed map[int]bool
+					if callee := ins.Call.StaticCallee(); callee != nil && len(callee.Blocks) > 0 && depth < maxDepth {
+						subAllowed = computeCalleeFlowResults(callee, &ins.Call, cur, depth+1)
+					}
+					enqueueCallResults(ins, enqueue, false, subAllowed)
+				}
+			}
+		}
+	}
+	return flows
 }
 
 func isMethodRecv(common *ssa.CallCommon, cur ssa.Value) bool {
@@ -312,18 +577,21 @@ func isPassedAsArg(common *ssa.CallCommon, cur ssa.Value) bool {
 	return false
 }
 
-func enqueueCallResults(call *ssa.Call, enqueue func(ssa.Value), requireCloser bool) {
+func enqueueCallResults(call *ssa.Call, enqueue func(ssa.Value), requireCloser bool, allowedIndices map[int]bool) {
 	if call.Type() == nil {
 		return
 	}
-	shouldTrack := func(t types.Type) bool {
+	shouldTrack := func(t types.Type, idx int) bool {
+		if allowedIndices != nil && !allowedIndices[idx] {
+			return false
+		}
 		if requireCloser {
 			return hasCloseMethod(t)
 		}
 		return canHoldResource(t)
 	}
 	if _, isTuple := call.Type().(*types.Tuple); !isTuple {
-		if shouldTrack(call.Type()) {
+		if shouldTrack(call.Type(), 0) {
 			enqueue(call)
 		}
 		return
@@ -331,7 +599,7 @@ func enqueueCallResults(call *ssa.Call, enqueue func(ssa.Value), requireCloser b
 	if refs := call.Referrers(); refs != nil {
 		for _, r := range *refs {
 			if ext, ok := r.(*ssa.Extract); ok {
-				if shouldTrack(ext.Type()) {
+				if shouldTrack(ext.Type(), ext.Index) {
 					enqueue(ext)
 				}
 			}
@@ -388,14 +656,19 @@ func isErrorType(t types.Type) bool {
 	return t.String() == "error"
 }
 
-func handleCallCommon(common *ssa.CallCommon, cur ssa.Value, depth int) bool {
+func handleCallCommon(
+	common *ssa.CallCommon,
+	cur ssa.Value,
+	depth int,
+	visited map[ssa.Value]bool,
+	enqueue func(ssa.Value),
+	onParamStore func(paramIdx int) bool,
+) bool {
 	if common.IsInvoke() {
 		if common.Value == cur && common.Method != nil && common.Method.Name() == "Close" {
 			return true
 		}
-		// Method call on an interface receiver taking cur as an arg (e.g., mock/writer/storage method):
-		// check if method name clearly implies closing.
-		if common.Method != nil && isClosingFuncName(common.Method.Name()) && isPassedAsArg(common, cur) {
+		if common.Method != nil && isExternalClosingFuncName(common.Method.Name()) && isPassedAsArg(common, cur) {
 			return true
 		}
 		return false
@@ -416,41 +689,73 @@ func handleCallCommon(common *ssa.CallCommon, cur ssa.Value, depth int) bool {
 		return true
 	}
 
-	// Helper clearly named for closing/releasing (e.g., terror.Call(r.Close), closeReader(r)).
-	if isClosingFuncName(callee.Name()) && isPassedAsArg(common, cur) {
-		return true
-	}
-
-	// If cur is passed into a same-package function whose SSA body is available,
-	// inspect whether that function closes or transfers the parameter.
-	if len(callee.Blocks) > 0 && depth < maxDepth {
-		for i, arg := range common.Args {
-			if arg == cur && i < len(callee.Params) {
-				if isHandled(callee.Params[i], depth+1, false) {
+	// Prefer inspecting the callee's SSA body when available instead of guessing by name.
+	if len(callee.Blocks) > 0 {
+		if depth < maxDepth {
+			callerParamStore := func(paramIdx int) bool {
+				if paramIdx < 0 || paramIdx >= len(common.Args) {
+					return false
+				}
+				dest := common.Args[paramIdx]
+				if addrEscapes(dest, visited, onParamStore) {
 					return true
+				}
+				enqueueLocalStoreTargets(dest, enqueue)
+				return false
+			}
+			for i, arg := range common.Args {
+				if arg == cur && i < len(callee.Params) {
+					if isHandled(callee.Params[i], depth+1, false, callerParamStore) {
+						return true
+					}
 				}
 			}
 		}
+		return false
 	}
 
+	// Body is unavailable (external package): only accept explicit close helpers.
+	if isExternalClosingFuncName(callee.Name()) && isPassedAsArg(common, cur) {
+		return true
+	}
 	return false
 }
 
-func isClosingFuncName(name string) bool {
-	lower := strings.ToLower(name)
-	return lower == "close" || strings.HasPrefix(lower, "close") || strings.HasSuffix(lower, "close")
+// isExternalClosingFuncName matches external helper names that explicitly
+// indicate closing (e.g., Close, CloseReader, MustClose, SafeClose), avoiding
+// unrelated words like "enclose".
+func isExternalClosingFuncName(name string) bool {
+	return name == "Close" ||
+		name == "close" ||
+		strings.HasPrefix(name, "Close") ||
+		strings.HasSuffix(name, "Close")
+}
+
+func paramIndex(p *ssa.Parameter) int {
+	if p == nil || p.Parent() == nil {
+		return -1
+	}
+	for i, param := range p.Parent().Params {
+		if param == p {
+			return i
+		}
+	}
+	return -1
 }
 
 // addrEscapes checks whether storing into addr transfers ownership out of the
 // current function (e.g., into a parameter's struct field, a global, or a slice/map
 // owned by a parameter/global).
-func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool) bool {
+func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool, onParamStore func(paramIdx int) bool) bool {
 	cur := addr
 	for cur != nil {
 		switch x := cur.(type) {
 		case *ssa.Global:
 			return true
 		case *ssa.Parameter:
+			if onParamStore != nil {
+				return onParamStore(paramIndex(x))
+			}
 			return true
 		case *ssa.FreeVar:
 			return true
@@ -458,9 +763,11 @@ func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool) bool {
 			cur = x.X
 		case *ssa.IndexAddr:
 			cur = x.X
-		case *ssa.Alloc:
-			// Local stack/heap alloc does not escape by itself unless the alloc
-			// value itself is returned/stored elsewhere (tracked via localBaseAlloc).
+		case *ssa.Slice:
+			cur = x.X
+		case *ssa.Alloc, *ssa.MakeSlice:
+			// Local stack/heap or slice alloc does not escape by itself unless the
+			// container value itself is returned/stored elsewhere.
 			return false
 		case *ssa.UnOp:
 			cur = x.X
@@ -472,16 +779,45 @@ func addrEscapes(addr ssa.Value, visited map[ssa.Value]bool) bool {
 	return false
 }
 
-func escapesContainer(c ssa.Value, visited map[ssa.Value]bool) bool {
+func escapesContainer(c ssa.Value, visited map[ssa.Value]bool, onParamStore func(paramIdx int) bool) bool {
 	switch x := c.(type) {
-	case *ssa.Global, *ssa.Parameter, *ssa.FreeVar:
+	case *ssa.Global, *ssa.FreeVar:
 		return true
+	case *ssa.Parameter:
+		if onParamStore != nil {
+			return onParamStore(paramIndex(x))
+		}
+		return true
+	case *ssa.MakeMap:
+		return false
 	case *ssa.UnOp:
-		return addrEscapes(x.X, visited)
+		return addrEscapes(x.X, visited, onParamStore)
 	case *ssa.Field:
-		return escapesContainer(x.X, visited)
+		return escapesContainer(x.X, visited, onParamStore)
 	default:
 		return false
+	}
+}
+
+func enqueueLocalStoreTargets(addr ssa.Value, enqueue func(ssa.Value)) {
+	cur := addr
+	for cur != nil {
+		switch x := cur.(type) {
+		case *ssa.Alloc, *ssa.MakeSlice:
+			enqueue(x)
+			return
+		case *ssa.Slice:
+			enqueue(x)
+			cur = x.X
+		case *ssa.FieldAddr:
+			cur = x.X
+		case *ssa.IndexAddr:
+			cur = x.X
+		case *ssa.UnOp:
+			cur = x.X
+		default:
+			return
+		}
 	}
 }
 
@@ -489,11 +825,13 @@ func localBaseAlloc(addr ssa.Value) ssa.Value {
 	cur := addr
 	for cur != nil {
 		switch x := cur.(type) {
-		case *ssa.Alloc:
+		case *ssa.Alloc, *ssa.MakeSlice:
 			return x
 		case *ssa.FieldAddr:
 			cur = x.X
 		case *ssa.IndexAddr:
+			cur = x.X
+		case *ssa.Slice:
 			cur = x.X
 		default:
 			return nil
