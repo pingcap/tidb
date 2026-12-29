@@ -384,7 +384,9 @@ func linkFile(from, to string) error {
 }
 
 // copyFile copies the content of `from` to `to`. Like os.Link, it fails if `to` exists.
-// The content is written to a temporary file first, so `to` never holds a partial copy.
+// The content is written to a temporary file in the same directory first and then
+// hard linked to `to`, so `to` never holds a partial copy and a file created at `to`
+// in the meantime is not replaced.
 func copyFile(from, to string) (err error) {
 	if _, err = os.Lstat(to); err == nil {
 		return &os.LinkError{Op: "link", Old: from, New: to, Err: syscall.EEXIST}
@@ -397,15 +399,15 @@ func copyFile(from, to string) (err error) {
 	}
 	defer src.Close()
 
-	tmpPath := to + ".tmp." + uuid.NewString()
+	// The temporary name does not contain the target name, so it does not shorten
+	// the longest target name the file system accepts.
+	tmpPath := filepath.Join(filepath.Dir(to), ".tmp."+uuid.NewString())
 	dst, err := os.OpenFile(tmpPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, localFilePerm)
 	if err != nil {
 		return errors.Trace(err)
 	}
 	defer func() {
-		if err != nil {
-			_ = os.Remove(tmpPath)
-		}
+		_ = os.Remove(tmpPath)
 	}()
 	if _, err = io.Copy(dst, src); err != nil {
 		_ = dst.Close()
@@ -418,7 +420,9 @@ func copyFile(from, to string) (err error) {
 	if err = dst.Close(); err != nil {
 		return errors.Trace(err)
 	}
-	return errors.Trace(os.Rename(tmpPath, to))
+	failpoint.InjectCall("local_copy_before_publish", to)
+	// Unlike a rename, a hard link fails if the target was created in the meantime.
+	return errors.Trace(os.Link(tmpPath, to))
 }
 
 func pathExists(_path string) (bool, error) {

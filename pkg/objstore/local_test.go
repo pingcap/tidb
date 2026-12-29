@@ -23,6 +23,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"testing"
 
@@ -287,6 +288,30 @@ func TestLocalCopyFrom(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, data, copied)
 	entries, err = os.ReadDir(filepath.Join(dst.Base(), "c"))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	// The copy accepts a target name as long as the file system allows.
+	longName := "d/" + strings.Repeat("n", 255)
+	require.NoError(t, dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: longName}))
+	copied, err = dst.ReadFile(ctx, longName)
+	require.NoError(t, err)
+	require.Equal(t, data, copied)
+
+	// A file created at the target while the content is being copied is not replaced.
+	publishFailpointName := "github.com/pingcap/tidb/pkg/objstore/local_copy_before_publish"
+	require.NoError(t, failpoint.EnableCall(publishFailpointName, func(to string) {
+		require.NoError(t, os.WriteFile(to, []byte("concurrent content"), localFilePerm))
+	}))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable(publishFailpointName))
+	})
+	err = dst.CopyFrom(ctx, src, storeapi.CopySpec{From: "a/1.sst", To: "e/raced.sst"})
+	require.ErrorIs(t, err, os.ErrExist)
+	copied, err = dst.ReadFile(ctx, "e/raced.sst")
+	require.NoError(t, err)
+	require.Equal(t, []byte("concurrent content"), copied)
+	entries, err = os.ReadDir(filepath.Join(dst.Base(), "e"))
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 }
