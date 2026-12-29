@@ -1023,3 +1023,41 @@ func badCallbackReplacedViaIdentityReturn(ctx context.Context, s Storage) error 
 	defer (*replaceViaIdentityAndForward(&c.fn))()
 	return nil
 }
+
+func runSameValueSlotAssign(p *addrBox) {
+	saved := p.addr
+	p.addr = saved
+	*p.addr = func() {}
+	(*saved)()
+}
+
+func badCallbackSameValueReassign(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_same_val_reassign.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer runSameValueSlotAssign(&p)
+	return nil
+}
+
+func unrelatedCallbackPtr(_ *func()) *func() {
+	f := func() {}
+	return &f
+}
+
+func forwardAfterUnrelatedWrite(p *func()) *func() {
+	*unrelatedCallbackPtr(p) = func() {}
+	return p
+}
+
+func goodCallbackForwardAfterUnrelatedWrite(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_unrel_write_ok.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	defer (*forwardAfterUnrelatedWrite(&c.fn))()
+	return nil
+}

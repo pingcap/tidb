@@ -777,6 +777,9 @@ func sameSlotPointerLoad(a, b ssa.Value) bool {
 			if !ok {
 				return false
 			}
+			if valueMayAlias(st.Val, a, map[ssa.Value]bool{}) || valueMayAlias(st.Val, b, map[ssa.Value]bool{}) {
+				return false
+			}
 			if valueMayAlias(st.Addr, xa.X, map[ssa.Value]bool{}) {
 				return true
 			}
@@ -791,6 +794,9 @@ func sameSlotPointerLoad(a, b ssa.Value) bool {
 		isSlotReassign = func(instr ssa.Instruction) bool {
 			st, ok := instr.(*ssa.Store)
 			if !ok {
+				return false
+			}
+			if valueMayAlias(st.Val, a, map[ssa.Value]bool{}) || valueMayAlias(st.Val, b, map[ssa.Value]bool{}) {
 				return false
 			}
 			ia, ok := st.Addr.(*ssa.IndexAddr)
@@ -877,15 +883,16 @@ func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter, depth int
 					if helperOverwritesParamSlot(callee, callee.Params[i], depth+1) {
 						return true
 					}
-					// Track any pointer/resource result returned by the nested call as a potential alias.
+					// Only track call results that can actually carry/alias the input parameter.
 					if callIns, ok := ins.(*ssa.Call); ok && callIns.Type() != nil {
+						flows := paramFlowsToReturns(callee.Params[i], depth+1, nil)
 						if _, isTuple := callIns.Type().(*types.Tuple); !isTuple {
-							if canHoldResource(callIns.Type()) {
+							if flows[0] && canHoldResource(callIns.Type()) {
 								addAlias(callIns)
 							}
 						} else if crefs := callIns.Referrers(); crefs != nil {
 							for _, cr := range *crefs {
-								if ext, ok := cr.(*ssa.Extract); ok && canHoldResource(ext.Type()) {
+								if ext, ok := cr.(*ssa.Extract); ok && flows[ext.Index] && canHoldResource(ext.Type()) {
 									addAlias(ext)
 								}
 							}
