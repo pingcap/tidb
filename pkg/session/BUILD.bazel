@@ -130,6 +130,7 @@ go_library(
         "//pkg/util/dbterror/exeerrors",
         "//pkg/util/dbterror/plannererrors",
         "//pkg/util/execdetails",
+        "//pkg/util/generic",
         "//pkg/util/intest",
         "//pkg/util/logutil",
         "//pkg/util/logutil/consistency",

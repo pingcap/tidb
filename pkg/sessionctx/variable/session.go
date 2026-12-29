@@ -54,6 +54,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/dbterror/plannererrors"
 	"github.com/pingcap/tidb/pkg/util/disk"
 	"github.com/pingcap/tidb/pkg/util/execdetails"
+	"github.com/pingcap/tidb/pkg/util/generic"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/kvcache"
 	"github.com/pingcap/tidb/pkg/util/logutil"
@@ -1976,6 +1977,29 @@ type SessionVars struct {
 
 	// EnableCachePrepareStmt indicates whether to cache prepare stmt in plan cache.
 	EnableCachePrepareStmt bool
+
+	// QueryDurationObsCache caches QueryDurationHistogram observers per SQL type
+	// under the session's active (dbName, resourceGroup) scope.
+	QueryDurationObsCache generic.ScopedCache[[2]string, string, interface{ Observe(float64) }]
+
+	// oomPanicAction and oomLogAction reuse session-level MemTracker OOM actions
+	// across statements instead of heap-allocating a new action per statement.
+	oomPanicAction memory.PanicOnExceed
+	oomLogAction   memory.LogOnExceed
+}
+
+// InitOOMPanicAction resets and returns the session's reusable PanicOnExceed action.
+// Callers must unbind any previous action from MemTracker before resetting it.
+func (s *SessionVars) InitOOMPanicAction(logHook func(uint64)) *memory.PanicOnExceed {
+	s.oomPanicAction.Reset(s.ConnectionID, s.MemTracker.Killer, logHook)
+	return &s.oomPanicAction
+}
+
+// InitOOMLogAction resets and returns the session's reusable LogOnExceed action.
+// Callers must unbind any previous action from MemTracker before resetting it.
+func (s *SessionVars) InitOOMLogAction(logHook func(uint64)) *memory.LogOnExceed {
+	s.oomLogAction.Reset(s.ConnectionID, logHook)
+	return &s.oomLogAction
 }
 
 // ResetRelevantOptVarsAndFixes resets the relevant optimizer variables and fixes.
