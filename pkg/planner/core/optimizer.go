@@ -1081,8 +1081,11 @@ func normalizeOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan)
 }
 
 func logicalOptimize(ctx context.Context, flag uint64, logic base.LogicalPlan) (base.LogicalPlan, error) {
+	// A rule that fails returns a nil plan, which replaces logic, so the session
+	// variables must be taken before the rules run.
+	sessVars := logic.SCtx().GetSessionVars()
 	defer func(begin time.Time) {
-		logic.SCtx().GetSessionVars().DurationOptimizer.LogicalOpt = time.Since(begin)
+		sessVars.DurationOptimizer.LogicalOpt = time.Since(begin)
 	}(time.Now())
 
 	var err error
@@ -1207,14 +1210,12 @@ func eliminateUnionScanAndLock(sctx base.PlanContext, p base.PhysicalPlan) base.
 		return p
 	}
 	if physLock != nil {
-		lock, waitTime := getLockWaitTime(sctx, physLock.Lock)
+		lock, waitTime, inShareMode := getPointGetLockInfo(sctx, physLock.Lock)
 		if lock {
 			if pointGet != nil {
-				pointGet.Lock = lock
-				pointGet.LockWaitTime = waitTime
+				pointGet.Lock, pointGet.LockWaitTime, pointGet.InShareMode = lock, waitTime, inShareMode
 			} else {
-				batchPointGet.Lock = lock
-				batchPointGet.LockWaitTime = waitTime
+				batchPointGet.Lock, batchPointGet.LockWaitTime, batchPointGet.InShareMode = lock, waitTime, inShareMode
 			}
 		}
 	}

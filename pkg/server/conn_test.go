@@ -31,6 +31,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
@@ -1801,6 +1802,64 @@ func TestPrefetchPointKeys4Update(t *testing.T) {
 	require.Equal(t, 6, tk.Session().GetSessionVars().TxnCtx.PessimisticCacheHit)
 	tk.MustExec("commit")
 	tk.MustQuery("select * from prefetch").Check(testkit.Rows("1 1 3", "2 2 6", "3 3 5"))
+	if !kerneltype.IsNextGen() {
+		tk.MustExec("set tidb_enable_noop_functions=on")
+		tk.MustExec("begin pessimistic")
+		tk.MustQuery("select c from prefetch where a=1 and b=1").Check(testkit.Rows("3"))
+		require.NoError(t, cc.handleQuery(ctx, "set tidb_enable_select_for_share=on; select c from prefetch where a=1 and b=1 for share"))
+		plan, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*physicalop.PointGetPlan)
+		require.True(t, ok)
+		require.True(t, plan.Lock)
+		require.True(t, plan.InShareMode)
+		tk.MustExec("rollback")
+	}
+}
+
+func TestSharedLockUpgradeErrors(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		t.Skip("native shared reads are Classic-only")
+	}
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("create table test.t (id int primary key, v int)")
+	admin.MustExec("insert into test.t values (1, 10)")
+	const deadlock = "github.com/pingcap/tidb/pkg/store/mockstore/unistore/tikv/pessimisticLockReturnDeadlock"
+	lockRow := func(t *testing.T) *testkit.TestKit {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set tidb_enable_select_for_share=on")
+		tk.MustExec("begin pessimistic")
+		t.Cleanup(func() { tk.MustExec("rollback") })
+		tk.MustQuery("select v from t where id=1 for share").Check(testkit.Rows("10"))
+		testfailpoint.Enable(t, deadlock, "return(true)")
+		return tk
+	}
+
+	t.Run("binary prepare", func(t *testing.T) {
+		tk := lockRow(t)
+		_, _, _, err := tk.Session().PrepareStmt("set @v=(select v from t where id=1 for update)")
+		require.True(t, exeerrors.ErrDeadlock.Equal(err), err)
+		require.False(t, tk.Session().GetSessionVars().InTxn())
+	})
+
+	t.Run("failed first statement", func(t *testing.T) {
+		tk := lockRow(t)
+		cc := &clientConn{
+			alloc:      arena.NewAllocator(1024),
+			chunkAlloc: chunk.NewAllocator(),
+			pkt:        packetio.NewForTest(bufio.NewWriter(bytes.NewBuffer(nil))),
+		}
+		cc.SetCtx(&TiDBContext{Session: tk.Session()})
+		vars := tk.Session().GetSessionVars()
+		cc.ctx.SetClientCapability(vars.ClientCapability | mysql.ClientMultiStatements)
+		err := cc.handleQuery(context.Background(), "select (select 1 union all select 2); update t set v=20 where id=1")
+		require.True(t, exeerrors.ErrSubqueryMoreThan1Row.Equal(err), err)
+		require.True(t, vars.InTxn())
+		testfailpoint.Disable(t, deadlock)
+		tk.MustExec("insert into t values (2, 30)")
+		tk.MustExec("commit")
+		tk.MustQuery("select * from t order by id").Check(testkit.Rows("1 10", "2 30"))
+	})
 }
 
 func TestPrefetchPointKeys4Delete(t *testing.T) {
@@ -3619,6 +3678,22 @@ func TestConnAddMetrics(t *testing.T) {
 	// The earlier execution inserted this key, so it still fails in the named group.
 	checkOutcome(execute, "StmtExecute", "Error", "Insert")
 
+	// Reusing metric labels must not keep the first query packet alive.
+	defer config.RestoreFunc()()
+	config.UpdateGlobal(func(c *config.Config) { c.Status.RecordDBLabel = true })
+	const query = "select /*+ resource_group(query_total_test) */ id from test.query_total_test where id = 1"
+	data := []byte(query + " /*" + strings.Repeat("x", 64<<10) + "*/")
+	checkOutcome(packetio.Command{Type: mysql.ComQuery, Data: data}, "Query", "OK", "Select")
+	checkQuery(query, "OK", "Select")
+	t.Run("database label", func(t *testing.T) {
+		require.Equal(t, "test", cc.cmdMetrics.db)
+		require.NotSame(t, &data[strings.Index(query, "test.query_total_test")], unsafe.StringData(cc.cmdMetrics.db))
+	})
+	t.Run("resource group label", func(t *testing.T) {
+		require.Equal(t, metricGroup, cc.cmdMetrics.group)
+		require.NotSame(t, &data[strings.Index(query, metricGroup)], unsafe.StringData(cc.cmdMetrics.group))
+	})
+
 	count, err := promtestutils.GatherAndCount(prometheus.DefaultGatherer, "tidb_server_query_by_sql_type_total")
 	require.NoError(t, err)
 	require.Positive(t, count)
@@ -3660,6 +3735,16 @@ func TestConnIACacheMetrics(t *testing.T) {
 			require.Equal(t, wantHits, promtestutils.ToFloat64(hits)-hitsBefore)
 			require.Equal(t, wantMisses, promtestutils.ToFloat64(misses)-missesBefore)
 		})
+	}
+	// Switching labels must rebind the scan counters too.
+	for _, stmtType := range []string{"Update", "Select"} {
+		vars.StmtCtx.StmtType = stmtType
+		vars.StmtCtx.SyncExecDetails.Reset()
+		vars.StmtCtx.MergeScanDetail(&tikvutil.ScanDetail{IaCacheHitCount: 2})
+		counter := metrics.IACacheHitCount.WithLabelValues(stmtType, dbNames[0])
+		before := promtestutils.ToFloat64(counter)
+		cc.addQueryMetrics(mysql.ComQuery, time.Now(), nil)
+		require.Equal(t, before+2, promtestutils.ToFloat64(counter))
 	}
 	count, err := promtestutils.GatherAndCount(prometheus.DefaultGatherer, "tidb_server_ia_cache_hit_count")
 	require.NoError(t, err)
