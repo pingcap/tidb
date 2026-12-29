@@ -609,9 +609,9 @@ func enqueueMatchingClosureSlot(origStore *ssa.Store, depth int, enqueue func(ss
 	case *ssa.Alloc:
 		enqueue(a)
 	case *ssa.FieldAddr:
-		enqueueStructFieldReads(a.X, a.Field, origStore, depth, enqueue, map[ssa.Value]int{})
+		enqueueStructFieldReads(a.X, a.Field, origStore, nil, depth, enqueue, map[ssa.Value]int{})
 	case *ssa.IndexAddr:
-		enqueueSliceIndexReads(a.X, a.Index, origStore, depth, enqueue, map[ssa.Value]int{})
+		enqueueSliceIndexReads(a.X, a.Index, origStore, nil, depth, enqueue, map[ssa.Value]int{})
 	}
 }
 
@@ -720,14 +720,44 @@ func valueMayAlias(v, target ssa.Value, seen map[ssa.Value]bool) bool {
 	return false
 }
 
+// helperOverwritesParamSlot conservatively reports whether fn may modify *param,
+// either directly via a store through param/phi-alias or indirectly by passing or
+// storing param (or an alias) into another call, closure, channel, or memory slot.
 func helperOverwritesParamSlot(fn *ssa.Function, param *ssa.Parameter) bool {
 	if fn == nil || param == nil {
 		return false
 	}
 	for _, b := range fn.Blocks {
 		for _, instr := range b.Instrs {
-			if st, ok := instr.(*ssa.Store); ok && valueMayAlias(st.Addr, param, map[ssa.Value]bool{}) {
-				return true
+			switch ins := instr.(type) {
+			case *ssa.Store:
+				if valueMayAlias(ins.Addr, param, map[ssa.Value]bool{}) || valueMayAlias(ins.Val, param, map[ssa.Value]bool{}) {
+					return true
+				}
+			case *ssa.Call, *ssa.Defer, *ssa.Go:
+				common := callCommonOf(ins)
+				if valueMayAlias(common.Value, param, map[ssa.Value]bool{}) {
+					return true
+				}
+				for _, arg := range common.Args {
+					if valueMayAlias(arg, param, map[ssa.Value]bool{}) {
+						return true
+					}
+				}
+			case *ssa.Send:
+				if valueMayAlias(ins.X, param, map[ssa.Value]bool{}) {
+					return true
+				}
+			case *ssa.MapUpdate:
+				if valueMayAlias(ins.Value, param, map[ssa.Value]bool{}) {
+					return true
+				}
+			case *ssa.MakeClosure:
+				for _, bind := range ins.Bindings {
+					if valueMayAlias(bind, param, map[ssa.Value]bool{}) {
+						return true
+					}
+				}
 			}
 		}
 	}
@@ -795,14 +825,32 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 					}
 				case *ssa.FieldAddr:
 					if cur.depth < maxDepth {
-						enqueueStructFieldReads(dst.X, dst.Field, x, cur.depth+1, func(ptrLoad ssa.Value) {
-							push(ptrLoad, cur.depth+1, cur.isInvalid)
+						enqueueStructFieldReads(dst.X, dst.Field, x, cur.isInvalid, cur.depth+1, func(ptrLoad ssa.Value) {
+							inv := cur.isInvalid
+							if instr, ok := ptrLoad.(ssa.Instruction); ok && instr.Parent() != x.Parent() {
+								inv = func(read ssa.Instruction) bool {
+									return useInvalidatedByStoreOrder(nil, read, func(si ssa.Instruction) bool {
+										st, ok := si.(*ssa.Store)
+										return ok && valueMayAlias(st.Addr, ptrLoad, map[ssa.Value]bool{})
+									})
+								}
+							}
+							push(ptrLoad, cur.depth+1, inv)
 						}, map[ssa.Value]int{})
 					}
 				case *ssa.IndexAddr:
 					if cur.depth < maxDepth {
-						enqueueSliceIndexReads(dst.X, dst.Index, x, cur.depth+1, func(ptrLoad ssa.Value) {
-							push(ptrLoad, cur.depth+1, cur.isInvalid)
+						enqueueSliceIndexReads(dst.X, dst.Index, x, cur.isInvalid, cur.depth+1, func(ptrLoad ssa.Value) {
+							inv := cur.isInvalid
+							if instr, ok := ptrLoad.(ssa.Instruction); ok && instr.Parent() != x.Parent() {
+								inv = func(read ssa.Instruction) bool {
+									return useInvalidatedByStoreOrder(nil, read, func(si ssa.Instruction) bool {
+										st, ok := si.(*ssa.Store)
+										return ok && valueMayAlias(st.Addr, ptrLoad, map[ssa.Value]bool{})
+									})
+								}
+							}
+							push(ptrLoad, cur.depth+1, inv)
 						}, map[ssa.Value]int{})
 					}
 				}
@@ -853,7 +901,7 @@ func enqueueValidAddrLoads(addr ssa.Value, depth int, isInvalid func(ssa.Instruc
 	}
 }
 
-func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instruction, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
+func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instruction, callerInvalid func(ssa.Instruction) bool, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
 	if base == nil {
 		return
 	}
@@ -879,14 +927,14 @@ func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instructio
 			}
 		case *ssa.UnOp:
 			if x.Op == token.MUL && x.X == base && !structSlotOverwritten(base, field, origStore, x) {
-				enqueueStructFieldReads(x, field, origStore, depth, enqueue, bestDepth)
+				enqueueStructFieldReads(x, field, origStore, callerInvalid, depth, enqueue, bestDepth)
 			}
 		case *ssa.Store:
 			if x.Val == base {
-				enqueueStructFieldReads(x.Addr, field, x, depth, enqueue, bestDepth)
+				enqueueStructFieldReads(x.Addr, field, x, callerInvalid, depth, enqueue, bestDepth)
 			}
 		case *ssa.Call, *ssa.Defer, *ssa.Go:
-			if depth >= maxDepth || structSlotOverwritten(base, field, origStore, x) {
+			if depth >= maxDepth || structSlotOverwritten(base, field, origStore, x) || (callerInvalid != nil && callerInvalid(x)) {
 				continue
 			}
 			common := callCommonOf(x)
@@ -896,14 +944,14 @@ func enqueueStructFieldReads(base ssa.Value, field int, origStore ssa.Instructio
 			}
 			for i, arg := range common.Args {
 				if arg == base && i < len(callee.Params) {
-					enqueueStructFieldReads(callee.Params[i], field, nil, depth+1, enqueue, bestDepth)
+					enqueueStructFieldReads(callee.Params[i], field, nil, nil, depth+1, enqueue, bestDepth)
 				}
 			}
 		}
 	}
 }
 
-func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, origStore ssa.Instruction, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
+func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, origStore ssa.Instruction, callerInvalid func(ssa.Instruction) bool, depth int, enqueue func(ssa.Value), bestDepth map[ssa.Value]int) {
 	if base == nil {
 		return
 	}
@@ -939,14 +987,14 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, origStore ssa.Instruc
 				}
 			case *ssa.Store:
 				if x.Val == c {
-					enqueueSliceIndexReads(x.Addr, idx, x, depth, enqueue, bestDepth)
+					enqueueSliceIndexReads(x.Addr, idx, x, callerInvalid, depth, enqueue, bestDepth)
 				}
 			case *ssa.UnOp:
 				if x.Op == token.MUL && x.X == c && !sliceSlotOverwritten(containers, idx, origStore, x) {
-					enqueueSliceIndexReads(x, idx, origStore, depth, enqueue, bestDepth)
+					enqueueSliceIndexReads(x, idx, origStore, callerInvalid, depth, enqueue, bestDepth)
 				}
 			case *ssa.Call, *ssa.Defer, *ssa.Go:
-				if depth >= maxDepth || sliceSlotOverwritten(containers, idx, origStore, x) {
+				if depth >= maxDepth || sliceSlotOverwritten(containers, idx, origStore, x) || (callerInvalid != nil && callerInvalid(x)) {
 					continue
 				}
 				common := callCommonOf(x)
@@ -956,7 +1004,7 @@ func enqueueSliceIndexReads(base ssa.Value, idx ssa.Value, origStore ssa.Instruc
 				}
 				for i, arg := range common.Args {
 					if arg == c && i < len(callee.Params) {
-						enqueueSliceIndexReads(callee.Params[i], idx, nil, depth+1, enqueue, bestDepth)
+						enqueueSliceIndexReads(callee.Params[i], idx, nil, nil, depth+1, enqueue, bestDepth)
 					}
 				}
 			}

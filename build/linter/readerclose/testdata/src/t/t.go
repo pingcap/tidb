@@ -874,3 +874,49 @@ func goodCallbackIdentityPtrReturn(ctx context.Context, s Storage) error {
 	defer (*identityCallbackPtr(&c.fn))()
 	return nil
 }
+
+func replaceCallbackPtr(p *func()) { *p = func() {} }
+
+func forwardAfterReplace(p *func()) *func() {
+	replaceCallbackPtr(p)
+	return p
+}
+
+func badCallbackNestedReplaceForward(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_nested_fwd.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	defer (*forwardAfterReplace(&c.fn))()
+	return nil
+}
+
+type addrBox struct {
+	addr *func()
+}
+
+func runAddrBox(p *addrBox) { (*p.addr)() }
+
+func badCallbackAddrBoxReplacedBeforeHelper(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_addrbox_ow.csv") // want `opened objectio\.Reader must be closed`
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	c.fn = func() {}
+	defer runAddrBox(&p)
+	return nil
+}
+
+func goodCallbackAddrBoxHelper(ctx context.Context, s Storage) error {
+	r, err := s.Open(ctx, "cb_addrbox_ok.csv")
+	if err != nil {
+		return err
+	}
+	c := struct{ fn func() }{fn: func() { _ = r.Close() }}
+	p := addrBox{addr: &c.fn}
+	defer runAddrBox(&p)
+	return nil
+}
