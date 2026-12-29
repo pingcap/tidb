@@ -200,6 +200,16 @@ impl Session {
         self.statement_handles.compile_failed
     }
 
+    /// Whether Go `Compile` has answered an `ExecStmt` for the running
+    /// statement.
+    pub(crate) fn statement_compiled(&self) -> bool {
+        !self.compile_failed()
+            && self.statement_observation.as_ref().is_none_or(|observation| {
+                let phases = observation.phases.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                phases.compile_finished || phases.execution_started
+            })
+    }
+
     /// The running statement's compile failed: Go `ExecuteStmt` returns its
     /// error before there is an `ExecStmt` to run, roll back or record.
     pub(crate) fn set_compile_failed(&mut self) {

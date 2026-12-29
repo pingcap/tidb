@@ -150,6 +150,7 @@ mod fix_a72;
 mod fix_a73;
 mod fix_a74;
 mod fix_a75;
+mod fix_a76;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

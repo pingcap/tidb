@@ -686,7 +686,7 @@ impl StatementLifecycle<'_> {
         // DML or locking read takes the for-update one).
         let in_txn = self.session.in_transaction();
         if let Some((provider, transactions)) = self.txn.provider_and_transactions() {
-            let locking_read = shape == StatementReadShape::LockingRead;
+            let locking_read = matches!(shape, StatementReadShape::LockingRead | StatementReadShape::LockingBuild);
             let mut cx = SessionTxnContext { session: self.session, transactions, in_txn, locking_read };
             // The lock's builder refuses a stale read (`updateForUpdateTS`).
             let for_update = (is_dml || locking_read) && !cx.session.txn_is_stale_read();
@@ -782,15 +782,12 @@ impl StatementLifecycle<'_> {
     ) -> Result<ReadStatement, MysqlError> {
         self.on_provider_stmt_event(false)?;
         self.set_explicit_txn_resource_group(resource_group)?;
-        // An optimistic transaction's locking read runs as a read; its lock
-        // operators flag the keys.
-        if shape == StatementReadShape::LockingRead
-            && self
-                .txn
-                .explicit()
-                .is_some_and(|transaction| !transaction.is_pessimistic())
-        {
-            self.session.begin_selected_lock_keys(false);
+        // An optimistic transaction's locking read runs as a read, whose lock
+        // operators flag the keys; an EXPLAIN's build may lock in either mode.
+        if matches!(shape, StatementReadShape::LockingRead | StatementReadShape::LockingBuild) {
+            if let Some(pessimistic) = self.txn.explicit().map(|transaction| transaction.is_pessimistic()) {
+                self.session.begin_selected_lock_keys(pessimistic);
+            }
         }
         let scope = self.begin_statement_scope(true);
         let statement = ReadStatement {
@@ -1204,7 +1201,7 @@ impl<'a> tidb_executor::adapter::HandlePessimisticDml for StatementLifecycle<'a>
     }
 
     fn statement_was_executing(&self) -> bool {
-        !self.session.compile_failed() && self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some()
+        self.session.statement_compiled() && self.txn.current().and_then(|txn| txn.start_ts_if_active()).is_some()
     }
 
     fn is_load_data_local(&self) -> bool {

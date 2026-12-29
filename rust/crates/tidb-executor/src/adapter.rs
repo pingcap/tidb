@@ -950,7 +950,11 @@ pub trait HandlePessimisticDml: PessimisticDmlSession {
                         self.retract_statement_failure(error.code, &error.message);
                     }
                     let error = match failure {
-                        None if shape == crate::access_path::StatementReadShape::Unknown || !self.statement_was_executing() => {
+                        None if !matches!(
+                            shape,
+                            crate::access_path::StatementReadShape::LockingRead | crate::access_path::StatementReadShape::Write
+                        ) || !self.statement_was_executing() =>
+                        {
                             break Err(error);
                         }
                         None => error,

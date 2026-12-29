@@ -70,6 +70,10 @@ pub enum StatementReadShape {
     /// locking read needs a current statement snapshot in a pessimistic
     /// transaction, even when an older snapshot would find no rows to lock.
     LockingRead,
+    /// A statement no lock step runs for, but whose build may lock: Go
+    /// `EvalSubqueryFirstRow` runs a subquery's `FOR UPDATE` while a SET, an
+    /// EXPLAIN or a PREPARE is built, at the for-update timestamp.
+    LockingBuild,
     /// Nothing is claimed.
     #[default]
     Unknown,
@@ -132,9 +136,23 @@ pub fn statement_read_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
                 .map_or(StatementReadShape::Unknown, statement_read_shape),
             // Go `executeAdminSetBDRRole` writes in `e.Ctx().Txn(true)`.
             tidb_ast::AdminStmt::SetBdrRole(_) | tidb_ast::AdminStmt::UnsetBdrRole => StatementReadShape::Write,
-            _ => StatementReadShape::Unknown,
+            _ => build_shape(stmt),
         },
-        _ => StatementReadShape::Unknown,
+        // The text it prepares is not parsed yet.
+        tidb_ast::Stmt::Session(session) if matches!(session.as_ref(), tidb_ast::SessionStmt::Prepare { .. }) => {
+            StatementReadShape::LockingBuild
+        }
+        _ => build_shape(stmt),
+    }
+}
+
+/// The shape of a statement that is built and not run as a query or a DML.
+#[must_use]
+pub fn build_shape(stmt: &tidb_ast::Stmt) -> StatementReadShape {
+    if has_lock_clause(stmt) {
+        StatementReadShape::LockingBuild
+    } else {
+        StatementReadShape::Unknown
     }
 }
 
@@ -160,6 +178,19 @@ mod statement_read_shape_tests {
             assert_eq!(shape(sql), StatementReadShape::Write, "{sql}");
         }
         assert_eq!(shape("EXPLAIN UPDATE t SET v = 1"), StatementReadShape::Unknown);
+    }
+
+    #[test]
+    fn a_locking_subquery_of_another_statement_locks_in_its_build() {
+        for sql in [
+            "SET @v = (SELECT a FROM t FOR UPDATE)",
+            "DO (SELECT a FROM t FOR UPDATE)",
+            "EXPLAIN SELECT (SELECT a FROM t FOR UPDATE)",
+            "PREPARE s FROM @text",
+        ] {
+            assert_eq!(shape(sql), StatementReadShape::LockingBuild, "{sql}");
+        }
+        assert_eq!(shape("SET @v = (SELECT a FROM t)"), StatementReadShape::Unknown);
     }
 
     /// Go `buildSelectLock`: a locking clause anywhere in the query.

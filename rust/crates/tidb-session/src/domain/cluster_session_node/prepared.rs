@@ -56,11 +56,16 @@ impl<'s> ClusterServerSession<'s> {
         self.session
             .load_common_global_variables_if_needed()
             .map_err(MysqlError::from)?;
-        // Go `PrepareStmt` starts a `PrepareStmt` node without a text.
+        // Go `PrepareStmt`'s `onTxnManagerStmtStartOrRetry` and `AdviseWarmup`,
+        // of a `PrepareStmt` node without a text.
         if self.node.txn.provider().is_some() {
             self.node.txn.events_mut().begin_stmt();
-            self.node.txn.events_mut().on_stmt_start("", None, "");
         }
+        let prepare = Stmt::Session(tidb_ast::NodeBox::new(tidb_ast::SessionStmt::Prepare {
+            name: String::new(),
+            source: tidb_ast::PrepareSource::Sql(sql.to_owned()),
+        }));
+        self.on_txn_manager_stmt_start(&prepare)?;
         let parsed = self.session.parse_and_reset_context_to_prepare(sql).map_err(MysqlError::from)?;
         // Go `PrepareExec` plans against the transaction's infoschema
         // (`GetTxnInfoSchema`): the latest schema outside a transaction, so a
@@ -72,7 +77,7 @@ impl<'s> ClusterServerSession<'s> {
         // evaluated while `buildInsert` / `buildUpdate` / `buildDelete` run.
         let resource_group = self.session.current_resource_group().to_owned();
         let prepared_ast =
-            self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
+            self.probe_statement(tidb_executor::access_path::build_shape(&parsed), &resource_group, |session| {
                 session
                     .prepare_ast_parsed(sql, parsed.clone())
                     .map_err(MysqlError::from)
