@@ -1,0 +1,34 @@
+## an_apply_keeps_its_outer_childs_order
+create table files (id int primary key, state int not null, key(state))
+create table batches (id int primary key, file_id int not null, key(file_id))
+create table entries (batch_id int not null, txn_type int not null, key(batch_id, txn_type))
+create table s (id int primary key, g int not null, k int, key(k))
+insert into files values (1,1), (2,1), (3,1), (4,2)
+insert into batches values (10,1), (20,2), (40,4)
+insert into entries values (10,0), (10,1), (10,1), (20,2), (40,2)
+insert into s values (1,1,1), (2,2,null)
+set tidb_opt_enable_alternative_logical_plans = on
+explain format='plan_tree' select f.id from files f where f.state = 1 and f.id not in (select b.file_id from batches b join entries e on e.batch_id = b.id where e.txn_type = 1) and f.id not in (select id from s order by id limit 1 offset 1)
+=> ROWS MergeJoin|root||anti semi join, left side:Apply, left key:test.files.id, right key:test.s.id;├─Limit(Build)|root||offset:1, count:1;│ └─TableReader|root||data:Limit;│   └─Limit|cop[tikv]||offset:0, count:2;│     └─TableFullScan|cop[tikv]|table:s|keep order:true, stats:pseudo;└─Apply(Probe)|root||CARTESIAN anti semi join, left side:IndexReader;  ├─IndexReader(Build)|root||index:IndexRangeScan;  │ └─IndexRangeScan|cop[tikv]|table:f, index:state(state)|range:[1,1], keep order:true, stats:pseudo;  └─Limit(Probe)|root||offset:0, count:1;    └─IndexHashJoin|root||inner join, inner:IndexReader, outer key:test.batches.id, inner key:test.entries.batch_id, equal cond:eq(test.batches.id, test.entries.batch_id);      ├─IndexReader(Build)|root||index:IndexRangeScan;      │ └─IndexRangeScan|cop[tikv]|table:b, index:file_id(file_id)|range: decided by [eq(test.batches.file_id, test.files.id)], keep order:false, stats:pseudo;      └─IndexReader(Probe)|root||index:IndexRangeScan;        └─IndexRangeScan|cop[tikv]|table:e, index:batch_id(batch_id, txn_type)|range: decided by [eq(test.entries.batch_id, test.batches.id) eq(test.entries.txn_type, 1)], keep order:false, stats:pseudo
+select f.id from files f where f.state = 1 and f.id not in (select b.file_id from batches b join entries e on e.batch_id = b.id where e.txn_type = 1) and f.id not in (select id from s order by id limit 1 offset 1)
+=> ROWS 3
+## constants_are_propagated_above_an_apply
+create table cp1 (a int, b int)
+create table cp2 (a int, b int)
+insert into cp1 values (1,1), (2,2), (3,3)
+insert into cp2 values (1,10), (2,20), (3,30)
+begin
+insert into cp1 values (4,4)
+explain format='brief' select (select cp2.b from cp2 where cp2.a = cp1.a limit 1) from cp1 where cp1.a > 1
+=> ROWS Projection|3333.33|root||test.cp2.b;└─Apply|3333.33|root||CARTESIAN left outer join, left side:UnionScan;  ├─UnionScan(Build)|3333.33|root||gt(test.cp1.a, 1), gt(test.cp1.a, 1);  │ └─TableReader|3333.33|root||data:Selection;  │   └─Selection|3333.33|cop[tikv]||gt(test.cp1.a, 1);  │     └─TableFullScan|10000.00|cop[tikv]|table:cp1|keep order:false, stats:pseudo;  └─Limit(Probe)|3333.33|root||offset:0, count:1;    └─TableReader|3333.33|root||data:Limit;      └─Limit|3333.33|cop[tikv]||offset:0, count:1;        └─Selection|3333.33|cop[tikv]||eq(test.cp2.a, test.cp1.a);          └─TableFullScan|3333333.33|cop[tikv]|table:cp2|keep order:false, stats:pseudo
+select (select cp2.b from cp2 where cp2.a = cp1.a limit 1) from cp1 where cp1.a > 1
+=> ROWS 20;30;NULL
+explain format='brief' select * from (select * from cp1 where a > 1) x, lateral (select cp2.b c from cp2 where cp2.a = x.a limit 1) y
+=> ROWS Projection|3333.33|root||test.cp1.a, test.cp1.b, test.cp2.b;└─Apply|3333.33|root||CARTESIAN inner join;  ├─UnionScan(Build)|3333.33|root||gt(test.cp1.a, 1), gt(test.cp1.a, 1);  │ └─TableReader|3333.33|root||data:Selection;  │   └─Selection|3333.33|cop[tikv]||gt(test.cp1.a, 1);  │     └─TableFullScan|10000.00|cop[tikv]|table:cp1|keep order:false, stats:pseudo;  └─Limit(Probe)|3333.33|root||offset:0, count:1;    └─TableReader|3333.33|root||data:Limit;      └─Limit|3333.33|cop[tikv]||offset:0, count:1;        └─Selection|3333.33|cop[tikv]||eq(test.cp2.a, test.cp1.a);          └─TableFullScan|3333333.33|cop[tikv]|table:cp2|keep order:false, stats:pseudo
+select * from (select * from cp1 where a > 1) x, lateral (select cp2.b c from cp2 where cp2.a = x.a limit 1) y
+=> ROWS 2|2|20;3|3|30
+explain format='brief' select * from (select * from cp1 where a > 1) x left join lateral (select cp2.b c from cp2 where cp2.a = x.a limit 1) y on true
+=> ROWS Projection|3333.33|root||test.cp1.a, test.cp1.b, test.cp2.b;└─Apply|3333.33|root||CARTESIAN left outer join, left side:UnionScan;  ├─UnionScan(Build)|3333.33|root||gt(test.cp1.a, 1), gt(test.cp1.a, 1);  │ └─TableReader|3333.33|root||data:Selection;  │   └─Selection|3333.33|cop[tikv]||gt(test.cp1.a, 1);  │     └─TableFullScan|10000.00|cop[tikv]|table:cp1|keep order:false, stats:pseudo;  └─Limit(Probe)|3333.33|root||offset:0, count:1;    └─TableReader|3333.33|root||data:Limit;      └─Limit|3333.33|cop[tikv]||offset:0, count:1;        └─Selection|3333.33|cop[tikv]||eq(test.cp2.a, test.cp1.a);          └─TableFullScan|3333333.33|cop[tikv]|table:cp2|keep order:false, stats:pseudo
+select * from (select * from cp1 where a > 1) x left join lateral (select cp2.b c from cp2 where cp2.a = x.a limit 1) y on true
+=> ROWS 2|2|20;3|3|30;4|4|NULL
+rollback
