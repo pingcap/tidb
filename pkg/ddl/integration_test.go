@@ -19,6 +19,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -391,6 +392,169 @@ func TestMaintainAffectColumns(t *testing.T) {
 	tbl, err = dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("test"), ast.NewCIStr("t"))
 	require.NoError(t, err)
 	require.Equal(t, 1, tbl.Meta().Indices[0].AffectColumn[0].Offset)
+}
+
+func TestModifyOrRenameColumnReferencedByPartialIndex(t *testing.T) {
+	t.Run("single-session", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t (id int primary key, a int, v int, index idx_partial(v) where a > 0)")
+		tk.MustExec("insert into t values (1, 1, 10), (2, -1, 20)")
+
+		for _, sql := range []string{
+			"alter table t rename column a to b",
+			"alter table t change column a b varchar(20)",
+			"alter table t modify column a varchar(20)",
+			"alter table t drop column a",
+		} {
+			tk.MustGetDBError(sql, dbterror.ErrModifyColumnReferencedByPartialCondition)
+		}
+
+		// Same-name and case-only RENAME COLUMN remain no-ops.
+		tk.MustExec("alter table t rename column a to a")
+		tk.MustExec("alter table t rename column a to A")
+
+		// Renaming a non-predicate column succeeds.
+		tk.MustExec("alter table t rename column v to v2")
+		tk.MustQuery("show create table t").CheckContain("idx_partial")
+		tk.MustExec("set tidb_enable_fast_table_check = on")
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("concurrent with add partial index", func(t *testing.T) {
+		if *testkit.WithTiKV == "" {
+			if model.GetJobVerInUse() == model.JobVersion1 {
+				t.Skip("standalone TiDB uses DDL job v2")
+			}
+			standalone := kv.StandAloneTiDB
+			fastReorg := vardef.EnableFastReorg.Swap(true)
+			kv.StandAloneTiDB = true
+			t.Cleanup(func() {
+				kv.StandAloneTiDB = standalone
+				vardef.EnableFastReorg.Store(fastReorg)
+			})
+		}
+
+		const addPartialSQL = "alter table t add index idx_partial(v) where a > 0"
+		cases := []struct {
+			name      string
+			createSQL string
+			secondSQL string
+			forbidSub string
+		}{
+			{
+				name:      "reorg change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t change column a b varchar(20)",
+			},
+			{
+				name:      "index-reorg change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64), index idx_a(a))",
+				secondSQL: "alter table t change column a b int unsigned",
+			},
+			{
+				name:      "no-reorg change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t change column a b bigint",
+			},
+			{
+				name:      "no-reorg-with-check change column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t change column a b int not null",
+			},
+			{
+				name:      "rename column",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t rename column a to b",
+			},
+			{
+				name:      "multi-schema change",
+				createSQL: "create table t (id int primary key, a int, v int, pad varchar(64))",
+				secondSQL: "alter table t add index idx_pad(pad), change column a b varchar(20)",
+				forbidSub: "idx_pad",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				store := testkit.CreateMockStore(t)
+				tk := testkit.NewTestKit(t, store)
+				other := testkit.NewTestKit(t, store)
+				tk.MustExec("use test")
+				other.MustExec("use test")
+				tk.MustExec(tc.createSQL)
+				tk.MustExec("insert into t values (1, 1, 10, 'x'), (2, 0, 20, 'y')")
+
+				submitted := make(chan struct{}, 2)
+				runAddPartial, runSecond := make(chan struct{}), make(chan struct{})
+				releaseAddPartial := sync.OnceFunc(func() { close(runAddPartial) })
+				releaseSecond := sync.OnceFunc(func() { close(runSecond) })
+				defer releaseAddPartial()
+				defer releaseSecond()
+
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted", func() {
+					submitted <- struct{}{}
+				})
+				testfailpoint.EnableCall(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep", func(job *model.Job) {
+					if job.Query == addPartialSQL {
+						<-runAddPartial
+					} else if job.Query == tc.secondSQL {
+						<-runSecond
+					}
+				})
+
+				waitSubmitted := func(done <-chan error) {
+					t.Helper()
+					select {
+					case <-submitted:
+					case err := <-done:
+						t.Fatalf("DDL returned before submission: %v", err)
+					case <-time.After(10 * time.Second):
+						t.Fatal("timed out waiting for DDL submission")
+					}
+				}
+
+				addDone, secondDone := make(chan error, 1), make(chan error, 1)
+				go func() { addDone <- tk.ExecToErr(addPartialSQL) }()
+				waitSubmitted(addDone)
+				go func() { secondDone <- other.ExecToErr(tc.secondSQL) }()
+				waitSubmitted(secondDone)
+
+				releaseAddPartial()
+				require.NoError(t, <-addDone)
+				releaseSecond()
+				err := <-secondDone
+				require.True(t, dbterror.ErrModifyColumnReferencedByPartialCondition.Equal(err), "got error: %v", err)
+
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/waitJobSubmitted")
+				testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/beforeRunOneJobStep")
+
+				showRes := tk.MustQuery("show create table t")
+				showRes.CheckContain("`a`")
+				showRes.CheckContain("idx_partial")
+				if tc.forbidSub != "" {
+					require.NotContains(t, showRes.Rows()[0][1], tc.forbidSub)
+				}
+				tk.MustExec("set tidb_enable_fast_table_check = on")
+				tk.MustExec("admin check table t")
+			})
+		}
+	})
+
+	t.Run("unrelated column reorg with partial index", func(t *testing.T) {
+		store := testkit.CreateMockStore(t)
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t (id int primary key, a int, v int, pad int, index idx_partial(v) where a > 0)")
+		tk.MustExec("insert into t values (1, 1, 10, 5)")
+
+		tk.MustExec("alter table t change column pad pad2 varchar(20)")
+		tk.MustQuery("show create table t").CheckContain("idx_partial")
+		tk.MustExec("set tidb_enable_fast_table_check = on")
+		tk.MustExec("admin check table t")
+		tk.MustQuery("select id, a, v, pad2 from t").Check(testkit.Rows("1 1 10 5"))
+	})
 }
 
 func TestJobVersionAndGlobalIndexV1SupportForNextGen(t *testing.T) {

@@ -4102,6 +4102,10 @@ func (e *executor) renameColumn(bctx *multiSchemaBuildCtx, ctx sessionctx.Contex
 	if err != nil {
 		return errors.Trace(err)
 	}
+	err = checkColumnReferencedByPartialCondition(tbl.Meta(), oldCol.Name)
+	if err != nil {
+		return errors.Trace(err)
+	}
 
 	newCol := oldCol.Clone()
 	newCol.Name = newColName

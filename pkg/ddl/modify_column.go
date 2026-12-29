@@ -199,6 +199,19 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 		args.Column = newCol
 	}
 
+	// A partial index referencing oldCol may have been added after this job was submitted.
+	// Check at StateNone before any reorg, flag mutation, allocator migration, or non-revertible mark.
+	if job.SchemaState == model.StateNone && !job.IsRollingback() {
+		if err = checkColumnReferencedByPartialCondition(tblInfo, oldCol.Name); err != nil {
+			if hasModifyFlag(oldCol) {
+				job.State = model.JobStateRollingback
+			} else {
+				job.State = model.JobStateCancelled
+			}
+			return ver, errors.Trace(err)
+		}
+	}
+
 	// The column found by name may not be the one checked when the job was submitted.
 	if job.SchemaState == model.StateNone && !job.IsRollingback() {
 		if err := checkGeometryModify(oldCol, args.Column); err != nil {
@@ -343,11 +356,6 @@ func (w *worker) onModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, 
 			}
 			return ver, errors.Trace(err)
 		}
-	}
-
-	if err = checkColumnReferencedByPartialCondition(tblInfo, args.Column.Name); err != nil {
-		job.State = model.JobStateCancelled
-		return ver, errors.Trace(err)
 	}
 
 	if args.ChangingColumn == nil {
