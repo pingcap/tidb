@@ -3361,7 +3361,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         // Go `AlterDDLJobExec.Open` releases its system session under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
         session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
-        let sess = crate::ddl_session_pool::ddl_session(session, domain.global_vars.clone());
+        let sess = crate::ddl_session_pool::ddl_session(session);
         tidb_executor::operate_ddl_jobs::process_alter_ddl_job_config(
             &sess,
             plan.job_id,
@@ -3385,7 +3385,7 @@ impl tidb_executor::ddl_exec::DdlService for ClusterDdlService {
         // Go `CommandDDLJobsExec`'s system session runs under
         // `kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)`.
         session.set_internal_request_source(tidb_kv::INTERNAL_TXN_DDL);
-        let sess = crate::ddl_session_pool::ddl_session(session, domain.global_vars.clone());
+        let sess = crate::ddl_session_pool::ddl_session(session);
         let process: job_control::JobCommand = match kind {
             tidb_ast::AdminDdlJobControlKind::Cancel => job_control::cancel_running_job,
             tidb_ast::AdminDdlJobControlKind::Pause => job_control::pause_running_job,

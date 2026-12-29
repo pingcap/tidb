@@ -257,8 +257,9 @@ fn stats_lock_live_pessimistic_transaction_merges_partition_delta_like_go() {
 /// partitions that ordinary partition ANALYZE intentionally left missing.
 #[test]
 fn auto_analyze_fills_missing_partition_statistics_like_go() {
-    let (stack, _users) =
+    let (mut stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    start_dist_task_loop(&mut stack);
     let factory = stack.factory;
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)

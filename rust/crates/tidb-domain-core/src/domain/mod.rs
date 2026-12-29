@@ -3484,24 +3484,26 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
         TIDB_GC_SCAN_LOCK_MODE,
     };
     let tidb_table = Arc::new(TiDBTableValues(domain.clone()));
-    let getter = |key: &'static str, default: &'static str| {
+    for name in [TIDB_GC_ENABLE, TIDB_GC_RUN_INTERVAL, TIDB_GC_LIFETIME, TIDB_GC_CONCURRENCY, TIDB_GC_SCAN_LOCK_MODE] {
         let tidb_table = Arc::clone(&tidb_table);
-        Arc::new(move || tidb_table.get_tidb_table_value_or(key, default))
-            as tidb_domain::global_sysvars::GetGlobalHook
-    };
+        globals.register_get_global_hook(
+            name,
+            Arc::new(move || {
+                tidb_variable::sysvar::get_gc_global(name, |row| tidb_table.get_tidb_table_value(row))
+                    .expect("a GC variable")
+            }),
+        );
+    }
     let setter = |key: &'static str, comment: &'static str| {
         let tidb_table = Arc::clone(&tidb_table);
         Arc::new(move |value: &str| Ok(tidb_table.set_tidb_table_value(key, value, comment)?))
             as tidb_domain::global_sysvars::SetGlobalHook
     };
-    globals.register_get_global_hook(TIDB_GC_ENABLE, getter("tikv_gc_enable", "ON"));
     globals.register_set_global_hook(TIDB_GC_ENABLE, setter("tikv_gc_enable", "Current GC enable status"));
-    globals.register_get_global_hook(TIDB_GC_RUN_INTERVAL, getter("tikv_gc_run_interval", "10m0s"));
     globals.register_set_global_hook(
         TIDB_GC_RUN_INTERVAL,
         setter("tikv_gc_run_interval", "GC run interval, at least 10m, in Go format."),
     );
-    globals.register_get_global_hook(TIDB_GC_LIFETIME, getter("tikv_gc_life_time", "10m0s"));
     globals.register_set_global_hook(
         TIDB_GC_LIFETIME,
         setter(
@@ -3509,16 +3511,6 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
             "All versions within life time will not be collected by GC, at least 10m, in Go format.",
         ),
     );
-    globals.register_get_global_hook(TIDB_GC_CONCURRENCY, {
-        let tidb_table = Arc::clone(&tidb_table);
-        Arc::new(move || {
-            if tidb_table.get_tidb_table_value_or("tikv_gc_auto_concurrency", "ON") == "ON" {
-                // The convention for "AUTO".
-                return "-1".to_owned();
-            }
-            tidb_table.get_tidb_table_value_or("tikv_gc_concurrency", "-1")
-        })
-    });
     globals.register_set_global_hook(TIDB_GC_CONCURRENCY, {
         let tidb_table = Arc::clone(&tidb_table);
         Arc::new(move |value: &str| {
@@ -3536,7 +3528,6 @@ fn register_gc_tidb_table_hooks(globals: &tidb_domain::global_sysvars::GlobalSys
             )?)
         })
     });
-    globals.register_get_global_hook(TIDB_GC_SCAN_LOCK_MODE, getter("tikv_gc_scan_lock_mode", "LEGACY"));
     globals.register_set_global_hook(
         TIDB_GC_SCAN_LOCK_MODE,
         setter("tikv_gc_scan_lock_mode", "Mode of scanning locks, \"physical\" or \"legacy\""),
@@ -3563,35 +3554,17 @@ impl TiDBTableValues {
             .map_err(|error| error.to_string())
     }
 
-    /// Go `getTiDBTableValue`: `true`/`false` read as ON/OFF; the default
-    /// when the row cannot be read.
-    fn get_tidb_table_value_or(&self, name: &str, default: &str) -> String {
-        let sql = tidb_sqlescape::escape_sql_text(
-            "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
-            &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
-        );
-        let value = sql
-            .map_err(|error| error.to_string())
-            .and_then(|sql| {
-                // Go `GetTiDBTableValue`'s `kv.InternalTxnSysVar`.
-                self.with_session(|session| crate::sys_session::exec_sql(session, tidb_kv::INTERNAL_TXN_SYS_VAR, &sql, &[]))
-            })
-            .ok()
-            .and_then(|rows| rows.into_iter().next())
-            .and_then(|row| row.into_iter().next())
-            .and_then(|value| match value {
-                tidb_datatype::Datum::String(text) => {
-                    Some(String::from_utf8_lossy(text.bytes()).into_owned())
-                }
-                tidb_datatype::Datum::Bytes(bytes) => Some(String::from_utf8_lossy(&bytes).into_owned()),
-                _ => None,
-            });
-        match value {
-            Some(value) if value.eq_ignore_ascii_case("true") => "ON".to_owned(),
-            Some(value) if value.eq_ignore_ascii_case("false") => "OFF".to_owned(),
-            Some(value) => value,
-            None => default.to_owned(),
-        }
+    /// Go `GetTiDBTableValue`.
+    fn get_tidb_table_value(&self, name: &str) -> Result<String, String> {
+        let rows = self.with_session(|session| {
+            crate::sys_session::exec_sql(
+                session,
+                tidb_kv::INTERNAL_TXN_SYS_VAR,
+                "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
+                &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
+            )
+        })?;
+        tidb_domain::sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
     }
 
     /// Go `setTiDBTableValue`: ON/OFF stored as `true`/`false`.

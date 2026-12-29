@@ -29,13 +29,10 @@ const AFTER_FIND_ACTIVE_TASK: &str = "github.com/pingcap/tidb/pkg/dxf/autoanalyz
 const SLOW_ANALYZE: &str = "github.com/pingcap/tidb/pkg/executor/mockSlowAnalyzeV2";
 const SOON: Duration = Duration::from_secs(60);
 
-/// Go `testkit.CreateMockStoreAndDomain`, whose domain runs the DXF loop on
-/// both kernels, with one session in `test`.
+/// Go `testkit.CreateMockStoreAndDomain`, with one session in `test`.
 fn store_and_domain(connection: u64) -> (UnistoreClusterStack, Session) {
     let (mut stack, _users) = cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
-    if stack.dist_task_loop.is_none() {
-        stack.dist_task_loop = Some(stack.factory.init_dist_task_loop().expect("dist task loop"));
-    }
+    start_dist_task_loop(&mut stack);
     let mut session = stack.factory.open_session(session_context(connection)).expect("session opens");
     rows(&mut session, "use test");
     (stack, session)

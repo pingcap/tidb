@@ -21,7 +21,8 @@
 //! ([`SysVarCache::get_global_var`]), `fetchTableValues`
 //! ([`fetch_table_values`]), `overrideSysVarWithConfig`
 //! ([`override_sys_var_with_config`]), and `rebuildSysVarCache`
-//! ([`SysVarCache::rebuild`]).
+//! ([`SysVarCache::rebuild`]), with `variable.SysVarCacheValues`
+//! ([`sys_var_cache_values`]).
 //!
 //! The cache replaces the old `GlobalVariableCache`: it holds every system
 //! variable twice, once under the session view that a new session copies
@@ -32,8 +33,8 @@
 //! Two Go behaviors here are load-bearing and are reproduced rather than
 //! tidied, because both are visible through the package's own API:
 //!
-//! 1. `rebuildSysVarCache` writes `newGlobalCache[sv.Name] = sVal` *before*
-//!    running `sVal = sv.ValidateWithRelaxedValidation(...)`. The value the
+//! 1. `rebuildSysVarCache` caches what `SysVarCacheValues` answers, and only
+//!    then runs `sVal = sv.ValidateWithRelaxedValidation(...)`. The value the
 //!    cache serves is therefore the raw table value, while the value handed
 //!    to `SetGlobal` is the validated one. When relaxed validation clamps or
 //!    normalizes, `GetGlobalVar` returns the unclamped string.
@@ -234,18 +235,66 @@ pub fn fetch_table_values(
     let (rows, _) = exec
         .exec_restricted_sql(&ctx, &[], SYSVAR_TABLE_QUERY, &[])
         .map_err(|error| SysVarCacheError::Exec(error.to_string()))?;
-    // Go `row.GetString(0)` / `row.GetString(1)`.
-    let text = |row: &[tidb_datatype::Datum], index: usize| {
-        row.get(index)
-            .and_then(tidb_datatype::Datum::as_raw_bytes)
-            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-            .unwrap_or_default()
-    };
-    let mut table_contents = HashMap::new();
-    for row in &rows {
-        table_contents.insert(text(row, 0), text(row, 1));
+    Ok(table_contents(&rows))
+}
+
+/// Go `row.GetString(index)`.
+fn text(row: &[tidb_datatype::Datum], index: usize) -> String {
+    row.get(index)
+        .and_then(tidb_datatype::Datum::as_raw_bytes)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+        .unwrap_or_default()
+}
+
+/// The rows of [`SYSVAR_TABLE_QUERY`] by variable name.
+#[must_use]
+pub fn table_contents(rows: &[Vec<tidb_datatype::Datum>]) -> HashMap<String, String> {
+    rows.iter().map(|row| (text(row, 0), text(row, 1))).collect()
+}
+
+/// The answer of Go `GlobalVarAccessor.GetTiDBTableValue` for the row `name`
+/// of `mysql.tidb`, from the values its query selected.
+///
+/// # Errors
+/// There is no such row.
+pub fn tidb_table_value(name: &str, rows: &[Vec<tidb_datatype::Datum>]) -> Result<String, SysVarCacheError> {
+    match rows.first() {
+        Some(row) => Ok(text(row, 0)),
+        None => Err(SysVarCacheError::Exec(format!("{name} not found in mysql.tidb"))),
     }
-    Ok(table_contents)
+}
+
+/// Go `variable.SysVarCacheValues`: the values that a sysvar cache keeps for
+/// new sessions and for the global scope, given the rows of
+/// `mysql.global_variables`. A sysvar initialized from config keeps the value
+/// of this instance. On Starter, it also replaces `max_allowed_packet` in
+/// `table_contents` with the config value.
+pub fn sys_var_cache_values<D: SysVarCacheDeps + ?Sized>(
+    deps: &D,
+    sys_vars: &[SysVarSpec],
+    mut table_contents: HashMap<String, String>,
+) -> (HashMap<String, String>, HashMap<String, String>) {
+    if deps.is_starter() {
+        override_sys_var_with_config(&mut table_contents, deps.max_allowed_packet());
+    }
+    let mut session = HashMap::new();
+    let mut global = HashMap::new();
+    for sv in sys_vars {
+        let value = match table_contents.get(&sv.name) {
+            Some(table_value) if !sv.is_inited_from_config => table_value,
+            _ => &sv.value,
+        };
+        // The session cache stores non-skippable variables, which
+        // essentially means session scope. For historical reasons some
+        // globals are in here too.
+        if !sv.skip_init {
+            session.insert(sv.name.clone(), value.clone());
+        }
+        if sv.has_global_scope {
+            global.insert(sv.name.clone(), value.clone());
+        }
+    }
+    (session, global)
 }
 
 /// Go `overrideSysVarWithConfig`.
@@ -360,9 +409,6 @@ impl SysVarCache {
     /// Only [`fetch_table_values`] can fail the rebuild. A `SetGlobal`
     /// failure is swallowed, exactly as in Go.
     pub fn rebuild<D: SysVarCacheDeps + ?Sized>(&self, deps: &D) -> Result<(), SysVarCacheError> {
-        let mut new_session_cache: HashMap<String, String> = HashMap::new();
-        let mut new_global_cache: HashMap<String, String> = HashMap::new();
-
         // Only one rebuild can be in progress at a time; this prevents a
         // lost update race where an earlier fetch finishes last.
         let _rebuild = self
@@ -370,38 +416,20 @@ impl SysVarCache {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
-        let mut table_contents = fetch_table_values(deps.restricted_sql_executor().as_ref())?;
-
-        if deps.is_starter() {
-            override_sys_var_with_config(&mut table_contents, deps.max_allowed_packet());
-        }
-
-        for sv in deps.sys_vars() {
-            let mut s_val = sv.value.clone();
-            // NOTE: instance variables use the value stored in this instance.
-            if let Some(from_table) = table_contents.get(&sv.name) {
-                if !sv.is_inited_from_config {
-                    s_val.clone_from(from_table);
-                }
-            }
-            // The session cache stores non-skippable variables, which
-            // essentially means session scope. For historical reasons some
-            // globals are in here too.
-            if !sv.skip_init {
-                new_session_cache.insert(sv.name.clone(), s_val.clone());
-            }
-            if sv.has_global_scope {
-                // Deliberately the *unvalidated* value — see the module doc.
-                new_global_cache.insert(sv.name.clone(), s_val.clone());
-
-                // SET GLOBAL only calls SetGlobal on the calling instance,
-                // so running it here is what makes it take effect on every
-                // TiDB server. INSTANCE-scoped vars never get here.
+        let table_contents = fetch_table_values(deps.restricted_sql_executor().as_ref())?;
+        let sys_vars = deps.sys_vars();
+        let (new_session_cache, new_global_cache) = sys_var_cache_values(deps, &sys_vars, table_contents);
+        for sv in &sys_vars {
+            // SET GLOBAL only calls SetGlobal on the calling instance, so
+            // running it here is what makes it take effect on every TiDB
+            // server. This does not apply to INSTANCE scoped vars, which have
+            // no global value.
+            if let Some(value) = new_global_cache.get(&sv.name) {
                 if sv.has_set_global && !sv.skip_sysvar_cache {
-                    s_val = deps.validate_with_relaxed_validation(&sv, &s_val);
+                    let value = deps.validate_with_relaxed_validation(sv, value);
                     // boundary: Go logs the error and moves on; the rebuild
                     // still returns nil and the variable stays cached.
-                    let _ = deps.set_global(&sv, &s_val);
+                    let _ = deps.set_global(sv, &value);
                 }
             }
         }

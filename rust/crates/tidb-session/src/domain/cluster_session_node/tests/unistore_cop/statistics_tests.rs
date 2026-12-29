@@ -244,6 +244,8 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         "CREATE TABLE auto_kill_live (a INT, INDEX idx_a(a))",
     );
     rows(&mut client, "INSERT INTO auto_kill_live VALUES (1),(2),(3)");
+    // The statement runs on this node, in the pooled session the seam watches.
+    rows(&mut client, "SET GLOBAL tidb_enable_dist_task_auto_analyze = OFF");
 
     let process_id = Arc::new(AtomicU64::new(0));
     let pool = factory.advanced_sys_session_pool();
@@ -291,7 +293,7 @@ fn production_auto_analyze_is_killable_by_its_process_id() {
         &source,
         2,
         false,
-        // Only a dispatcher reads the table's ID, and this domain has none.
+        // Only a dispatcher reads the table's ID, and the variable is OFF.
         0,
         "analyze table %n.%n",
         &["test".to_owned(), "auto_kill_live".to_owned()],
@@ -433,8 +435,9 @@ fn skip_periodic_stats_refresh_keeps_only_the_initial_load() {
 
 #[test]
 fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path() {
-    let (stack, _users) =
+    let (mut stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    start_dist_task_loop(&mut stack);
     let factory = stack.factory;
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)
@@ -597,8 +600,9 @@ fn auto_analyze_priority_queue_uses_shared_stats_ddl_and_ordinary_analyze_path()
 /// selected-column job shape as ordinary ANALYZE planning.
 #[test]
 fn auto_analyze_skips_configured_column_types_like_go() {
-    let (stack, _users) =
+    let (mut stack, _users) =
         cop_backed_stack_with_stats_lease(Some(tidb_domain_core::node_config::StatsLease::Zero));
+    start_dist_task_loop(&mut stack);
     let factory = stack.factory;
     factory
         .campaign_stats_owner(tidb_domain_core::node_config::StatsLease::Zero)

@@ -820,7 +820,8 @@ fn special_index_ndv_has_its_own_analyze_job() {
 /// changes made while it ran (`injectBaseCount`, `injectBaseModifyCount`).
 #[test]
 fn test_auto_analyze_aware_global_variable_change() {
-    let (stack, _users, mut tk) = stack_and_session(2993);
+    let (mut stack, _users, mut tk) = stack_and_session(2993);
+    start_dist_task_loop(&mut stack);
     assert_eq!(displayed(rows(&mut tk, "select @@global.tidb_enable_analyze_snapshot")), [["0"]]);
     // We want to test that HandleAutoAnalyze is aware of setting @@global.tidb_enable_analyze_snapshot to 1 and reads data from snapshot.
     rows(&mut tk, "set @@global.tidb_enable_analyze_snapshot = 1");
@@ -880,7 +881,8 @@ fn test_auto_analyze_aware_global_variable_change() {
 /// (for a table and a partitioned one) instead of asserting a column count.
 #[test]
 fn test_auto_analyze_handles_empty_existence_map_in_cache() {
-    let (stack, _users, mut tk) = stack_and_session(2994);
+    let (mut stack, _users, mut tk) = stack_and_session(2994);
+    start_dist_task_loop(&mut stack);
     rows(&mut tk, "create table t(a int, b int)");
     rows(&mut tk, "create table tp(a int, b int) partition by hash(a) partitions 2");
     rows(&mut tk, "insert into t values (1,1),(2,2)");

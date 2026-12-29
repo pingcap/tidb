@@ -297,6 +297,14 @@ pub(super) fn update_config_for_nextgen() {
 /// resources from the DXF nodes (`initJobReorgMetaFromVariables`).
 pub(super) fn start_dist_task_loop_on_next_gen(stack: &mut UnistoreClusterStack) {
     if tidb_config_kerneltype::is_next_gen() {
+        start_dist_task_loop(stack);
+    }
+}
+
+/// Go `testkit.CreateMockStoreAndDomain`, whose domain runs the DXF loop on
+/// both kernels: auto analyze runs its statements as DXF tasks.
+pub(super) fn start_dist_task_loop(stack: &mut UnistoreClusterStack) {
+    if stack.dist_task_loop.is_none() {
         stack.dist_task_loop = Some(stack.factory.init_dist_task_loop().expect("dist task loop"));
     }
 }

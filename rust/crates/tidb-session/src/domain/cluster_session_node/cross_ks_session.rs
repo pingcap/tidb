@@ -22,11 +22,13 @@ pub struct CrossKsSessionResources {
     pub kv_client: Option<Arc<dyn tidb_kv::Client>>,
     /// Go `store.GetMPPClient`.
     pub mpp_client: Option<Arc<dyn tidb_kv::MppClient>>,
-    /// Go `session.GlobalVarsAccessor` over target-keyspace globals.
-    pub global_vars: GlobalSysvars,
+    /// Go `Domain.GetKSGlobalVarAccessor`: the target keyspace's global
+    /// variables.
+    pub global_vars: Arc<tidb_domain_crossks::GlobalVarCache<dyn tidb_dxf_storage::SessionContext>>,
 }
 
-/// Go `createCrossKSSession`: target sessions do not retain a Domain.
+/// Go `getCrossKSSessionFactory`'s `createCrossKSSession`: target sessions do
+/// not retain a Domain.
 pub fn create_cross_ks_session(
     current_keyspace: &str,
     target: Arc<CrossKsSessionResources>,
@@ -108,15 +110,14 @@ pub(crate) fn create_cross_ks_session_over(
     session.set_transaction_store(Box::new(storage));
     session.set_global_id_generator(Arc::new(ClusterGlobalIds {
         transactions: transactions.clone(),
-        global_vars: target.global_vars.clone(),
+        global_vars: target.global_vars.instance().clone(),
     }));
-    session.set_restricted_sql(true);
     session.enable_privilege_bypass();
     session.set_connection_id(connection_id);
     session.clear_connection_id();
     session.set_info_schema(loaded.clone());
     session.set_plan_cache_schema_version(loaded.schema_meta_version() as u64);
-    session.set_global_vars_accessor(Arc::new(target.global_vars.clone()));
+    session.set_global_vars_accessor(target.global_vars.clone());
     session.set_statement_txn_activator(Arc::new(move || slot.activate()));
     session.set_mdl_related_table_sink(Arc::new(schema_sync::ConnectionMdlSink::new(
         target.schema_pins.clone(),
@@ -127,6 +128,7 @@ pub(crate) fn create_cross_ks_session_over(
     session.set_cluster_schema_version_source(Arc::new(move || {
         catalogs.get_latest().schema_meta_version()
     }));
+    super::sessions::init_pooled_session(&mut session)?;
     Ok(session)
 }
 
@@ -160,13 +162,16 @@ pub fn new_cross_ks_session_pool(
     target: Arc<CrossKsSessionResources>,
 ) -> Arc<tidb_syssession::AdvancedSessionPool<dyn tidb_dxf_storage::SessionContext>> {
     let ids = std::sync::atomic::AtomicU64::new(1);
-    Arc::new(tidb_syssession::AdvancedSessionPool::new(5, move || {
+    let global_vars = target.global_vars.clone();
+    let pool = Arc::new(tidb_syssession::AdvancedSessionPool::new(5, move || {
         let id = ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let session = create_cross_ks_session(&current_keyspace, target.clone(), id)
             .map_err(|error| tidb_syssession::SysSessionError::new(error.message))?;
         Ok(Arc::new(super::sessions::ClusterStatsSessionContext::new(
             session,
-            target.global_vars.clone(),
         )) as Arc<dyn tidb_dxf_storage::SessionContext>)
-    }))
+    }));
+    let sessions: Arc<dyn tidb_syssession::Pool<dyn tidb_dxf_storage::SessionContext>> = pool.clone();
+    global_vars.set_pool(Arc::downgrade(&sessions));
+    pool
 }

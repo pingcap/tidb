@@ -9,6 +9,13 @@ description = "Go pkg/domain/crossks runtime ownership and eviction."
 
 [dependencies]
 tidb-goruntime = { path = "../tidb-goruntime" }
+tidb-datatype = { path = "../tidb-datatype" }
+tidb-domain = { path = "../tidb-domain" }
+tidb-pd-client = { path = "../tidb-pd-client" }
+tidb-sqlescape = { path = "../tidb-sqlescape" }
+tidb-sqlexec = { path = "../tidb-sqlexec" }
+tidb-vardef = { path = "../tidb-vardef" }
+tidb-variable = { path = "../tidb-variable" }
 tidb-infoschema-issyncer = { path = "../tidb-infoschema-issyncer" }
 tidb-kv = { path = "../tidb-kv" }
 tidb-model = { path = "../tidb-model" }

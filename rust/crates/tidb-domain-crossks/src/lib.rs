@@ -12,3 +12,6 @@ use tidb_jemalloc as _;
 /// Go `cross_ks.go`: handle ownership and eviction.
 pub mod cross_ks;
 pub use cross_ks::{CreateSessionManager, Manager, SessionManager};
+/// Go `global_vars.go`: the global variables of a target keyspace.
+pub mod global_vars;
+pub use global_vars::GlobalVarCache;

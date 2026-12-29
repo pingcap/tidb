@@ -645,13 +645,42 @@ impl GlobalSysvars {
 
     /// Go `SysVar.Value` as this process has it: the registry default, or the
     /// startup value `variable.SetSysVar` replaced it with.
-    fn registry_value(&self, def: &'static SysVarDef) -> String {
+    pub fn registry_value(&self, def: &'static SysVarDef) -> String {
         self.startup
             .lock()
             .expect("startup sysvar lock poisoned")
             .get(def.name)
             .cloned()
             .unwrap_or_else(|| tidb_variable::sysvar::effective_default(def))
+    }
+
+    /// Go `variable.SysVarCacheValues` over the registry of this process: the
+    /// session and the global view of `table_contents`.
+    pub fn sys_var_cache_values(
+        &self,
+        table_contents: HashMap<String, String>,
+    ) -> (HashMap<String, String>, HashMap<String, String>) {
+        let deps = SysVarCacheRebuild(self);
+        let sys_vars = crate::sysvar_cache::SysVarCacheDeps::sys_vars(&deps);
+        crate::sysvar_cache::sys_var_cache_values(&deps, &sys_vars, table_contents)
+    }
+
+    /// Go `SysVar.GetGlobal != nil`, and the variables without a global row:
+    /// this process answers their global value, not `mysql.global_variables`.
+    pub fn has_get_global(&self, def: &'static SysVarDef) -> bool {
+        def.get_global.is_some()
+            || !def.has_global_scope()
+            || matches!(
+                def.name,
+                tidb_vardef::tidb_vars::TIDB_INSTANCE_PLAN_CACHE_MAX_MEM_SIZE
+                    | tidb_vardef::tidb_vars::TIDB_MERGE_PARTITION_STATS_CONCURRENCY
+            )
+            || self
+                .get_global_hooks
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains_key(def.name)
     }
 
     /// Go `rebuildSysVarCache`: rebuilds both cache views from the table

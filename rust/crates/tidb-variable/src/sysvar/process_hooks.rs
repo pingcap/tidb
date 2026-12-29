@@ -861,3 +861,36 @@ pub(super) fn set_tidb_external_ts(vars: &mut SessionVars, value: &str) -> Resul
 pub(super) fn get_tidb_external_ts() -> Result<String, VarError> {
     crate::domain_slots::get_external_timestamp().map(|ts| ts.to_string())
 }
+
+/// Go `trueFalseToOnOff`.
+fn true_false_to_on_off(value: String) -> String {
+    if value.eq_ignore_ascii_case("true") {
+        "ON".to_owned()
+    } else if value.eq_ignore_ascii_case("false") {
+        "OFF".to_owned()
+    } else {
+        value
+    }
+}
+
+/// Go `sysvar.go`'s `GetGlobal` of the GC variables, which read the
+/// `tikv_gc_*` rows of `mysql.tidb` through the session's accessor
+/// (`getTiDBTableValue`); `None` for any other variable.
+/// `get_tidb_table_value` is Go `GlobalVarAccessor.GetTiDBTableValue`.
+pub fn get_gc_global<E>(name: &str, get_tidb_table_value: impl Fn(&str) -> Result<String, E>) -> Option<String> {
+    use tidb_vardef::tidb_vars as vardef;
+    // Go `getTiDBTableValue`: the default on an empty result or an error.
+    let value = |row: &str, default: &str| {
+        get_tidb_table_value(row).map_or_else(|_| default.to_owned(), true_false_to_on_off)
+    };
+    Some(match name {
+        vardef::TIDB_GC_ENABLE => value("tikv_gc_enable", "ON"),
+        vardef::TIDB_GC_RUN_INTERVAL => value("tikv_gc_run_interval", "10m0s"),
+        vardef::TIDB_GC_LIFETIME => value("tikv_gc_life_time", "10m0s"),
+        // The convention for "AUTO".
+        vardef::TIDB_GC_CONCURRENCY if value("tikv_gc_auto_concurrency", "ON") == "ON" => "-1".to_owned(),
+        vardef::TIDB_GC_CONCURRENCY => value("tikv_gc_concurrency", "-1"),
+        vardef::TIDB_GC_SCAN_LOCK_MODE => value("tikv_gc_scan_lock_mode", "LEGACY"),
+        _ => return None,
+    })
+}

@@ -293,10 +293,7 @@ impl tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext> for No
             .map_err(|error| tidb_ddl_session::Error::new(error.message))?;
         set_up_ddl_session(&mut session);
         Ok(Arc::new(
-            crate::domain::cluster_session_node::ClusterStatsSessionContext::new(
-                session,
-                domain.global_vars.clone(),
-            ),
+            crate::domain::cluster_session_node::ClusterStatsSessionContext::new(session),
         ))
     }
 
@@ -467,7 +464,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
             .ok_or_else(|| MysqlError::unknown("the DDL session pool has no running node"))?;
         let mut session = domain.open_system_session()?;
         set_up_ddl_session(&mut session);
-        Ok(ddl_session(session, domain.global_vars.clone()))
+        Ok(ddl_session(session))
     }
 
     fn open_step_session(
@@ -492,7 +489,7 @@ impl DdlSessionPool for NodeDdlSessionPool {
         session
             .node_conn()
             .new_txn(tidb_ast::TransactionMode::Optimistic)?;
-        Ok(step_session(session, domain.global_vars.clone()))
+        Ok(step_session(session))
     }
 }
 
@@ -561,10 +558,7 @@ impl tidb_ddl_session::ResourcePool<dyn tidb_ddl_session::SessionContext>
             .open_fresh()
             .map_err(|error| tidb_ddl_session::Error::new(error.to_string()))?;
         Ok(Arc::new(
-            crate::domain::cluster_session_node::ClusterStatsSessionContext::new(
-                session,
-                self.target.global_vars.clone(),
-            ),
+            crate::domain::cluster_session_node::ClusterStatsSessionContext::new(session),
         ))
     }
 
@@ -652,11 +646,11 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
     }
 
     fn get_global_var(&self, name: &str) -> Option<String> {
-        tidb_variable::GlobalSysvarAccessor::get_global_sysvar(&self.resources.target.global_vars, name)
+        tidb_variable::GlobalSysvarAccessor::get_global_sysvar(self.resources.target.global_vars.as_ref(), name)
     }
 
     fn open_sql_session(&self) -> Result<tidb_ddl_session::DdlSession, MysqlError> {
-        Ok(ddl_session(self.resources.open_fresh()?, self.resources.target.global_vars.clone()))
+        Ok(ddl_session(self.resources.open_fresh()?))
     }
 
     fn open_step_session(
@@ -674,28 +668,22 @@ impl DdlSessionPool for CrossKsDdlSessionPool {
         session
             .node_conn()
             .new_txn(tidb_ast::TransactionMode::Optimistic)?;
-        Ok(step_session(session, self.resources.target.global_vars.clone()))
+        Ok(step_session(session))
     }
 }
 
 /// Go `sess.NewSession(se)` over a pooled system session.
-pub(crate) fn ddl_session(
-    session: crate::Session,
-    global_vars: crate::GlobalSysvars,
-) -> tidb_ddl_session::DdlSession {
+pub(crate) fn ddl_session(session: crate::Session) -> tidb_ddl_session::DdlSession {
     tidb_ddl_session::Session::new(Arc::new(
-        crate::domain::cluster_session_node::ClusterStatsSessionContext::new(session, global_vars),
+        crate::domain::cluster_session_node::ClusterStatsSessionContext::new(session),
     ))
 }
 
 /// A node system session serving as one DDL step's `w.sess`; dropping the
 /// last handle ends it and leaves its writes in the step's buffer.
-fn step_session(
-    session: crate::Session,
-    global_vars: crate::GlobalSysvars,
-) -> tidb_ddl_session::DdlSession {
+fn step_session(session: crate::Session) -> tidb_ddl_session::DdlSession {
     tidb_ddl_session::Session::new(Arc::new(
-        crate::domain::cluster_session_node::ClusterStatsSessionContext::new_step(session, global_vars),
+        crate::domain::cluster_session_node::ClusterStatsSessionContext::new_step(session),
     ))
 }
 

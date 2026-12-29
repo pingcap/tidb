@@ -958,6 +958,7 @@ use tidb_mysql::errors::{FormatArg, SqlError};
 mod catalog;
 mod ldap_hooks;
 mod process_hooks;
+pub use process_hooks::get_gc_global;
 
 /// Go `variable.GenerateBinaryPlan.Load()`.
 #[must_use]

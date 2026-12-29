@@ -531,7 +531,8 @@ pub(crate) fn historical_catalog_error(
 
 pub(crate) struct ClusterStatsSessionState {
     pub(crate) session: Mutex<Option<Session>>,
-    global_vars: GlobalSysvars,
+    /// Go `SessionVars.GlobalVarsAccessor`.
+    global_vars: Arc<dyn tidb_variable::GlobalVarAccessor>,
     registered: std::sync::atomic::AtomicBool,
 }
 
@@ -691,10 +692,16 @@ impl ClusterStatsSessionState {
                     untrack,
                 })
         } else {
+            // Go `ResetContextOfStmt`: a statement starts without the kill
+            // signal its session got before.
+            self.with_session(|session| {
+                session.session.sql_killer().reset();
+                Ok(())
+            })?;
             None
         };
-        // After the tracker cleared the kill signal: a context that ended
-        // before stops the statement here.
+        // After the kill signal was cleared: a context that ended before
+        // stops the statement here.
         let _caller = self.enter_caller(context)?;
         let result = self.with_session(|session| {
             let execution = SystemSessionExecution {
@@ -888,17 +895,18 @@ pub(crate) struct ClusterStatsSessionContext {
 }
 
 impl ClusterStatsSessionContext {
-    pub(crate) fn new(session: Session, global_vars: GlobalSysvars) -> Self {
-        Self::with_step(session, global_vars, false)
+    pub(crate) fn new(session: Session) -> Self {
+        Self::with_step(session, false)
     }
 
     /// A DDL job step's `w.sess` over `session`, whose transaction reads at
     /// the step's start timestamp and stages into the step's buffer.
-    pub(crate) fn new_step(session: Session, global_vars: GlobalSysvars) -> Self {
-        Self::with_step(session, global_vars, true)
+    pub(crate) fn new_step(session: Session) -> Self {
+        Self::with_step(session, true)
     }
 
-    fn with_step(session: Session, global_vars: GlobalSysvars, step: bool) -> Self {
+    fn with_step(session: Session, step: bool) -> Self {
+        let global_vars = session.vars.global_sysvars();
         let state = Arc::new(ClusterStatsSessionState {
             session: Mutex::new(Some(session)),
             global_vars,
@@ -1649,7 +1657,7 @@ pub(crate) fn cluster_stats_session(
 
 /// Go `getSessionFactoryInternal`: what a pooled internal session is given in
 /// place of the global tier.
-fn init_pooled_session(session: &mut Session) -> Result<(), MysqlError> {
+pub(crate) fn init_pooled_session(session: &mut Session) -> Result<(), MysqlError> {
     for (name, value) in [
         ("autocommit", "1".to_owned()),
         ("max_execution_time", "0".to_owned()),
@@ -1679,12 +1687,11 @@ pub fn open_pool_session(
     domain: &Arc<Domain>,
     connection_id: u64,
 ) -> Result<Arc<dyn tidb_domain_core::sys_session::DomainSysSession>, String> {
-    let global_vars = domain.global_vars.clone();
     let session = domain
         .open_session(SessionContext::internal(connection_id))
         .and_then(|mut session| init_pooled_session(&mut session).map(|()| session))
         .map_err(|error| error.message)?;
-    Ok(Arc::new(ClusterStatsSessionContext::new(session, global_vars)))
+    Ok(Arc::new(ClusterStatsSessionContext::new(session)))
 }
 
 /// Go `BootstrapSession`'s `SetupPlanReplayerHandle` + `StartPlanReplayerHandle`
