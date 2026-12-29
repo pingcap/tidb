@@ -481,6 +481,14 @@ func TestIsNoop(t *testing.T) {
 // the default itself must validate without error provided the scope and read-only is correct.
 // The default values should also be normalized for consistency.
 func TestDefaultValuesAreSettable(t *testing.T) {
+	// Auto-analyze concurrency validation reads these process-wide settings directly.
+	autoAnalyze := RunAutoAnalyze.Swap(DefTiDBEnableAutoAnalyze)
+	priorityQueue := EnableAutoAnalyzePriorityQueue.Swap(DefTiDBEnableAutoAnalyzePriorityQueue)
+	t.Cleanup(func() {
+		RunAutoAnalyze.Store(autoAnalyze)
+		EnableAutoAnalyzePriorityQueue.Store(priorityQueue)
+	})
+
 	vars := NewSessionVars(nil)
 	vars.GlobalVarsAccessor = NewMockGlobalAccessor4Tests()
 	for _, sv := range GetSysVars() {

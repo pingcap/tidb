@@ -1682,6 +1682,15 @@ func TestGlobalSystemVariableInitialValue(t *testing.T) {
 	}
 }
 
+func TestSelectForSharePersistedMode(t *testing.T) {
+	vars := NewSessionVars(nil)
+	require.False(t, vars.EnableSelectForShare)
+	require.NoError(t, vars.SetSystemVar(TiDBEnableSelectForShare, On))
+	require.True(t, vars.EnableSelectForShare)
+	require.NoError(t, vars.SetSystemVarWithRelaxedValidation(TiDBEnableSelectForShare, Off))
+	require.False(t, vars.EnableSelectForShare)
+}
+
 func TestTiDBOptTxnAutoRetry(t *testing.T) {
 	sv := GetSysVar(TiDBDisableTxnAutoRetry)
 	vars := NewSessionVars(nil)

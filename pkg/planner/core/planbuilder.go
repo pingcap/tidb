@@ -237,6 +237,9 @@ type PlanBuilder struct {
 	// implicitDefaultExprs tracks bare DEFAULT keywords whose Name was filled
 	// with the assignment target. They do not require SELECT on that column.
 	implicitDefaultExprs map[*ast.DefaultExpr]struct{}
+	// forShareLockVisitInfo holds exclusive lock privileges for FOR SHARE targets,
+	// enforced only when FOR SHARE is promoted to exclusive locking.
+	forShareLockVisitInfo []visitInfo
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
 	// capFlag indicates the capability flags.
@@ -443,9 +446,23 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 	return hch.id2HandleMapStack[hch.stackTail-1]
 }
 
+func isForSharePromoted(vars *variable.SessionVars) bool {
+	return !vars.EnableSelectForShare && vars.SharedLockPromotion
+}
+
 // GetVisitInfo gets the visitInfo of the PlanBuilder.
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
-	return b.visitInfo
+	if len(b.forShareLockVisitInfo) == 0 {
+		return b.visitInfo
+	}
+	return effectiveVisitInfos(b.ctx.GetSessionVars(), b.visitInfo, b.forShareLockVisitInfo)
+}
+
+func effectiveVisitInfos(vars *variable.SessionVars, visits, promoted []visitInfo) []visitInfo {
+	if len(promoted) > 0 && isForSharePromoted(vars) {
+		return slices.Concat(visits, promoted)
+	}
+	return visits
 }
 
 type definerViewPrivilegeCtx struct {
@@ -830,6 +847,9 @@ func (b *PlanBuilder) enterScalarSubqueryClause(clause clauseCode) func() {
 }
 
 func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, error) {
+	// DO has a projection that can execute locking subqueries as Apply.
+	b.pushSelectOffset(0)
+	defer b.popSelectOffset()
 	defer b.enterMaskedValueContext()()
 	var p base.LogicalPlan
 	dual := logicalop.LogicalTableDual{RowCount: 1}.Init(b.ctx, b.getSelectOffset())
@@ -1343,13 +1363,11 @@ func fillContentForTablePath(tablePath *util.AccessPath, tblInfo *model.TableInf
 }
 
 // isForUpdateReadSelectLock checks if the lock type need to use forUpdateRead
-func isForUpdateReadSelectLock(lock *ast.SelectLockInfo) bool {
+func isForUpdateReadSelectLock(ctx base.PlanContext, lock *ast.SelectLockInfo) bool {
 	if lock == nil {
 		return false
 	}
-	return lock.LockType == ast.SelectLockForUpdate ||
-		lock.LockType == ast.SelectLockForUpdateNoWait ||
-		lock.LockType == ast.SelectLockForUpdateWaitN
+	return ctx.GetSessionVars().UseSelectForShare(lock) || logicalop.IsSelectForUpdateLockType(lock.LockType)
 }
 
 func isTiKVIndexByName(idxName pmodel.CIStr, indexInfo *model.IndexInfo, tblInfo *model.TableInfo) bool {
@@ -1730,6 +1748,16 @@ func removeGlobalIndexPaths(paths []*util.AccessPath) []*util.AccessPath {
 }
 
 func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLockInfo) (*logicalop.LogicalLock, error) {
+	// View bodies are absent from the prepared AST. Recheck their lock mode
+	// on every execution, even when plan caching is forced.
+	if len(b.buildingViewStack) > 0 && lock.IsForShare() {
+		vars := b.ctx.GetSessionVars()
+		vars.StmtCtx.SetForcePlanCache(false)
+		vars.StmtCtx.SetSkipPlanCache("FOR SHARE in a view")
+		if err := checkForShareMode(vars); err != nil {
+			return nil, err
+		}
+	}
 	var tblID2PhysTblIDCol map[int64]*expression.Column
 	if len(b.partitionedTable) > 0 {
 		tblID2PhysTblIDCol = make(map[int64]*expression.Column)

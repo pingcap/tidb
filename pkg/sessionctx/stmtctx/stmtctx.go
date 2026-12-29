@@ -545,6 +545,10 @@ type StatementContext struct {
 	// and the `for share` execution is enabled by `tidb_enable_noop_functions`, no locks should be
 	// acquired in this case.
 	ForShareLockEnabledByNoop bool
+
+	// HasNativeSelectForShare indicates whether the current statement contains a `for share`
+	// clause executing under native `tidb_enable_select_for_share` mode.
+	HasNativeSelectForShare bool
 }
 
 // DefaultStmtErrLevels is the default error levels for statement

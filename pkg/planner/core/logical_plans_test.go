@@ -4291,6 +4291,16 @@ func TestPruneColumnsForDelete(t *testing.T) {
 		require.Equal(t, outputs[i].InsidePlan, ToString(deletePlan.SelectPlan), comment)
 	}
 }
+
+func TestCloneSharedPointGet(t *testing.T) {
+	s := createPlannerSuite()
+	defer s.Close()
+	src := &PointGetPlan{Lock: true, InShareMode: true, schema: expression.NewSchema()}
+	dst, ok := src.CloneForPlanCache(s.ctx)
+	require.True(t, ok)
+	require.True(t, dst.(*PointGetPlan).Lock && dst.(*PointGetPlan).InShareMode)
+}
+
 func TestOuterSemiApplyExtractFD(t *testing.T) {
 	s := createPlannerSuite()
 	defer s.Close()

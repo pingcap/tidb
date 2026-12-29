@@ -669,6 +669,11 @@ type SelectLockInfo struct {
 	Tables   []*TableName
 }
 
+// IsForShare reports whether the statement requests a shared locking read.
+func (n *SelectLockInfo) IsForShare() bool {
+	return n != nil && (n.LockType == SelectLockForShare || n.LockType == SelectLockForShareNoWait || n.LockType == SelectLockForShareSkipLocked)
+}
+
 // String implements fmt.Stringer.
 func (n SelectLockType) String() string {
 	switch n {
