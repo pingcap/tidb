@@ -3917,7 +3917,8 @@ func (b *PlanBuilder) buildShow(ctx context.Context, show *ast.ShowStmt) (base.P
 			if isTempTableLocal {
 				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AllPrivMask, show.Table.Schema.L, show.Table.Name.L, "", err)
 			} else {
-				b.visitInfo = appendNormalTableVisitInfo(b.visitInfo, mysql.AllPrivMask&(^mysql.CreateTMPTablePriv), show.Table.Schema.L, show.Table.Name.L, err)
+				b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AllPrivMask&(^mysql.CreateTMPTablePriv), show.Table.Schema.L, show.Table.Name.L, "", err)
+				b.visitInfo[len(b.visitInfo)-1].ignoreLocalTempTable = show.Tp == ast.ShowCreateSequence
 			}
 		}
 	case ast.ShowConfig:
@@ -4251,6 +4252,9 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
 	case *ast.RepairAffinityTableGroupStmt:
 		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
+	case *ast.AlterRangeStmt:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or PLACEMENT_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"PLACEMENT_ADMIN"}, false, err)
 	case *ast.DropStatsStmt:
 		b.requireInsertAndSelectPriv(raw.Tables)
 	}
