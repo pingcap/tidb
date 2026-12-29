@@ -252,12 +252,12 @@ impl NumericCast<'_> {
                 // The cast signature explicitly ignores fraction loss.
                 None | Some(DecimalError::Truncated) => {}
                 Some(DecimalError::Overflow) => match self.ctx.truncate_level() {
-                    crate::ErrorLevel::Error => {
+                    crate::Level::Error => {
                         return Err(EvalError::Conversion(
                             tidb_datatype::types_errors::ERR_OVERFLOW.clone(),
                         ))
                     }
-                    crate::ErrorLevel::Warn => self.ctx.append_go_warning(
+                    crate::Level::Warn => self.ctx.append_go_warning(
                         &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
                         &tidb_datatype::types_errors::truncated_wrong_value_text(
                             "DECIMAL",
@@ -268,7 +268,7 @@ impl NumericCast<'_> {
                                 .unwrap_or_else(|| tidb_datatype::format_float_g_shortest(value)),
                         ),
                     ),
-                    crate::ErrorLevel::Ignore => {}
+                    crate::Level::Ignore => {}
                 },
                 Some(_) => {
                     return Err(EvalError::Conversion(
@@ -423,14 +423,14 @@ impl NumericCast<'_> {
                 if error.is_some() {
                     let error = tidb_datatype::types_errors::ERR_OVERFLOW.clone();
                     match self.ctx.truncate_level() {
-                        crate::ErrorLevel::Error => return Err(EvalError::Conversion(error)),
-                        crate::ErrorLevel::Warn => self.ctx.append_go_warning(
+                        crate::Level::Error => return Err(EvalError::Conversion(error)),
+                        crate::Level::Warn => self.ctx.append_go_warning(
                             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
                             &tidb_datatype::types_errors::truncated_wrong_value_text(
                                 "DECIMAL", &value,
                             ),
                         ),
-                        crate::ErrorLevel::Ignore => {}
+                        crate::Level::Ignore => {}
                     }
                 }
                 Ok(integer(result))
@@ -1515,7 +1515,7 @@ pub fn report_int_truncation(v: &Datum, ctx: &dyn crate::Columns) -> Result<(), 
     // (1690) naming the integer type, in place of the prefix's truncation. A
     // strict write refuses it; `handleOverflow` has a read warn with the
     // truncation's text.
-    if ctx.truncate_level() == crate::ErrorLevel::Error {
+    if ctx.truncate_level() == crate::Level::Error {
         return Err(EvalError::DataOutOfRange {
             value: if prefix.starts_with('-') {
                 "BIGINT"
@@ -2585,18 +2585,18 @@ pub(crate) fn handle_invalid_time_error(
     message: &str,
 ) -> Result<(), EvalError> {
     match ctx.truncate_level() {
-        crate::ErrorLevel::Ignore => Ok(()),
-        crate::ErrorLevel::Warn => {
+        crate::Level::Ignore => Ok(()),
+        crate::Level::Warn => {
             ctx.append_warning(code, message);
             Ok(())
         }
-        crate::ErrorLevel::Error if code == tidb_errno::errcode::ErrIncorrectDatetimeValue => {
+        crate::Level::Error if code == tidb_errno::errcode::ErrIncorrectDatetimeValue => {
             Err(EvalError::Conversion(
                 tidb_datatype::types_errors::ERR_INCORRECT_DATETIME_VALUE
                     .generate(message.to_owned()),
             ))
         }
-        crate::ErrorLevel::Error => Err(EvalError::TruncatedWrongValue(message.to_owned())),
+        crate::Level::Error => Err(EvalError::TruncatedWrongValue(message.to_owned())),
     }
 }
 
@@ -2801,12 +2801,12 @@ mod tests {
     }
 
     fn string_cast_policy(cast: CastType) {
-        struct Policy(tidb_exprctx::context::ErrorLevel, RefCell<Vec<u16>>);
+        struct Policy(tidb_exprctx::context::Level, RefCell<Vec<u16>>);
         impl crate::Columns for Policy {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
+            fn truncate_level(&self) -> tidb_exprctx::context::Level {
                 self.0
             }
             fn append_warning(&self, code: u16, _: &str) {
@@ -2814,13 +2814,13 @@ mod tests {
             }
         }
         for level in [
-            tidb_exprctx::context::ErrorLevel::Error,
-            tidb_exprctx::context::ErrorLevel::Warn,
-            tidb_exprctx::context::ErrorLevel::Ignore,
+            tidb_exprctx::context::Level::Error,
+            tidb_exprctx::context::Level::Warn,
+            tidb_exprctx::context::Level::Ignore,
         ] {
             let ctx = Policy(level, RefCell::new(Vec::new()));
             let result = eval_cast(&cast, Datum::new_string_datum("abc"), None, &ctx);
-            if level == tidb_exprctx::context::ErrorLevel::Error {
+            if level == tidb_exprctx::context::Level::Error {
                 assert!(
                     matches!(result, Err(EvalError::Conversion(ref e)) if e.to_sql_error().code == 1406),
                     "{result:?}"
@@ -2830,7 +2830,7 @@ mod tests {
             }
             assert_eq!(
                 *ctx.1.borrow(),
-                if level == tidb_exprctx::context::ErrorLevel::Warn {
+                if level == tidb_exprctx::context::Level::Warn {
                     vec![1406]
                 } else {
                     vec![]

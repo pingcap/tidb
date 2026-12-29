@@ -249,10 +249,7 @@ impl BaseKVEncoder {
             return Ok(tidb_datatype::get_min_value(&info.field_type));
         }
         if is_bad_null_value {
-            let level = match tidb_exprctx::Columns::bad_null_level(ctx) {
-                tidb_exprctx::ErrorLevel::Error => tidb_table::bad_null::NullLevel::Error,
-                _ => tidb_table::bad_null::NullLevel::Warn,
-            };
+            let level = tidb_exprctx::Columns::bad_null_level(ctx);
             tidb_table::bad_null::handle_bad_null(&mut value, &info.field_type, info.name.original(), level, ctx)
                 .map_err(column_error)?;
             return Ok(value);

@@ -61,7 +61,7 @@ use tidb_exprstatic::ExprContext;
 use tidb_expr::column_resolver::ZonedNoResolver;
 use tidb_expr::simple_expr::{parse_simple_expr, BuildOptions, SimpleExprError};
 use tidb_expr::eval_expression_once;
-use tidb_exprctx::{Columns, ErrorLevel, EvalError};
+use tidb_exprctx::{Columns, Level, EvalError};
 use tidb_model::{ColumnInfo, GoShared, IndexInfo, PartitionDefinition, SchemaState, TableInfo};
 use tidb_table::tables::scan_from_infos::find_primary_index;
 use tidb_tablecodec::table_key;
@@ -1509,12 +1509,12 @@ impl Columns for StaticNoColumns {
         self.0.clone()
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
-        ErrorLevel::Error
+    fn truncate_level(&self) -> Level {
+        Level::Error
     }
 
-    fn division_by_zero_level(&self) -> ErrorLevel {
-        ErrorLevel::Error
+    fn division_by_zero_level(&self) -> Level {
+        Level::Error
     }
 }
 

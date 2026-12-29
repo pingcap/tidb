@@ -1000,8 +1000,8 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> crate::ErrorLevel {
-                crate::ErrorLevel::Error
+            fn truncate_level(&self) -> crate::Level {
+                crate::Level::Error
             }
         }
         let row = tidb_chunk::mutrow::MutRow::mut_row_from_datums(&[]);

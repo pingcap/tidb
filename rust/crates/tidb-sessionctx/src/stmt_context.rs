@@ -31,7 +31,6 @@ use tidb_kv::ReplicaReadType;
 use tidb_context::SqlWarn;
 use tidb_exprctx::Columns;
 use tidb_exprctx::CurrentTso;
-use tidb_exprctx::ErrorLevel;
 use tidb_mathutil::MysqlRng;
 
 const MAX_WARNING_COUNT: usize = u16::MAX as usize;
@@ -660,8 +659,8 @@ impl CachedStmtCtx {
         session: StmtContextSessionState,
     ) -> StmtContext {
         self.acquire(
-            ErrorLevel::Warn,
-            ErrorLevel::Warn,
+            Level::Warn,
+            Level::Warn,
             true,
             false,
             true,
@@ -686,16 +685,16 @@ impl CachedStmtCtx {
         let strict_sql_mode = strict;
         let strict = strict_sql_mode && !ignore_err;
         let level = if !error_for_division_by_zero {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         let truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         self.acquire(
             level,
@@ -712,8 +711,8 @@ impl CachedStmtCtx {
     #[allow(clippy::too_many_arguments)]
     fn acquire(
         &self,
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         strict_sql_mode: bool,
@@ -761,8 +760,8 @@ impl CachedStmtCtx {
 
     #[allow(clippy::too_many_arguments)]
     fn build_fresh(
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         strict_sql_mode: bool,
@@ -2727,10 +2726,10 @@ pub struct StmtContextData {
     /// Go `StmtCtx.RunawayChecker` and the group its `BeforeExecutor`
     /// switched the statement to.
     runaway: Arc<StatementRunaway>,
-    division_by_zero: ErrorLevel,
+    division_by_zero: Level,
     /// Go `ErrGroupBadNull`, used by SLEEP's NULL/negative argument alias and
     /// by the same statement-level policy as column NOT NULL failures.
-    bad_null: ErrorLevel,
+    bad_null: Level,
     /// Go `SessionVars.EnableStrictNotNullCheck`
     /// (`tidb_enable_strict_not_null_check`), which an INSERT's bad-NULL level
     /// also requires.
@@ -2739,7 +2738,7 @@ pub struct StmtContextData {
     /// collapsed to the level `types.Context.HandleTruncate` acts on. It is
     /// NOT derivable from `strict`: a SELECT warns in every mode, while a
     /// strict write fails, and both statement classes build this struct.
-    truncate: ErrorLevel,
+    truncate: Level,
     strict: bool,
     /// Go `ast.InsertStmt/UpdateStmt/DeleteStmt.IgnoreErr`, the statement's
     /// own `IGNORE` modifier.
@@ -3214,8 +3213,8 @@ impl StmtContextData {
     #[allow(clippy::too_many_arguments)]
     fn reset_for_reuse(
         &mut self,
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         strict_sql_mode: bool,
@@ -4353,8 +4352,8 @@ macro_rules! statement_context_fields {
         impl StmtContext {
             fn build_data(
                 $cells: ReusableStmtCells,
-                $division_by_zero: ErrorLevel,
-                $truncate: ErrorLevel,
+                $division_by_zero: Level,
+                $truncate: Level,
                 $strict: bool,
                 $ignore_err: bool,
                 $memory: StatementMemory,
@@ -4374,8 +4373,8 @@ macro_rules! statement_context_fields {
             /// place.
             fn reset_fields(
                 &mut self,
-                $division_by_zero: ErrorLevel,
-                $truncate: ErrorLevel,
+                $division_by_zero: Level,
+                $truncate: Level,
                 $strict: bool,
                 $ignore_err: bool,
                 $memory: StatementMemory,
@@ -4439,9 +4438,9 @@ statement_context_fields! {
             runaway: session.runaway,
             division_by_zero: division_by_zero,
             bad_null: if strict {
-                ErrorLevel::Error
+                Level::Error
             } else {
-                ErrorLevel::Warn
+                Level::Warn
             },
             strict_not_null_check: true,
             truncate: truncate,
@@ -4605,8 +4604,8 @@ impl StmtContext {
     /// Initializes common state once. Query/DML constructors resolve error
     /// policy, and callers supply the statement's memory-lifetime owner.
     fn new(
-        division_by_zero: ErrorLevel,
-        truncate: ErrorLevel,
+        division_by_zero: Level,
+        truncate: Level,
         strict: bool,
         ignore_err: bool,
         memory: StatementMemory,
@@ -4635,7 +4634,7 @@ impl StmtContext {
         if class == StatementClass::LoadData {
             // Only the INSERT, UPDATE and DELETE arms take the level of the
             // SQL mode; every other statement warns.
-            self.division_by_zero = ErrorLevel::Warn;
+            self.division_by_zero = Level::Warn;
         }
         self
     }
@@ -4805,9 +4804,9 @@ impl StmtContext {
             && enable_strict_not_null_check
             && !self.ignore_err;
         self.bad_null = if error {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         self.strict_not_null_check = enable_strict_not_null_check;
         self
@@ -4952,15 +4951,11 @@ impl StmtContext {
         // map with those three written is the whole input rather than an
         // approximation of one.
         let type_flags = tidb_datatype::ConversionFlags::default()
-            .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-            .with_truncate_as_warning(self.truncate == ErrorLevel::Warn)
+            .with_ignore_truncate_err(self.truncate == Level::Ignore)
+            .with_truncate_as_warning(self.truncate == Level::Warn)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date());
         let mut err_levels = LevelMap::strict();
-        err_levels[ErrGroup::DividedByZero] = match self.division_by_zero {
-            ErrorLevel::Error => Level::Error,
-            ErrorLevel::Warn => Level::Warn,
-            ErrorLevel::Ignore => Level::Ignore,
-        };
+        err_levels[ErrGroup::DividedByZero] = self.division_by_zero;
         push_down_flags(PushDownFlagsInput {
             type_flags,
             err_levels,
@@ -6069,8 +6064,8 @@ impl StmtContext {
         session: StmtContextSessionState,
     ) -> Self {
         Self::new(
-            ErrorLevel::Warn,
-            ErrorLevel::Warn,
+            Level::Warn,
+            Level::Warn,
             true,
             false,
             memory,
@@ -7278,24 +7273,20 @@ impl StmtContext {
     /// levels, type flags and zone of the request another node sent.
     #[must_use]
     pub fn init_from_pb_flag_and_tz(mut self, flags: u64, time_zone: tidb_datatype::SessionTimeZone) -> Self {
-        let statement = init_from_pb_flags(flags, tidb_errctx::LevelMap::strict());
+        let statement = init_from_pb_flags(flags, LevelMap::strict());
         self.statement_class = match statement.statement_kind() {
             StatementKind::Insert => StatementClass::Insert,
             StatementKind::UpdateOrDelete => StatementClass::Delete,
             StatementKind::Select => StatementClass::Select,
             StatementKind::None => StatementClass::Other,
         };
-        self.division_by_zero = match statement.err_levels[tidb_errctx::ErrGroup::DividedByZero] {
-            tidb_errctx::Level::Error => ErrorLevel::Error,
-            tidb_errctx::Level::Warn => ErrorLevel::Warn,
-            tidb_errctx::Level::Ignore => ErrorLevel::Ignore,
-        };
+        self.division_by_zero = statement.err_levels[ErrGroup::DividedByZero];
         self.truncate = if statement.type_flags.ignore_truncate_err() {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if statement.type_flags.truncate_as_warning() {
-            ErrorLevel::Warn
+            Level::Warn
         } else {
-            ErrorLevel::Error
+            Level::Error
         };
         self.pb_type_flags = Some(statement.type_flags);
         self.with_time_zone(time_zone)
@@ -7807,16 +7798,16 @@ impl StmtContext {
         let strict_sql_mode = strict;
         let strict = strict_sql_mode && !ignore_err;
         let level = if !error_for_division_by_zero {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         let truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         let mut context = Self::new(level, truncate, strict, ignore_err, memory, session);
         context.0.set_strict_sql_mode(strict_sql_mode);
@@ -7886,7 +7877,7 @@ impl StmtContext {
     /// Sets how a truncation is reported, Go's `errctx.ErrGroupTruncate`
     /// entry in the level map.
     #[must_use]
-    pub fn with_truncate_level(mut self, truncate: ErrorLevel) -> Self {
+    pub fn with_truncate_level(mut self, truncate: Level) -> Self {
         self.truncate = truncate;
         self
     }
@@ -7937,8 +7928,8 @@ impl StmtContext {
         tidb_util::misc::get_type_flags_for_insert(
             self.statement_string_flags(tidb_datatype::DEFAULT_STATEMENT_FLAGS)
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-                .with_truncate_as_warning(self.truncate == ErrorLevel::Warn),
+                .with_ignore_truncate_err(self.truncate == Level::Ignore)
+                .with_truncate_as_warning(self.truncate == Level::Warn),
             self.type_flag_date_modes(),
             self.strict,
         )
@@ -7974,13 +7965,13 @@ impl StmtContext {
         context.strict = strict;
         context.ignore_err = false;
         context.truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         context.bad_null = context.truncate;
         context.division_by_zero = if !mode.has_error_for_division_by_zero_mode() {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else {
             context.truncate
         };
@@ -9080,15 +9071,15 @@ impl Columns for StmtContext {
         self.vars.windowing_use_high_precision
     }
 
-    fn division_by_zero_level(&self) -> ErrorLevel {
+    fn division_by_zero_level(&self) -> Level {
         self.division_by_zero
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
+    fn truncate_level(&self) -> Level {
         self.truncate
     }
 
-    fn bad_null_level(&self) -> ErrorLevel {
+    fn bad_null_level(&self) -> Level {
         self.bad_null
     }
 
@@ -9112,8 +9103,8 @@ impl Columns for StmtContext {
         // the expression context's base.
         self.string_type_flags
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-            .with_truncate_as_warning(self.truncate == ErrorLevel::Warn)
+            .with_ignore_truncate_err(self.truncate == Level::Ignore)
+            .with_truncate_as_warning(self.truncate == Level::Warn)
             .with_ignore_invalid_date_err(self.date_modes().allow_invalid_dates)
             .with_ignore_zero_in_date_err(self.ignore_zero_in_date())
             .with_allow_negative_to_unsigned(matches!(

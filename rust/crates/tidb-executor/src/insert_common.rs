@@ -127,7 +127,7 @@ pub(crate) struct InsertValues<'a> {
     lenient: bool,
     pub(crate) has_on_duplicate: bool,
     /// Go `errctx.ErrGroupBadNull`'s level.
-    pub(crate) bad_null_level: crate::bad_null::NullLevel,
+    pub(crate) bad_null_level: tidb_errctx::Level,
     /// Go `partitionTableWithGivenSets`: the partitions the statement names.
     pub(crate) selected_partitions: Option<Vec<i64>>,
     exchange_check: Option<ExchangePartitionCheck>,
@@ -230,7 +230,7 @@ impl<'a> InsertValues<'a> {
             // `tidb_enable_strict_not_null_check`; an INSERT ... SELECT has no
             // lists. LOAD DATA keeps the error level unless it is not
             // restrictive (`setNonRestrictiveFlags`).
-            bad_null_level: crate::bad_null::NullLevel::from_is_error(load_restrictive.unwrap_or_else(|| {
+            bad_null_level: tidb_errctx::resolve_err_level(false, !load_restrictive.unwrap_or_else(|| {
                 !ctx.ignore_err()
                     && (ctx.strict() || insert.rows.len() == 1)
                     && ctx.strict_not_null_check()

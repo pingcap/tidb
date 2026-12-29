@@ -548,21 +548,21 @@ impl tidb_exprctx::context::Columns for ScheduleEvalContext {
         self.sql_mode.has_strict_mode()
     }
     /// Go `MaterializedScheduleErrLevelsWithSQLMode`.
-    fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
+    fn truncate_level(&self) -> tidb_exprctx::context::Level {
         if self.sql_mode.has_strict_mode() {
-            tidb_exprctx::context::ErrorLevel::Error
+            tidb_exprctx::context::Level::Error
         } else {
-            tidb_exprctx::context::ErrorLevel::Warn
+            tidb_exprctx::context::Level::Warn
         }
     }
-    fn division_by_zero_level(&self) -> tidb_exprctx::context::ErrorLevel {
-        use tidb_exprctx::context::ErrorLevel;
+    fn division_by_zero_level(&self) -> tidb_exprctx::context::Level {
+        use tidb_exprctx::context::Level;
         if !self.sql_mode.has_error_for_division_by_zero_mode() {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if self.sql_mode.has_strict_mode() {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         }
     }
     /// Go `MaterializedScheduleTypeFlagsWithSQLMode`.

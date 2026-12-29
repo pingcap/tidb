@@ -26,7 +26,7 @@ use tidb_goruntime::sync::Mutex;
 
 use tidb_datatype::{ConversionFlags, DateModes, Datum, SessionTimeZone};
 use tidb_exprctx::{BlockEncryptionMode, Columns};
-use tidb_exprctx::ErrorLevel;
+use tidb_exprctx::Level;
 use tidb_kv::keys_read::KeysReadBudget;
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_kv::staged_writes::StagedWrites;
@@ -55,9 +55,9 @@ pub struct StaticMutateContext {
     /// Go `SQLMode.HasStrictMode()`.
     strict: bool,
     /// Go `ErrCtx`'s level for truncation.
-    truncate: ErrorLevel,
+    truncate: Level,
     /// Go `ErrCtx`'s level for a zero divisor.
-    division_by_zero: ErrorLevel,
+    division_by_zero: Level,
     /// The SQL mode's three date bits.
     date_modes: DateModes,
     /// Whether this is a reorganization's context.
@@ -78,7 +78,7 @@ pub struct StaticMutateContext {
 /// beyond a default static context.
 struct ImportSettings {
     /// Go `errLevels[errctx.ErrGroupBadNull]`.
-    bad_null: ErrorLevel,
+    bad_null: Level,
     /// Go `RowEncodingConfig` from the session variables.
     row_encoding: crate::RowEncodingConfig,
     /// Go `div_precision_increment`.
@@ -119,8 +119,8 @@ impl StaticMutateContext {
             shared: Arc::default(),
             sql_mode: default_sql_mode(),
             strict: true,
-            truncate: ErrorLevel::Warn,
-            division_by_zero: ErrorLevel::Warn,
+            truncate: Level::Warn,
+            division_by_zero: Level::Warn,
             date_modes: DateModes::default(),
             reorg: false,
             zone: SessionTimeZone::utc(),
@@ -140,7 +140,7 @@ impl StaticMutateContext {
     pub fn for_import_into(sql_mode: i64, vars: &ImportSessionVars, timestamp: i64) -> Self {
         let mode = tidb_mysql::SqlMode(sql_mode);
         let strict = mode.has_strict_mode();
-        let level = |is_warn: bool| if is_warn { ErrorLevel::Warn } else { ErrorLevel::Error };
+        let level = |is_warn: bool| if is_warn { Level::Warn } else { Level::Error };
         let clock = Arc::new(OnceLock::new());
         if timestamp > 0 {
             #[expect(clippy::cast_precision_loss, reason = "Go time.Unix(timestamp, 0)")]
@@ -153,7 +153,7 @@ impl StaticMutateContext {
             division_by_zero: if mode.has_error_for_division_by_zero_mode() {
                 level(!strict)
             } else {
-                ErrorLevel::Ignore
+                Level::Ignore
             },
             date_modes: DateModes::from(mode),
             zone: vars.zone.clone(),
@@ -228,9 +228,9 @@ impl StaticMutateContext {
         let mode = self.sql_mode;
         let strict = mode.has_strict_mode();
         let truncate = if strict {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         };
         Self {
             strict,
@@ -238,7 +238,7 @@ impl StaticMutateContext {
             division_by_zero: if mode.has_error_for_division_by_zero_mode() {
                 truncate
             } else {
-                ErrorLevel::Ignore
+                Level::Ignore
             },
             date_modes: DateModes::from(mode),
             reorg: true,
@@ -326,11 +326,11 @@ impl Columns for StaticMutateContext {
         self.zone.clone()
     }
 
-    fn division_by_zero_level(&self) -> ErrorLevel {
+    fn division_by_zero_level(&self) -> Level {
         self.division_by_zero
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
+    fn truncate_level(&self) -> Level {
         self.truncate
     }
 
@@ -349,8 +349,8 @@ impl Columns for StaticMutateContext {
         }
         ConversionFlags::default()
             .with_ignore_zero_date_err(true)
-            .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-            .with_truncate_as_warning(self.truncate == ErrorLevel::Warn)
+            .with_ignore_truncate_err(self.truncate == Level::Ignore)
+            .with_truncate_as_warning(self.truncate == Level::Warn)
             .with_ignore_invalid_date_err(self.date_modes.allow_invalid_dates)
             .with_ignore_zero_in_date_err(true)
             .with_allow_negative_to_unsigned(true)
@@ -393,8 +393,8 @@ impl Columns for StaticMutateContext {
         self.date_modes
     }
 
-    fn bad_null_level(&self) -> ErrorLevel {
-        self.import.as_ref().map_or(ErrorLevel::Error, |import| import.bad_null)
+    fn bad_null_level(&self) -> Level {
+        self.import.as_ref().map_or(Level::Error, |import| import.bad_null)
     }
 
     fn div_precision_increment(&self) -> u32 {
@@ -438,8 +438,8 @@ impl MutateContext for StaticMutateContext {
         tidb_util::misc::get_type_flags_for_insert(
             tidb_datatype::DEFAULT_STATEMENT_FLAGS
                 .with_allow_negative_to_unsigned(false)
-                .with_ignore_truncate_err(self.truncate == ErrorLevel::Ignore)
-                .with_truncate_as_warning(self.truncate == ErrorLevel::Warn),
+                .with_ignore_truncate_err(self.truncate == Level::Ignore)
+                .with_truncate_as_warning(self.truncate == Level::Warn),
             self.date_modes,
             self.strict,
         )

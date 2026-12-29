@@ -9340,6 +9340,7 @@ dependencies = [
  "tidb-dev-unify",
  "tidb-disk",
  "tidb-encrypt",
+ "tidb-errctx",
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-intest",

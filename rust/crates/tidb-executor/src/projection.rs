@@ -896,20 +896,20 @@ mod tests {
         let expression = Expression::Constant(constant);
         for (level, input, expected, warning_count) in [
             (
-                tidb_exprctx::ErrorLevel::Warn,
+                tidb_exprctx::Level::Warn,
                 "12tail",
                 Some(Datum::Int(12)),
                 1,
             ),
-            (tidb_exprctx::ErrorLevel::Error, "12tail", None, 0),
+            (tidb_exprctx::Level::Error, "12tail", None, 0),
             (
-                tidb_exprctx::ErrorLevel::Ignore,
+                tidb_exprctx::Level::Ignore,
                 "12tail",
                 Some(Datum::Int(12)),
                 0,
             ),
-            (tidb_exprctx::ErrorLevel::Warn, "128tail", None, 1),
-            (tidb_exprctx::ErrorLevel::Warn, "7", Some(Datum::Int(7)), 0),
+            (tidb_exprctx::Level::Warn, "128tail", None, 1),
+            (tidb_exprctx::Level::Warn, "7", Some(Datum::Int(7)), 0),
         ] {
             let ctx = crate::StmtContext::for_query()
                 .with_truncate_level(level)

@@ -1640,12 +1640,12 @@ impl tidb_exprctx::Columns for EvalContext {
         self.sql_mode().into()
     }
 
-    fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
-        eval_error_level(self.err_level_map().get(tidb_errctx::ErrGroup::Truncate))
+    fn truncate_level(&self) -> tidb_exprctx::Level {
+        self.err_level_map().get(tidb_errctx::ErrGroup::Truncate)
     }
 
-    fn division_by_zero_level(&self) -> tidb_exprctx::ErrorLevel {
-        eval_error_level(self.err_level_map().get(tidb_errctx::ErrGroup::DividedByZero))
+    fn division_by_zero_level(&self) -> tidb_exprctx::Level {
+        self.err_level_map().get(tidb_errctx::ErrGroup::DividedByZero)
     }
 
     fn append_warning(&self, code: u16, message: &str) {
@@ -1692,14 +1692,6 @@ impl tidb_exprctx::Columns for EvalContext {
 
     fn default_week_format(&self) -> i64 {
         self.get_default_week_format_mode().parse().unwrap_or_default()
-    }
-}
-
-fn eval_error_level(level: tidb_errctx::Level) -> tidb_exprctx::ErrorLevel {
-    match level {
-        tidb_errctx::Level::Error => tidb_exprctx::ErrorLevel::Error,
-        tidb_errctx::Level::Warn => tidb_exprctx::ErrorLevel::Warn,
-        tidb_errctx::Level::Ignore => tidb_exprctx::ErrorLevel::Ignore,
     }
 }
 

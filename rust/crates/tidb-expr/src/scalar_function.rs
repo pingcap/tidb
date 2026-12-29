@@ -1638,8 +1638,8 @@ fn cast_string_as_decimal(
                 _ => tidb_datatype::types_errors::ERR_BAD_NUMBER.clone(),
             };
             match ctx.truncate_level() {
-                crate::ErrorLevel::Error => return Err(EvalError::Conversion(error)),
-                crate::ErrorLevel::Warn => {
+                crate::Level::Error => return Err(EvalError::Conversion(error)),
+                crate::Level::Warn => {
                     let warning = error.to_sql_error();
                     ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                         tidb_context::WarningLevel::Warning,
@@ -1648,7 +1648,7 @@ fn cast_string_as_decimal(
                         warning.identity,
                     ));
                 }
-                crate::ErrorLevel::Ignore => {}
+                crate::Level::Ignore => {}
             }
         }
     }
@@ -1675,14 +1675,14 @@ fn cast_string_as_decimal(
             return Err(EvalError::Conversion(error));
         }
         match ctx.truncate_level() {
-            crate::ErrorLevel::Error => return Err(EvalError::Conversion(error)),
-            crate::ErrorLevel::Warn => ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
+            crate::Level::Error => return Err(EvalError::Conversion(error)),
+            crate::Level::Warn => ctx.append_sql_warn(tidb_context::SqlWarn::from_error(
                 tidb_context::WarningLevel::Warning,
                 sql_error.code,
                 sql_error.message.clone(),
                 sql_error.identity,
             )),
-            crate::ErrorLevel::Ignore => {}
+            crate::Level::Ignore => {}
         }
     }
     Ok(converted.value)
@@ -1807,21 +1807,21 @@ mod tests {
     #[test]
     fn string_division_preserves_go_decimal_parser_diagnostics() {
         struct Context {
-            level: crate::ErrorLevel,
+            level: crate::Level,
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl crate::Columns for Context {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> crate::ErrorLevel {
+            fn truncate_level(&self) -> crate::Level {
                 self.level
             }
             fn append_warning(&self, code: u16, message: &str) {
                 self.warnings.borrow_mut().push((code, message.to_owned()));
             }
         }
-        use crate::ErrorLevel::{Error, Ignore, Warn};
+        use crate::Level::{Error, Ignore, Warn};
         for (case, text) in [
             "",
             "abc",
@@ -1938,11 +1938,11 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> crate::ErrorLevel {
+            fn truncate_level(&self) -> crate::Level {
                 if self.errors {
-                    crate::ErrorLevel::Error
+                    crate::Level::Error
                 } else {
-                    crate::ErrorLevel::Warn
+                    crate::Level::Warn
                 }
             }
             fn append_warning(&self, code: u16, message: &str) {

@@ -66,10 +66,10 @@ impl RowDecodeContext {
             type_flags: ctx
                 .write_conversion_flags()
                 .with_ignore_truncate_err(
-                    tidb_exprctx::Columns::truncate_level(ctx) == tidb_exprctx::ErrorLevel::Ignore,
+                    tidb_exprctx::Columns::truncate_level(ctx) == tidb_exprctx::Level::Ignore,
                 )
                 .with_truncate_as_warning(
-                    tidb_exprctx::Columns::truncate_level(ctx) == tidb_exprctx::ErrorLevel::Warn,
+                    tidb_exprctx::Columns::truncate_level(ctx) == tidb_exprctx::Level::Warn,
                 ),
             zone: ctx.session_zone(),
             expression: ctx.to_shared(),

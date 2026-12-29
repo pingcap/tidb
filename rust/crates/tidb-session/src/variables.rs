@@ -434,7 +434,7 @@ impl Session {
         // Go `ResetContextOfStmt`'s `default` branch (SET is none of its
         // cases): `WithIgnoreTruncateErr(true)`, so a truncation in a value
         // is neither an error nor a warning.
-        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::Level::Ignore);
         let compile_started = tidb_goruntime::time::Instant::now();
         let plan = self.plan_set(set, &ctx).inspect_err(|_| self.set_compile_failed())?;
         self.observe_compile_duration(compile_started.elapsed());

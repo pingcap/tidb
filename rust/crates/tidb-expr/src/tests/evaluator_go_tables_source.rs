@@ -301,11 +301,11 @@ fn sleep_errctx_levels_and_null_arguments_follow_the_caller() {
         fn append_warning(&self, code: u16, message: &str) {
             self.warnings.borrow_mut().push((code, message.to_owned()));
         }
-        fn bad_null_level(&self) -> tidb_exprctx::ErrorLevel {
+        fn bad_null_level(&self) -> tidb_exprctx::Level {
             if self.warn {
-                tidb_exprctx::ErrorLevel::Warn
+                tidb_exprctx::Level::Warn
             } else {
-                tidb_exprctx::ErrorLevel::Error
+                tidb_exprctx::Level::Error
             }
         }
         fn get_optional_prop_provider(

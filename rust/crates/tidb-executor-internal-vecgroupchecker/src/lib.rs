@@ -628,7 +628,7 @@ use tidb_exprctx::NoColumns;
         for vectorized in [false, true] {
             let ctx = tidb_sessionctx::StmtContext::default()
                 .with_vars(|vars| vars.enable_vectorized_expression = vectorized)
-                .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
+                .with_truncate_level(tidb_exprctx::Level::Warn);
             let field = FieldType::new(FieldTypeCode::LongLong);
             let constant =
                 Expression::Constant(Constant::new(Datum::new_string_datum("12tail"), field.clone()));
@@ -899,7 +899,7 @@ use tidb_exprctx::NoColumns;
                 ).unwrap();
                 let ctx = tidb_sessionctx::StmtContext::default()
                     .with_vars(|vars| vars.enable_vectorized_expression = vectorized)
-                    .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
+                    .with_truncate_level(tidb_exprctx::Level::Warn);
                 let mut input = Chunk::new_chunk_with_capacity(&[field], 4);
                 for value in [1, 1, 2, 2] {
                     input.append_int64(0, value);
@@ -980,7 +980,7 @@ use tidb_exprctx::NoColumns;
                 };
                 let ctx = tidb_sessionctx::StmtContext::default()
                     .with_vars(|vars| vars.enable_vectorized_expression = vectorized)
-                    .with_truncate_level(tidb_exprctx::ErrorLevel::Warn);
+                    .with_truncate_level(tidb_exprctx::Level::Warn);
                 let mut chunk = Chunk::new_chunk_with_capacity(std::slice::from_ref(&field), 4);
                 for value in [1, 1, 2, 2] {
                     chunk.append_int64(0, value);
@@ -1085,7 +1085,7 @@ use tidb_exprctx::NoColumns;
     #[test]
     fn constant_decimal_conversion_preserves_error_order() {
         use tidb_expr::constant::Constant;
-use tidb_exprctx::ErrorLevel;
+use tidb_exprctx::Level;
         let truncated = (1265, "Data truncated for column '%s' at row %d");
         let overflow = (1690, "%s value is out of range in '%s'");
         let cases = [
@@ -1131,7 +1131,7 @@ use tidb_exprctx::ErrorLevel;
         let mut chunk = Chunk::new_chunk_with_capacity(&[FieldType::new(FieldTypeCode::LongLong)], 2);
         chunk.append_int64(0, 1);
         chunk.append_int64(0, 2);
-        for level in [ErrorLevel::Error, ErrorLevel::Warn, ErrorLevel::Ignore] {
+        for level in [Level::Error, Level::Warn, Level::Ignore] {
             for (name, value, diagnostic, key) in &cases {
                 let ctx = tidb_sessionctx::StmtContext::default().with_truncate_level(level);
                 let constant = Constant::new(
@@ -1140,7 +1140,7 @@ use tidb_exprctx::ErrorLevel;
                 );
                 let mut checker = VecGroupChecker::new(vec![Expression::Constant(constant)]);
                 let result = checker.split_into_groups(&ctx, &chunk);
-                let fatal = if level == ErrorLevel::Error || name.starts_with("float_") {
+                let fatal = if level == Level::Error || name.starts_with("float_") {
                     Some(*diagnostic)
                 } else if *name == "overflow" {
                     Some(truncated)
@@ -1168,7 +1168,7 @@ use tidb_exprctx::ErrorLevel;
                         .collect::<String>();
                     assert_eq!(encoded, *key, "{name}/{level:?}");
                 }
-                let expected = if level == ErrorLevel::Warn && !name.starts_with("float_") {
+                let expected = if level == Level::Warn && !name.starts_with("float_") {
                     vec![
                         (diagnostic.0, diagnostic.1.to_owned());
                         if *name == "overflow" { 1 } else { 2 }
@@ -1422,10 +1422,10 @@ use tidb_exprctx::ErrorLevel;
     #[test]
     fn timestamp_boundary_errors_follow_statement_policy() {
         use tidb_datatype::{CoreTime, Time, TimeType};
-        use tidb_exprctx::ErrorLevel;
+        use tidb_exprctx::Level;
         use tidb_datatype::SessionTimeZone;
         struct Context {
-            level: ErrorLevel,
+            level: Level,
             zone: SessionTimeZone,
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
@@ -1433,7 +1433,7 @@ use tidb_exprctx::ErrorLevel;
             fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> ErrorLevel {
+            fn truncate_level(&self) -> Level {
                 self.level
             }
             fn time_zone(&self) -> SessionTimeZone {
@@ -1450,7 +1450,7 @@ use tidb_exprctx::ErrorLevel;
                 offset_secs: 8 * 3600,
             },
         ] {
-            for level in [ErrorLevel::Error, ErrorLevel::Warn, ErrorLevel::Ignore] {
+            for level in [Level::Error, Level::Warn, Level::Ignore] {
                 let context = Context {
                     level,
                     zone: zone.clone(),
@@ -1474,7 +1474,7 @@ use tidb_exprctx::ErrorLevel;
                 let mut checker = VecGroupChecker::new(vec![column(0, field)]);
                 let result = checker.split_into_groups(&context, &chunk);
                 let first_message = "Incorrect time value: '{2020 0 1 0 0 0 0}'";
-                if !zone.is_utc() && level == ErrorLevel::Error {
+                if !zone.is_utc() && level == Level::Error {
                     assert_eq!(
                         result,
                         Err(EvalError::TruncatedWrongValue(first_message.to_owned()))
@@ -1498,7 +1498,7 @@ use tidb_exprctx::ErrorLevel;
                     };
                     assert_eq!(checker.previous_last_key.as_deref(), Some(expected_key));
                 }
-                let expected_warnings = if !zone.is_utc() && level == ErrorLevel::Warn {
+                let expected_warnings = if !zone.is_utc() && level == Level::Warn {
                     vec![
                         (1292, first_message.to_owned()),
                         (
@@ -1783,16 +1783,16 @@ use tidb_exprctx::ErrorLevel;
 
     #[test]
     fn bit_boundary_overflow_preserves_go_error_policy() {
-        use tidb_exprctx::ErrorLevel;
+        use tidb_exprctx::Level;
         struct Context {
-            level: ErrorLevel,
+            level: Level,
             warnings: std::cell::RefCell<Vec<(u16, String)>>,
         }
         impl Columns for Context {
             fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> ErrorLevel {
+            fn truncate_level(&self) -> Level {
                 self.level
             }
             fn append_warning(&self, code: u16, message: &str) {
@@ -1800,7 +1800,7 @@ use tidb_exprctx::ErrorLevel;
             }
         }
         let message = "Truncated incorrect BINARY value: '0x010000000000000000'";
-        for level in [ErrorLevel::Error, ErrorLevel::Warn, ErrorLevel::Ignore] {
+        for level in [Level::Error, Level::Warn, Level::Ignore] {
             let context = Context {
                 level,
                 warnings: Default::default(),
@@ -1814,7 +1814,7 @@ use tidb_exprctx::ErrorLevel;
             chunk.append_datum(0, &value);
             let mut checker = VecGroupChecker::new(vec![column(0, field)]);
             let result = checker.split_into_groups(&context, &chunk);
-            if level == ErrorLevel::Error {
+            if level == Level::Error {
                 let Err(EvalError::Conversion(error)) = result else {
                     panic!("expected Go's conversion error, got {result:?}");
                 };
@@ -1830,7 +1830,7 @@ use tidb_exprctx::ErrorLevel;
                     Some(&[3, 127, 255, 255, 255, 255, 255, 255, 255][..])
                 );
             }
-            let expected = if level == ErrorLevel::Warn {
+            let expected = if level == Level::Warn {
                 vec![(1292, message.to_owned()); 2]
             } else {
                 vec![]
@@ -2235,8 +2235,8 @@ use tidb_exprctx::ErrorLevel;
             fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
-                tidb_exprctx::ErrorLevel::Warn
+            fn truncate_level(&self) -> tidb_exprctx::Level {
+                tidb_exprctx::Level::Warn
             }
             fn append_warning(&self, code: u16, _: &str) {
                 self.0.borrow_mut().push(code);

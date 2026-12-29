@@ -520,8 +520,8 @@ mod sel_fast_path_tests {
             fn get(&self, _: &[tidb_exprctx::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
-                tidb_exprctx::ErrorLevel::Warn
+            fn truncate_level(&self) -> tidb_exprctx::Level {
+                tidb_exprctx::Level::Warn
             }
             fn append_warning(&self, code: u16, _: &str) {
                 self.0.borrow_mut().push(code);

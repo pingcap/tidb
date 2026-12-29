@@ -17,7 +17,7 @@
 use tidb_datatype::Datum;
 use tidb_expr::column_resolver::rewrite_expr;
 use tidb_exprctx::Columns;
-use tidb_exprctx::ErrorLevel;
+use tidb_exprctx::Level;
 use tidb_exprctx::EvalError;
 use tidb_exprctx::NoColumns;
 
@@ -96,11 +96,11 @@ impl Columns for CountingContext {
         None
     }
 
-    fn division_by_zero_level(&self) -> ErrorLevel {
+    fn division_by_zero_level(&self) -> Level {
         if self.division_is_error {
-            ErrorLevel::Error
+            Level::Error
         } else {
-            ErrorLevel::Warn
+            Level::Warn
         }
     }
 

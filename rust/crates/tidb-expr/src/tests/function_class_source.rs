@@ -68,8 +68,8 @@ impl tidb_exprctx::Columns for MockContext {
     }
     /// Go `mock.NewContext`'s statement context keeps
     /// `types.DefaultStmtFlags`, under which a truncation is an error.
-    fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
-        tidb_exprctx::ErrorLevel::Error
+    fn truncate_level(&self) -> tidb_exprctx::Level {
+        tidb_exprctx::Level::Error
     }
 }
 

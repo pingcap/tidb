@@ -958,9 +958,9 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // Go `ResetContextOfStmt` for CREATE TABLE and ALTER TABLE: a value
         // that does not fit fails the statement under a strict SQL mode.
         let truncate = if self.session_vars().sql_mode().has_strict_mode() {
-            tidb_exprctx::ErrorLevel::Error
+            tidb_exprctx::Level::Error
         } else {
-            tidb_exprctx::ErrorLevel::Warn
+            tidb_exprctx::Level::Warn
         };
         let context = self
             .statement_context(false)
@@ -1185,7 +1185,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             .with_not_fill_cache(crate::sessionctx::statement_not_fill_cache(stmt))
             .with_client_warning_counts(self.sys_error_count(), self.sys_warning_count());
         if ignores_truncation(stmt) {
-            return context.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            return context.with_truncate_level(tidb_exprctx::Level::Ignore);
         }
         context
     }
@@ -1811,7 +1811,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         // `WithIgnoreTruncateErr(true)`, so a truncation in its
         // expressions neither errors nor warns.
         if !is_dml && vars.stmt_type_is_do {
-            return context.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            return context.with_truncate_level(tidb_exprctx::Level::Ignore);
         }
         context
     }

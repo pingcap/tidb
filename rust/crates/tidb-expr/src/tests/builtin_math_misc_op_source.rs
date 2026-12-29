@@ -872,11 +872,11 @@ fn sleep_vectorized_incorrect_argument_levels() {
         /// Go errctx maps BadNull/NoDefault to LevelWarn on the mock session:
         /// the "Incorrect arguments to sleep" event downgrades to a warning
         /// instead of failing the statement.
-        fn bad_null_level(&self) -> tidb_exprctx::ErrorLevel {
+        fn bad_null_level(&self) -> tidb_exprctx::Level {
             if self.warn {
-                tidb_exprctx::ErrorLevel::Warn
+                tidb_exprctx::Level::Warn
             } else {
-                tidb_exprctx::ErrorLevel::Error
+                tidb_exprctx::Level::Error
             }
         }
         fn get_optional_prop_provider(

@@ -357,7 +357,7 @@ pub trait PreparedAstCompile: super::CompilerSession {
         let planner_context = if need_reset {
             self.statement_context_for_stmt(&statement, false)
         } else {
-            self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore)
+            self.statement_context(false).with_truncate_level(tidb_exprctx::Level::Ignore)
         }
         .without_optimize_engine_removal();
         let reads_stale = stale_info_schema.is_some();

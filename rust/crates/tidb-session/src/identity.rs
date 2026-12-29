@@ -524,7 +524,7 @@ impl Session {
         let mut ctx = Self::with_unbound_params(self.statement_context_for_stmt(stmt, false), stmt)
             .without_optimize_engine_removal();
         if in_prepare_stmt {
-            ctx = ctx.with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+            ctx = ctx.with_truncate_level(tidb_exprctx::Level::Ignore);
         }
         let ctx = self.with_sub_query_privilege_check(ctx);
         let requests = self.collect_table_privileges_in(stmt, &ctx)?;

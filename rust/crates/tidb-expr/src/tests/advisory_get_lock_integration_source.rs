@@ -181,8 +181,8 @@ fn test_get_lock_call_semantics_table() {
         fn append_warning(&self, code: u16, message: &str) {
             self.warnings.borrow_mut().push((code, message.to_owned()));
         }
-        fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
-            ErrorLevel::Warn
+        fn truncate_level(&self) -> tidb_exprctx::context::Level {
+            Level::Warn
         }
     }
     let warn_session = WarnSession {

@@ -523,8 +523,8 @@ mod tests {
                 None
             }
 
-            fn truncate_level(&self) -> crate::ErrorLevel {
-                crate::ErrorLevel::Error
+            fn truncate_level(&self) -> crate::Level {
+                crate::Level::Error
             }
         }
         let error = parse_timestamp(

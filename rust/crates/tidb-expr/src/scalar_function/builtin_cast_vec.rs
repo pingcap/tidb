@@ -171,17 +171,17 @@ impl CastVec<'_> {
             *dest = decimal.to_raw_bytes();
             match error {
                 Some(DecimalError::Overflow) => match ctx.truncate_level() {
-                    crate::ErrorLevel::Error => {
+                    crate::Level::Error => {
                         return Err(decimal_cast_error(DecimalError::Overflow));
                     }
-                    crate::ErrorLevel::Warn => {
+                    crate::Level::Warn => {
                         let expression = super::string_with_ctx(arg, ctx).unwrap_or_default();
                         ctx.append_go_warning(
                             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
                             &tidb_datatype::types_errors::truncated_wrong_value_text("DECIMAL", &expression),
                         );
                     }
-                    crate::ErrorLevel::Ignore => {}
+                    crate::Level::Ignore => {}
                 },
                 Some(DecimalError::TruncatedWrongValue) => {
                     return Err(EvalError::Conversion(
@@ -252,14 +252,14 @@ impl CastVec<'_> {
             *dest = value.to_ne_bytes();
             if let Some(error) = error {
                 match ctx.truncate_level() {
-                    crate::ErrorLevel::Error => return Err(decimal_cast_error(error)),
-                    crate::ErrorLevel::Warn => {
+                    crate::Level::Error => return Err(decimal_cast_error(error)),
+                    crate::Level::Warn => {
                         ctx.append_go_warning(
                             &tidb_datatype::types_errors::ERR_TRUNCATED_WRONG_VAL,
                             &decimal_int_overflow_warning(bytes),
                         );
                     }
-                    crate::ErrorLevel::Ignore => {}
+                    crate::Level::Ignore => {}
                 }
             }
             Ok(true)

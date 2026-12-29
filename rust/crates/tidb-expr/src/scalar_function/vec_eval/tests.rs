@@ -722,11 +722,11 @@ fn test_vectorized_builtin_op_func() {
 
 #[test]
 fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
-    use crate::{ErrorLevel, EvalErrorSql, builtin::ColumnsBuildContext};
+    use crate::{Level, EvalErrorSql, builtin::ColumnsBuildContext};
     use std::cell::RefCell;
 
     struct CastContext {
-        level: ErrorLevel,
+        level: Level,
         warnings: RefCell<Vec<(u16, String)>>,
     }
     impl Columns for CastContext {
@@ -734,7 +734,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
             None
         }
 
-        fn truncate_level(&self) -> ErrorLevel {
+        fn truncate_level(&self) -> Level {
             self.level
         }
 
@@ -768,7 +768,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
         } else {
             "constant +Inf overflows bigint"
         };
-        for level in [ErrorLevel::Error, ErrorLevel::Warn] {
+        for level in [Level::Error, Level::Warn] {
             let ctx = CastContext {
                 level,
                 warnings: RefCell::default(),
@@ -781,7 +781,7 @@ fn vectorized_integer_cast_overflow_preserves_go_result_cells() {
             .unwrap();
             let mut result = Column::default();
             let status = eval_into(&expression, EvalType::Int, &ctx, &input, &mut result);
-            let last = if level == ErrorLevel::Error {
+            let last = if level == Level::Error {
                 let error = status.unwrap_err().to_sql_error();
                 assert_eq!(error.code, 1690);
                 assert_eq!(error.message, error_message);
@@ -1673,7 +1673,7 @@ fn test_vectorized_builtin_encryption_func() {
 
 #[test]
 fn vectorized_calendar_parts_match_go_zero_date_rules() {
-    use crate::{ErrorLevel, EvalErrorSql};
+    use crate::{Level, EvalErrorSql};
     use std::cell::RefCell;
     use tidb_datatype::{CoreTime, DateModes, Time, TimeType};
 
@@ -1694,11 +1694,11 @@ fn vectorized_calendar_parts_match_go_zero_date_rules() {
                 ..DateModes::default()
             }
         }
-        fn truncate_level(&self) -> ErrorLevel {
+        fn truncate_level(&self) -> Level {
             if self.strict {
-                ErrorLevel::Error
+                Level::Error
             } else {
-                ErrorLevel::Warn
+                Level::Warn
             }
         }
         fn append_warning(&self, code: u16, message: &str) {

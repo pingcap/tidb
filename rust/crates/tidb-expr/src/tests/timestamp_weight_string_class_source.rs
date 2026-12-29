@@ -5,16 +5,16 @@
 use std::cell::RefCell;
 
 use super::{chunk_e, chunk_e_with};
-use crate::{Columns, Datum, ErrorLevel};
+use crate::{Columns, Datum, Level};
 
 /// A statement context at one truncate level that records its warnings.
 struct Statement {
-    level: ErrorLevel,
+    level: Level,
     warnings: RefCell<Vec<(u16, String)>>,
 }
 
 impl Statement {
-    fn new(level: ErrorLevel) -> Self {
+    fn new(level: Level) -> Self {
         Self {
             level,
             warnings: RefCell::new(Vec::new()),
@@ -27,7 +27,7 @@ impl Columns for Statement {
         None
     }
 
-    fn truncate_level(&self) -> ErrorLevel {
+    fn truncate_level(&self) -> Level {
         self.level
     }
 
@@ -67,11 +67,11 @@ fn timestamp_invalid_arguments_go_through_handle_invalid_time_error() {
             "Truncated incorrect time value: '-900:00:00'",
         ),
     ] {
-        let read = Statement::new(ErrorLevel::Warn);
+        let read = Statement::new(Level::Warn);
         assert_eq!(chunk_e_with(expr, &read), "NULL", "{expr}");
         assert_eq!(*read.warnings.borrow(), [(1292, message.to_owned())], "{expr}");
 
-        let strict = Statement::new(ErrorLevel::Error);
+        let strict = Statement::new(Level::Error);
         let failed = chunk_e_with(expr, &strict);
         assert!(failed.contains(message), "{expr}: {failed}");
         assert!(strict.warnings.borrow().is_empty(), "{expr}");
@@ -83,7 +83,7 @@ fn timestamp_invalid_arguments_go_through_handle_invalid_time_error() {
 /// second argument is NULL before any parse.
 #[test]
 fn timestamp_sum_follows_time_add_like_go() {
-    let read = Statement::new(ErrorLevel::Warn);
+    let read = Statement::new(Level::Warn);
     let failed = chunk_e_with("timestamp('9999-12-31 23:59:59', '10:00:00')", &read);
     assert!(
         failed.contains("Incorrect time value: '{10000 1 1 9 59 59 0}'"),
@@ -96,7 +96,7 @@ fn timestamp_sum_follows_time_add_like_go() {
         ("timestamp('2020-01-01', '1 10:00:00.5')", "STR:2020-01-02 10:00:00.5"),
         ("timestamp('2020-01-01', 'x')", "NULL"),
     ] {
-        let strict = Statement::new(ErrorLevel::Error);
+        let strict = Statement::new(Level::Error);
         assert_eq!(chunk_e_with(expr, &strict), want, "{expr}");
     }
 }

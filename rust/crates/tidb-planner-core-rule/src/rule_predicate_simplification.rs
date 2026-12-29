@@ -729,7 +729,7 @@ mod tests {
     }
 
     struct WarningContext {
-        level: tidb_exprctx::ErrorLevel,
+        level: tidb_exprctx::Level,
         warnings: std::cell::RefCell<Vec<(u16, String)>>,
     }
 
@@ -737,7 +737,7 @@ mod tests {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> tidb_exprctx::ErrorLevel {
+        fn truncate_level(&self) -> tidb_exprctx::Level {
             self.level
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -918,9 +918,9 @@ mod tests {
     #[test]
     fn logical_constant_obeys_statement_truncation_policy() {
         for level in [
-            tidb_exprctx::ErrorLevel::Error,
-            tidb_exprctx::ErrorLevel::Warn,
-            tidb_exprctx::ErrorLevel::Ignore,
+            tidb_exprctx::Level::Error,
+            tidb_exprctx::Level::Warn,
+            tidb_exprctx::Level::Ignore,
         ] {
             let context = WarningContext {
                 level,
@@ -939,14 +939,14 @@ mod tests {
                 );
                 assert_eq!(
                     logical_constant(&ctx, &constant),
-                    if level == tidb_exprctx::ErrorLevel::Error {
+                    if level == tidb_exprctx::Level::Error {
                         PredicateType::Other
                     } else {
                         expected
                     }
                 );
             }
-            let expected = if level == tidb_exprctx::ErrorLevel::Warn {
+            let expected = if level == tidb_exprctx::Level::Warn {
                 vec![
                     (
                         1292,
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn short_circuit_preserves_go_conversion_order_and_cache_guard() {
         let context = WarningContext {
-            level: tidb_exprctx::ErrorLevel::Warn,
+            level: tidb_exprctx::Level::Warn,
             warnings: Default::default(),
         };
         let allocator = PlanIdAllocator::new();
@@ -1003,7 +1003,7 @@ mod tests {
     #[test]
     fn strict_short_circuit_retains_truncated_operands() {
         let context = WarningContext {
-            level: tidb_exprctx::ErrorLevel::Error,
+            level: tidb_exprctx::Level::Error,
             warnings: Default::default(),
         };
         let allocator = PlanIdAllocator::new();

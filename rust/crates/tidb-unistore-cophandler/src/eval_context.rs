@@ -18,7 +18,6 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 use tidb_datatype::{Datum, SessionTimeZone};
 use tidb_exprctx::Columns;
-use tidb_exprctx::ErrorLevel;
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, PbInitializedStatement};
 
@@ -109,22 +108,18 @@ impl Columns for RequestEvalContext {
     fn div_precision_increment(&self) -> u32 {
         self.division_precision
     }
-    fn truncate_level(&self) -> ErrorLevel {
+    fn truncate_level(&self) -> Level {
         let flags = self.statement.type_flags;
         if flags.ignore_truncate_err() {
-            ErrorLevel::Ignore
+            Level::Ignore
         } else if flags.truncate_as_warning() {
-            ErrorLevel::Warn
+            Level::Warn
         } else {
-            ErrorLevel::Error
+            Level::Error
         }
     }
-    fn division_by_zero_level(&self) -> ErrorLevel {
-        match self.statement.err_levels[ErrGroup::DividedByZero] {
-            Level::Error => ErrorLevel::Error,
-            Level::Warn => ErrorLevel::Warn,
-            Level::Ignore => ErrorLevel::Ignore,
-        }
+    fn division_by_zero_level(&self) -> Level {
+        self.statement.err_levels[ErrGroup::DividedByZero]
     }
     fn type_flags(&self) -> tidb_datatype::ConversionFlags {
         self.statement.type_flags
@@ -501,6 +496,7 @@ mod child_error_tests {
 }
 #[cfg(test)]
 mod next_boundary_audit {
+    use tidb_model::flags::*;
     #[test]
     fn typed_pb_boundary_matches_go() {
         // The immutable Go capture covers results, error states, and warnings.

@@ -1378,8 +1378,8 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
                 None
             }
-            fn truncate_level(&self) -> tidb_exprctx::context::ErrorLevel {
-                tidb_exprctx::context::ErrorLevel::Error
+            fn truncate_level(&self) -> tidb_exprctx::context::Level {
+                tidb_exprctx::context::Level::Error
             }
         }
 

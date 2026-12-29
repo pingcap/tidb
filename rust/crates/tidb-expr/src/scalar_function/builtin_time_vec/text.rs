@@ -496,8 +496,8 @@ mod tests {
             fn get(&self, _: &[tidb_ast::Name]) -> Option<tidb_datatype::Datum> {
                 None
             }
-            fn truncate_level(&self) -> crate::ErrorLevel {
-                crate::ErrorLevel::Error
+            fn truncate_level(&self) -> crate::Level {
+                crate::Level::Error
             }
             fn append_warning(&self, code: u16, message: &str) {
                 self.0.borrow_mut().push((code, message.to_owned()));

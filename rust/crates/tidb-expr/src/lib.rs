@@ -134,7 +134,7 @@ pub use field_name::{
 
 pub use build::{BuildContext, BuiltStringLength, StringLengthFunction, StringLengthSignature};
 pub use coerce::{truthy_in, truthy_of};
-pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, ErrorLevel, EvalError, JsonError, NoColumns, SequenceEvalError};
+pub(crate) use tidb_exprctx::{BlockEncryptionMode, Columns, Level, EvalError, JsonError, NoColumns, SequenceEvalError};
 #[cfg(test)]
 pub(crate) use tidb_exprctx::ZonedNoColumns;
 pub use grouping::{GroupingFunction, GroupingMetadata, GroupingMetadataError, GroupingMode};

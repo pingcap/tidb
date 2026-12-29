@@ -332,8 +332,8 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
-            crate::ErrorLevel::Error
+        fn truncate_level(&self) -> crate::Level {
+            crate::Level::Error
         }
     }
     let cases = [
@@ -699,11 +699,11 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
+        fn truncate_level(&self) -> crate::Level {
             if self.1 {
-                crate::ErrorLevel::Error
+                crate::Level::Error
             } else {
-                crate::ErrorLevel::Warn
+                crate::Level::Warn
             }
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -940,8 +940,8 @@ fn arithmetic_constant_casts_fold_before_evaluation_and_shape_result_metadata() 
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
-            crate::ErrorLevel::Warn
+        fn truncate_level(&self) -> crate::Level {
+            crate::Level::Warn
         }
         fn append_warning(&self, code: u16, message: &str) {
             self.0.borrow_mut().push((code, message.to_owned()));
@@ -1186,11 +1186,11 @@ fn strict_scalar_decimal_precision_probes_preserve_runtime_evaluation() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
+        fn truncate_level(&self) -> crate::Level {
             if self.1 {
-                crate::ErrorLevel::Error
+                crate::Level::Error
             } else {
-                crate::ErrorLevel::Warn
+                crate::Level::Warn
             }
         }
         fn append_warning(&self, code: u16, message: &str) {
@@ -1364,8 +1364,8 @@ fn json_cast_arithmetic_batches_preserve_go_operand_passes() {
         fn get(&self, _: &[tidb_ast::Name]) -> Option<Datum> {
             None
         }
-        fn truncate_level(&self) -> crate::ErrorLevel {
-            crate::ErrorLevel::Warn
+        fn truncate_level(&self) -> crate::Level {
+            crate::Level::Warn
         }
         fn append_warning(&self, code: u16, message: &str) {
             self.0.borrow_mut().push((code, message.to_owned()));

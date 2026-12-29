@@ -387,7 +387,7 @@ impl tidb_executor::admin::AdminExec for Session {
                 .inspect_err(|_| self.set_compile_failed())?;
         }
         // Go `ResetContextOfStmt`'s `ShowStmt` arm.
-        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::ErrorLevel::Ignore);
+        let ctx = self.statement_context(false).with_truncate_level(tidb_exprctx::Level::Ignore);
         let output = self.run_show_plan(show, &ctx);
         // The warnings of folding and evaluating its LIKE / WHERE.
         self.drain_eval_warnings(&ctx);
