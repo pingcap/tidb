@@ -7209,8 +7209,10 @@ fn plan_stats_load_timeout_marks_the_statement_and_caps_the_wait() {
             "return(true)",
         );
         let _assert = tidb_failpoint::enable_for_test("github.com/pingcap/tidb/pkg/executor/assertSyncStatsFailed", "return(true)");
-        // not fail sql for timeout when pseudo=true
-        rows(&mut session, "select * from test.t where c > 1");
+        // not fail sql for timeout when pseudo=true. The load worker tries
+        // once more a tenth of a lease later, when the failpoint is off: of
+        // `b`, which the second half does not wait for.
+        rows(&mut session, "select * from test.t where b > 1");
     }
 
     evict();
