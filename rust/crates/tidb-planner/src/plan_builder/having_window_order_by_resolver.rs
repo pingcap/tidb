@@ -33,6 +33,7 @@
 
 use tidb_ast::{Expr, WindowDef, WindowOver};
 use tidb_datatype::FieldName;
+use tidb_hack::GoToLower;
 use tidb_infoschema::table_source::TableSource;
 use tidb_planner_core_base::PlanError;
 use tidb_planner_core_operator_logicalop::LogicalPlan;
@@ -249,52 +250,9 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
         Ok(index)
     }
 
-    /// Go `resolveFromPlan`'s lookup: the source column `path` names. The
-    /// columns a USING/NATURAL join merged away are only in its `FullNames`;
-    /// one is read as the output column it was merged into.
+    /// [`resolve_from_plan`] in the block's source.
     fn source_name(&self, path: &[tidb_ast::Name]) -> Result<Option<&'a FieldName>, PlanError> {
-        let mut plan = self.plan;
-        loop {
-            let names = plan.output_names();
-            let join = match plan {
-                LogicalPlan::Join(join) => Some(&**join),
-                LogicalPlan::Apply(apply) => Some(&apply.join),
-                _ => None,
-            };
-            let (index, names, schema) = match find_name(names, path)? {
-                Some(index) => (index, names, plan.schema()),
-                None => match (plan, join) {
-                    (
-                        LogicalPlan::Limit(_)
-                        | LogicalPlan::Selection(_)
-                        | LogicalPlan::TopN(_)
-                        | LogicalPlan::Sort(_)
-                        | LogicalPlan::MaxOneRow(_),
-                        _,
-                    ) => {
-                        plan = &plan.children()[0];
-                        continue;
-                    }
-                    (_, Some(join)) => match find_name(&join.full_names, path)? {
-                        Some(index) => (index, join.full_names.as_slice(), join.full_schema.as_ref()),
-                        None => return Ok(None),
-                    },
-                    _ => return Ok(None),
-                },
-            };
-            let name = &names[index];
-            if !name.redundant || name.names.original_table.lower.is_empty() {
-                return Ok(Some(name));
-            }
-            let merged = join
-                .zip(schema)
-                .zip(plan.schema())
-                .and_then(|((join, schema), output)| {
-                    join.resolve_redundant_column(&schema.columns[index], output, plan.output_names())
-                })
-                .and_then(|(_, name)| name);
-            return Ok(Some(merged.unwrap_or(name)));
-        }
+        resolve_from_plan(self.plan, path, self.clause)
     }
 
     /// Go `resolveFromPlan`'s field: the one that is the source column
@@ -317,6 +275,69 @@ impl<'a> HavingWindowAndOrderbyExprResolver<'a> {
             text: None,
             hidden: true,
         });
+    }
+}
+
+/// Go `havingWindowAndOrderbyExprResolver.resolveFromPlan`'s lookup: the
+/// source column of `plan` that `path` names, read through the operators that
+/// keep their child's columns. The columns a USING/NATURAL join merged away
+/// are only in its `FullNames`; one is read as the output column it was
+/// merged into.
+///
+/// # Errors
+///
+/// 1052 for an ambiguous name and 1054 for a hidden column.
+pub(super) fn resolve_from_plan<'p>(
+    mut plan: &'p LogicalPlan,
+    path: &[tidb_ast::Name],
+    clause: ClauseCode,
+) -> Result<Option<&'p FieldName>, PlanError> {
+    loop {
+        let names = plan.output_names();
+        let join = match plan {
+            LogicalPlan::Join(join) => Some(&**join),
+            LogicalPlan::Apply(apply) => Some(&apply.join),
+            _ => None,
+        };
+        let (index, names, schema) = match find_name(names, path)? {
+            Some(index) => (index, names, plan.schema()),
+            None => match (plan, join) {
+                (
+                    LogicalPlan::Limit(_)
+                    | LogicalPlan::Selection(_)
+                    | LogicalPlan::TopN(_)
+                    | LogicalPlan::Sort(_)
+                    | LogicalPlan::MaxOneRow(_),
+                    _,
+                ) => {
+                    plan = &plan.children()[0];
+                    continue;
+                }
+                (_, Some(join)) => match find_name(&join.full_names, path)? {
+                    Some(index) => (index, join.full_names.as_slice(), join.full_schema.as_ref()),
+                    None => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+        };
+        let column = schema.map(|schema| &schema.columns[index]);
+        if column.is_some_and(|column| column.is_hidden) {
+            // Go formats the `ast.ColumnName`, whose `String` is lower case.
+            let name = path.iter().map(|part| part.go_to_lower()).collect::<Vec<_>>().join(".");
+            return Err(PlanError::from(
+                tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[name.into(), clause.message().into()]),
+            ));
+        }
+        let name = &names[index];
+        if !name.redundant || name.names.original_table.lower.is_empty() {
+            return Ok(Some(name));
+        }
+        let merged = join
+            .zip(column)
+            .zip(plan.schema())
+            .and_then(|((join, column), output)| join.resolve_redundant_column(column, output, plan.output_names()))
+            .and_then(|(_, name)| name);
+        return Ok(Some(merged.unwrap_or(name)));
     }
 }
 

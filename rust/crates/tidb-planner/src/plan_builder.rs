@@ -1391,8 +1391,7 @@ fn find_field_name_in(
         _ => return Ok(None),
     };
     let matches = |name: &FieldName| {
-        !name.hidden
-            && lower_name_matches(&name.names.column.lower, column)
+        lower_name_matches(&name.names.column.lower, column)
             && table.is_none_or(|t| lower_name_matches(&name.names.table.lower, t))
             && db.is_none_or(|d| lower_name_matches(&name.names.database.lower, d))
     };
@@ -1466,6 +1465,16 @@ pub(crate) fn partition_name_matches(definition: &str, written: &str) -> bool {
 }
 
 impl PlanScopeResolver<'_> {
+    /// Go `clauseMsg[er.clause()]`, a global ORDER clause reported as the
+    /// ORDER clause.
+    fn reported_clause(&self) -> &'static str {
+        if self.clause_message == ClauseCode::GlobalOrderBy.message() {
+            ClauseCode::OrderBy.message()
+        } else {
+            self.clause_message
+        }
+    }
+
     /// The column of this rewrite's own scope that `path` names.
     fn scope_column(&self, path: &[tidb_ast::Name]) -> Result<Option<Column>, AmbiguousName> {
         // A marker is checked FIRST: a producing pass put it there in place of
@@ -1577,23 +1586,6 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         self.clause_message
     }
 
-    /// Go `toColumn`: a hidden column is quoted by its name alone, as written
-    /// (`v.Name`); any other by `v.String()`.
-    fn unknown_column_name(&self, path: &[tidb_ast::Name]) -> String {
-        let written = tidb_ast::ColumnName::from_path(path);
-        let hidden = self.names.iter().any(|name| {
-            name.hidden
-                && name.names.column.lower == written.name.lowercase()
-                && (written.table.lowercase().is_empty() || name.names.table.lower == written.table.lowercase())
-                && (written.schema.lowercase().is_empty() || name.names.database.lower == written.schema.lowercase())
-        });
-        if hidden {
-            written.name.original().to_owned()
-        } else {
-            written.to_string()
-        }
-    }
-
     /// Go `toColumn`: over a UNION ALL a qualified name names a table of one
     /// of its SELECTs (1250); otherwise `ErrUnknownColumn`, a global ORDER
     /// clause reported as the ORDER clause.
@@ -1605,12 +1597,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
                 self.clause_message.into(),
             ]));
         }
-        let clause = if self.clause_message == ClauseCode::GlobalOrderBy.message() {
-            ClauseCode::OrderBy.message()
-        } else {
-            self.clause_message
-        };
-        EvalError::UnknownColumnInClause(self.unknown_column_name(path), clause)
+        EvalError::UnknownColumnInClause(self.unknown_column_name(path), self.reported_clause())
     }
 
     fn allow_build_cast_array(&self) -> bool {
@@ -1701,7 +1688,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     }
 
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
-        self.scope_column(path).ok().flatten()
+        self.scope_column(path).ok().flatten().filter(|column| !column.is_hidden)
     }
 
     fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
@@ -1729,6 +1716,10 @@ impl ColumnResolver for PlanScopeResolver<'_> {
             EvalError::Conversion(ambiguous_column(path.last().map_or("", |name| name.as_str())))
         };
         if let Some(column) = self.scope_column(path).map_err(ambiguous)? {
+            if column.is_hidden {
+                let name = path.last().map_or_else(String::new, |name| name.to_string());
+                return Err(EvalError::UnknownColumnInClause(name, self.reported_clause()));
+            }
             return Ok(Some(Expression::Column(column)));
         }
         for (schema, names) in self.outer_schemas.iter().zip(self.outer_names).rev() {
@@ -5579,7 +5570,9 @@ fn build_source_columns(
                 column: column_ident.clone(),
                 original_column: column_ident,
             },
-            hidden: info.hidden,
+            // Go marks the column alone: a hidden one is found by its name
+            // and then refused, but not in a correlated reference.
+            hidden: false,
             not_explicit_usable: info.state != tidb_model::SchemaState::PUBLIC,
             redundant: false,
         };
