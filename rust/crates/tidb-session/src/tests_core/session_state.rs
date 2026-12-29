@@ -1288,7 +1288,9 @@ fn session_migration_restores_dependency_order_rng_warnings_and_bindings() {
     state["sys-vars"]["future_removed_variable"] = serde_json::json!("1");
     let mut target = Session::with_catalog(source.catalog.clone());
     target.run("SET tidb_allow_mpp=OFF").unwrap();
-    target.execute_set_session_states(&state.to_string()).unwrap();
+    target
+        .run(&format!("SET SESSION_STATES '{}'", state.to_string().replace('\\', "\\\\").replace('\'', "''")))
+        .unwrap();
     assert_eq!(target.vars().get_system("tidb_enforce_mpp").unwrap(), "ON");
     assert_eq!(source.vars.rng.get_seed1(), target.vars.rng.get_seed1());
     assert_eq!(source.vars.rng.get_seed2(), target.vars.rng.get_seed2());

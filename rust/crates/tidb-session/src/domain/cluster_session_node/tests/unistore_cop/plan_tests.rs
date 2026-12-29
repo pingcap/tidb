@@ -354,6 +354,10 @@ fn plan_replayer_dump_of_a_client_file_runs_gos_file_dump() {
         tidb_replayer::zip::read_zip(&archive).unwrap().into_iter().collect();
     assert_eq!(String::from_utf8(files["sql/sql0.sql"].clone()).unwrap(), "select * from t1");
     assert!(files.contains_key("schema/test.t1.schema.txt"), "{:?}", files.keys().collect::<Vec<_>>());
+    // The timestamp is the statement's own, not that of the file transfer
+    // after its transaction ended.
+    let meta = String::from_utf8(files["sql_meta.toml"].clone()).unwrap();
+    assert!(meta.contains("startTS = ") && !meta.contains("startTS = \"0\""), "{meta}");
 
     // Two statements, newlines trimmed.
     run_with_file(&mut session, "plan replayer dump explain 'a.txt'", b"select a from t1;\nselect b from t1;\n")

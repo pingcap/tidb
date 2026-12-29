@@ -2231,8 +2231,14 @@ impl<'s> ClusterServerSession<'s> {
         self.rebuild_catalog_if_stale();
         if let Stmt::Admin(admin) = stmt {
             if let tidb_ast::AdminStmt::PlanReplayer(replayer) = admin.as_ref() {
-                // Go `PlanReplayerExec.Next` up to `prepare`.
-                return tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(&mut *self.session, replayer).map(drop).map_err(MysqlError::from);
+                // Go `PlanReplayerExec.Next` up to `prepare`, which records
+                // the statement's read timestamp.
+                let resource_group = self.session.current_resource_group().to_owned();
+                return self.with_bound_statement(StatementReadShape::Unknown, &resource_group, false, false, |session| {
+                    tidb_executor::plan_replayer::PlanReplayerExec::plan_replayer_stmt(session, replayer)
+                        .map(drop)
+                        .map_err(MysqlError::from)
+                });
             }
         }
         self.session.preprocess_load_data_local(stmt).map_err(MysqlError::from)
@@ -2451,8 +2457,20 @@ impl<'s> ClusterServerSession<'s> {
             .session
             .validate_statement_read_only_in_staleness(stmt)
             .map_err(MysqlError::from)?;
-        self.compile_validated(sql, stmt)
-            .inspect_err(|error| self.session.log_compile_failure(sql, &error.into()))
+        self.compile_validated(sql, stmt).map_err(|error| {
+            self.session.log_compile_failure(sql, &(&error).into());
+            self.redact_exec_error(error)
+        })
+    }
+
+    /// Go `StmtCtx.RedactExecError`: compiling evaluates the subqueries and
+    /// constants of the statement, so its error may hold a masked value.
+    fn redact_exec_error(&self, error: MysqlError) -> MysqlError {
+        if self.session.stmt_ctx_shared.redact_diagnostics() {
+            redact_query_error(error)
+        } else {
+            error
+        }
     }
 
     /// Go `Compiler.Compile` and the executor its plan builds.

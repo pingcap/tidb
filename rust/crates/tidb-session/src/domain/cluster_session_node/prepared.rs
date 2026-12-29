@@ -45,13 +45,7 @@ impl<'s> ClusterServerSession<'s> {
     /// Go `QueryCtx.Prepare` for any statement the binary protocol prepares.
     /// Compiling evaluates subqueries, so an error may hold a masked value.
     pub fn prepare_general(&mut self, sql: &str) -> Result<PreparedGeneral, MysqlError> {
-        self.prepare_stmt(sql).map_err(|error| {
-            if self.session.stmt_ctx_shared.redact_diagnostics() {
-                redact_query_error(error)
-            } else {
-                error
-            }
-        })
+        self.prepare_stmt(sql).map_err(|error| self.redact_exec_error(error))
     }
 
     /// Go `session.PrepareStmt`.
