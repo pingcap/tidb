@@ -208,13 +208,13 @@ func (b *PlanBuilder) buildExpand(p base.LogicalPlan, gbyItems []expression.Expr
 		// fill the gen col names when building level projections.
 	}.Init(b.ctx, b.getSelectOffset())
 
+	expand.DistinctSize, expand.RollupGroupingIDs, expand.RollupID2GIDS = expand.RollupGroupingSets.DistinctSize()
 	// if we want to use bitAnd for the quick computation of grouping function, then the maximum capacity of num of grouping is about 64.
+	// The mode must follow the distinct size, since DistinctSize only allocates the numeric grouping ids when the distinct size exceeds 64.
 	expand.GroupingMode = tipb.GroupingMode_ModeBitAnd
-	if len(expand.RollupGroupingSets) > 64 {
+	if expand.DistinctSize > 64 {
 		expand.GroupingMode = tipb.GroupingMode_ModeNumericSet
 	}
-
-	expand.DistinctSize, expand.RollupGroupingIDs, expand.RollupID2GIDS = expand.RollupGroupingSets.DistinctSize()
 	hasDuplicateGroupingSet := len(expand.RollupGroupingSets) != expand.DistinctSize
 	// append the generated column for logical Expand.
 	tp := types.NewFieldType(mysql.TypeLonglong)

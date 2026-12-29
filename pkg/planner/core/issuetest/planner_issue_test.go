@@ -1010,6 +1010,33 @@ ORDER BY t1.a, t2.a, t3.a, var`
 		tk.MustQuery("execute s using @p").Check(testkit.Rows("1", "2", "3"))
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 	})
+
+	// issue-75577-rollup-duplicate-group-items-over-64-grouping-sets
+	testkit.RunTestUnderCascades(t, func(t *testing.T, tk *testkit.TestKit, cascades, caller string) {
+		resetTestDB(t, tk)
+		tk.MustExec("create table t_rollup(c1 int, c2 int)")
+		tk.MustExec("insert into t_rollup values (1, 2)")
+		// groupBy repeats c1 dupC1 times and then appends c2+1 ... c2+numExprs.
+		groupBy := func(dupC1, numExprs int) string {
+			items := make([]string, 0, dupC1+numExprs)
+			for range dupC1 {
+				items = append(items, "c1")
+			}
+			for i := 1; i <= numExprs; i++ {
+				items = append(items, fmt.Sprintf("c2+%d", i))
+			}
+			return strings.Join(items, ", ")
+		}
+		// 65 grouping sets, 64 distinct ones.
+		require.Len(t, tk.MustQuery("select count(*) from t_rollup group by "+groupBy(2, 62)+" with rollup").Rows(), 65)
+		// 66 grouping sets, 64 distinct ones.
+		require.Len(t, tk.MustQuery("select count(*) from t_rollup group by "+groupBy(3, 62)+" with rollup").Rows(), 66)
+		tk.MustQuery("select sum(g), count(*) from (select grouping(c1) g from t_rollup group by " + groupBy(3, 62) + " with rollup) tmp").
+			Check(testkit.Rows("1 66"))
+		// 66 grouping sets, 65 distinct ones.
+		tk.MustQuery("select sum(g), count(*) from (select grouping(c1) g from t_rollup group by " + groupBy(2, 63) + " with rollup) tmp").
+			Check(testkit.Rows("1 66"))
+	})
 }
 
 func TestOnlyFullGroupCantFeelUnaryConstant(t *testing.T) {
