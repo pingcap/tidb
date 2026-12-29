@@ -191,6 +191,7 @@ go_test(
         "//pkg/sessionctx/variable",
         "//pkg/sessiontxn",
         "//pkg/statistics/handle/ddl/testutil",
+        "//pkg/store/driver/error",
         "//pkg/store/mockstore",
         "//pkg/store/mockstore/unistore",
         "//pkg/testkit",
