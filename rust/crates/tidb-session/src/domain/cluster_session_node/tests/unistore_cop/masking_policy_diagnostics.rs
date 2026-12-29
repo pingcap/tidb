@@ -471,6 +471,46 @@ fn masking_policy_diagnostics_compile() {
         diagnostics(&mut root, locking),
         ["Error 1411 (HY000): Incorrect string value: 'secret' for function uuid_to_bin"]
     );
+    // PREPARE plans the statement and EXECUTE plans it again: their errors
+    // are redacted as well, in the text and in the binary protocol.
+    let prepared = "select 1 from plain where 'x' in (uuid_to_bin((select min(c) from ts)), b, ?)";
+    for (session, value) in [(&mut reader, "?"), (&mut root, "secret")] {
+        let expected = format!("Incorrect string value: '{value}' for function uuid_to_bin");
+        assert_eq!(
+            diagnostics(session, &format!("prepare p from \"{prepared}\"")),
+            [format!("Error 1411 (HY000): {expected}")]
+        );
+        let failure = session.node_conn().prepare_general(prepared).map(drop).unwrap_err();
+        assert_eq!(failure.message, expected);
+    }
+    run(&mut root, "create table tv(c varchar(36))");
+    run(&mut root, "insert into tv values (null)");
+    run(
+        &mut root,
+        "create masking policy pv on tv(c) as case when current_user() = 'root@%' then c else mask_full(c) end \
+         restrict on (insert_into_select, update_select, delete_select, ctas) enable",
+    );
+    let prepared = prepared.replace("ts", "tv");
+    let mut handle = None;
+    for session in [&mut reader, &mut root] {
+        run(session, &format!("prepare p from \"{prepared}\""));
+        run(session, "set @a = 'k'");
+        handle.get_or_insert_with(|| session.node_conn().prepare_general(&prepared).unwrap());
+    }
+    run(&mut root, "update tv set c = 'hidden'");
+    let uncacheable =
+        "Warning 1105 (HY000): skip prepared plan-cache: query has uncorrelated sub-queries is un-cacheable";
+    assert_eq!(
+        diagnostics(&mut reader, "execute p using @a"),
+        ["Error 1411 (HY000): Incorrect string value: '?' for function uuid_to_bin", uncacheable]
+    );
+    let values = [tidb_param::PreparedValue::String(b"k".to_vec())];
+    let failure = reader.node_conn().execute_prepared_output(&handle.unwrap(), &values).map(drop).unwrap_err();
+    assert_eq!(failure.to_mysql_error().message, "Incorrect string value: '?' for function uuid_to_bin");
+    assert_eq!(
+        diagnostics(&mut root, "execute p using @a"),
+        ["Error 1411 (HY000): Incorrect string value: 'hidden' for function uuid_to_bin", uncacheable]
+    );
     // An error raised before a masked value is read is kept.
     assert_eq!(
         diagnostics(&mut reader, "select 1 from ts where nosuch = (select min(c) from ts)"),

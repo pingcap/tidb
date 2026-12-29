@@ -287,7 +287,7 @@ impl Drop for CompileDepth {
     }
 }
 
-/// Go `ExecStmt` for a write or a locking SELECT ([`Session::compile`]):
+/// Go `ExecStmt` for a write or a query ([`Session::compile`]):
 /// the statement as compiled (its variables bound, its binding applied), its
 /// final plan, the statement's hints, and where its warnings began. A
 /// pessimistic retry executes the same plan again (Go
@@ -2159,7 +2159,7 @@ impl Session {
     }
 
     /// Go `ResetContextOfStmt` and the plan's privilege check: the context a
-    /// write or a locking SELECT compiles and executes under.
+    /// write or a query compiles and executes under.
     fn exec_stmt_ctx(&mut self, stmt: &Stmt) -> Result<tidb_sessionctx::StmtContext, DriverError> {
         let ctx = match stmt {
             Stmt::Dml(dml) => match dml.as_ref() {
@@ -2173,9 +2173,8 @@ impl Session {
         self.with_plan_privilege_check(ctx, stmt)
     }
 
-    /// Go `Compiler.Compile` for a write or a locking SELECT (Go
-    /// `ExecStmt.isSelectForUpdate`): its final plan over the statement's
-    /// context, which the first execution runs under.
+    /// Go `Compiler.Compile` for a write or a query: its final plan over the
+    /// statement's context, which the first execution runs under.
     #[inline(never)]
     fn compile(
         &mut self,
@@ -2211,7 +2210,7 @@ impl Session {
                     };
                     tidb_executor::driver::compile_dml_plan(write, catalog, &current_db, &ctx)?
                 }
-                _ => unreachable!("a write or a locking SELECT"),
+                _ => unreachable!("a write or a query"),
             };
             Ok(ExecPlan::Physical(std::sync::Arc::new(physical)))
         });
@@ -2222,9 +2221,7 @@ impl Session {
                 self.publish_insert_id(&ctx);
             }
             self.publish_statement_info(&ctx);
-            // Go `ExecuteStmt`: "Compiling evaluates the subqueries and
-            // constants of the statement" -- `RedactExecError(err)`.
-            tidb_executor::adapter::redact_exec_error(&ctx, error)
+            error
         })?;
         self.planned_with_binding(binding, &ctx);
         let stmt_hints = self.stmt_hints.clone();
@@ -2328,39 +2325,50 @@ impl Session {
         if affected.is_ok() {
             ctx.record_statement_ru_root_eof();
         }
-        // Go `ExecStmt.Exec`: `handleNoDelay`'s error is
-        // `StmtCtx.RedactExecError(err)`.
-        affected
-            .map(StmtOutput::Affected)
-            .map_err(|error| tidb_executor::adapter::redact_exec_error(ctx, error))
+        affected.map(StmtOutput::Affected)
     }
 
-    /// Go `ExecStmt.Exec` for a compiled locking SELECT: the executors over
-    /// the final plan and its opened record set, under the compile's context
-    /// the first time and a fresh one on a retry. A top-level statement keeps
-    /// its compiled form for a pessimistic retry.
+    /// Go `ExecStmt.isSelectForUpdate`, for the query a pessimistic retry
+    /// re-opens.
+    fn is_select_for_update(&self, stmt: &Stmt) -> bool {
+        matches!(stmt, Stmt::Query(query) if matches!(query.as_ref(),
+            tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
+            && query_has_lock(stmt)
+            && !self.stmt_ctx_shared.for_share_lock_enabled_by_noop()
+    }
+
+    /// Go `ExecStmt.Exec` for a compiled query: the executors over the final
+    /// plan and its opened record set, under the compile's context the first
+    /// time and a fresh one on a retry. A top-level locking SELECT keeps its
+    /// compiled form for a pessimistic retry.
     #[inline(never)]
-    fn open_compiled_locking_query(
+    fn open_compiled_query(
         &mut self,
         mut compiled: ExecStmt,
         ctx: Option<tidb_sessionctx::StmtContext>,
-    ) -> Result<PendingQuery, DriverError> {
+    ) -> Result<PendingExecution, DriverError> {
         let ctx = match ctx {
             Some(ctx) => ctx,
             None => self.exec_stmt_ctx(&compiled.stmt)?,
         };
         let ExecStmt { stmt, plan, .. } = &mut compiled;
         let (Stmt::Query(query), ExecPlan::Physical(physical)) = (&*stmt, plan) else {
-            unreachable!("a locking SELECT")
+            unreachable!("a query and its plan")
         };
         let opened = self.with_catalog_retrieving(&ctx, |catalog| {
             tidb_executor::driver::open_compiled_query(query, physical, catalog, &ctx)
         });
-        if CompileDepth::depth() <= 1 {
+        let result = match opened {
+            Ok(record_set) => self.finish_select(query, record_set, ctx),
+            Err(error) => {
+                self.drain_eval_warnings(&ctx);
+                Err(error)
+            }
+        };
+        if CompileDepth::depth() <= 1 && self.is_select_for_update(&compiled.stmt) {
             self.exec_stmt = Some(Box::new(compiled));
         }
-        let opened = opened.map_err(|error| tidb_executor::adapter::redact_exec_error(&ctx, error))?;
-        Ok(PendingQuery::new(opened, ctx))
+        result
     }
 
     /// Go `ExecStmt.handlePessimisticLockError`'s re-execution of a compiled
@@ -2373,8 +2381,7 @@ impl Session {
     ) -> Result<crate::OpenedStatement, DriverError> {
         let result = self.begin_statement_execution(sql).and_then(|()| {
             self.reset_exec_stmt_for_retry(&compiled);
-            self.open_compiled_locking_query(compiled, None)
-                .map(PendingExecution::Query)
+            self.open_compiled_query(compiled, None)
         });
         self.return_opened_record_set(result)
     }
@@ -2426,66 +2433,6 @@ impl Session {
             Ok(output)
         })
         .map(|(output, _)| output)
-    }
-
-    /// Go `Compiler.Compile` and then `ExecStmt.Exec` for a query: the
-    /// final plan is the one the statement retained while its schema still
-    /// holds, else `planner.Optimize`'s
-    /// ([`tidb_executor::driver::compile_query_plan`]); the execution builds
-    /// the executors over it and opens the record set. Each step answers the
-    /// memory-table reads it asks for and runs again
-    /// ([`Self::with_catalog_retrieving`]); the execution's rerun reuses the
-    /// compiled plan, as Go's `ExecStmt` keeps its `Plan`.
-    fn compile_and_open_query(
-        &mut self,
-        query: &tidb_ast::QueryStmt,
-        select_plan: &mut Option<RetainedSelectPlan<'_>>,
-        binding: Option<&tidb_planner::optimize::SqlBinding>,
-        current_db: &str,
-        ctx: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
-        self.compile_and_open_query_inner(query, select_plan, binding, current_db, ctx).map_err(|error| {
-            // No record set takes the warnings raised before the failure.
-            self.drain_eval_warnings(ctx);
-            // Go `ExecuteStmt`: the compile's and the run's errors are
-            // `StmtCtx.RedactExecError(err)`.
-            tidb_executor::adapter::redact_exec_error(ctx, error)
-        })
-    }
-
-    fn compile_and_open_query_inner(
-        &mut self,
-        query: &tidb_ast::QueryStmt,
-        select_plan: &mut Option<RetainedSelectPlan<'_>>,
-        binding: Option<&tidb_planner::optimize::SqlBinding>,
-        current_db: &str,
-        ctx: &tidb_sessionctx::StmtContext,
-    ) -> Result<tidb_executor::driver::RecordSet, DriverError> {
-        let mut compiled = None;
-        self.with_catalog_retrieving(ctx, |catalog| {
-            compiled = match select_plan {
-                Some(retained) if retained.schema_version == catalog.schema_version() => None,
-                _ => Some(std::sync::Arc::new(tidb_executor::driver::compile_query_plan(query, catalog, current_db, ctx)?)),
-            };
-            Ok(())
-        })?;
-        self.planned_with_binding(binding, ctx);
-        self.with_catalog_retrieving(ctx, |catalog| match (compiled.as_mut(), select_plan.as_mut()) {
-            (Some(physical), _) => {
-                tidb_executor::driver::open_compiled_query(query, physical, catalog, ctx)
-            }
-            (None, Some(retained)) => {
-                *retained.used = true;
-                tidb_executor::driver::open_query_meta_stmt_with_physical(
-                    query,
-                    Some(&mut *retained.physical),
-                    catalog,
-                    current_db,
-                    ctx,
-                )
-            }
-            (None, None) => unreachable!("a query compiles to a plan or keeps its retained one"),
-        })
     }
 
     // Go keys memory arbitration by StatementContext.SQLDigest's normalized
@@ -2852,81 +2799,101 @@ impl Session {
         self.compile_and_execute(CompileInputs { non_prepared: None, ..run }, origin, None, None, None)
     }
 
-    /// Plans a query and opens it: with the non-prepared plan cache when the
-    /// text was parameterized for it, else as it is.
-    fn open_query_stmt(
+    /// Opens a query over the plan the plan cache holds for it: the one its
+    /// prepared statement retained, or the one of the text parameterized for
+    /// the non-prepared cache. `None` when it has none, or a DDL moved the
+    /// schema since: the statement is compiled.
+    fn open_cached_query(
         &mut self,
         stmt: &Stmt,
-        query: &tidb_ast::QueryStmt,
         binding: Option<&tidb_planner::optimize::SqlBinding>,
-        mut select_plan: Option<RetainedSelectPlan<'_>>,
+        select_plan: Option<RetainedSelectPlan<'_>>,
         non_prepared: Option<&tidb_planner::plan_cacheable_checker::ParameterizedSelect>,
-    ) -> Result<PendingExecution, DriverError> {
-        let current_db = self.statement_db();
-        let ctx = self.with_plan_privilege_check(
-            self.statement_context_for_stmt(stmt, false),
-            stmt,
-        )?;
-        let tidb_ast::QueryStmt::Select(_) = query else {
-            let record_set =
-                self.compile_and_open_query(query, &mut select_plan, binding, &current_db, &ctx)?;
-            return Ok(PendingExecution::Query(PendingQuery::new(record_set, ctx)));
+    ) -> Result<Option<PendingExecution>, DriverError> {
+        if let Some(RetainedSelectPlan { physical, schema_version, used }) = select_plan {
+            let ctx = self.exec_stmt_ctx(stmt)?;
+            let opened = self.open_cached_plan(stmt, physical, schema_version, binding, ctx)?;
+            *used = opened.is_some();
+            return Ok(opened);
+        }
+        let Some(parameterized) = non_prepared.filter(|_| matches!(stmt, Stmt::Query(query) if matches!(**query, tidb_ast::QueryStmt::Select(_)))) else {
+            return Ok(None);
         };
-        if let Some(parameterized) = non_prepared {
-            let mut effective_parameterized = parameterized.statement.clone();
-            if binding.is_some() {
-                let binding_hints = tidb_bindinfo::binding::collect_hints(stmt);
-                tidb_bindinfo::binding::bind_hints(
-                    &mut effective_parameterized,
-                    &binding_hints,
-                );
-            }
-            if let Some((execution, _)) = self
-                .get_plan_from_non_prepared_plan_cache(parameterized, &effective_parameterized, binding, false)
-                .inspect_err(|_| settle_binding(binding))?
-            {
-                let cache_hit = execution.cache_hit();
-                self.append_planning_warnings(execution.take_planning_warnings());
-                let schema_version = execution.schema_version();
-                // Go `PlanCacheParams`: the cached plan's markers read
-                // this statement's literals.
-                let ctx = ctx.clone().with_plan_cache_params(execution.parameters());
-                let result = execution.with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
-                    let Stmt::Query(query) = statement else {
-                        unreachable!("a retained SELECT owns a query statement")
-                    };
-                    let tidb_ast::QueryStmt::Select(_) = query.as_ref() else {
-                        unreachable!("a retained SELECT owns a SELECT query")
-                    };
-                    self.with_catalog_retrieving(&ctx, |catalog| {
-                        (schema_version == catalog.schema_version())
-                            .then(|| {
-                                tidb_executor::driver::open_query_meta_stmt_with_physical(
-                                    query,
-                                    Some(&mut *physical),
-                                    catalog,
-                                    &current_db,
-                                    &ctx,
-                                )
-                            })
-                            .transpose()
-                    })
-                });
-                if let Some(Some(record_set)) = result.transpose()? {
-                    self.vars.found_in_plan_cache = cache_hit;
-                    // Go `adjustCachedPlan`: `len(bindSQL) > 0`.
-                    self.vars.found_in_binding |= cache_hit && binding.is_some();
-                    if cache_hit {
-                        settle_binding(binding);
-                    }
-                    self.planned_with_binding(binding, &ctx);
-                    return self.finish_select(query, record_set, ctx);
-                }
+        let mut effective_parameterized = parameterized.statement.clone();
+        if binding.is_some() {
+            let binding_hints = tidb_bindinfo::binding::collect_hints(stmt);
+            tidb_bindinfo::binding::bind_hints(&mut effective_parameterized, &binding_hints);
+        }
+        let Some((execution, _)) = self
+            .get_plan_from_non_prepared_plan_cache(parameterized, &effective_parameterized, binding, false)
+            .inspect_err(|_| settle_binding(binding))?
+        else {
+            return Ok(None);
+        };
+        let cache_hit = execution.cache_hit();
+        self.append_planning_warnings(execution.take_planning_warnings());
+        // Go `PlanCacheParams`: the cached plan's markers read this
+        // statement's literals.
+        let ctx = self.exec_stmt_ctx(stmt)?.with_plan_cache_params(execution.parameters());
+        let opened = execution
+            .with_plan(|tidb_planner::plan_cache::CachedPlanParts { statement, physical, .. }| {
+                // Go `adjustCachedPlan`: a hit is planned already, and
+                // `len(bindSQL) > 0` is `FoundInBinding`.
+                let pending = binding.filter(|_| !cache_hit);
+                self.open_cached_plan(statement, physical, execution.schema_version(), pending, ctx)
+            })
+            .transpose()
+            .inspect_err(|_| settle_binding(binding))?
+            .flatten();
+        if opened.is_some() {
+            self.vars.found_in_plan_cache = cache_hit;
+            if cache_hit {
+                self.vars.found_in_binding |= binding.is_some();
+                settle_binding(binding);
             }
         }
-        let record_set =
-            self.compile_and_open_query(query, &mut select_plan, binding, &current_db, &ctx)?;
-        self.finish_select(query, record_set, ctx)
+        Ok(opened)
+    }
+
+    /// Opens the query `stmt` over a cached plan while its schema still
+    /// holds.
+    fn open_cached_plan(
+        &mut self,
+        stmt: &Stmt,
+        physical: &mut std::sync::Arc<tidb_planner_core_operator_physicalop::PhysicalPlan>,
+        schema_version: u64,
+        binding: Option<&tidb_planner::optimize::SqlBinding>,
+        ctx: tidb_sessionctx::StmtContext,
+    ) -> Result<Option<PendingExecution>, DriverError> {
+        let Stmt::Query(query) = stmt else {
+            unreachable!("a cached query plan's statement is a query")
+        };
+        let current_db = self.statement_db();
+        let opened = self.with_catalog_retrieving(&ctx, |catalog| {
+            (schema_version == catalog.schema_version())
+                .then(|| {
+                    tidb_executor::driver::open_query_meta_stmt_with_physical(
+                        query,
+                        Some(&mut *physical),
+                        catalog,
+                        &current_db,
+                        &ctx,
+                    )
+                })
+                .transpose()
+        });
+        match opened {
+            Ok(None) => Ok(None),
+            Ok(Some(record_set)) => {
+                self.planned_with_binding(binding, &ctx);
+                self.finish_select(query, record_set, ctx).map(Some)
+            }
+            Err(error) => {
+                settle_binding(binding);
+                self.drain_eval_warnings(&ctx);
+                Err(error)
+            }
+        }
     }
 
     /// Go `buildSelectInto` wraps the target plan in a `SelectIntoExec`, which
@@ -3045,19 +3012,12 @@ impl Session {
                 .exec_compiled_dml(compiled, Some(ctx))
                 .map(PendingExecution::Complete);
         }
-        // The same for a locking SELECT (Go `isSelectForUpdate`), the query a
-        // pessimistic retry re-opens.
-        if select_plan.is_none()
-            && non_prepared.is_none()
-            && matches!(&stmt, Stmt::Query(query) if matches!(query.as_ref(),
-                tidb_ast::QueryStmt::Select(select) if select.into_outfile.is_none()))
-            && query_has_lock(&stmt)
-            && !self.stmt_ctx_shared.for_share_lock_enabled_by_noop()
-        {
+        if matches!(&stmt, Stmt::Query(_)) {
+            if let Some(opened) = self.open_cached_query(&stmt, binding, select_plan, non_prepared)? {
+                return Ok(opened);
+            }
             let (compiled, ctx) = self.compile(stmt, binding, warnings_start)?;
-            return self
-                .open_compiled_locking_query(compiled, Some(ctx))
-                .map(PendingExecution::Query);
+            return self.open_compiled_query(compiled, Some(ctx));
         }
         // Go raises ErrNoDB where an unqualified NAME is resolved, not for
         // every statement: `SELECT 1` and `SELECT DATABASE()` both run with
@@ -3065,7 +3025,7 @@ impl Session {
         // `split_table_path` raises it at the resolution point, which is
         // where Go's does.
         let output = match &stmt {
-            Stmt::Query(query) => return self.open_query_stmt(&stmt, query, binding, select_plan, non_prepared),
+            Stmt::Query(_) => unreachable!("a query was opened above"),
             Stmt::Dml(dml) => match &**dml {
                 DmlStmt::Insert(_) => self.exec_cached_dml(&stmt, dml_plan, "Insert"),
                 DmlStmt::Update(_) => self.exec_cached_dml(&stmt, dml_plan, "Update"),

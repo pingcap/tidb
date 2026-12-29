@@ -3479,10 +3479,21 @@ impl Session {
         }))
     }
 
+    /// Go `ExecuteStmt`: the error of a statement that failed to compile
+    /// ("Compiling evaluates the subqueries and constants of the statement")
+    /// or to run is `StmtCtx.RedactExecError(err)`.
+    pub(crate) fn redact_exec_error(&self, error: DriverError) -> DriverError {
+        if !self.stmt_ctx_shared.redact_diagnostics() {
+            return error;
+        }
+        tidb_executor::adapter::redact_mysql_error(error.clone().to_mysql_error()).map_or(error, DriverError::Mysql)
+    }
+
     fn finish_statement_execution(
         &mut self,
         result: Result<StmtOutput, DriverError>,
     ) -> Result<StmtOutput, DriverError> {
+        let result = result.map_err(|error| self.redact_exec_error(error));
         let completion = result
             .as_ref()
             .map(StatementCompletion::from)

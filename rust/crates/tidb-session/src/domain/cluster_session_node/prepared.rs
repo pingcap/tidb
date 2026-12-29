@@ -73,7 +73,7 @@ impl<'s> ClusterServerSession<'s> {
             self.probe_statement(StatementReadShape::Unknown, &resource_group, |session| {
                 session
                     .prepare_ast_parsed(sql, parsed.clone())
-                    .map_err(MysqlError::from)
+                    .map_err(|error| MysqlError::from(session.redact_exec_error(error)))
             })?;
         let kind = self.session.statement_kind_parsed(prepared_ast.statement());
         if kind == StmtKind::Write {
