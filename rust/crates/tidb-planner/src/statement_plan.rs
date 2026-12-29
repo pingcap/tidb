@@ -73,13 +73,15 @@ pub fn optimize_query_stmt(
 
 impl BuilderParts<'_> {
     /// Go `planner.optimize` for a statement that is no query or write:
-    /// `builder.Build`, then `DoOptimize` for a logical plan and, as
-    /// `buildImportInto` does itself, for IMPORT INTO's SELECT; the plan and
-    /// its visit infos.
+    /// `builder.Build`, `check` over its visit infos (Go's `CheckPrivilege`,
+    /// `CheckTableLock` and `CheckTableMode`), then `DoOptimize` for a logical
+    /// plan. `buildImportInto` optimizes IMPORT INTO's SELECT itself, before
+    /// the check.
     fn optimize_stmt(
         &self,
         build: impl FnOnce(&mut PlanBuilder<'_, tidb_infoschema::PlannerCatalog>) -> Result<Plan, PlanError>,
-    ) -> Result<(Plan, Vec<VisitInfo>), PlanError> {
+        check: impl FnOnce(Vec<VisitInfo>) -> Result<(), DriverError>,
+    ) -> Result<Plan, PlanError> {
         let (plan, opt_flag, visits) = timed_build(self.ctx, || {
             self.build(None, |builder| {
                 let plan = build(builder)?;
@@ -90,36 +92,36 @@ impl BuilderParts<'_> {
             Plan::Logical(logical) => self.do_optimize(logical, opt_flag).map(|(_, physical, _)| Plan::Physical(physical)),
             plan => Ok(plan),
         };
-        let plan = match optimized(plan)? {
+        let plan = match plan {
             Plan::ImportInto(mut import) => {
                 import.select_plan = import.select_plan.take().map(|select| optimized(*select).map(Box::new)).transpose()?;
                 Plan::ImportInto(import)
             }
             plan => plan,
         };
-        Ok((plan, visits))
+        check(visits).map_err(crate::optimize::driver_error_to_plan)?;
+        optimized(plan)
+    }
+
+    /// The check of a statement whose every visit needs its grant.
+    fn check_visits(&self, visits: &[VisitInfo]) -> Result<(), DriverError> {
+        crate::privilege_check::check_statement_privilege(self.ctx, self.catalog, visits)
     }
 }
 
 /// Go `planner.Optimize` for a `ShowStmt`: `PlanBuilder.Build`'s
-/// `buildShow` over the preprocessed statement, then the logical and
-/// physical optimization every plan goes through.
+/// `buildShow` over the preprocessed statement, its privilege check, then the
+/// logical and physical optimization every plan goes through.
 pub fn physical_show_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     show: &tidb_ast::ShowStmt,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<
-    (
-        Plan,
-        Vec<VisitInfo>,
-    ),
-    PlanError,
-> {
+) -> Result<Plan, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    parts.optimize_stmt(|builder| builder.build_show(show))
+    parts.optimize_stmt(|builder| builder.build_show(show), |visits| parts.check_visits(&visits))
 }
 
 /// Go `buildLogicalPlan`'s `RewritePhaseInfo`: reset before `builder.Build`,
@@ -132,26 +134,21 @@ pub(crate) fn timed_build<T, E>(ctx: &StmtContext, build: impl FnOnce() -> Resul
     Ok(built)
 }
 
-/// Go `buildSet` for a `SET` statement: the plan and its visit infos.
+/// Go `planner.Optimize` for a `SET` statement: `buildSet` and its privilege
+/// check.
 pub fn set_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     set: &tidb_ast::SetStmt,
     catalog: &SessionExtendedInfoSchema,
     current_database: &str,
     ctx: &StmtContext,
-) -> Result<
-    (
-        crate::common_plans::Set,
-        Vec<VisitInfo>,
-    ),
-    PlanError,
-> {
+) -> Result<crate::common_plans::Set, PlanError> {
     let state = PlanState::default();
     let parts = state.parts(hooks, catalog, current_database, ctx);
-    let (Plan::Set(plan), visits) = parts.optimize_stmt(|builder| builder.build_set(set))? else {
+    let Plan::Set(plan) = parts.optimize_stmt(|builder| builder.build_set(set), |visits| parts.check_visits(&visits))? else {
         unreachable!("buildSet answers a Set plan");
     };
-    Ok((plan, visits))
+    Ok(plan)
 }
 
 /// Go `rewriteAstExprWithPlanCtx(sctx, expr, nil, nil, false)`: an
@@ -168,8 +165,10 @@ pub fn rewrite_ast_expr_with_plan_ctx(
     parts.build(None, |builder| builder.rewrite_ast_expr_with_plan_ctx(expr))
 }
 
-/// Go `PlanBuilder.Build` for a statement that is not a query or DML: the
-/// common plan and its visit infos.
+/// Go `planner.Optimize` for a statement that is not a query or DML: the
+/// common plan and its visit infos after `VisitInfo4PrivCheck`, which are
+/// checked here when `check_privileges` is set. PREPARE's build, and one that
+/// is no statement's, is not checked.
 pub fn statement_plan(
     hooks: &dyn crate::optimize::PlanningHooks,
     stmt: &tidb_ast::Stmt,
@@ -177,6 +176,7 @@ pub fn statement_plan(
     current_database: &str,
     ctx: &StmtContext,
     session_ctx: &dyn crate::plan_builder::stmt_build::SessionPlanContext,
+    check_privileges: bool,
 ) -> Result<
     (
         Plan,
@@ -186,7 +186,17 @@ pub fn statement_plan(
 > {
     let state = PlanState::default();
     let parts = BuilderParts { session_ctx: Some(session_ctx), ..state.parts(hooks, catalog, current_database, ctx) };
-    parts.optimize_stmt(|builder| builder.build_stmt(stmt))
+    let mut checked = Vec::new();
+    let plan = parts.optimize_stmt(
+        |builder| builder.build_stmt(stmt),
+        |visits| {
+            checked = crate::plan_builder::stmt_build::visit_info_4_priv_check(stmt, visits, |database, table| {
+                session_ctx.has_local_temporary_table(database, table)
+            });
+            if check_privileges { parts.check_visits(&checked) } else { Ok(()) }
+        },
+    )?;
+    Ok((plan, checked))
 }
 
 /// Go `Compiler.Compile` of the SELECT of an import query

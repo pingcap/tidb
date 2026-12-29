@@ -421,13 +421,10 @@ impl Session {
             }
         }
         let database = self.current_database().to_owned();
-        // For Go `checkSubQueryPrivilege`, in a SET and in its PREPARE.
+        // For Go `CheckPrivilege` and `checkSubQueryPrivilege`, in a SET and in
+        // its PREPARE.
         let ctx = &self.with_sub_query_privilege_check(ctx.clone());
-        let (plan, visits) = self.with_catalog_retrieving(ctx, |catalog| {
-            tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx)
-        })?;
-        self.check_visit_infos(&visits)?;
-        Ok(plan)
+        self.with_catalog_retrieving(ctx, |catalog| tidb_executor::driver::plan_set_stmt(&set, catalog, &database, ctx))
     }
 
     /// Go `Compile` and `runStmt` for one `SET` statement: [`Self::plan_set`],

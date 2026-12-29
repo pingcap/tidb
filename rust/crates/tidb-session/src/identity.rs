@@ -648,10 +648,12 @@ impl Session {
 
     /// Go `PlanBuilder.Build` for a statement [`Self::compiles_as_statement_plan`]
     /// admits: the common plan and its visit infos after
-    /// `VisitInfo4PrivCheck`. `None` for any other statement.
+    /// `VisitInfo4PrivCheck`, checked as `planner.optimize` does when
+    /// `check_privileges` is set. `None` for any other statement.
     pub(crate) fn build_statement_plan(
         &self,
         stmt: &tidb_ast::Stmt,
+        check_privileges: bool,
     ) -> Result<
         Option<(
             tidb_planner::common_plans::Plan,
@@ -668,20 +670,29 @@ impl Session {
         // statement funnel's compile phase).
         // Go's builder reaches the session's privilege manager itself
         // (`checkSubQueryPrivilege`, before a subquery runs while planning).
-        let ctx = self.with_sub_query_privilege_check(self.statement_context_for_stmt(stmt, false));
+        let mut ctx = self.with_sub_query_privilege_check(self.statement_context_for_stmt(stmt, false));
+        // Go `CheckTableMode` leaves an EXPLAIN alone: the build of the
+        // statement it explains is checked.
+        if check_privileges
+            && !matches!(stmt, Stmt::Admin(admin) if matches!(&**admin, tidb_ast::AdminStmt::Explain(_)))
+        {
+            ctx = ctx.with_protected_table_mode(self.protected_table_mode(stmt)?);
+        }
         let (plan, visits) = Self::retrieving_memory_tables_of(self, &ctx, |session| {
             session.with_planning_catalog(|catalog| {
-                tidb_executor::driver::plan_statement(stmt, catalog, &session.vars.current_db, &ctx, *session)
+                tidb_executor::driver::plan_statement(
+                    stmt,
+                    catalog,
+                    &session.vars.current_db,
+                    &ctx,
+                    *session,
+                    check_privileges,
+                )
             })
         })?;
         // The plan's warnings go with its context: the statement's reset, which
         // may follow the compile, empties the stash.
         ctx.drain_fold_warnings();
-        let visits = tidb_planner::plan_builder::stmt_build::visit_info_4_priv_check(
-            stmt,
-            visits,
-            |database, table| self.is_local_temporary_table(database, table),
-        );
         Ok(Some((plan, visits, ctx)))
     }
 
@@ -719,28 +730,27 @@ impl Session {
         prepared: Option<&[tidb_executor::table_privilege::TablePrivilegeRequest]>,
         compiled: Option<&mut CompiledStmt>,
     ) -> Result<Option<tidb_planner::common_plans::Plan>, DriverError> {
-        let (mut plan, visits, ctx) = match compiled.and_then(|compiled| compiled.plan.take()) {
-            Some((plan, ctx)) => (plan, None, ctx),
+        let compiled = compiled.and_then(|compiled| compiled.plan.take());
+        let node_compiled = compiled.is_some();
+        let (mut plan, ctx) = match compiled {
+            Some(compiled) => compiled,
             None => {
-                let Some((plan, visits, ctx)) = self.build_statement_plan(stmt)? else {
+                let Some((plan, _, ctx)) = self.build_statement_plan(stmt, prepared.is_none())? else {
                     return Ok(None);
                 };
-                (plan, Some(visits), ctx)
+                (plan, ctx)
             }
         };
         self.optimize_refresh_implement(&mut plan, &ctx, &|| Self::stmt_for_update_ts_of(&ctx))?;
         // What the build noted (`DROP PROCEDURE IF EXISTS`) is the
         // statement's.
         self.drain_eval_warnings(&ctx);
-        let Some(visits) = visits else {
+        if node_compiled {
             self.observe_compiled_privilege_tables();
-            return Ok(Some(plan));
-        };
-        match prepared {
-            Some(requests) => self.check_table_privilege_requests(requests)?,
-            None => self.check_visit_infos(&visits)?,
+        } else if let Some(requests) = prepared {
+            self.check_table_privilege_requests(requests)?;
+            self.check_table_mode(stmt)?;
         }
-        self.check_table_mode(stmt)?;
         Ok(Some(plan))
     }
 
@@ -775,16 +785,11 @@ impl Session {
             .map_err(tidb_executor::driver::planner_error_to_driver)?;
         self.check_param_marker(&scan)?;
         self.deny_missing_tables_without_privileges(stmt, None)?;
-        let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt)? else {
+        let Some((plan, visits, build_ctx)) = self.build_statement_plan(stmt, true)? else {
             return Ok(None);
         };
-        let requests: Vec<_> = visits
-            .iter()
-            .map(tidb_executor::table_privilege::request_of_visit)
-            .collect();
-        self.check_table_privilege_requests(&requests)?;
-        self.check_table_mode(stmt)?;
-        self.compiled_privilege_requests = requests;
+        self.compiled_privilege_requests =
+            visits.iter().map(tidb_executor::table_privilege::request_of_visit).collect();
         Ok(Some(CompiledStmt {
             preprocessed: Some((walked, scan)),
             plan: Some((plan, build_ctx)),
@@ -822,7 +827,7 @@ impl Session {
     > {
         self.validate_ddl_preprocess(stmt)?;
         self.deny_missing_tables_without_privileges(stmt, None)?;
-        self.build_statement_plan(stmt)
+        self.build_statement_plan(stmt, false)
     }
 
     /// Files the tables [`Self::compile_statement`] checked privileges on
@@ -843,7 +848,7 @@ impl Session {
         _ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Vec<tidb_planner::plan_builder::visit_info::VisitInfo>, DriverError> {
         Ok(self
-            .build_statement_plan(stmt)?
+            .build_statement_plan(stmt, false)?
             .map(|(_, visits, _)| visits)
             .unwrap_or_default())
     }
@@ -964,19 +969,6 @@ impl Session {
                 &tidb_executor::driver::planner_error_to_driver(warning),
             );
         }
-    }
-
-    /// Go `CheckPrivilege` (and `CheckTableLock`) over a plan's visit
-    /// infos, through the same request check every statement takes.
-    pub(crate) fn check_visit_infos(
-        &self,
-        visits: &[tidb_planner::plan_builder::visit_info::VisitInfo],
-    ) -> Result<(), DriverError> {
-        let requests: Vec<_> = visits
-            .iter()
-            .map(tidb_executor::table_privilege::request_of_visit)
-            .collect();
-        self.check_table_privilege_requests(&requests)
     }
 
     /// Checks one statement's `visitInfo`s as Go's optimizer does:

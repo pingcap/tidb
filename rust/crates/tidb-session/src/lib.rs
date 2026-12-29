@@ -3936,6 +3936,10 @@ impl tidb_executor::sessionctx::SessionContext for Session {
 }
 
 impl tidb_planner::plan_builder::stmt_build::SessionPlanContext for Session {
+    fn has_local_temporary_table(&self, database: &str, table: &str) -> bool {
+        self.is_local_temporary_table(database, table)
+    }
+
     fn snapshot_ts(&self) -> u64 { self.vars.snapshot_ts() }
 
     fn refresh_snapshot_info_schema(

@@ -370,7 +370,28 @@ pub fn check_plan_privilege(
     catalog: &tidb_infoschema::SessionExtendedInfoSchema,
     visits: &[crate::plan_builder::visit_info::VisitInfo],
 ) -> Result<(), tidb_driver_error::DriverError> {
-    let requests: Vec<_> = visits.iter().map(statement_request_of_visit).collect();
+    check_requests_and_table_mode(ctx, catalog, visits.iter().map(statement_request_of_visit).collect())
+}
+
+/// [`check_plan_privilege`] for a statement that is no query or write, whose
+/// `VisitInfo4PrivCheck` has already dropped the visits that need no grant.
+///
+/// # Errors
+/// The first denial among `visits`, a table lock's refusal, or
+/// `ErrProtectedTableMode`.
+pub fn check_statement_privilege(
+    ctx: &tidb_sessionctx::StmtContext,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    visits: &[crate::plan_builder::visit_info::VisitInfo],
+) -> Result<(), tidb_driver_error::DriverError> {
+    check_requests_and_table_mode(ctx, catalog, visits.iter().map(request_of_visit).collect())
+}
+
+fn check_requests_and_table_mode(
+    ctx: &tidb_sessionctx::StmtContext,
+    catalog: &tidb_infoschema::SessionExtendedInfoSchema,
+    requests: Vec<TablePrivilegeRequest>,
+) -> Result<(), tidb_driver_error::DriverError> {
     check_plan_privilege_requests(ctx, catalog, &requests)?;
     if let Some((table, mode)) = ctx.protected_table_mode() {
         tidb_infoschema::check_table_mode_is_normal(table, *mode)?;

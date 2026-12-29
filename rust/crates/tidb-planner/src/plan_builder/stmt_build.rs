@@ -45,6 +45,10 @@ pub trait SessionPlanContext {
     /// Go `SessionVars.SnapshotTS`.
     fn snapshot_ts(&self) -> u64 { 0 }
 
+    /// Whether `database`.`table` names a local temporary table of the session
+    /// (Go `needCheckTmpTablePriv`'s `TempTableType`).
+    fn has_local_temporary_table(&self, _database: &str, _table: &str) -> bool { false }
+
     /// Go `gcutil.ValidateSnapshotWithGCSafePoint(ts, GetGCSafePoint(sctx))`
     /// and `staleread.GetSessionSnapshotInfoSchema(sctx, ts)`: the schema an
     /// AS OF refresh's MIN / MAX lookup plans over.

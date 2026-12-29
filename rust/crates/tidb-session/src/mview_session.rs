@@ -121,7 +121,7 @@ impl tidb_executor::mview::MvSession for Session {
     > {
         // Go `Compile`: the preprocessor, then `PlanBuilder.Build`.
         self.ddl_preprocess(stmt)?;
-        Session::build_statement_plan(self, stmt)
+        Session::build_statement_plan(self, stmt, false)
     }
 
     fn optimize_refresh_implement(

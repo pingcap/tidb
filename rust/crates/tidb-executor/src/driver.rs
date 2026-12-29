@@ -453,19 +453,13 @@ pub fn open_compiled_query(
 ///
 /// # Errors
 ///
-/// `buildShow`'s errors and any optimization failure.
+/// `buildShow`'s errors, a denied privilege and any optimization failure.
 pub fn plan_show_stmt(
     show: &tidb_ast::ShowStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner::common_plans::Plan,
-        Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-    ),
-    DriverError,
-> {
+) -> Result<tidb_planner::common_plans::Plan, DriverError> {
     planner_bridge::physical_show_plan(&crate::driver::planner_bridge::driver_hooks(catalog), show, catalog, current_db, ctx)
         .map_err(planner_error_to_driver)
 }
@@ -496,7 +490,7 @@ pub fn plan_admin_check(
 
 /// Go `Compile`'s build for a statement that is not a query or DML:
 /// `PlanBuilder.Build` over this catalog, answering Go's common plan and the
-/// visit infos `CheckPrivilege` reads.
+/// visit infos `CheckPrivilege` reads, checked when `check_privileges` is set.
 ///
 /// # Errors
 ///
@@ -507,6 +501,7 @@ pub fn plan_statement(
     current_db: &str,
     ctx: &crate::StmtContext,
     session_ctx: &dyn tidb_planner::plan_builder::stmt_build::SessionPlanContext,
+    check_privileges: bool,
 ) -> Result<
     (
         tidb_planner::common_plans::Plan,
@@ -514,7 +509,7 @@ pub fn plan_statement(
     ),
     DriverError,
 > {
-    planner_bridge::statement_plan(&crate::driver::planner_bridge::driver_hooks(catalog), stmt, catalog, current_db, ctx, session_ctx)
+    planner_bridge::statement_plan(&crate::driver::planner_bridge::driver_hooks(catalog), stmt, catalog, current_db, ctx, session_ctx, check_privileges)
         .map_err(planner_error_to_driver)
 }
 
@@ -570,26 +565,19 @@ pub fn plan_import_query(
     planner_bridge::import_query_plan(&crate::driver::planner_bridge::driver_hooks(catalog), query, catalog, current_db, ctx, session_ctx)
 }
 
-/// Go `Compile` for `SET`: `buildSet` over this catalog, with the
-/// statement's visit infos (Go `CheckPrivilege` reads them before the
-/// executor runs). `set` is the statement with its system variables already
+/// Go `Compile` for `SET`: `buildSet` over this catalog and `CheckPrivilege`
+/// over its visit infos, before the executor runs. `set` is the statement with its system variables already
 /// read, as Go's `rewriteSystemVariable` reads them while building.
 ///
 /// # Errors
 ///
-/// A value's rewrite or subquery-evaluation error.
+/// A value's rewrite or subquery-evaluation error, or a denied privilege.
 pub fn plan_set_stmt(
     set: &tidb_ast::SetStmt,
     catalog: &SessionExtendedInfoSchema,
     current_db: &str,
     ctx: &crate::StmtContext,
-) -> Result<
-    (
-        tidb_planner::common_plans::Set,
-        Vec<tidb_planner::plan_builder::visit_info::VisitInfo>,
-    ),
-    DriverError,
-> {
+) -> Result<tidb_planner::common_plans::Set, DriverError> {
     planner_bridge::set_plan(&crate::driver::planner_bridge::driver_hooks(catalog), set, catalog, current_db, ctx).map_err(planner_error_to_driver)
 }
 

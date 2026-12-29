@@ -43,10 +43,10 @@ impl tidb_executor::compiler::CompilerSession for Session {
         stmt: &tidb_ast::Stmt,
         ctx: &tidb_sessionctx::StmtContext,
     ) -> Result<Box<tidb_planner::common_plans::ImportInto>, DriverError> {
-        let (plan, visits) = self.with_planning_catalog(|catalog| {
-            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, ctx, self)
+        let ctx = &Session::with_sub_query_privilege_check(self, ctx.clone());
+        let (plan, _) = self.with_planning_catalog(|catalog| {
+            tidb_executor::driver::plan_statement(stmt, catalog, &self.vars.current_db, ctx, self, true)
         })?;
-        self.check_visit_infos(&visits)?;
         match plan {
             tidb_planner::common_plans::Plan::ImportInto(import) => Ok(import),
             _ => unreachable!("an IMPORT INTO statement builds an ImportInto plan"),
