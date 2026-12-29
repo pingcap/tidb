@@ -228,8 +228,11 @@ type PlanBuilder struct {
 	// colMapper stores the column that must be pre-resolved.
 	colMapper map[*ast.ColumnNameExpr]int
 	// visitInfo is used for privilege check.
-	visitInfo     []visitInfo
-	tableHintInfo []*hint.PlanHints
+	visitInfo []visitInfo
+	// forShareLockVisitInfo holds exclusive lock privileges for FOR SHARE targets,
+	// enforced only when FOR SHARE is promoted to exclusive locking.
+	forShareLockVisitInfo []visitInfo
+	tableHintInfo         []*hint.PlanHints
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
 	// foundRowsPlan counts the unlimited output of the top-level SELECT.
@@ -483,9 +486,23 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 	return hch.id2HandleMapStack[hch.stackTail-1]
 }
 
+func isForSharePromoted(vars *variable.SessionVars) bool {
+	return !vars.EnableSelectForShare && vars.SharedLockPromotion
+}
+
 // GetVisitInfo gets the visitInfo of the PlanBuilder.
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
-	return b.visitInfo
+	if len(b.forShareLockVisitInfo) == 0 {
+		return b.visitInfo
+	}
+	return effectiveVisitInfos(b.ctx.GetSessionVars(), b.visitInfo, b.forShareLockVisitInfo)
+}
+
+func effectiveVisitInfos(vars *variable.SessionVars, visits, promoted []visitInfo) []visitInfo {
+	if len(promoted) > 0 && isForSharePromoted(vars) {
+		return slices.Concat(visits, promoted)
+	}
+	return visits
 }
 
 // checkSubQueryPrivilege checks the privileges collected so far before a
@@ -869,6 +886,9 @@ func (b *PlanBuilder) enterScalarSubqueryClause(clause clauseCode) func() {
 }
 
 func (b *PlanBuilder) buildDo(ctx context.Context, v *ast.DoStmt) (base.Plan, error) {
+	// DO has a projection that can execute locking subqueries as Apply.
+	b.pushSelectOffset(0)
+	defer b.popSelectOffset()
 	defer b.enterMaskedValueContext()()
 	var p base.LogicalPlan
 	dual := logicalop.LogicalTableDual{RowCount: 1}.Init(b.ctx, b.getSelectOffset())
@@ -1405,13 +1425,11 @@ func fillContentForTablePath(tablePath *util.AccessPath, tblInfo *model.TableInf
 }
 
 // isForUpdateReadSelectLock checks if the lock type need to use forUpdateRead
-func isForUpdateReadSelectLock(lock *ast.SelectLockInfo) bool {
+func isForUpdateReadSelectLock(ctx base.PlanContext, lock *ast.SelectLockInfo) bool {
 	if lock == nil {
 		return false
 	}
-	return lock.LockType == ast.SelectLockForUpdate ||
-		lock.LockType == ast.SelectLockForUpdateNoWait ||
-		lock.LockType == ast.SelectLockForUpdateWaitN
+	return ctx.GetSessionVars().UseSelectForShare(lock) || logicalop.IsSelectForUpdateLockType(lock.LockType)
 }
 
 func isTiKVIndexByName(idxName ast.CIStr, indexInfo *model.IndexInfo, tblInfo *model.TableInfo) bool {
@@ -1760,6 +1778,16 @@ func removeGlobalIndexPaths(paths []*util.AccessPath) []*util.AccessPath {
 }
 
 func (b *PlanBuilder) buildSelectLock(src base.LogicalPlan, lock *ast.SelectLockInfo) (*logicalop.LogicalLock, error) {
+	// View bodies are absent from the prepared AST. Recheck their lock mode
+	// on every execution, even when plan caching is forced.
+	if len(b.buildingViewStack) > 0 && lock.IsForShare() {
+		vars := b.ctx.GetSessionVars()
+		vars.StmtCtx.SetForcePlanCache(false)
+		vars.StmtCtx.SetSkipPlanCache("FOR SHARE in a view")
+		if err := checkForShareMode(vars); err != nil {
+			return nil, err
+		}
+	}
 	var tblID2PhysTblIDCol map[int64]*expression.Column
 	if len(b.partitionedTable) > 0 {
 		tblID2PhysTblIDCol = make(map[int64]*expression.Column)
@@ -4213,6 +4241,9 @@ func (b *PlanBuilder) buildSimple(ctx context.Context, node ast.StmtNode) (base.
 	// TODO: replace this case when ADMIN REPAIR AFFINITY TABLE GROUP is implemented as a synchronous admin command.
 	case *ast.RepairAffinityTableGroupStmt:
 		return nil, plannererrors.ErrNotSupportedYet.GenWithStackByArgs("ADMIN REPAIR AFFINITY TABLE GROUP")
+	case *ast.AlterRangeStmt:
+		err := plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("SUPER or PLACEMENT_ADMIN")
+		b.visitInfo = appendDynamicVisitInfo(b.visitInfo, []string{"PLACEMENT_ADMIN"}, false, err)
 	case *ast.DropStatsStmt:
 		b.requireInsertAndSelectPriv(raw.Tables)
 	}
@@ -4985,18 +5016,25 @@ func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
 }
 
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	var (
+		source *url.URL
+		err    error
+	)
 	// LOCAL paths name client files and must not be interpreted as storage URLs.
 	if ld.FileLocRef == ast.FileLocServerOrRemote {
-		if _, err := b.parseImportSource(ld.Path); err != nil {
+		source, err = b.parseImportSource(ld.Path)
+		if err != nil {
 			return nil, err
 		}
 	}
+	// LOAD DATA ignores cloud_storage_uri. Only the source can open a credential file.
+	needsFilePriv := source != nil && objstore.UsesCredentialsFile(source)
+	if semv1.IsEnabled() && needsFilePriv {
+		return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("LOAD DATA with credentials-file")
+	}
 
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
-	var (
-		err     error
-		options = make([]*LoadDataOpt, 0, len(ld.Options))
-	)
+	options := make([]*LoadDataOpt, 0, len(ld.Options))
 	for _, opt := range ld.Options {
 		loadDataOpt := LoadDataOpt{Name: opt.Name}
 		if opt.Value != nil {
@@ -5035,6 +5073,9 @@ func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, p.Table.Schema.L, p.Table.Name.L, "", insertErr)
 	if p.OnDuplicate == ast.OnDuplicateKeyHandlingReplace {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, p.Table.Schema.L, p.Table.Name.L, "", deleteErr)
+	}
+	if needsFilePriv {
+		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 	}
 	tableInfo := p.Table.TableInfo
 	tableInPlan, ok := b.is.TableByID(ctx, tableInfo.ID)
@@ -5186,12 +5227,33 @@ func (v *importIntoCollAssignmentChecker) Leave(node ast.Node) bool {
 	return v.err == nil
 }
 
+// importIntoUsesCredentialsFile checks the IMPORT INTO source and explicit cloud_storage_uri,
+// excluding the administrator-configured default.
+func importIntoUsesCredentialsFile(source *url.URL, options []*ast.LoadDataOpt) bool {
+	if objstore.UsesCredentialsFile(source) {
+		return true
+	}
+	// Options are literals. Leave malformed values to normal option validation.
+	for _, opt := range options {
+		if opt.Name != ast.CloudStorageURI {
+			continue
+		}
+		if value, ok := opt.Value.(ast.ValueExpr); ok {
+			u, err := objstore.ParseRawURL(value.GetString())
+			if err == nil && objstore.UsesCredentialsFile(u) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStmt) (base.Plan, error) {
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
-		err              error
-		options          = make([]*LoadDataOpt, 0, len(ld.Options))
-		importFromServer bool
+		err           error
+		options       = make([]*LoadDataOpt, 0, len(ld.Options))
+		needsFilePriv bool
 	)
 
 	if ld.Select == nil {
@@ -5199,11 +5261,14 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 		if err != nil {
 			return nil, err
 		}
-		importFromServer = objstore.IsLocal(u)
-		if semv1.IsEnabled() {
-			if importFromServer {
-				return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs("IMPORT INTO from server disk")
+		isLocal := objstore.IsLocal(u)
+		needsFilePriv = isLocal || importIntoUsesCredentialsFile(u, ld.Options)
+		if semv1.IsEnabled() && needsFilePriv {
+			feature := "IMPORT INTO with credentials-file"
+			if isLocal {
+				feature = "IMPORT INTO from server disk"
 			}
+			return nil, plannererrors.ErrNotSupportedWithSem.GenWithStackByArgs(feature)
 		}
 		// A NextGen cluster might be shared by multiple tenants that use the
 		// same AWS role. The external ID restricts access to the intended tenant.
@@ -5296,7 +5361,7 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.InsertPriv, p.Table.Schema.L, p.Table.Name.L, "", insertErr)
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.DeletePriv, p.Table.Schema.L, p.Table.Name.L, "", deleteErr)
 	b.visitInfo = appendVisitInfo(b.visitInfo, mysql.AlterPriv, p.Table.Schema.L, p.Table.Name.L, "", alterErr)
-	if importFromServer {
+	if needsFilePriv {
 		b.visitInfo = appendVisitInfo(b.visitInfo, mysql.FilePriv, "", "", "", plannererrors.ErrSpecificAccessDenied.GenWithStackByArgs("FILE"))
 	}
 	tableInfo := p.Table.TableInfo
