@@ -838,3 +838,45 @@ ALTER TABLE t_partition TRUNCATE PARTITION p2;
 ALTER TABLE t_partition DROP PARTITION p3;
 DROP TABLE t_partition;
 DROP USER foo;
+CREATE DATABASE secret_db;
+CREATE TABLE secret_db.secrets (id INT PRIMARY KEY, secret VARCHAR(64), payload MEDIUMBLOB);
+CREATE DATABASE pub_db;
+CREATE TABLE pub_db.public_t (id INT PRIMARY KEY);
+CREATE USER 'low_priv_reader'@'%' IDENTIFIED BY 'Pass1234!';
+GRANT SELECT ON pub_db.public_t TO 'low_priv_reader'@'%';
+CREATE RESOURCE GROUP rg_watch_exact RU_PER_SEC = 10000
+QUERY_LIMIT = (RU = 10 ACTION = DRYRUN WATCH EXACT DURATION = '10m');
+SET GLOBAL tidb_redact_log = ON;
+SET RESOURCE GROUP rg_watch_exact;
+INSERT INTO secret_db.secrets VALUES (1, 'TOP_SECRET_CRED_999', REPEAT('A', 60000));
+SET RESOURCE GROUP default;
+SET GLOBAL tidb_redact_log = OFF;
+SELECT * FROM secret_db.secrets;
+Error 1142 (42000): SELECT command denied to user 'low_priv_reader'@'%' for table 'secrets'
+SELECT * FROM mysql.tidb_runaway_watch;
+Error 1142 (42000): SELECT command denied to user 'low_priv_reader'@'%' for table 'tidb_runaway_watch'
+SELECT RESOURCE_GROUP_NAME, WATCH, WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES WHERE RESOURCE_GROUP_NAME = 'rg_watch_exact';
+Error 1227 (42000): Access denied; you need (at least one of) the PROCESS or SUPER or RESOURCE_GROUP_ADMIN privilege(s) for this operation
+GRANT RESOURCE_GROUP_USER ON *.* TO 'low_priv_reader'@'%';
+SELECT RESOURCE_GROUP_NAME, WATCH, WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES WHERE RESOURCE_GROUP_NAME = 'rg_watch_exact';
+Error 1227 (42000): Access denied; you need (at least one of) the PROCESS or SUPER or RESOURCE_GROUP_ADMIN privilege(s) for this operation
+REVOKE RESOURCE_GROUP_USER ON *.* FROM 'low_priv_reader'@'%';
+GRANT PROCESS ON *.* TO 'low_priv_reader'@'%';
+SELECT RESOURCE_GROUP_NAME, WATCH, WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES WHERE RESOURCE_GROUP_NAME = 'rg_watch_exact';
+RESOURCE_GROUP_NAME	WATCH	WATCH_TEXT
+rg_watch_exact	Exact	INSERT INTO secret_db.secrets VALUES (1, 'TOP_SECRET_CRED_999', REPEAT('A', 60000))
+REVOKE PROCESS ON *.* FROM 'low_priv_reader'@'%';
+GRANT RESOURCE_GROUP_ADMIN ON *.* TO 'low_priv_reader'@'%';
+SELECT RESOURCE_GROUP_NAME, WATCH, WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES WHERE RESOURCE_GROUP_NAME = 'rg_watch_exact';
+RESOURCE_GROUP_NAME	WATCH	WATCH_TEXT
+rg_watch_exact	Exact	INSERT INTO secret_db.secrets VALUES (1, 'TOP_SECRET_CRED_999', REPEAT('A', 60000))
+REVOKE RESOURCE_GROUP_ADMIN ON *.* FROM 'low_priv_reader'@'%';
+GRANT SUPER ON *.* TO 'low_priv_reader'@'%';
+SELECT RESOURCE_GROUP_NAME, WATCH, WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES WHERE RESOURCE_GROUP_NAME = 'rg_watch_exact';
+RESOURCE_GROUP_NAME	WATCH	WATCH_TEXT
+rg_watch_exact	Exact	INSERT INTO secret_db.secrets VALUES (1, 'TOP_SECRET_CRED_999', REPEAT('A', 60000))
+ QUERY WATCH REMOVE RESOURCE GROUP rg_watch_exact;
+DROP RESOURCE GROUP rg_watch_exact;
+DROP DATABASE secret_db;
+DROP DATABASE pub_db;
+DROP USER 'low_priv_reader'@'%';

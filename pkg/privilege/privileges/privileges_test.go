@@ -3231,3 +3231,79 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	err = tk.ExecToErr(`SELECT * FROM sem_view_db.v_inv_cluster`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied), "unexpected error: %v", err)
 }
+
+func TestRunawayWatchesPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE secret_db`)
+	rootTk.MustExec(`CREATE TABLE secret_db.secrets (id INT PRIMARY KEY, secret VARCHAR(64), payload INT)`)
+	rootTk.MustExec(`CREATE DATABASE pub_db`)
+	rootTk.MustExec(`CREATE TABLE pub_db.public_t (id INT PRIMARY KEY)`)
+
+	rootTk.MustExec(`CREATE USER 'low_priv_reader'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON pub_db.public_t TO 'low_priv_reader'@'%'`)
+	rootTk.MustExec(`CREATE ROLE 'rw_role'`)
+
+	rootTk.MustExec(`CREATE RESOURCE GROUP rg_watch_exact RU_PER_SEC = 10000 QUERY_LIMIT = (EXEC_ELAPSED = '5ms' ACTION = DRYRUN WATCH EXACT DURATION = '10m')`)
+	originalRedactLog := rootTk.MustQuery(`SELECT @@GLOBAL.tidb_redact_log`).Rows()[0][0]
+	t.Cleanup(func() {
+		rootTk.MustExec(fmt.Sprintf(`SET GLOBAL tidb_redact_log = '%s'`, originalRedactLog))
+	})
+	rootTk.MustExec(`SET GLOBAL tidb_redact_log = ON`)
+	rootTk.MustExec(`SET RESOURCE GROUP rg_watch_exact`)
+	rootTk.MustExec(`INSERT INTO secret_db.secrets VALUES (1, 'TOP_SECRET_CRED_999', SLEEP(0.05))`)
+	rootTk.MustExec(`SET RESOURCE GROUP default`)
+	rootTk.MustExec(fmt.Sprintf(`SET GLOBAL tidb_redact_log = '%s'`, originalRedactLog))
+	rootTk.MustQuery(`QUERY WATCH ADD RESOURCE GROUP rg_watch_exact ACTION DRYRUN SQL TEXT EXACT TO 'SELECT 42'`)
+
+	watchSQL := `SELECT RESOURCE_GROUP_NAME, WATCH, WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES WHERE RESOURCE_GROUP_NAME = 'rg_watch_exact' ORDER BY WATCH_TEXT`
+	expectedRows := testkit.RowsWithSep("|",
+		"rg_watch_exact|Exact|INSERT INTO secret_db.secrets VALUES (1, 'TOP_SECRET_CRED_999', SLEEP(0.05))",
+		"rg_watch_exact|Exact|SELECT 42",
+	)
+	rootTk.EventuallyMustQueryAndCheck(watchSQL, nil, expectedRows, 10*time.Second, 100*time.Millisecond)
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+		Username: "low_priv_reader", Hostname: "%", AuthUsername: "low_priv_reader", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	expectedErr := "[planner:1227]Access denied; you need (at least one of) the PROCESS or SUPER or RESOURCE_GROUP_ADMIN privilege(s) for this operation"
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+	require.EqualError(t, tk.ExecToErr(`SELECT (SELECT WATCH_TEXT FROM INFORMATION_SCHEMA.RUNAWAY_WATCHES LIMIT 1)`), expectedErr)
+
+	// RESOURCE_GROUP_USER alone must not grant access to RUNAWAY_WATCHES.
+	rootTk.MustExec(`GRANT RESOURCE_GROUP_USER ON *.* TO 'low_priv_reader'@'%'`)
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+	rootTk.MustExec(`REVOKE RESOURCE_GROUP_USER ON *.* FROM 'low_priv_reader'@'%'`)
+
+	// PROCESS allows reading RUNAWAY_WATCHES.
+	rootTk.MustExec(`GRANT PROCESS ON *.* TO 'low_priv_reader'@'%'`)
+	tk.MustQuery(watchSQL).Check(expectedRows)
+	rootTk.MustExec(`REVOKE PROCESS ON *.* FROM 'low_priv_reader'@'%'`)
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+
+	// RESOURCE_GROUP_ADMIN allows reading RUNAWAY_WATCHES.
+	rootTk.MustExec(`GRANT RESOURCE_GROUP_ADMIN ON *.* TO 'low_priv_reader'@'%'`)
+	tk.MustQuery(watchSQL).Check(expectedRows)
+	rootTk.MustExec(`REVOKE RESOURCE_GROUP_ADMIN ON *.* FROM 'low_priv_reader'@'%'`)
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+
+	// SUPER allows reading RUNAWAY_WATCHES via dynamic privilege fallback.
+	rootTk.MustExec(`GRANT SUPER ON *.* TO 'low_priv_reader'@'%'`)
+	tk.MustQuery(watchSQL).Check(expectedRows)
+	rootTk.MustExec(`REVOKE SUPER ON *.* FROM 'low_priv_reader'@'%'`)
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+
+	// Active role inheritance for RESOURCE_GROUP_ADMIN.
+	rootTk.MustExec(`GRANT RESOURCE_GROUP_ADMIN ON *.* TO 'rw_role'`)
+	rootTk.MustExec(`GRANT 'rw_role' TO 'low_priv_reader'@'%'`)
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+	tk.MustExec(`SET ROLE 'rw_role'`)
+	tk.MustQuery(watchSQL).Check(expectedRows)
+	tk.MustExec(`SET ROLE NONE`)
+	require.EqualError(t, tk.QueryToErr(watchSQL), expectedErr)
+
+	rootTk.MustExec(`QUERY WATCH REMOVE RESOURCE GROUP rg_watch_exact`)
+	rootTk.MustExec(`DROP RESOURCE GROUP rg_watch_exact`)
+}
