@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/planner"
 	plannercore "github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
@@ -1781,6 +1782,56 @@ func TestPlanCacheDirtyTables(t *testing.T) {
 		tk.MustQuery("select @@last_plan_from_cache").Check(testkit.Rows("1"))
 		tk.MustExec("rollback")
 	})
+}
+
+func TestPlanCacheLockTableTargets(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	admin := testkit.NewTestKit(t, store)
+	admin.MustExec("use test")
+	admin.MustExec("create table a (id int primary key)")
+	admin.MustExec("create table b (id int primary key)")
+	admin.MustExec("insert into a values (1)")
+	admin.MustExec("insert into b values (1)")
+
+	for _, instance := range []bool{false, true} {
+		for _, clause := range []string{"for share", "for update"} {
+			t.Run(fmt.Sprintf("%s/instance=%t", clause, instance), func(t *testing.T) {
+				ctx := context.Background()
+				if instance {
+					ctx = context.WithValue(ctx, plannercore.PlanCacheKeyEnableInstancePlanCache{}, true)
+				}
+				newReader := func() *testkit.TestKit {
+					tk := testkit.NewTestKit(t, store)
+					t.Cleanup(tk.Session().Close)
+					tk.MustExec("use test")
+					tk.MustExec("set tidb_enable_prepared_plan_cache=on, tidb_enable_select_for_share=on")
+					tk.MustExec("prepare s from 'select /*+ USE_PLAN_CACHE() */ a.id, b.id from a join b on a.id=b.id where a.id>? " + clause + " of a'")
+					tk.MustExec("set @p=0")
+					return tk
+				}
+				probe := testkit.NewTestKit(t, store)
+				t.Cleanup(probe.Session().Close)
+				probe.MustExec("use test")
+				checkScope := func(reader *testkit.TestKit, cacheHit bool) {
+					t.Helper()
+					reader.MustExec("begin pessimistic")
+					defer reader.MustExec("rollback")
+					reader.MustQueryWithContext(ctx, "execute s using @p").Check(testkit.Rows("1 1"))
+					require.Equal(t, cacheHit, reader.Session().GetSessionVars().FoundInPlanCache)
+					probe.MustExec("begin pessimistic")
+					defer probe.MustExec("rollback")
+					probe.MustQuery("select id from b where id=1 for update nowait").Check(testkit.Rows("1"))
+					probe.MustGetErrCode("select id from a where id=1 for update nowait", mysql.ErrLockAcquireFailAndNoWaitSet)
+				}
+				reader := newReader()
+				checkScope(reader, false)
+				checkScope(reader, true)
+				if instance {
+					checkScope(newReader(), true)
+				}
+			})
+		}
+	}
 }
 
 func TestInstancePlanCacheAcrossSession(t *testing.T) {

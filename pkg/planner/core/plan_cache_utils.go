@@ -454,6 +454,7 @@ type PlanCacheValue struct {
 	paramTypes          []*types.FieldType           // read-only, all parameters' types, different parameters may share same plan
 	stmtHints           *hint.StmtHints              // read-only, hints which set session variables
 	maskingPolicyChecks []stmtctx.MaskingPolicyCheck // immutable source-column authorization checks
+	lockTableIDs        map[int64]struct{}           // immutable resolved OF targets
 }
 
 // CloneForInstancePlanCache clones a PlanCacheValue for instance plan cache.
@@ -509,6 +510,7 @@ func (v *PlanCacheValue) MemoryUsage() (sum int64) {
 	}
 
 	sum += size.SizeOfSlice + int64(cap(v.maskingPolicyChecks))*(size.SizeOfInt64*4)
+	sum += size.SizeOfMap + int64(len(v.lockTableIDs))*size.SizeOfInt64
 	for _, name := range v.OutputColumns {
 		sum += name.MemoryUsage()
 	}

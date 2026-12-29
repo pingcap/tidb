@@ -16,6 +16,7 @@ package core
 
 import (
 	"context"
+	"maps"
 	"math"
 	"slices"
 
@@ -384,6 +385,15 @@ func adjustCachedPlan(ctx context.Context, sctx sessionctx.Context, cachedVal *P
 	if !RebuildPlan4CachedPlan(cachedVal.Plan) {
 		return nil, nil, false, nil
 	}
+	// The statement context clears its lock targets between executions. Keep
+	// the cached set immutable so every session can restore the same scope.
+	clear(stmtCtx.LockTableIDs)
+	if len(cachedVal.lockTableIDs) > 0 {
+		if stmtCtx.LockTableIDs == nil {
+			stmtCtx.LockTableIDs = make(map[int64]struct{}, len(cachedVal.lockTableIDs))
+		}
+		maps.Copy(stmtCtx.LockTableIDs, cachedVal.lockTableIDs)
+	}
 	sessVars.FoundInPlanCache = true
 	if len(bindSQL) > 0 { // We're using binding, set this to true.
 		sessVars.FoundInBinding = true
@@ -435,6 +445,9 @@ func generateNewPlan(ctx context.Context, sctx sessionctx.Context, isNonPrepared
 	// put this plan into the plan cache.
 	if stmtCtx.UseCache() {
 		cached := NewPlanCacheValue(p, names, paramTypes, &stmtCtx.StmtHints)
+		if len(stmtCtx.LockTableIDs) > 0 {
+			cached.lockTableIDs = maps.Clone(stmtCtx.LockTableIDs)
+		}
 		cached.maskingPolicyChecks = slices.Clone(stmtCtx.MaskingPolicyChecks)
 		stmt.NormalizedPlan, stmt.PlanDigest = NormalizePlan(p)
 		stmtCtx.SetPlan(p)
