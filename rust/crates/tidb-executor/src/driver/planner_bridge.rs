@@ -173,7 +173,7 @@ fn default_evaluator_using<'a>(
                 format!("Table '{database}.{table}' doesn't exist"),
             ))
         })?;
-        let meta = super::dml::column_metadata(entry)
+        let meta = super::dml::stored_column_metadata(entry)
             .into_iter()
             .find(|meta| meta.name.original().go_lower_eq(column))
             .ok_or_else(|| {

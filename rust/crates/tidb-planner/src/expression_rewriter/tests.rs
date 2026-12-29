@@ -53,10 +53,6 @@ fn name(table: &str, column: &str) -> FieldName {
     })
 }
 
-fn qualified(table: &str, column: &str) -> QualifiedColumnName {
-    QualifiedColumnName::new("", table, column)
-}
-
 struct Fixture {
     plan_ids: PlanIdAllocator,
     column_ids: ColumnIdAllocator,
@@ -777,91 +773,6 @@ fn mismatched_row_widths_are_refused() {
     );
 }
 
-// ***** correlated column resolution *****
-
-#[test]
-fn a_name_the_inner_block_resolves_is_a_plain_column() {
-    let f = Fixture::new();
-    let mut er = f.rewriter(RewriterSessionFlags::default());
-    er.schema = Some(Schema::new(vec![col(2)]));
-    er.names = vec![name("s", "b")];
-    er.plan_ctx.outer_schemas = vec![std::sync::Arc::new(Schema::new(vec![col(1)]))];
-    er.plan_ctx.outer_names = vec![std::sync::Arc::new(vec![name("t", "a")])];
-    er.to_column(&f.inner(), &qualified("s", "b"))
-        .expect("resolve");
-    let Expression::Column(column) = &er.ctx_stack[0] else {
-        panic!("expected a plain column");
-    };
-    assert_eq!(column.unique_id, 2);
-}
-
-#[test]
-fn a_name_only_an_outer_block_resolves_becomes_a_correlated_column() {
-    let f = Fixture::new();
-    let mut er = f.rewriter(RewriterSessionFlags::default());
-    er.schema = Some(Schema::new(vec![col(2)]));
-    er.names = vec![name("s", "b")];
-    er.plan_ctx.outer_schemas = vec![std::sync::Arc::new(Schema::new(vec![col(1)]))];
-    er.plan_ctx.outer_names = vec![std::sync::Arc::new(vec![name("t", "a")])];
-    er.to_column(&f.inner(), &qualified("t", "a"))
-        .expect("resolve");
-    let Expression::CorrelatedColumn(cor) = &er.ctx_stack[0] else {
-        panic!("expected a correlated column");
-    };
-    assert_eq!(cor.column.unique_id, 1);
-}
-
-#[test]
-fn the_innermost_enclosing_block_wins() {
-    let f = Fixture::new();
-    let mut er = f.rewriter(RewriterSessionFlags::default());
-    er.schema = Some(Schema::new(vec![col(9)]));
-    er.names = vec![name("u", "z")];
-    // Two enclosing blocks both name `t.a`; Go walks outerSchemas backwards,
-    // so the innermost one (last) resolves it.
-    er.plan_ctx.outer_schemas = vec![std::sync::Arc::new(Schema::new(vec![col(1)])), std::sync::Arc::new(Schema::new(vec![col(5)]))];
-    er.plan_ctx.outer_names = vec![std::sync::Arc::new(vec![name("t", "a")]), std::sync::Arc::new(vec![name("t", "a")])];
-    er.to_column(&f.inner(), &qualified("t", "a"))
-        .expect("resolve");
-    let Expression::CorrelatedColumn(cor) = &er.ctx_stack[0] else {
-        panic!("expected a correlated column");
-    };
-    assert_eq!(cor.column.unique_id, 5);
-}
-
-#[test]
-fn an_unresolvable_name_names_its_clause() {
-    let f = Fixture::new();
-    let mut er = f.rewriter(RewriterSessionFlags::default());
-    er.plan_ctx.cur_clause = ClauseCode::Where;
-    er.schema = Some(Schema::new(vec![col(2)]));
-    er.names = vec![name("s", "b")];
-    let err = er
-        .to_column(&f.inner(), &qualified("t", "a"))
-        .expect_err("unresolvable");
-    let RewriteError::Mysql(error) = err else {
-        panic!("{err:?}");
-    };
-    assert!(error.equal(&tidb_plannererrors::ERR_UNKNOWN_COLUMN));
-    assert_eq!(error.message, "Unknown column 't.a' in 'where clause'");
-}
-
-#[test]
-fn a_hidden_column_is_not_referenceable() {
-    let f = Fixture::new();
-    let mut er = f.rewriter(RewriterSessionFlags::default());
-    let mut hidden = col(2);
-    hidden.is_hidden = true;
-    er.schema = Some(Schema::new(vec![hidden]));
-    er.names = vec![name("s", "b")];
-    let err = er
-        .to_column(&f.inner(), &qualified("s", "b"))
-        .expect_err("hidden");
-    assert!(
-        matches!(&err, RewriteError::Mysql(error) if error.equal(&tidb_plannererrors::ERR_UNKNOWN_COLUMN))
-    );
-}
-
 // ***** correlated-column extraction *****
 
 #[test]
@@ -972,37 +883,6 @@ fn expr_not_null_reads_the_flag_and_the_constant_value() {
 }
 
 #[test]
-fn redundant_remap_applies_only_to_where_and_having_outside_dml() {
-    let mut redundant = name("t", "a");
-    redundant.redundant = true;
-    assert!(should_remap_redundant_base_column(
-        false,
-        ClauseCode::Where,
-        &redundant
-    ));
-    assert!(should_remap_redundant_base_column(
-        false,
-        ClauseCode::Having,
-        &redundant
-    ));
-    assert!(!should_remap_redundant_base_column(
-        false,
-        ClauseCode::FieldList,
-        &redundant
-    ));
-    assert!(!should_remap_redundant_base_column(
-        true,
-        ClauseCode::Where,
-        &redundant
-    ));
-    assert!(!should_remap_redundant_base_column(
-        false,
-        ClauseCode::Where,
-        &name("t", "a")
-    ));
-}
-
-#[test]
 fn the_ctx_stack_pops_names_with_expressions() {
     let f = Fixture::new();
     let mut er = f.rewriter(RewriterSessionFlags::default());
@@ -1012,22 +892,6 @@ fn the_ctx_stack_pops_names_with_expressions() {
     er.ctx_stack_pop(1);
     assert_eq!(er.ctx_stack_len(), 1);
     assert_eq!(er.ctx_name_stk.len(), 1);
-}
-
-#[test]
-fn a_childless_unary_chain_panics_when_resolving_a_natural_join_name_like_go() {
-    let _fixture = Fixture::new();
-    let plan = LogicalPlan::Selection(Box::new(LogicalSelection::new(
-        tidb_planner_core_operator_logicalop::BaseLogicalPlan::with_id(1, LogicalSelection::TYPE, 0),
-        Vec::new(),
-    )));
-
-    // Go indexes `p.Children()[0]` for the unary wrappers
-    // (`expression_rewriter.go:3171`).
-    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        find_field_name_from_natural_using_join(&plan, &qualified("t", "a"))
-    }))
-    .is_err());
 }
 
 #[test]

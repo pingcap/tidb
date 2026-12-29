@@ -1362,13 +1362,27 @@ impl LogicalPlan {
     }
 
     /// Go `SetChildren(...)` (`<16th>`).
+    ///
+    /// Go's `LogicalMaxOneRow.Schema()` computes the child's schema with every
+    /// column nullable at each call; here it is computed when the child is
+    /// installed, which every rewrite of the child does.
     pub fn set_children(&mut self, children: Vec<Self>) {
         self.base_mut().set_children(children);
+        self.refresh_max_one_row_schema();
     }
 
     /// Go `SetChild(i, child)` (`<17th>`); returns the replaced child.
     pub fn set_child(&mut self, i: usize, child: Self) -> Option<Self> {
-        self.base_mut().set_child(i, child)
+        let replaced = self.base_mut().set_child(i, child);
+        self.refresh_max_one_row_schema();
+        replaced
+    }
+
+    fn refresh_max_one_row_schema(&mut self) {
+        if let Self::MaxOneRow(op) = self {
+            let schema = op.base.children().first().and_then(Self::schema).map(LogicalMaxOneRow::schema);
+            op.base.base.set_schema(schema);
+        }
     }
 
     /// Go `RollBackTaskMap(TS)` (`<18th>`).

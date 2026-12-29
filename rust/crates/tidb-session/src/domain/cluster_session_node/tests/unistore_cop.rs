@@ -140,6 +140,7 @@ mod fix_a62;
 mod fix_a63;
 mod fix_a64;
 mod fix_a65;
+mod fix_a66;
 mod schema_diffs;
 mod ddl_reorg_errors;
 mod executor_logs;

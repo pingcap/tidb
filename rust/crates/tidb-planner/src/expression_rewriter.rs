@@ -124,7 +124,7 @@
 //! and `popExistsSubPlan`.
 
 use tidb_planner_core_base::ColumnIdAllocator;
-use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags, QualifiedColumnName};
+use tidb_datatype::{FieldName, FieldType, FieldTypeCode, FieldTypeFlags};
 use tidb_expression_aggregation::AggFuncDesc;
 use tidb_expr::column::{Column, CorrelatedColumn};
 use tidb_expr::constant::Constant;
@@ -135,7 +135,6 @@ use tidb_expr::expr_util::normal_form::split_cnf_items;
 use tidb_expr::expr_util::predicates::{get_func_arg, get_row_len, is_immutable_func};
 use tidb_expr::expr_util::substitute::SubstituteOptions;
 use tidb_expr::expression::Expression;
-use tidb_expr::find_field_name;
 use tidb_expr::schema::{merge_schema, Schema};
 use tidb_expr::simple_expr::{column_refs, compose_cnf_condition, compose_dnf_condition};
 use tidb_exprctx::Columns;
@@ -353,9 +352,6 @@ pub struct ExprRewriterPlanCtx {
     pub outer_schemas: Vec<std::sync::Arc<Schema>>,
     /// Go `PlanBuilder.outerNames`, index-parallel to `outer_schemas`.
     pub outer_names: Vec<std::sync::Arc<Vec<FieldName>>>,
-    /// Go `PlanBuilder.inUpdateStmt || b.inDeleteStmt`, read only by
-    /// [`should_remap_redundant_base_column`].
-    pub in_dml_stmt: bool,
     /// Go `PlanBuilder.buildingCTE`.
     pub building_cte: bool,
 }
@@ -1970,130 +1966,6 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         Ok(ScalarSubqueryOutcome::Applied(plan))
     }
 
-    /// Go `toColumn(v)` (`expression_rewriter.go:3083`): resolve a column name
-    /// against the CURRENT block, then against a `USING`/`NATURAL` join's full
-    /// schema, then against each enclosing block OUTWARDS.
-    ///
-    /// The last step is what makes a subquery correlated: a name the inner
-    /// block cannot resolve but an enclosing one can becomes a
-    /// [`CorrelatedColumn`] over the OUTER schema's column, and the apply that
-    /// wraps the subquery is what later binds it.
-    ///
-    /// `plan` is `planCtx.plan`, needed only for the natural-join lookups.
-    ///
-    /// # Errors
-    ///
-    /// `ErrAmbiguous` when the name matches twice in one scope,
-    /// `ErrUnknownColumn` when no scope resolves it or the match
-    /// is a hidden column.
-    pub fn to_column(
-        &mut self,
-        plan: &LogicalPlan,
-        v: &QualifiedColumnName,
-    ) -> Result<(), RewriteError> {
-        let clause = self.clause();
-        let idx = find_field_name(&self.names, v).map_err(|_| {
-            RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    v.column.original.as_str().into(),
-                    ClauseCode::FieldList.message().into(),
-                ]),
-            ))
-        })?;
-        if let Some(idx) = idx {
-            let schema = self.schema.as_ref().ok_or(RewriteError::MissingSchema)?;
-            let column = schema.columns[idx].clone();
-            let name = self.names[idx].clone();
-            if column.is_hidden {
-                return Err(RewriteError::Mysql(
-                    tidb_terror::MysqlError::from_terror(
-                        &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(
-                            &[
-                                v.column.original.as_str().into(),
-                                clause.message().into(),
-                            ],
-                        ),
-                    ),
-                ));
-            }
-            let (column, name) = self.remap_redundant(plan, clause, column, name);
-            self.ctx_stack_append(Expression::Column(column), name);
-            return Ok(());
-        }
-
-        if let Some((col, name)) = find_field_name_from_natural_using_join(plan, v)? {
-            let (column, name) = self.remap_redundant(plan, clause, col.clone(), name.clone());
-            self.ctx_stack_append(Expression::Column(column), name);
-            return Ok(());
-        }
-
-        // Go walks `outerSchemas` from the INNERMOST enclosing block outwards.
-        for i in (0..self.plan_ctx.outer_schemas.len()).rev() {
-            let outer_names = &self.plan_ctx.outer_names[i];
-            let idx = find_field_name(outer_names, v).map_err(|_| {
-                RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
-                    &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                        v.column.original.as_str().into(),
-                        ClauseCode::FieldList.message().into(),
-                    ]),
-                ))
-            })?;
-            if let Some(idx) = idx {
-                let column = self.plan_ctx.outer_schemas[i].columns[idx].clone();
-                let name = outer_names[idx].clone();
-                self.ctx_stack_append(
-                    Expression::CorrelatedColumn(CorrelatedColumn::new(column)),
-                    name,
-                );
-                return Ok(());
-            }
-        }
-        // Go `toColumn`: a qualified name the union's output does not carry
-        // names a table of one of its SELECTs.
-        if matches!(plan, LogicalPlan::UnionAll(_)) && !v.table.original.is_empty() {
-            return Err(RewriteError::Mysql(tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_TABLENAME_NOT_ALLOWED_HERE.gen_with_stack_by_args(&[
-                    v.table.original.as_str().into(),
-                    "SELECT".into(),
-                    clause.message().into(),
-                ]),
-            )));
-        }
-        let clause = if clause == ClauseCode::GlobalOrderBy {
-            ClauseCode::OrderBy
-        } else {
-            clause
-        };
-        Err(RewriteError::Mysql(
-            tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_UNKNOWN_COLUMN.gen_with_stack_by_args(&[
-                    v.display_name().as_str().into(),
-                    clause.message().into(),
-                ]),
-            ),
-        ))
-    }
-
-    fn remap_redundant(
-        &self,
-        plan: &LogicalPlan,
-        clause: ClauseCode,
-        column: Column,
-        name: FieldName,
-    ) -> (Column, FieldName) {
-        if !should_remap_redundant_base_column(self.plan_ctx.in_dml_stmt, clause, &name) {
-            return (column, name);
-        }
-        // Go: `JOIN ... USING`/`NATURAL` keeps the redundant side in FullSchema
-        // for name resolution, but the executable join only outputs the
-        // canonical column, so carrying the redundant one further would fail
-        // `ResolveIndices` later.
-        match resolve_redundant_column_from_natural_using_join_plan(plan, &column) {
-            Some((mapped_col, mapped_name)) => (mapped_col.clone(), mapped_name.clone()),
-            None => (column, name),
-        }
-    }
-
     /// Go's repeated `er.ctxStackAppend(plan.Schema().Columns[len-1],
     /// plan.OutputNames()[len-1])`: the aux column a left-outer-semi apply or
     /// a quantifier projection appended.
@@ -2547,147 +2419,6 @@ pub fn pop_exists_sub_plan(mut plan: LogicalPlan, plan_ids: &PlanIdAllocator) ->
             _ => return plan,
         }
     }
-}
-
-/// Go `shouldRemapRedundantBaseColumn(planCtx, clause, name)`
-/// (`expression_rewriter.go:3068`).
-#[must_use]
-pub fn should_remap_redundant_base_column(
-    in_dml_stmt: bool,
-    clause: ClauseCode,
-    name: &FieldName,
-) -> bool {
-    if clause != ClauseCode::Where && clause != ClauseCode::Having {
-        return false;
-    }
-    // Go: UPDATE/DELETE build the JOIN schema in merged (non-coalesced) order,
-    // so the coalesced remap does not apply there.
-    if in_dml_stmt {
-        return false;
-    }
-    name.redundant && !name.names.original_table.lower.is_empty()
-}
-
-/// Go `findFieldNameFromNaturalUsingJoin(p, v)`
-/// (`expression_rewriter.go:3168`): resolve a name against a `USING`/`NATURAL`
-/// join's FULL schema, which keeps the redundant side name resolution needs.
-///
-/// Go recurses through the identity-preserving unary operators; this loops.
-///
-/// # Errors
-///
-/// `ErrAmbiguous` when the full name slice matches twice.
-pub fn find_field_name_from_natural_using_join<'p>(
-    plan: &'p LogicalPlan,
-    column: &QualifiedColumnName,
-) -> Result<Option<(&'p Column, &'p FieldName)>, RewriteError> {
-    let mut node = plan;
-    loop {
-        match node {
-            LogicalPlan::Limit(_)
-            | LogicalPlan::Selection(_)
-            | LogicalPlan::TopN(_)
-            | LogicalPlan::Sort(_)
-            // Go indexes `p.Children()[0]` for these unary wrappers
-            // (`expression_rewriter.go:3171`).
-            | LogicalPlan::MaxOneRow(_) => node = &node.children()[0],
-            LogicalPlan::Join(join) => {
-                return lookup_full_names(join.full_schema.as_ref(), &join.full_names, column);
-            }
-            LogicalPlan::Apply(apply) => {
-                // Go: an apply with no FullSchema is a transparent wrapper, so
-                // resolution continues into the OUTER (left) child — indexed
-                // directly (`expression_rewriter.go:3189`).
-                if apply.join.full_schema.is_none() {
-                    node = &node.children()[0];
-                } else {
-                    return lookup_full_names(
-                        apply.join.full_schema.as_ref(),
-                        &apply.join.full_names,
-                        column,
-                    );
-                }
-            }
-            _ => return Ok(None),
-        }
-    }
-}
-
-fn lookup_full_names<'p>(
-    full_schema: Option<&'p Schema>,
-    full_names: &'p [FieldName],
-    column: &QualifiedColumnName,
-) -> Result<Option<(&'p Column, &'p FieldName)>, RewriteError> {
-    let Some(schema) = full_schema else {
-        return Ok(None);
-    };
-    match find_field_name(full_names, column) {
-        Err(_) => Err(RewriteError::Mysql(
-            tidb_terror::MysqlError::from_terror(
-                &tidb_plannererrors::ERR_AMBIGUOUS.gen_with_stack_by_args(&[
-                    column.column.original.as_str().into(),
-                    ClauseCode::FieldList.message().into(),
-                ]),
-            ),
-        )),
-        Ok(Some(idx)) => Ok(Some((&schema.columns[idx], &full_names[idx]))),
-        Ok(None) => Ok(None),
-    }
-}
-
-/// Go `resolveRedundantColumnFromNaturalUsingJoinPlan(p, col)`
-/// (`expression_rewriter.go:3200`): map a redundant `USING`/`NATURAL` column
-/// to the canonical output column the executable join actually produces.
-///
-/// Only an INNER join defines the mapping; when a join contains the column but
-/// has no mapping for it, the walk continues into its children, so a nested
-/// join can still answer. Go recurses; this walks an explicit stack.
-#[must_use]
-pub fn resolve_redundant_column_from_natural_using_join_plan<'p>(
-    plan: &'p LogicalPlan,
-    col: &Column,
-) -> Option<(&'p Column, &'p FieldName)> {
-    let mut stack = vec![plan];
-    while let Some(node) = stack.pop() {
-        match node {
-            LogicalPlan::Limit(_)
-            | LogicalPlan::Selection(_)
-            | LogicalPlan::TopN(_)
-            | LogicalPlan::Sort(_)
-            | LogicalPlan::MaxOneRow(_) => {
-                // These preserve their child's column identity.
-                stack.extend(node.children().first());
-            }
-            LogicalPlan::Join(join) => {
-                if let Some(found) = resolve_in_join(node, join, col) {
-                    return Some(found);
-                }
-                stack.extend(node.children().iter());
-            }
-            LogicalPlan::Apply(apply) => {
-                if let Some(found) = resolve_in_join(node, &apply.join, col) {
-                    return Some(found);
-                }
-                stack.extend(node.children().iter());
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn resolve_in_join<'p>(
-    node: &'p LogicalPlan,
-    join: &LogicalJoin,
-    col: &Column,
-) -> Option<(&'p Column, &'p FieldName)> {
-    let full_schema = join.full_schema.as_ref()?;
-    if !full_schema.contains(col) {
-        return None;
-    }
-    let self_schema = node.schema()?;
-    let (column, name) = join.resolve_redundant_column(col, self_schema, node.output_names())?;
-    Some((column, name?))
 }
 
 pub mod leave;

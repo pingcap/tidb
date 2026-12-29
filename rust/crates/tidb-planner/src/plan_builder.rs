@@ -1047,6 +1047,9 @@ pub struct PlanScopeResolver<'a> {
     /// Go `evalDefaultExprWithPlanCtx` for a `DEFAULT(column)` leaf, bound by
     /// the builder that owns the name scopes and the catalog hook.
     default_lookup: Option<&'a dyn Fn(&[tidb_ast::Name]) -> Result<Expression, EvalError>>,
+    /// The plan whose joins remap a redundant base-table column to their
+    /// output, when Go `shouldRemapRedundantBaseColumn` asks for it.
+    remap_plan: Option<&'a LogicalPlan>,
     /// Go `insertPlan.Schema4OnDuplicate`'s target half, which `VALUES(col)`
     /// resolves instead of the current scope.
     values_scope: Option<(usize, &'a Schema, &'a [FieldName])>,
@@ -1151,6 +1154,7 @@ impl<'a> PlanScopeResolver<'a> {
             state_writes: None,
             allow_build_cast_array: false,
             default_lookup: None,
+            remap_plan: None,
             values_scope: None,
             match_against_scope: None,
         }
@@ -1194,6 +1198,7 @@ impl<'a> PlanScopeResolver<'a> {
             state_writes: None,
             allow_build_cast_array: false,
             default_lookup: None,
+            remap_plan: None,
             values_scope: None,
             match_against_scope: None,
         }
@@ -1464,6 +1469,41 @@ pub(crate) fn partition_name_matches(definition: &str, written: &str) -> bool {
     )
 }
 
+/// Go `shouldRemapRedundantBaseColumn`'s test of the name.
+fn is_redundant_base_column(name: &FieldName) -> bool {
+    name.redundant && !name.names.original_table.lower.is_empty()
+}
+
+/// Go `resolveRedundantColumnFromNaturalUsingJoinPlan(p, col)`
+/// (`expression_rewriter.go`): the output column a redundant
+/// `USING`/`NATURAL` column is merged into.
+///
+/// When a join contains the column but has no mapping for it, the walk
+/// continues into its children, so a nested join can still answer.
+fn resolve_redundant_column_from_natural_using_join_plan<'p>(plan: &'p LogicalPlan, col: &Column) -> Option<&'p Column> {
+    let join = match plan {
+        // These preserve their child's column identity.
+        LogicalPlan::Limit(_)
+        | LogicalPlan::Selection(_)
+        | LogicalPlan::TopN(_)
+        | LogicalPlan::Sort(_)
+        | LogicalPlan::MaxOneRow(_) => {
+            return resolve_redundant_column_from_natural_using_join_plan(plan.children().first()?, col);
+        }
+        LogicalPlan::Join(join) => join,
+        LogicalPlan::Apply(apply) => &apply.join,
+        _ => return None,
+    };
+    if join.full_schema.as_ref().is_some_and(|schema| schema.contains(col)) {
+        if let Some((column, _)) = join.resolve_redundant_column(col, plan.schema()?, plan.output_names()) {
+            return Some(column);
+        }
+    }
+    plan.children()
+        .iter()
+        .find_map(|child| resolve_redundant_column_from_natural_using_join_plan(child, col))
+}
+
 impl PlanScopeResolver<'_> {
     /// Go `clauseMsg[er.clause()]`, a global ORDER clause reported as the
     /// ORDER clause.
@@ -1476,7 +1516,7 @@ impl PlanScopeResolver<'_> {
     }
 
     /// The column of this rewrite's own scope that `path` names.
-    fn scope_column(&self, path: &[tidb_ast::Name]) -> Result<Option<Column>, AmbiguousName> {
+    fn scope_column(&self, path: &[tidb_ast::Name]) -> Result<Option<(Column, Option<&FieldName>)>, AmbiguousName> {
         // A marker is checked FIRST: a producing pass put it there in place of
         // a node this scope's names know nothing about.
         if let [name] = path {
@@ -1493,7 +1533,7 @@ impl PlanScopeResolver<'_> {
                         // row position Go's `Column.Index` carries.
                         column.index = marker.index as i64;
                     }
-                    return Ok(Some(column));
+                    return Ok(Some((column, None)));
                 }
                 // Rule 6 / the collision note: an undecodable-to-a-column
                 // marker falls through to ordinary name resolution.
@@ -1505,19 +1545,19 @@ impl PlanScopeResolver<'_> {
         // multi-table UPDATE/DELETE merged schema).
         let full = self.full_schema.zip(self.full_names);
         let found = match full.filter(|(_, names)| names.len() == self.names.len()) {
-            Some((schema, names)) => self.find_field_name(names, path, true)?.map(|index| (schema, index)),
+            Some((schema, names)) => self.find_field_name(names, path, true)?.map(|index| (schema, names, index)),
             None => match (self.find_field_name(self.names, path, true)?, full) {
-                (Some(index), _) => Some((self.schema, index)),
+                (Some(index), _) => Some((self.schema, self.names, index)),
                 (None, Some((schema, names))) => {
-                    self.find_field_name(names, path, false)?.map(|index| (schema, index))
+                    self.find_field_name(names, path, false)?.map(|index| (schema, names, index))
                 }
                 (None, None) => None,
             },
         };
-        let Some((schema, index)) = found else { return Ok(None) };
+        let Some((schema, names, index)) = found else { return Ok(None) };
         Ok(schema.columns.get(index).cloned().map(|mut column| {
             column.index = index as i64;
-            column
+            (column, names.get(index))
         }))
     }
 }
@@ -1545,7 +1585,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
                     Some(column)
                 })
             }
-            None => self.scope_column(path),
+            None => self.scope_column(path).map(|found| found.map(|(column, _)| column)),
         };
         // Go: `v.Name`, the name without its qualifier.
         let column = column.map_err(|AmbiguousName| {
@@ -1688,7 +1728,7 @@ impl ColumnResolver for PlanScopeResolver<'_> {
     }
 
     fn resolve_column(&self, path: &[tidb_ast::Name]) -> Option<Column> {
-        self.scope_column(path).ok().flatten().filter(|column| !column.is_hidden)
+        self.scope_column(path).ok().flatten().map(|(column, _)| column).filter(|column| !column.is_hidden)
     }
 
     fn resolve_expression(&self, path: &[tidb_ast::Name]) -> Result<Option<Expression>, EvalError> {
@@ -1715,10 +1755,18 @@ impl ColumnResolver for PlanScopeResolver<'_> {
         let ambiguous = |AmbiguousName| {
             EvalError::Conversion(ambiguous_column(path.last().map_or("", |name| name.as_str())))
         };
-        if let Some(column) = self.scope_column(path).map_err(ambiguous)? {
+        if let Some((mut column, name)) = self.scope_column(path).map_err(ambiguous)? {
             if column.is_hidden {
                 let name = path.last().map_or_else(String::new, |name| name.to_string());
                 return Err(EvalError::UnknownColumnInClause(name, self.reported_clause()));
+            }
+            // JOIN ... USING/NATURAL keeps the redundant side in FullSchema for
+            // name resolution, but the join only outputs the canonical column.
+            if let Some(plan) = self.remap_plan.filter(|_| name.is_some_and(is_redundant_base_column)) {
+                if let Some(mapped) = resolve_redundant_column_from_natural_using_join_plan(plan, &column) {
+                    column = mapped.clone();
+                    column.index = self.schema.column_index(&column) as i64;
+                }
             }
             return Ok(Some(Expression::Column(column)));
         }
@@ -2246,7 +2294,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             outer_schemas: self.outer_schemas.clone(),
             outer_names: self.outer_names.clone(),
             // Go `inUpdateStmt || inDeleteStmt`.
-            in_dml_stmt: self.in_update_or_delete_stmt,
             building_cte: self.building_cte,
         }
     }
@@ -2282,7 +2329,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         names: &[FieldName],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<Expression, PlanError> {
-        self.rewrite_scalar_with_scope(expr, schema, names, None, None, markers)
+        self.rewrite_scalar_with_scope(expr, schema, names, None, markers)
     }
 
     /// `rewrite_scalar` with the current plan's optional `FullSchema` pair,
@@ -2319,10 +2366,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             }
         };
         let names = plan.output_names();
-        let full = from::natural_using_join_full_schema(plan);
-        let (full_schema, full_names) = full
-            .map(|(schema, names)| (Some(schema), Some(names)))
-            .unwrap_or((None, None));
         let over_union_all = self
             .rewriting_over_union_all
             .replace(matches!(plan, LogicalPlan::UnionAll(_)));
@@ -2330,8 +2373,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             expr,
             schema,
             names,
-            full_schema,
-            full_names,
+            Some(plan),
             markers,
         );
         self.rewriting_over_union_all.set(over_union_all);
@@ -2374,8 +2416,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         expr: &Expr,
         schema: &Schema,
         names: &[FieldName],
-        full_schema: Option<&Schema>,
-        full_names: Option<&[FieldName]>,
+        plan: Option<&LogicalPlan>,
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
     ) -> Result<Expression, PlanError> {
         let mut resolver = PlanScopeResolver::with_outer_scopes(
@@ -2424,10 +2465,15 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             }
             None => resolver,
         };
-        let resolver = match (full_schema, full_names) {
-            (Some(schema), Some(names)) => resolver.with_full_scope(schema, names),
-            _ => resolver,
+        let mut resolver = match plan.and_then(from::natural_using_join_full_schema) {
+            Some((schema, names)) => resolver.with_full_scope(schema, names),
+            None => resolver,
         };
+        // Go `shouldRemapRedundantBaseColumn`: UPDATE/DELETE build the join's
+        // schema in merged (non-coalesced) order.
+        resolver.remap_plan = plan.filter(|_| {
+            matches!(self.cur_clause, ClauseCode::Where | ClauseCode::Having) && !self.in_update_or_delete_stmt
+        });
         // Valid window calls have already become output-column markers.
         // The walker stops at subqueries, whose window maps belong to their
         // own query block (Go expression_rewriter.go's windowMap lookup).

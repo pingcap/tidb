@@ -1,0 +1,71 @@
+## a_filter_reads_a_merged_join_column_as_the_output_column
+create table t1 (id bigint primary key, left_v bigint not null)
+create table t3 (id bigint primary key, right_v bigint not null)
+create table t4 (id bigint primary key, right_v bigint not null, flag tinyint not null)
+insert into t1 values (10, 93)
+insert into t3 values (10, 749), (20, 749), (30, 1000)
+insert into t4 values (10, 749, 1), (20, 749, 0), (30, 1000, 1)
+explain format='plan_tree' select t1.id from t1 join t3 using(id) where t3.id >= 10 and t3.id <= 20 and t1.left_v = 93
+=> RS     └─TableRangeScan|cop[tikv]|table:t1|range:[10,20], keep order:true, stats:pseudo;  └─Selection|cop[tikv]||eq(test.t1.left_v, 93);MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id;│ └─TableRangeScan|cop[tikv]|table:t3|range:[10,20], keep order:true, stats:pseudo;└─TableReader(Probe)|root||data:Selection;├─TableReader(Build)|root||data:TableRangeScan
+select t1.id from t1 join t3 using(id) where t3.id >= 10 and t3.id <= 20 and t1.left_v = 93
+=> RS 10
+explain format='plan_tree' select t1.id from t1 join t3 using(id) join t4 on t4.id = t1.id where t3.id >= 10 and t3.id <= 20 and t1.left_v = 93 and t4.flag = 1
+=> RS       └─TableRangeScan|cop[tikv]|table:t1|range:[10,20], keep order:true, stats:pseudo;    └─Selection|cop[tikv]||eq(test.t1.left_v, 93);  │   └─TableRangeScan|cop[tikv]|table:t4|range:[10,20], keep order:true, stats:pseudo;  │ └─Selection|cop[tikv]||eq(test.t4.flag, 1);  └─TableReader(Probe)|root||data:Selection;  ├─TableReader(Build)|root||data:Selection;MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id;│ └─TableRangeScan|cop[tikv]|table:t3|range:[10,20], keep order:true, stats:pseudo;└─MergeJoin(Probe)|root||inner join, left key:test.t1.id, right key:test.t4.id;├─TableReader(Build)|root||data:TableRangeScan
+select t1.id from t1 join t3 using(id) join t4 on t4.id = t1.id where t3.id >= 10 and t3.id <= 20 and t1.left_v = 93 and t4.flag = 1
+=> RS 10
+explain format='plan_tree' select id from t1 join t3 using(id) group by id having t3.id = 10
+=> RS MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id;└─Point_Get(Probe)|root|table:t1|handle:10;├─Point_Get(Build)|root|table:t3|handle:10
+select id from t1 join t3 using(id) group by id having t3.id = 10
+=> RS 10
+explain format='plan_tree' select t1.id from t1 join t3 using(id) where t3.id + 1 = 11 order by t3.id
+=> RS     └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;  └─Selection|cop[tikv]||eq(plus(test.t1.id, 1), 11);MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id;│   └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;│ └─Selection|cop[tikv]||eq(plus(test.t3.id, 1), 11);└─TableReader(Probe)|root||data:Selection;├─TableReader(Build)|root||data:Selection
+select t1.id from t1 join t3 using(id) where t3.id = 10 order by t3.id
+=> RS 10
+explain format='plan_tree' select id as t0_id from t1 join t3 using(id) where (((t3.right_v = 749) and (t3.id = 10)) and (t1.left_v = 93)) and (t3.right_v = all (select t3.right_v from t3 where t3.right_v = 749))
+=> RS     └─Point_Get|root|table:t1|handle:10;  │ └─Point_Get|root|table:t3|handle:10;  └─Selection(Probe)|root||eq(test.t1.left_v, 93);  ├─Selection(Build)|root||eq(test.t3.right_v, 749);HashJoin|root||CARTESIAN semi join, left side:MergeJoin;│       └─TableFullScan|cop[tikv]|table:t3|keep order:false, stats:pseudo;│     └─Selection|cop[tikv]||eq(test.t3.right_v, 749);│   └─TableReader|root||data:Selection;│ └─StreamAgg|root||funcs:max(test.t3.right_v)->Column, funcs:count(distinct test.t3.right_v)->Column, funcs:sum(0)->Column, funcs:count(1)->Column;└─MergeJoin(Probe)|root||inner join, left key:test.t1.id, right key:test.t3.id;├─Selection(Build)|root||or(and(le(Column, 1), and(eq(Column, 749), if(ne(Column, 0), NULL, 1))), eq(Column, 0))
+select id as t0_id from t1 join t3 using(id) where (((t3.right_v = 749) and (t3.id = 10)) and (t1.left_v = 93)) and (t3.right_v = all (select t3.right_v from t3 where t3.right_v = 749))
+=> RS 10
+explain format='plan_tree' select id from t1 join t3 using(id) where t3.id + t1.id > 3 and t3.right_v in (select right_v from t4 where t4.id = t3.id)
+=> RS     └─TableRangeScan|cop[tikv]|table:t1|range: decided by [test.t3.id], keep order:false, stats:pseudo;  └─Selection|cop[tikv]||gt(plus(test.t1.id, test.t1.id), 3);IndexJoin|root||inner join, inner:TableReader, outer key:test.t3.id, inner key:test.t1.id, equal cond:eq(test.t3.id, test.t1.id);│     └─TableFullScan|cop[tikv]|table:t3|keep order:false, stats:pseudo;│   └─Selection|cop[tikv]||gt(plus(test.t3.id, test.t3.id), 3);│ │   └─TableRangeScan|cop[tikv]|table:t4|range: decided by [eq(test.t4.id, test.t3.id)], keep order:false, stats:pseudo;│ │ └─TableReader|root||data:TableRangeScan;│ └─TableReader(Probe)|root||data:Selection;│ ├─HashAgg(Build)|root||group by:test.t4.right_v, funcs:firstrow(test.t4.right_v)->test.t4.right_v;└─TableReader(Probe)|root||data:Selection;├─HashJoin(Build)|root||inner join, equal:[eq(test.t4.right_v, test.t3.right_v)]
+select id from t1 join t3 using(id) where t3.id + t1.id > 3 and t3.right_v in (select right_v from t4 where t4.id = t3.id)
+=> RS 
+explain format='plan_tree' select * from t1 natural join t3 where t3.id % 2 = 0 and rand() < 2
+=> RS     └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;  └─Selection|cop[tikv]||eq(mod(test.t1.id, 2), 0);MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id, other cond:lt(rand(), 2);│   └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;│ └─Selection|cop[tikv]||eq(mod(test.t3.id, 2), 0);└─TableReader(Probe)|root||data:Selection;├─TableReader(Build)|root||data:Selection
+explain format='plan_tree' select * from t1 left join t3 using(id) where t3.id % 2 = 0 or t3.id is null
+=> RS       └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;    │ └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;    └─TableReader(Probe)|root||data:TableFullScan;    ├─TableReader(Build)|root||data:TableFullScan;  └─MergeJoin|root||left outer join, left side:TableReader, left key:test.t1.id, right key:test.t3.id;Projection|root||test.t1.id, test.t1.left_v, test.t3.right_v;└─Selection|root||or(eq(mod(test.t3.id, 2), 0), isnull(test.t3.id))
+explain format='plan_tree' select * from t1 right join t3 using(id) where t1.id % 2 = 0 or t1.id is null
+=> RS       └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;    │ └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;    └─TableReader(Probe)|root||data:TableFullScan;    ├─TableReader(Build)|root||data:TableFullScan;  └─MergeJoin|root||right outer join, left side:TableReader, left key:test.t1.id, right key:test.t3.id;Projection|root||test.t3.id, test.t3.right_v, test.t1.left_v;└─Selection|root||or(eq(mod(test.t1.id, 2), 0), isnull(test.t1.id))
+explain format='plan_tree' select t3.id + 1 from t1 join t3 using(id) where t3.id + 1 > 2
+=> RS       └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;    └─Selection|cop[tikv]||gt(plus(test.t1.id, 1), 2);  │   └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;  │ └─Selection|cop[tikv]||gt(plus(test.t3.id, 1), 2);  └─TableReader(Probe)|root||data:Selection;  ├─TableReader(Build)|root||data:Selection;Projection|root||plus(test.t3.id, 1)->Column;└─MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id
+explain format='plan_tree' select /*+ merge_join(t3) */ t3.id + 1 from t1 join t3 using(id) join t4 using(id) where t4.id + t3.id > 2
+=> RS         └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;      └─Selection|cop[tikv]||gt(plus(test.t1.id, test.t1.id), 2);    │   └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;    │ └─Selection|cop[tikv]||gt(plus(test.t3.id, test.t3.id), 2);    └─TableReader(Probe)|root||data:Selection;    ├─TableReader(Build)|root||data:Selection;  │   └─TableFullScan|cop[tikv]|table:t4|keep order:true, stats:pseudo;  │ └─Selection|cop[tikv]||gt(plus(test.t4.id, test.t4.id), 2);  └─MergeJoin(Probe)|root||inner join, left key:test.t1.id, right key:test.t3.id;  ├─TableReader(Build)|root||data:Selection;Projection|root||plus(test.t3.id, 1)->Column;└─MergeJoin|root||inner join, left key:test.t1.id, right key:test.t4.id
+select t3.id + 1 from t1 join t3 using(id) join t4 using(id) where t4.id + t3.id > 2
+=> RS 11
+explain format='plan_tree' select t3.id, count(*) from t1 join t3 using(id) group by t3.id having t3.id + 1 > 2 and count(*) > 0
+=> RS           └─TableFullScan|cop[tikv]|table:t1|keep order:true, stats:pseudo;        └─Selection|cop[tikv]||gt(plus(test.t1.id, 1), 2);      │   └─TableFullScan|cop[tikv]|table:t3|keep order:true, stats:pseudo;      │ └─Selection|cop[tikv]||gt(plus(test.t3.id, 1), 2);      └─TableReader(Probe)|root||data:Selection;      ├─TableReader(Build)|root||data:Selection;    └─MergeJoin|root||inner join, left key:test.t1.id, right key:test.t3.id;  └─Projection|root||1->Column, test.t3.id;Projection|root||test.t3.id, Column;└─Selection|root||gt(Column, 0)
+## a_filter_on_a_merged_column_keeps_its_type
+create table t_mixed_l (id varchar(10) primary key, left_v int not null)
+create table t_mixed_r (id int primary key, right_v int not null)
+insert into t_mixed_l values ('01', 10), ('02', 20)
+insert into t_mixed_r values (1, 100), (2, 200)
+explain format='plan_tree' select t_mixed_r.id from t_mixed_l join t_mixed_r using(id) where t_mixed_r.id = '01a'
+=> RS     └─TableFullScan|cop[tikv]|table:t_mixed_l|keep order:false, stats:pseudo;  └─Selection|cop[tikv]||eq(cast(test.t_mixed_l.id, double BINARY), 1);HashJoin|root||CARTESIAN inner join;└─TableReader(Probe)|root||data:Selection;├─Point_Get(Build)|root|table:t_mixed_r|handle:1
+select t_mixed_r.id from t_mixed_l join t_mixed_r using(id) where t_mixed_r.id = '01a'
+=> RS 1
+select t_mixed_r.id, t_mixed_l.id from t_mixed_l join t_mixed_r using(id) where concat(t_mixed_r.id, 'x') = '1x'
+=> RS 1|01
+select t_mixed_r.id, t_mixed_l.id from t_mixed_l join t_mixed_r using(id) where concat(t_mixed_l.id, 'x') = '01x'
+=> RS 1|01
+create table t_up_l (id int primary key, a int not null)
+create table t_up_r (id int primary key)
+insert into t_up_l values (1, 2), (2, 100), (3, 300)
+insert into t_up_r values (2), (3)
+update t_up_l join t_up_r using(id) set t_up_l.a = t_up_l.a + 1000 where t_up_r.id = 2
+select id, a from t_up_l order by id
+=> RS 1|2;2|1100;3|300
+delete t_up_l from t_up_l join t_up_r using(id) where t_up_r.id = 2
+select id, a from t_up_l order by id
+=> RS 1|2;3|300
+update t_up_l right join t_up_r using(id) set t_up_l.a = t_up_l.a + 1000 where t_up_r.id = 3
+select id, a from t_up_l order by id
+=> RS 1|2;3|1300
