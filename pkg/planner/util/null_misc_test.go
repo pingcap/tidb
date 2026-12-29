@@ -232,6 +232,16 @@ func TestIsNullRejectedProofModes(t *testing.T) {
 		innerS,
 		innerS,
 	)
+	jsonContainsPathOuterDocNullableFirstPath := newNullRejectFunc(
+		t,
+		exprCtx,
+		ast.JSONContainsPath,
+		types.NewFieldType(mysql.TypeLonglong),
+		outerJSONDoc,
+		newNullRejectStringConst("one"),
+		innerS,
+		newNullRejectStringConst("$.a"),
+	)
 	jsonContainsPathNullableDoc := newNullRejectFunc(
 		t,
 		exprCtx,
@@ -467,6 +477,11 @@ func TestIsNullRejectedProofModes(t *testing.T) {
 		{
 			name:     "json_contains_path_all_paths_nullable_rejects_null",
 			expr:     jsonContainsPathOuterDocAllPathsNullable,
+			expected: true,
+		},
+		{
+			name:     "json_contains_path_nullable_first_path_rejects_null",
+			expr:     jsonContainsPathOuterDocNullableFirstPath,
 			expected: true,
 		},
 		{
