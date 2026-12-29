@@ -694,6 +694,10 @@ func appendInt64(encodedBytes, buf []byte, val int64) []byte {
 }
 
 func appendFloat64(encodedBytes, buf []byte, val float64) []byte {
+	// 0 and -0 are equal but have different bytes in memory, so encode -0 as 0.
+	if val == 0 {
+		val = 0
+	}
 	*(*float64)(unsafe.Pointer(&buf[0])) = val
 	buf = buf[:8]
 	encodedBytes = append(encodedBytes, buf...)

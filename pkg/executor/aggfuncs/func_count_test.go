@@ -17,13 +17,17 @@ package aggfuncs_test
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/dgryski/go-farm"
 	"github.com/pingcap/tidb/pkg/executor/aggfuncs"
+	"github.com/pingcap/tidb/pkg/expression"
+	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/hack"
 	"github.com/pingcap/tidb/pkg/util/mock"
 	"github.com/stretchr/testify/require"
@@ -109,6 +113,30 @@ func TestCount(t *testing.T) {
 		t.Run(fmt.Sprintf("%s_%d", test.funcName, i), func(t *testing.T) {
 			testMultiArgsAggFunc(t, mock.NewContext(), test)
 		})
+	}
+
+	// 0 and -0 are the same value for the multi-argument distinct functions.
+	ctx := mock.NewContext()
+	doubleTp := types.NewFieldType(mysql.TypeDouble)
+	args := []expression.Expression{
+		&expression.Column{RetType: doubleTp, Index: 0},
+		&expression.Column{RetType: doubleTp, Index: 1},
+	}
+	srcChk := chunk.NewChunkWithCapacity([]*types.FieldType{doubleTp, doubleTp}, 2)
+	srcChk.AppendFloat64(0, 0)
+	srcChk.AppendFloat64(1, 1)
+	srcChk.AppendFloat64(0, math.Copysign(0, -1))
+	srcChk.AppendFloat64(1, 1)
+	for _, funcName := range []string{ast.AggFuncCount, ast.AggFuncApproxCountDistinct} {
+		desc, err := aggregation.NewAggFuncDesc(ctx, funcName, args, funcName == ast.AggFuncCount)
+		require.NoError(t, err)
+		aggFunc := aggfuncs.Build(ctx, desc, 0)
+		pr, _ := aggFunc.AllocPartialResult()
+		_, err = aggFunc.UpdatePartialResult(ctx, []chunk.Row{srcChk.GetRow(0), srcChk.GetRow(1)}, pr)
+		require.NoError(t, err)
+		resultChk := chunk.NewChunkWithCapacity([]*types.FieldType{desc.RetTp}, 1)
+		require.NoError(t, aggFunc.AppendFinalResult2Chunk(ctx, pr, resultChk))
+		require.Equal(t, int64(1), resultChk.GetRow(0).GetInt64(0), funcName)
 	}
 }
 
