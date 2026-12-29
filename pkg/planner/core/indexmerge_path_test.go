@@ -523,6 +523,8 @@ func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
 		values = append(values, fmt.Sprintf("(%d,%d,%d,%d,'%s')", i, a, i, i, strings.Repeat("x", 200)))
 	}
 	tk.MustExec("insert into t values " + strings.Join(values, ","))
+	// Resolve secondary locks before the mock ANALYZE scan, which skips locked rows.
+	tk.MustQuery("select count(*) from t ignore index(ab, ac)").Check(testkit.Rows("2000"))
 	tk.MustExec("analyze table t")
 
 	// Each branch matches a single row out of the 1800 rows with a = 0, so the rows to look up

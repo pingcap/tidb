@@ -579,6 +579,7 @@ func TestHookContext(t *testing.T) {
 		return nil
 	}}
 	variable.RegisterSysVar(&sv)
+	t.Cleanup(func() { variable.UnregisterSysVar(sv.Name) })
 
 	ctx.GetSessionVars().SetSystemVar("testhooksysvar", "test")
 }
