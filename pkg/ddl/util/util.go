@@ -20,6 +20,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/terror"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/table/tables"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/dbterror"
 	"github.com/pingcap/tidb/pkg/util/etcd"
@@ -47,7 +49,8 @@ import (
 const (
 	deleteRangesTable            = `gc_delete_range`
 	doneDeleteRangesTable        = `gc_delete_range_done`
-	loadDeleteRangeSQL           = `SELECT HIGH_PRIORITY job_id, element_id, start_key, end_key FROM mysql.%n WHERE ts < %?`
+	loadDeleteRangeSQL          = `SELECT HIGH_PRIORITY job_id, element_id, start_key, end_key FROM mysql.%n WHERE ts < %?`
+	loadDeleteRangesAfterJobSQL = `SELECT HIGH_PRIORITY job_id, start_key, end_key FROM mysql.%n WHERE job_id > %?`
 	recordDoneDeletedRangeSQL    = `INSERT IGNORE INTO mysql.gc_delete_range_done SELECT * FROM mysql.gc_delete_range WHERE job_id = %? AND element_id = %?`
 	completeDeleteRangeSQL       = `DELETE FROM mysql.gc_delete_range WHERE job_id = %? AND element_id = %?`
 	completeDeleteMultiRangesSQL = `DELETE FROM mysql.gc_delete_range WHERE job_id = %?`
@@ -198,6 +201,134 @@ func RemoveFromGCDeleteRange(sctx sessionctx.Context, jobID, elementID int64) er
 func RemoveMultiFromGCDeleteRange(ctx context.Context, sctx sessionctx.Context, jobID int64) error {
 	_, err := sctx.GetSQLExecutor().ExecuteInternal(ctx, completeDeleteMultiRangesSQL, jobID)
 	return errors.Trace(err)
+}
+
+type deleteRangeRow struct {
+	jobID    int64
+	startKey kv.Key
+	endKey   kv.Key
+}
+
+func queryDeleteRangeRowsAfterJob(ctx context.Context, sctx sessionctx.Context, table string, dropJobID int64) ([]deleteRangeRow, error) {
+	rs, err := sctx.GetSQLExecutor().ExecuteInternal(ctx, loadDeleteRangesAfterJobSQL, table, dropJobID)
+	if rs != nil {
+		defer terror.Call(rs.Close)
+	}
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+
+	var rows []deleteRangeRow
+	req := rs.NewChunk(nil)
+	it := chunk.NewIterator4Chunk(req)
+	for {
+		if err = rs.Next(ctx, req); err != nil {
+			return nil, errors.Trace(err)
+		}
+		if req.NumRows() == 0 {
+			break
+		}
+		for row := it.Begin(); row != it.End(); row = it.Next() {
+			startKey, err := hex.DecodeString(row.GetString(1))
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			endKey, err := hex.DecodeString(row.GetString(2))
+			if err != nil {
+				return nil, errors.Trace(err)
+			}
+			rows = append(rows, deleteRangeRow{
+				jobID:    row.GetInt64(0),
+				startKey: startKey,
+				endKey:   endKey,
+			})
+		}
+	}
+	return rows, nil
+}
+
+// isWholeTableRangeCoveringPhysicalID reports whether [startKey, endKey) is a non-index-only
+// GC delete range that overlaps any physical table/partition ID in idSet/sortedIDs.
+func isWholeTableRangeCoveringPhysicalID(startKey, endKey kv.Key, idSet map[int64]struct{}, sortedIDs []int64) (int64, bool) {
+	if bytes.Compare(startKey, endKey) >= 0 {
+		return 0, false
+	}
+	startID := tablecodec.DecodeTableID(startKey)
+	endID := tablecodec.DecodeTableID(endKey)
+	// Skip pure index ranges; partially-advanced emulator ranges still end at EncodeTablePrefix(id+1).
+	if startID > 0 && startID == endID && tablecodec.IsIndexKey(startKey) && tablecodec.IsIndexKey(endKey) {
+		return 0, false
+	}
+	if startID > 0 && endID == startID+1 {
+		if _, ok := idSet[startID]; ok {
+			return startID, true
+		}
+		return 0, false
+	}
+	lo, hi := 0, len(sortedIDs)
+	for lo < hi {
+		mid := lo + (hi-lo)/2
+		if bytes.Compare(tablecodec.EncodeTablePrefix(sortedIDs[mid]+1), startKey) > 0 {
+			hi = mid
+		} else {
+			lo = mid + 1
+		}
+	}
+	if lo < len(sortedIDs) && bytes.Compare(tablecodec.EncodeTablePrefix(sortedIDs[lo]), endKey) < 0 {
+		return sortedIDs[lo], true
+	}
+	return 0, false
+}
+
+// RemoveRecoverFromGCDeleteRange verifies that no newer job (> dropJobID) has a pending or
+// completed whole-table/partition delete range covering physicalTableIDs, then deletes dropJobID's rows.
+func RemoveRecoverFromGCDeleteRange(ctx context.Context, sctx sessionctx.Context, dropJobID int64, physicalTableIDs []int64) error {
+	if dropJobID == 0 {
+		return nil
+	}
+	if ctx.Value(kv.RequestSourceKey) == nil {
+		ctx = kv.WithInternalSourceType(ctx, kv.InternalTxnDDL)
+	}
+
+	idSet := make(map[int64]struct{}, len(physicalTableIDs))
+	sortedIDs := make([]int64, 0, len(physicalTableIDs))
+	for _, id := range physicalTableIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := idSet[id]; exists {
+			continue
+		}
+		idSet[id] = struct{}{}
+		sortedIDs = append(sortedIDs, id)
+	}
+	slices.Sort(sortedIDs)
+
+	if len(sortedIDs) > 0 {
+		// Check strictly > dropJobID so unistore emulator GC completing dropJobID itself does not reject recovery.
+		for _, tc := range []struct {
+			table string
+			state string
+		}{
+			{table: doneDeleteRangesTable, state: "completed"},
+			{table: deleteRangesTable, state: "pending"},
+		} {
+			rows, err := queryDeleteRangeRowsAfterJob(ctx, sctx, tc.table, dropJobID)
+			if err != nil {
+				return errors.Trace(err)
+			}
+			for _, row := range rows {
+				if matchedID, ok := isWholeTableRangeCoveringPhysicalID(row.startKey, row.endKey, idSet, sortedIDs); ok {
+					return dbterror.ErrInvalidDDLJob.GenWithStack(
+						"cannot recover from drop job %d: table/partition ID %d has newer %s GC delete range from job %d",
+						dropJobID, matchedID, tc.state, row.jobID,
+					)
+				}
+			}
+		}
+	}
+
+	return RemoveMultiFromGCDeleteRange(ctx, sctx, dropJobID)
 }
 
 // DeleteDoneRecord removes a record from gc_delete_range_done table.

@@ -282,9 +282,22 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	}
 
 	metaMut := jobCtx.metaMut
-	err = checkTableIDNotExists(metaMut, schemaID, tblInfo.ID)
+	dbInfo, err := metaMut.GetDatabase(schemaID)
 	if err != nil {
-		if infoschema.ErrDatabaseNotExists.Equal(err) || infoschema.ErrTableExists.Equal(err) {
+		return ver, errors.Trace(err)
+	}
+	if dbInfo == nil {
+		job.State = model.JobStateCancelled
+		return ver, infoschema.ErrDatabaseNotExists.GenWithStackByArgs("")
+	}
+	physicalIDs := collectTableAndPartitionIDs(tblInfo)
+	targetIDs := make(map[int64]struct{}, len(physicalIDs))
+	for _, id := range physicalIDs {
+		targetIDs[id] = struct{}{}
+	}
+	err = checkTableAndPartitionIDsNotExist(jobCtx.stepCtx, metaMut, targetIDs)
+	if err != nil {
+		if infoschema.ErrTableExists.Equal(err) {
 			job.State = model.JobStateCancelled
 		}
 		return ver, errors.Trace(err)
@@ -355,7 +368,10 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 			job.State = model.JobStateCancelled
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
-		if err = w.removeRecoverGCDeleteRange(jobCtx, recoverInfo.DropJobID); err != nil {
+		if err = w.removeRecoverGCDeleteRange(jobCtx, recoverInfo.DropJobID, physicalIDs); err != nil {
+			if dbterror.ErrInvalidDDLJob.Equal(err) {
+				job.State = model.JobStateCancelled
+			}
 			return ver, cancelOnRecoverBarrierRenewErr(job, barrierRenewErr, err)
 		}
 		ver, err = w.recoverTable(jobCtx, metaMut, job, recoverInfo)
@@ -391,7 +407,7 @@ func (w *worker) onRecoverTable(jobCtx *jobContext, job *model.Job) (ver int64, 
 	return ver, nil
 }
 
-func (w *worker) removeRecoverGCDeleteRange(jobCtx *jobContext, dropJobID int64) error {
+func (w *worker) removeRecoverGCDeleteRange(jobCtx *jobContext, dropJobID int64, physicalTableIDs []int64) error {
 	if dropJobID == 0 {
 		return nil
 	}
@@ -399,9 +415,9 @@ func (w *worker) removeRecoverGCDeleteRange(jobCtx *jobContext, dropJobID int64)
 	// transaction so a rollback restores the delete-range entries.
 	var err error
 	if w.sess != nil {
-		err = w.delRangeManager.removeFromGCDeleteRangeWithSession(jobCtx.stepCtx, w.sess.Session(), dropJobID)
+		err = w.delRangeManager.removeFromGCDeleteRangeWithSession(jobCtx.stepCtx, w.sess.Session(), dropJobID, physicalTableIDs)
 	} else {
-		err = w.delRangeManager.removeFromGCDeleteRange(jobCtx.stepCtx, dropJobID)
+		err = w.delRangeManager.removeFromGCDeleteRange(jobCtx.stepCtx, dropJobID, physicalTableIDs)
 	}
 	return errors.Trace(err)
 }
@@ -1810,16 +1826,55 @@ func checkConstraintNamesNotExists(t *meta.Mutator, schemaID int64, constraints 
 	})
 }
 
-func checkTableIDNotExists(t *meta.Mutator, schemaID, tableID int64) error {
-	tbl, err := t.GetTable(schemaID, tableID)
-	if err != nil {
-		if meta.ErrDBNotExists.Equal(err) {
-			return infoschema.ErrDatabaseNotExists.GenWithStackByArgs("")
+func collectTableAndPartitionIDs(tblInfo *model.TableInfo) []int64 {
+	if tblInfo == nil {
+		return nil
+	}
+	ids := []int64{tblInfo.ID}
+	if pi := tblInfo.GetPartitionInfo(); pi != nil {
+		for _, def := range pi.Definitions {
+			ids = append(ids, def.ID)
 		}
+		for _, def := range pi.AddingDefinitions {
+			ids = append(ids, def.ID)
+		}
+		for _, def := range pi.DroppingDefinitions {
+			ids = append(ids, def.ID)
+		}
+	}
+	return ids
+}
+
+func checkTableAndPartitionIDsNotExist(ctx context.Context, t *meta.Mutator, targetIDs map[int64]struct{}) error {
+	if len(targetIDs) == 0 {
+		return nil
+	}
+	schemas, err := t.ListDatabases()
+	if err != nil {
 		return errors.Trace(err)
 	}
-	if tbl != nil {
-		return infoschema.ErrTableExists.GenWithStackByArgs(tbl.Name)
+	for _, dbInfo := range schemas {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return errors.Trace(err)
+			}
+		}
+		err = t.IterTables(dbInfo.ID, func(tb *model.TableInfo) error {
+			if ctx != nil {
+				if err := ctx.Err(); err != nil {
+					return errors.Trace(err)
+				}
+			}
+			for _, id := range collectTableAndPartitionIDs(tb) {
+				if _, exists := targetIDs[id]; exists {
+					return infoschema.ErrTableExists.GenWithStackByArgs(tb.Name)
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return errors.Trace(err)
+		}
 	}
 	return nil
 }

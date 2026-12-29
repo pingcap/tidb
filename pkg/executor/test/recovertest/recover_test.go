@@ -16,6 +16,7 @@ package recovertest
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strconv"
@@ -27,6 +28,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	ddlutil "github.com/pingcap/tidb/pkg/ddl/util"
+	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/infoschema"
 	"github.com/pingcap/tidb/pkg/kv"
@@ -34,8 +36,10 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
+	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
+	"github.com/pingcap/tidb/pkg/tablecodec"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testfailpoint"
 	"github.com/pingcap/tidb/pkg/types"
@@ -1530,4 +1534,527 @@ func TestFlashbackClusterWithManyDBs(t *testing.T) {
 
 	// this test will fail before the fix, because the DDL job KV entry is too large.
 	tk.MustExec(fmt.Sprintf("flashback cluster to timestamp '%s'", flashbackTs))
+}
+
+func TestFlashbackAndRecoverSupersededDropJob(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+
+	timeBeforeDrop, _, safePointSQL, resetGC := mockGC(tk)
+	defer resetGC()
+	tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
+	require.NoError(t, gcutil.EnableGC(tk.Session()))
+
+	tablePrefixHex := func(id int64) string {
+		return hex.EncodeToString(tablecodec.EncodeTablePrefix(id))
+	}
+
+	latestJobID := func(dbName, tblName, jobType string) string {
+		rows := tk.MustQuery(
+			"admin show ddl jobs 1 where db_name = ? and table_name = ? and job_type = ?",
+			dbName, tblName, jobType,
+		).Rows()
+		require.Len(t, rows, 1)
+		return rows[0][0].(string)
+	}
+
+	t.Run("double_drop_and_flashback_table", func(t *testing.T) {
+		tk.MustExec("drop database if exists repro_flashback_gc")
+		tk.MustExec("create database repro_flashback_gc")
+		tk.MustExec("use repro_flashback_gc")
+		tk.MustExec("create table orig (id int primary key, v int, tag varchar(32), key idx_v (v))")
+		tk.MustExec("insert into orig values (1, 10, 'pre_drop_1'), (2, 20, 'pre_drop_2'), (3, 30, 'pre_drop_3')")
+
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("repro_flashback_gc"), ast.NewCIStr("orig"))
+		require.NoError(t, err)
+		origID := tbl.Meta().ID
+		origPrefix := tablePrefixHex(origID)
+
+		tk.MustExec("drop table orig")
+		j1 := latestJobID("repro_flashback_gc", "orig", "drop table")
+		tk.MustExec("flashback table orig to renamed")
+		tk.MustExec("drop table renamed")
+		j3 := latestJobID("repro_flashback_gc", "renamed", "drop table")
+
+		// Stale drop job J1 must be rejected via all recovery entrypoints.
+		err = tk.ExecToErr("flashback table orig")
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+		err = tk.ExecToErr("recover table orig")
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+		err = tk.ExecToErr("recover table by job " + j1)
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+
+		tk.MustQuery("show tables like 'orig'").Check(testkit.Rows())
+		tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", origPrefix).Check(testkit.Rows(j3))
+
+		// Recovering via the latest drop name must succeed and clear J3's delete range.
+		tk.MustExec("flashback table renamed to orig")
+		tk.MustExec("insert into orig values (4, 40, 'post_flashback_4')")
+		tk.MustQuery("select count(*) from orig").Check(testkit.Rows("4"))
+		tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", origPrefix).Check(testkit.Rows())
+	})
+
+	t.Run("truncate_then_flashback_renamed_drop", func(t *testing.T) {
+		tk.MustExec("drop database if exists repro_trunc_gc")
+		tk.MustExec("create database repro_trunc_gc")
+		tk.MustExec("use repro_trunc_gc")
+		tk.MustExec("create table orig (id int primary key, v int)")
+		tk.MustExec("insert into orig values (1, 10)")
+
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("repro_trunc_gc"), ast.NewCIStr("orig"))
+		require.NoError(t, err)
+		origPrefix := tablePrefixHex(tbl.Meta().ID)
+
+		tk.MustExec("truncate table orig")
+		tk.MustExec("flashback table orig to renamed")
+		tk.MustExec("drop table renamed")
+
+		err = tk.ExecToErr("flashback table orig to renamed2")
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+
+		tk.MustExec("flashback table renamed to renamed2")
+		tk.MustQuery("select * from renamed2").Check(testkit.Rows("1 10"))
+		tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", origPrefix).Check(testkit.Rows())
+	})
+
+	t.Run("partitioned_table_double_drop_and_flashback", func(t *testing.T) {
+		tk.MustExec("drop database if exists repro_part_gc")
+		tk.MustExec("create database repro_part_gc")
+		tk.MustExec("use repro_part_gc")
+		tk.MustExec("create table pt (id int primary key, v int) partition by hash(id) partitions 2")
+		tk.MustExec("insert into pt values (1, 10), (2, 20)")
+
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("repro_part_gc"), ast.NewCIStr("pt"))
+		require.NoError(t, err)
+		prefixes := []string{tablePrefixHex(tbl.Meta().ID)}
+		for _, def := range tbl.Meta().Partition.Definitions {
+			prefixes = append(prefixes, tablePrefixHex(def.ID))
+		}
+
+		tk.MustExec("drop table pt")
+		tk.MustExec("flashback table pt to pt_renamed")
+		tk.MustExec("drop table pt_renamed")
+
+		err = tk.ExecToErr("flashback table pt")
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+
+		tk.MustExec("flashback table pt_renamed to pt")
+		tk.MustQuery("select * from pt order by id").Check(testkit.Rows("1 10", "2 20"))
+		for _, prefix := range prefixes {
+			tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", prefix).Check(testkit.Rows())
+		}
+	})
+
+	t.Run("double_drop_and_flashback_database", func(t *testing.T) {
+		tk.MustExec("drop database if exists d1")
+		tk.MustExec("drop database if exists d2")
+		tk.MustExec("create database d1")
+		tk.MustExec("create table d1.t (id int primary key, v int)")
+		tk.MustExec("insert into d1.t values (1, 10)")
+
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("d1"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		tblPrefix := tablePrefixHex(tbl.Meta().ID)
+
+		tk.MustExec("drop database d1")
+		tk.MustExec("flashback database d1 to d2")
+		tk.MustExec("drop database d2")
+
+		err = tk.ExecToErr("flashback database d1")
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+		tk.MustQuery("show databases like 'd1'").Check(testkit.Rows())
+
+		tk.MustExec("flashback database d2 to d1")
+		tk.MustQuery("select * from d1.t").Check(testkit.Rows("1 10"))
+		tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", tblPrefix).Check(testkit.Rows())
+	})
+
+	t.Run("flashback_database_live_table_id_collision", func(t *testing.T) {
+		tk.MustExec("drop database if exists db_src")
+		tk.MustExec("drop database if exists db_mid")
+		tk.MustExec("drop database if exists db_keep")
+		tk.MustExec("create database db_src")
+		tk.MustExec("create database db_keep")
+		tk.MustExec("create table db_src.x (id int primary key, v int)")
+		tk.MustExec("insert into db_src.x values (1, 1)")
+
+		tk.MustExec("drop database db_src")
+		tk.MustExec("flashback database db_src to db_mid")
+		tk.MustExec("rename table db_mid.x to db_keep.x")
+		tk.MustExec("drop database db_mid")
+
+		err := tk.ExecToErr("flashback database db_src")
+		require.Error(t, err)
+		require.True(t, infoschema.ErrTableExists.Equal(err) || dbterror.ErrInvalidDDLJob.Equal(err), "unexpected err: %v", err)
+		tk.MustQuery("show databases like 'db_src'").Check(testkit.Rows())
+		tk.MustQuery("select * from db_keep.x").Check(testkit.Rows("1 1"))
+	})
+
+	t.Run("exchange_partition_live_id_collisions", func(t *testing.T) {
+		tk.MustExec("drop database if exists repro_exchange_gc")
+		tk.MustExec("create database repro_exchange_gc")
+		tk.MustExec("use repro_exchange_gc")
+
+		// Direction A: original table ID becomes a live partition ID.
+		tk.MustExec("create table nt (id int primary key)")
+		tk.MustExec("create table pt (id int primary key) partition by range (id) (partition p0 values less than (100))")
+		tk.MustExec("drop table nt")
+		j1 := latestJobID("repro_exchange_gc", "nt", "drop table")
+		tk.MustExec("flashback table nt to nt2")
+		tk.MustExec("alter table pt exchange partition p0 with table nt2")
+
+		err := tk.ExecToErr("flashback table nt")
+		require.True(t, infoschema.ErrTableExists.Equal(err), "expected ErrTableExists, got: %v", err)
+		err = tk.ExecToErr("recover table by job " + j1)
+		require.True(t, infoschema.ErrTableExists.Equal(err), "expected ErrTableExists, got: %v", err)
+
+		// Direction B: original partition ID becomes a live table ID.
+		tk.MustExec("create table pt2 (id int primary key) partition by range (id) (partition p0 values less than (100))")
+		tk.MustExec("create table nt3 (id int primary key)")
+		tk.MustExec("drop table pt2")
+		tk.MustExec("flashback table pt2 to pt2_mid")
+		tk.MustExec("alter table pt2_mid exchange partition p0 with table nt3")
+		tk.MustExec("drop table pt2_mid")
+
+		err = tk.ExecToErr("flashback table pt2")
+		require.True(t, infoschema.ErrTableExists.Equal(err), "expected ErrTableExists, got: %v", err)
+	})
+
+	t.Run("valid_recovery_controls", func(t *testing.T) {
+		tk.MustExec("drop database if exists repro_controls")
+		tk.MustExec("create database repro_controls")
+		tk.MustExec("use repro_controls")
+
+		// Repeated same-name drop/flashback cycle must keep working.
+		tk.MustExec("create table ctrl (id int primary key, v int)")
+		ctrlTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("repro_controls"), ast.NewCIStr("ctrl"))
+		require.NoError(t, err)
+		ctrlPrefix := tablePrefixHex(ctrlTbl.Meta().ID)
+		tk.MustExec("insert into ctrl values (1, 1)")
+		tk.MustExec("drop table ctrl")
+		tk.MustExec("flashback table ctrl")
+		tk.MustExec("drop table ctrl")
+		tk.MustExec("flashback table ctrl")
+		tk.MustQuery("select * from ctrl").Check(testkit.Rows("1 1"))
+		tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", ctrlPrefix).Check(testkit.Rows())
+
+		// Retry after a cancelled/failed flashback must succeed.
+		tk.MustExec("set @@global.tidb_ddl_error_count_limit = 1")
+		tk.MustExec("create table ctrl2 (id int primary key)")
+		tk.MustExec("insert into ctrl2 values (2)")
+		tk.MustExec("drop table ctrl2")
+		testfailpoint.Enable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr", `return(1)`)
+		tk.MustContainErrMsg("flashback table ctrl2", "mock update version and tableInfo error")
+		testfailpoint.Disable(t, "github.com/pingcap/tidb/pkg/ddl/mockUpdateVersionAndTableInfoErr")
+		tk.MustExec("flashback table ctrl2")
+		tk.MustQuery("select * from ctrl2").Check(testkit.Rows("2"))
+
+		// DROP TABLE db_e.t -> DROP DATABASE db_e -> FLASHBACK DATABASE db_e -> FLASHBACK TABLE db_e.t must succeed.
+		tk.MustExec("drop database if exists db_e")
+		tk.MustExec("create database db_e")
+		tk.MustExec("create table db_e.t (id int primary key)")
+		tk.MustExec("insert into db_e.t values (3)")
+		tk.MustExec("drop table db_e.t")
+		tk.MustExec("drop database db_e")
+		tk.MustExec("flashback database db_e")
+		tk.MustExec("flashback table db_e.t")
+		tk.MustQuery("select * from db_e.t").Check(testkit.Rows("3"))
+
+		// DROP INDEX range must be preserved when FLASHBACK TABLE removes DROP TABLE's range.
+		tk.MustExec("use repro_controls")
+		tk.MustExec("create table ctrl_idx (id int primary key, v int, key idx_v (v))")
+		idxTbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("repro_controls"), ast.NewCIStr("ctrl_idx"))
+		require.NoError(t, err)
+		idxTblID := idxTbl.Meta().ID
+		idxID := idxTbl.Meta().Indices[0].ID
+		idxPrefix := hex.EncodeToString(tablecodec.EncodeTableIndexPrefix(idxTblID, idxID))
+		ctrlIdxPrefix := tablePrefixHex(idxTblID)
+		tk.MustExec("insert into ctrl_idx values (1, 10)")
+		tk.MustExec("alter table ctrl_idx drop index idx_v")
+		tk.MustExec("drop table ctrl_idx")
+		tk.MustExec("flashback table ctrl_idx")
+		tk.MustQuery("select * from ctrl_idx").Check(testkit.Rows("1 10"))
+		tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", ctrlIdxPrefix).Check(testkit.Rows())
+		rows := tk.MustQuery("select job_id from mysql.gc_delete_range where start_key = ?", idxPrefix).Rows()
+		require.Len(t, rows, 1)
+	})
+}
+
+func TestRecoverWorkerDefenseInDepth(t *testing.T) {
+	tablePrefixHex := func(id int64) string {
+		return hex.EncodeToString(tablecodec.EncodeTablePrefix(id))
+	}
+
+	setup := func(t *testing.T) (*testkit.TestKit, *domain.Domain, kv.Storage) {
+		t.Helper()
+		store, dom := testkit.CreateMockStoreAndDomain(t)
+		tk := testkit.NewTestKit(t, store)
+		timeBeforeDrop, _, safePointSQL, resetGC := mockGC(tk)
+		t.Cleanup(resetGC)
+		tk.MustExec(fmt.Sprintf(safePointSQL, timeBeforeDrop))
+		require.NoError(t, gcutil.EnableGC(tk.Session()))
+		return tk, dom, store
+	}
+
+	latestJobID := func(tk *testkit.TestKit, dbName, tblName, jobType string) int64 {
+		rows := tk.MustQuery(
+			"admin show ddl jobs 1 where db_name = ? and table_name = ? and job_type = ?",
+			dbName, tblName, jobType,
+		).Rows()
+		require.Len(t, rows, 1)
+		id, err := strconv.ParseInt(rows[0][0].(string), 10, 64)
+		require.NoError(t, err)
+		return id
+	}
+
+	submitRecoverTable := func(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, schema *model.DBInfo, tblInfo *model.TableInfo, dropJobID int64, snapshotTS uint64) (*model.Job, error) {
+		t.Helper()
+		autoIDs, err := dom.GetSnapshotMeta(snapshotTS).GetAutoIDAccessors(schema.ID, tblInfo.ID).Get()
+		require.NoError(t, err)
+		restored := tblInfo.Clone()
+		restored.State = model.StateNone
+		recoverInfo := &model.RecoverTableInfo{
+			SchemaID:      schema.ID,
+			TableInfo:     restored,
+			DropJobID:     dropJobID,
+			SnapshotTS:    snapshotTS,
+			AutoIDs:       autoIDs,
+			OldSchemaName: schema.Name.L,
+			OldTableName:  restored.Name.L,
+		}
+		job := &model.Job{
+			Version:    model.GetJobVerInUse(),
+			SchemaID:   schema.ID,
+			SchemaName: schema.Name.L,
+			TableID:    restored.ID,
+			TableName:  restored.Name.L,
+			Type:       model.ActionRecoverTable,
+			BinlogInfo: &model.HistoryInfo{},
+		}
+		args := &model.RecoverArgs{
+			RecoverInfo: &model.RecoverSchemaInfo{RecoverTableInfos: []*model.RecoverTableInfo{recoverInfo}},
+		}
+		originQuery := tk.Session().Value(sessionctx.QueryString)
+		tk.Session().SetValue(sessionctx.QueryString, "skip")
+		defer tk.Session().SetValue(sessionctx.QueryString, originQuery)
+		err = dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), ddl.NewJobWrapperWithArgs(job, args, true))
+		history, historyErr := ddl.GetHistoryJobByID(tk.Session(), job.ID)
+		require.NoError(t, historyErr)
+		require.NotNil(t, history)
+		return history, err
+	}
+
+	submitRecoverSchema := func(t *testing.T, tk *testkit.TestKit, dom *domain.Domain, dbInfo *model.DBInfo, dropJobID int64, snapshotTS uint64) (*model.Job, error) {
+		t.Helper()
+		restored := dbInfo.Clone()
+		restored.State = model.StateNone
+		job := &model.Job{
+			Version:    model.GetJobVerInUse(),
+			Type:       model.ActionRecoverSchema,
+			BinlogInfo: &model.HistoryInfo{},
+			InvolvingSchemaInfo: []model.InvolvingSchemaInfo{{
+				Database: restored.Name.L,
+				Table:    model.InvolvingAll,
+			}},
+		}
+		args := &model.RecoverArgs{
+			RecoverInfo: &model.RecoverSchemaInfo{
+				DBInfo:              restored,
+				LoadTablesOnExecute: true,
+				DropJobID:           dropJobID,
+				SnapshotTS:          snapshotTS,
+				OldSchemaName:       restored.Name,
+			},
+		}
+		originQuery := tk.Session().Value(sessionctx.QueryString)
+		tk.Session().SetValue(sessionctx.QueryString, "skip")
+		defer tk.Session().SetValue(sessionctx.QueryString, originQuery)
+		err := dom.DDLExecutor().(ddl.ExecutorForTest).DoDDLJobWrapper(tk.Session(), ddl.NewJobWrapperWithArgs(job, args, true))
+		history, historyErr := ddl.GetHistoryJobByID(tk.Session(), job.ID)
+		require.NoError(t, historyErr)
+		require.NotNil(t, history)
+		return history, err
+	}
+
+	t.Run("recover_table_id_live_in_other_db", func(t *testing.T) {
+		tk, dom, _ := setup(t)
+		tk.MustExec("create database db1")
+		tk.MustExec("create database db2")
+		tk.MustExec("create table db1.t1 (id int primary key)")
+		db1, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db1"))
+		require.True(t, ok)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db1"), ast.NewCIStr("t1"))
+		require.NoError(t, err)
+		t1Meta := tbl.Meta().Clone()
+
+		tk.MustExec("drop table db1.t1")
+		j1 := latestJobID(tk, "db1", "t1", "drop table")
+		dropJob, err := ddl.GetHistoryJobByID(tk.Session(), j1)
+		require.NoError(t, err)
+		tk.MustExec("flashback table db1.t1 to t1_moved")
+		tk.MustExec("rename table db1.t1_moved to db2.t1_moved")
+
+		history, err := submitRecoverTable(t, tk, dom, db1, t1Meta, j1, ddl.GetRecoverSnapshotTS(dropJob))
+		require.True(t, infoschema.ErrTableExists.Equal(err), "expected ErrTableExists, got: %v", err)
+		require.True(t, history.IsCancelled())
+	})
+
+	t.Run("recover_table_id_live_as_partition_id", func(t *testing.T) {
+		tk, dom, _ := setup(t)
+		tk.MustExec("create database db_part")
+		tk.MustExec("create table db_part.nt (id int primary key)")
+		tk.MustExec("create table db_part.pt (id int primary key) partition by range (id) (partition p0 values less than (100))")
+		dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db_part"))
+		require.True(t, ok)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_part"), ast.NewCIStr("nt"))
+		require.NoError(t, err)
+		ntMeta := tbl.Meta().Clone()
+
+		tk.MustExec("drop table db_part.nt")
+		j1 := latestJobID(tk, "db_part", "nt", "drop table")
+		dropJob, err := ddl.GetHistoryJobByID(tk.Session(), j1)
+		require.NoError(t, err)
+		tk.MustExec("flashback table db_part.nt to nt2")
+		tk.MustExec("alter table db_part.pt exchange partition p0 with table db_part.nt2")
+
+		history, err := submitRecoverTable(t, tk, dom, dbInfo, ntMeta, j1, ddl.GetRecoverSnapshotTS(dropJob))
+		require.True(t, infoschema.ErrTableExists.Equal(err), "expected ErrTableExists, got: %v", err)
+		require.True(t, history.IsCancelled())
+	})
+
+	t.Run("recover_schema_table_id_live_in_other_db", func(t *testing.T) {
+		tk, dom, store := setup(t)
+		tk.MustExec("create database db_src")
+		tk.MustExec("create database db_keep")
+		tk.MustExec("create table db_src.x (id int primary key, v int)")
+		tk.MustExec("insert into db_src.x values (1, 1)")
+		dbSrc, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db_src"))
+		require.True(t, ok)
+		snapTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+		require.NoError(t, err)
+
+		tk.MustExec("drop database db_src")
+		j1 := latestJobID(tk, "db_src", "", "drop schema")
+		tk.MustExec("flashback database db_src to db_mid")
+		tk.MustExec("rename table db_mid.x to db_keep.x")
+		tk.MustExec("drop database db_mid")
+
+		history, err := submitRecoverSchema(t, tk, dom, dbSrc, j1, snapTS)
+		require.True(t, infoschema.ErrTableExists.Equal(err), "expected ErrTableExists, got: %v", err)
+		require.True(t, history.IsCancelled())
+		tk.MustQuery("show databases like 'db_src'").Check(testkit.Rows())
+		tk.MustQuery("select * from db_keep.x").Check(testkit.Rows("1 1"))
+	})
+
+	t.Run("recover_table_rejected_by_newer_pending_gc_range", func(t *testing.T) {
+		tk, dom, _ := setup(t)
+		tk.MustExec("create database db_gc1")
+		tk.MustExec("create table db_gc1.t (id int primary key)")
+		dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db_gc1"))
+		require.True(t, ok)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_gc1"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		tMeta := tbl.Meta().Clone()
+
+		tk.MustExec("drop table db_gc1.t")
+		j1 := latestJobID(tk, "db_gc1", "t", "drop table")
+		dropJob, err := ddl.GetHistoryJobByID(tk.Session(), j1)
+		require.NoError(t, err)
+		newerJobID := j1 + 100
+		tk.MustExec(
+			"insert into mysql.gc_delete_range values (?, ?, ?, ?, 100)",
+			newerJobID, tMeta.ID, tablePrefixHex(tMeta.ID), tablePrefixHex(tMeta.ID+1),
+		)
+
+		history, err := submitRecoverTable(t, tk, dom, dbInfo, tMeta, j1, ddl.GetRecoverSnapshotTS(dropJob))
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+		require.True(t, history.IsCancelled())
+		tk.MustQuery("show tables from db_gc1 like 't'").Check(testkit.Rows())
+		tk.MustQuery("select job_id from mysql.gc_delete_range where job_id = ?", newerJobID).Check(testkit.Rows(strconv.FormatInt(newerJobID, 10)))
+	})
+
+	t.Run("recover_table_rejected_by_newer_done_gc_range", func(t *testing.T) {
+		tk, dom, _ := setup(t)
+		tk.MustExec("create database db_gc2")
+		tk.MustExec("create table db_gc2.t (id int primary key)")
+		dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db_gc2"))
+		require.True(t, ok)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_gc2"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		tMeta := tbl.Meta().Clone()
+
+		tk.MustExec("drop table db_gc2.t")
+		j1 := latestJobID(tk, "db_gc2", "t", "drop table")
+		dropJob, err := ddl.GetHistoryJobByID(tk.Session(), j1)
+		require.NoError(t, err)
+		newerJobID := j1 + 100
+		tk.MustExec(
+			"insert into mysql.gc_delete_range_done values (?, ?, ?, ?, 100)",
+			newerJobID, tMeta.ID, tablePrefixHex(tMeta.ID), tablePrefixHex(tMeta.ID+1),
+		)
+
+		history, err := submitRecoverTable(t, tk, dom, dbInfo, tMeta, j1, ddl.GetRecoverSnapshotTS(dropJob))
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+		require.True(t, history.IsCancelled())
+		tk.MustQuery("show tables from db_gc2 like 't'").Check(testkit.Rows())
+	})
+
+	t.Run("recover_table_ignores_index_only_gc_range", func(t *testing.T) {
+		tk, dom, _ := setup(t)
+		tk.MustExec("create database db_gc3")
+		tk.MustExec("create table db_gc3.t (id int primary key, v int, key idx_v (v))")
+		tk.MustExec("insert into db_gc3.t values (1, 10)")
+		dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db_gc3"))
+		require.True(t, ok)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_gc3"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		tMeta := tbl.Meta().Clone()
+		idxID := tMeta.Indices[0].ID
+
+		tk.MustExec("drop table db_gc3.t")
+		j1 := latestJobID(tk, "db_gc3", "t", "drop table")
+		dropJob, err := ddl.GetHistoryJobByID(tk.Session(), j1)
+		require.NoError(t, err)
+		newerIndexJobID := j1 + 100
+		tk.MustExec(
+			"insert into mysql.gc_delete_range values (?, ?, ?, ?, 100)",
+			newerIndexJobID, idxID,
+			hex.EncodeToString(tablecodec.EncodeTableIndexPrefix(tMeta.ID, idxID)),
+			hex.EncodeToString(tablecodec.EncodeTableIndexPrefix(tMeta.ID, idxID+1)),
+		)
+
+		history, err := submitRecoverTable(t, tk, dom, dbInfo, tMeta, j1, ddl.GetRecoverSnapshotTS(dropJob))
+		require.NoError(t, err)
+		require.True(t, history.IsSynced())
+		tk.MustQuery("select * from db_gc3.t").Check(testkit.Rows("1 10"))
+		tk.MustQuery("select job_id from mysql.gc_delete_range where job_id = ?", j1).Check(testkit.Rows())
+		tk.MustQuery("select job_id from mysql.gc_delete_range where job_id = ?", newerIndexJobID).Check(testkit.Rows(strconv.FormatInt(newerIndexJobID, 10)))
+	})
+
+	t.Run("recover_schema_rejected_by_newer_pending_gc_range", func(t *testing.T) {
+		tk, dom, store := setup(t)
+		tk.MustExec("create database db_gc_schema")
+		tk.MustExec("create table db_gc_schema.t (id int primary key)")
+		dbInfo, ok := dom.InfoSchema().SchemaByName(ast.NewCIStr("db_gc_schema"))
+		require.True(t, ok)
+		tbl, err := dom.InfoSchema().TableByName(context.Background(), ast.NewCIStr("db_gc_schema"), ast.NewCIStr("t"))
+		require.NoError(t, err)
+		tblID := tbl.Meta().ID
+		snapTS, err := store.GetOracle().GetTimestamp(context.Background(), &oracle.Option{TxnScope: oracle.GlobalTxnScope})
+		require.NoError(t, err)
+
+		tk.MustExec("drop database db_gc_schema")
+		j1 := latestJobID(tk, "db_gc_schema", "", "drop schema")
+		newerJobID := j1 + 100
+		tk.MustExec(
+			"insert into mysql.gc_delete_range values (?, ?, ?, ?, 100)",
+			newerJobID, tblID, tablePrefixHex(tblID), tablePrefixHex(tblID+1),
+		)
+
+		history, err := submitRecoverSchema(t, tk, dom, dbInfo, j1, snapTS)
+		require.True(t, dbterror.ErrInvalidDDLJob.Equal(err), "expected ErrInvalidDDLJob, got: %v", err)
+		require.True(t, history.IsCancelled())
+		tk.MustQuery("show databases like 'db_gc_schema'").Check(testkit.Rows())
+		tk.MustQuery("select job_id from mysql.gc_delete_range where job_id = ?", newerJobID).Check(testkit.Rows(strconv.FormatInt(newerJobID, 10)))
+	})
 }
