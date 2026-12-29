@@ -940,7 +940,7 @@ impl StmtSummaryStats {
         });
     }
 
-    /// Updates accumulated statistics from a borrowed fast-path payload.
+    /// Go `stmtSummaryStats.add`, from a borrowed payload.
     #[allow(clippy::too_many_lines)]
     pub fn add_fast(&mut self, sei: &StmtExecFastUpdate<'_>) {
         // add user to auth users set without hashing or cloning on repeat user hit

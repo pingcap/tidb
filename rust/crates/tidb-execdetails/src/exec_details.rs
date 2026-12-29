@@ -696,191 +696,103 @@ fn req_detail_part(label: &str, info: &ReqDetailInfo) -> String {
     )
 }
 
+/// The space-joined `label: value` parts of [`ExecDetails`]'s text; a value
+/// of zero or below has none.
+struct Parts(Vec<String>);
+
+impl Parts {
+    fn duration(&mut self, label: &str, value: Duration) {
+        if value > Duration::ZERO {
+            self.0.push(format!("{label}: {}", format_seconds(value)));
+        }
+    }
+
+    /// A duration rounded to three digits.
+    fn duration_3(&mut self, label: &str, value: Duration) {
+        if value > Duration::ZERO {
+            self.0.push(format!("{label}: {}", format_seconds_3(value)));
+        }
+    }
+
+    fn count<T: Default + PartialOrd + fmt::Display>(&mut self, label: &str, value: T) {
+        if value > T::default() {
+            self.0.push(format!("{label}: {value}"));
+        }
+    }
+}
+
+/// A nanosecond counter as a duration, zero when it is negative.
+fn positive_nanos(nanos: i64) -> Duration {
+    Duration::from_nanos(nanos.max(0).unsigned_abs())
+}
+
 /// Go `ExecDetails.String()`: the space-joined slow-log rendering, arm for
 /// arm and byte for byte.
 impl fmt::Display for ExecDetails {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut parts: Vec<String> = Vec::with_capacity(8);
-        if self.cop_time > Duration::ZERO {
-            parts.push(format!("{COP_TIME_STR}: {}", format_seconds(self.cop_time)));
-        }
+        let mut parts = Parts(Vec::with_capacity(8));
+        parts.duration(COP_TIME_STR, self.cop_time);
         let time_detail = &self.cop_exec_details.time_detail;
-        if time_detail.process_time > Duration::ZERO {
-            parts.push(format!(
-                "{PROCESS_TIME_STR}: {}",
-                format_seconds(time_detail.process_time)
-            ));
-        }
-        if time_detail.wait_time > Duration::ZERO {
-            parts.push(format!(
-                "{WAIT_TIME_STR}: {}",
-                format_seconds(time_detail.wait_time)
-            ));
-        }
-        if self.cop_exec_details.backoff_time > Duration::ZERO {
-            parts.push(format!(
-                "{BACKOFF_TIME_STR}: {}",
-                format_seconds(self.cop_exec_details.backoff_time)
-            ));
-        }
+        parts.duration(PROCESS_TIME_STR, time_detail.process_time);
+        parts.duration(WAIT_TIME_STR, time_detail.wait_time);
+        parts.duration(BACKOFF_TIME_STR, self.cop_exec_details.backoff_time);
         if let Some(lock_key_details) = &self.lock_keys_detail {
-            if lock_key_details.total_time > Duration::ZERO {
-                parts.push(format!(
-                    "{LOCK_KEYS_TIME_STR}: {}",
-                    format_seconds(lock_key_details.total_time)
-                ));
-            }
+            parts.duration(LOCK_KEYS_TIME_STR, lock_key_details.total_time);
         }
-        if self.request_count > 0 {
-            parts.push(format!("{REQUEST_COUNT_STR}: {}", self.request_count));
-        }
+        parts.count(REQUEST_COUNT_STR, self.request_count);
         if let Some(details) = self.read_pool_task_details.as_ref().filter(|details| !details.is_empty()) {
-            parts.push(format!("{READ_POOL_TASK_DETAILS_STR}: {details}"));
+            parts.0.push(format!("{READ_POOL_TASK_DETAILS_STR}: {details}"));
         }
         if let Some(commit) = &self.commit_detail {
-            if commit.prewrite_time > Duration::ZERO {
-                parts.push(format!(
-                    "{PRE_WRITE_TIME_STR}: {}",
-                    format_seconds(commit.prewrite_time)
-                ));
-            }
-            if commit.wait_prewrite_binlog_time > Duration::ZERO {
-                parts.push(format!(
-                    "{WAIT_PREWRITE_BINLOG_TIME_STR}: {}",
-                    format_seconds(commit.wait_prewrite_binlog_time)
-                ));
-            }
-            if commit.commit_time > Duration::ZERO {
-                parts.push(format!(
-                    "{COMMIT_TIME_STR}: {}",
-                    format_seconds(commit.commit_time)
-                ));
-            }
-            if commit.get_commit_ts_time > Duration::ZERO {
-                parts.push(format!(
-                    "{GET_COMMIT_TS_TIME_STR}: {}",
-                    format_seconds(commit.get_commit_ts_time)
-                ));
-            }
-            if commit.get_latest_ts_time > Duration::ZERO {
-                parts.push(format!(
-                    "{GET_LATEST_TS_TIME_STR}: {}",
-                    format_seconds(commit.get_latest_ts_time)
-                ));
-            }
-            if commit.detail.commit_backoff_time_ns > 0 {
-                parts.push(format!(
-                    "{COMMIT_BACKOFF_TIME_STR}: {}",
-                    format_seconds(Duration::from_nanos(
-                        commit.detail.commit_backoff_time_ns.unsigned_abs()
-                    ))
-                ));
-            }
+            parts.duration(PRE_WRITE_TIME_STR, commit.prewrite_time);
+            parts.duration(WAIT_PREWRITE_BINLOG_TIME_STR, commit.wait_prewrite_binlog_time);
+            parts.duration(COMMIT_TIME_STR, commit.commit_time);
+            parts.duration(GET_COMMIT_TS_TIME_STR, commit.get_commit_ts_time);
+            parts.duration(GET_LATEST_TS_TIME_STR, commit.get_latest_ts_time);
+            parts.duration(COMMIT_BACKOFF_TIME_STR, positive_nanos(commit.detail.commit_backoff_time_ns));
             if !commit.detail.prewrite_backoff_types.is_empty() {
-                parts.push(format!(
+                parts.0.push(format!(
                     "Prewrite_{BACKOFF_TYPES_STR}: {}",
                     format_go_string_slice(&commit.detail.prewrite_backoff_types)
                 ));
             }
             if !commit.detail.commit_backoff_types.is_empty() {
-                parts.push(format!(
+                parts.0.push(format!(
                     "Commit_{BACKOFF_TYPES_STR}: {}",
                     format_go_string_slice(&commit.detail.commit_backoff_types)
                 ));
             }
             if commit.detail.slowest_prewrite.request_total_time > Duration::ZERO {
-                parts.push(req_detail_part(
+                parts.0.push(req_detail_part(
                     SLOWEST_PREWRITE_RPC_DETAIL_STR,
                     &commit.detail.slowest_prewrite,
                 ));
             }
             if commit.detail.commit_primary.request_total_time > Duration::ZERO {
-                parts.push(req_detail_part(
+                parts.0.push(req_detail_part(
                     COMMIT_PRIMARY_RPC_DETAIL_STR,
                     &commit.detail.commit_primary,
                 ));
             }
-            if commit.resolve_lock.resolve_lock_time_ns > 0 {
-                parts.push(format!(
-                    "{RESOLVE_LOCK_TIME_STR}: {}",
-                    format_seconds(Duration::from_nanos(
-                        commit.resolve_lock.resolve_lock_time_ns.unsigned_abs()
-                    ))
-                ));
-            }
-            if commit.local_latch_time > Duration::ZERO {
-                parts.push(format!(
-                    "{LOCAL_LATCH_WAIT_TIME_STR}: {}",
-                    format_seconds(commit.local_latch_time)
-                ));
-            }
-            if commit.write_keys > 0 {
-                parts.push(format!("{WRITE_KEYS_STR}: {}", commit.write_keys));
-            }
-            if commit.write_size > 0 {
-                parts.push(format!("{WRITE_SIZE_STR}: {}", commit.write_size));
-            }
-            if commit.prewrite_region_num > 0 {
-                parts.push(format!(
-                    "{PREWRITE_REGION_STR}: {}",
-                    commit.prewrite_region_num
-                ));
-            }
-            if commit.transaction_retry > 0 {
-                parts.push(format!("{TXN_RETRY_STR}: {}", commit.transaction_retry));
-            }
+            parts.duration(RESOLVE_LOCK_TIME_STR, positive_nanos(commit.resolve_lock.resolve_lock_time_ns));
+            parts.duration(LOCAL_LATCH_WAIT_TIME_STR, commit.local_latch_time);
+            parts.count(WRITE_KEYS_STR, commit.write_keys);
+            parts.count(WRITE_SIZE_STR, commit.write_size);
+            parts.count(PREWRITE_REGION_STR, commit.prewrite_region_num);
+            parts.count(TXN_RETRY_STR, commit.transaction_retry);
         }
         if let Some(scan) = &self.cop_exec_details.scan_detail {
-            if scan.processed_keys > 0 {
-                parts.push(format!("{PROCESS_KEYS_STR}: {}", scan.processed_keys));
-            }
-            if scan.total_keys > 0 {
-                parts.push(format!("{TOTAL_KEYS_STR}: {}", scan.total_keys));
-            }
-            if scan.get_snapshot_duration > Duration::ZERO {
-                parts.push(format!(
-                    "{GET_SNAPSHOT_TIME_STR}: {}",
-                    format_seconds_3(scan.get_snapshot_duration)
-                ));
-            }
-            if scan.rocksdb_delete_skipped_count > 0 {
-                parts.push(format!(
-                    "{ROCKSDB_DELETE_SKIPPED_COUNT_STR}: {}",
-                    scan.rocksdb_delete_skipped_count
-                ));
-            }
-            if scan.rocksdb_key_skipped_count > 0 {
-                parts.push(format!(
-                    "{ROCKSDB_KEY_SKIPPED_COUNT_STR}: {}",
-                    scan.rocksdb_key_skipped_count
-                ));
-            }
-            if scan.rocksdb_block_cache_hit_count > 0 {
-                parts.push(format!(
-                    "{ROCKSDB_BLOCK_CACHE_HIT_COUNT_STR}: {}",
-                    scan.rocksdb_block_cache_hit_count
-                ));
-            }
-            if scan.rocksdb_block_read_count > 0 {
-                parts.push(format!(
-                    "{ROCKSDB_BLOCK_READ_COUNT_STR}: {}",
-                    scan.rocksdb_block_read_count
-                ));
-            }
-            if scan.rocksdb_block_read_bytes > 0 {
-                parts.push(format!(
-                    "{ROCKSDB_BLOCK_READ_BYTE_STR}: {}",
-                    scan.rocksdb_block_read_bytes
-                ));
-            }
-            if scan.rocksdb_block_read_duration > Duration::ZERO {
-                parts.push(format!(
-                    "{ROCKSDB_BLOCK_READ_TIME_STR}: {}",
-                    format_seconds_3(scan.rocksdb_block_read_duration)
-                ));
-            }
+            parts.count(PROCESS_KEYS_STR, scan.processed_keys);
+            parts.count(TOTAL_KEYS_STR, scan.total_keys);
+            parts.duration_3(GET_SNAPSHOT_TIME_STR, scan.get_snapshot_duration);
+            parts.count(ROCKSDB_DELETE_SKIPPED_COUNT_STR, scan.rocksdb_delete_skipped_count);
+            parts.count(ROCKSDB_KEY_SKIPPED_COUNT_STR, scan.rocksdb_key_skipped_count);
+            parts.count(ROCKSDB_BLOCK_CACHE_HIT_COUNT_STR, scan.rocksdb_block_cache_hit_count);
+            parts.count(ROCKSDB_BLOCK_READ_COUNT_STR, scan.rocksdb_block_read_count);
+            parts.count(ROCKSDB_BLOCK_READ_BYTE_STR, scan.rocksdb_block_read_bytes);
+            parts.duration_3(ROCKSDB_BLOCK_READ_TIME_STR, scan.rocksdb_block_read_duration);
         }
-        f.write_str(&parts.join(" "))
+        f.write_str(&parts.0.join(" "))
     }
 }
 
