@@ -672,6 +672,7 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 	passedSet := map[string]bool{}
 	skippedSet := map[string]bool{}
 	activeExactSet := map[string]bool{}
+	parentOf := map[string]string{}
 	failedSet := map[string]bool{}
 	ownErrorSet := map[string]bool{}
 	panickingTests := map[string]bool{}
@@ -706,6 +707,18 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 			case "run":
 				if ev.Test != "" && selectedSet[topTest] {
 					ranSet[topTest] = true
+					// Record the true runtime parent: the nearest slash-prefix currently active.
+					for anc := ev.Test; ; {
+						idx := strings.LastIndexByte(anc, '/')
+						if idx < 0 {
+							break
+						}
+						anc = anc[:idx]
+						if activeExactSet[anc] {
+							parentOf[ev.Test] = anc
+							break
+						}
+					}
 					activeExactSet[ev.Test] = true
 				}
 			case "pass":
@@ -820,18 +833,10 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		} else {
 			realFailed[ft] = true
 		}
-		for anc := ft; ; {
-			idx := strings.LastIndexByte(anc, '/')
-			if idx < 0 {
-				break
-			}
-			anc = anc[:idx]
-			if failedSet[anc] {
-				hasChildFail[anc] = true
-				if !exempt {
-					hasRealChildFail[anc] = true
-				}
-				break
+		if parent, ok := parentOf[ft]; ok && failedSet[parent] {
+			hasChildFail[parent] = true
+			if !exempt {
+				hasRealChildFail[parent] = true
 			}
 		}
 	}
@@ -842,6 +847,20 @@ func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut strin
 		return res
 	}
 	if hasPanic && len(activeExactSet) > 0 {
+		// Check for any independently recorded assertion errors in active tests before exempting a panic.
+		activeErrors := make([]string, 0, len(activeExactSet))
+		for at := range activeExactSet {
+			if ownErrorSet[at] {
+				activeErrors = append(activeErrors, at)
+			}
+		}
+		if len(activeErrors) > 0 {
+			sort.Strings(activeErrors)
+			res.Outcome = pkgOutcomeRed
+			res.FailedTests = activeErrors
+			return res
+		}
+
 		// Attribute panics strictly to panicking active tests/subtests rather than innocent parallel tests.
 		activePanicking := make([]string, 0, len(activeExactSet))
 		for at := range activeExactSet {

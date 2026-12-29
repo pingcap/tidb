@@ -431,6 +431,34 @@ func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
 	if parallelSubPanicRes.Outcome != pkgOutcomeMissingFP {
 		t.Fatalf("expected NEW_FAILPOINT for active subtest panic with innocent parallel TestBlocked, got %+v", parallelSubPanicRes)
 	}
+
+	// 19. Sibling subtests t.Run("a/b/c") followed by t.Run("a"): exemption on a/b/c must NOT exempt sibling "a".
+	siblingPrefixJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestSib"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestSib/a/b/c"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestSib/a/b/c","Output":"failpoint: newFP does not exist\n","OutputType":"error"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestSib/a/b/c"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestSib/a"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestSib/a"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestSib"}`,
+	}, "\n")
+	siblingPrefixRes := classifyGoTestJSON("pkg/ddl", []string{"TestSib"}, 1, siblingPrefixJSON, time.Second, []string{"newFP"})
+	if siblingPrefixRes.Outcome != pkgOutcomeRed || !reflect.DeepEqual(siblingPrefixRes.FailedTests, []string{"TestSib", "TestSib/a"}) {
+		t.Fatalf("expected RED preserving sibling TestSib/a, got %+v", siblingPrefixRes)
+	}
+
+	// 20. Active sibling with recorded OutputType=error alongside missing-failpoint panic => RED.
+	activeErrWithPanicJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestA"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestA","Output":"    a_test.go:5: mismatch\n","OutputType":"error"}`,
+		`{"Action":"run","Package":"example/p","Test":"TestB"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestB","Output":"panic: failpoint: newFP does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	activeErrWithPanicRes := classifyGoTestJSON("pkg/ddl", []string{"TestA", "TestB"}, 1, activeErrWithPanicJSON, time.Second, []string{"newFP"})
+	if activeErrWithPanicRes.Outcome != pkgOutcomeRed || !reflect.DeepEqual(activeErrWithPanicRes.FailedTests, []string{"TestA"}) {
+		t.Fatalf("expected RED preserving TestA recorded error, got %+v", activeErrWithPanicRes)
+	}
 }
 
 func TestResolveModuleAndPkg(t *testing.T) {
