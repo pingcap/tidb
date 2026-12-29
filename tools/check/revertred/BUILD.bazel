@@ -19,4 +19,5 @@ go_test(
     srcs = ["main_test.go"],
     embed = [":revertred_lib"],
     flaky = True,
+    shard_count = 8,
 )

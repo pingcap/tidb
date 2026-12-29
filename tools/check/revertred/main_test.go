@@ -20,26 +20,28 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
 
-func TestParseDiffStatus(t *testing.T) {
-	input := strings.Join([]string{
-		"M\tpkg/ddl/index.go",
-		"A\tpkg/ddl/new_helper.go",
-		"D\tpkg/ddl/old_helper.go",
-		"R100\tpkg/ddl/before.go\tpkg/ddl/after.go",
-		"M\tpkg/ddl/index_test.go",
-		"D\tpkg/ddl/deleted_test.go",
-		"M\tREADME.md",
-	}, "\n")
+func TestParseDiffStatusZ(t *testing.T) {
+	raw := bytes.Join([][]byte{
+		[]byte("M"), []byte("pkg/ddl/index.go"),
+		[]byte("M"), []byte("pkg/ddl/café.go"),
+		[]byte("A"), []byte("pkg/ddl/new_helper.go"),
+		[]byte("D"), []byte("pkg/ddl/old_helper.go"),
+		[]byte("R100"), []byte("pkg/ddl/before.go"), []byte("pkg/ddl/after.go"),
+		[]byte("M"), []byte("pkg/ddl/café_test.go"),
+		[]byte("D"), []byte("pkg/ddl/deleted_test.go"),
+		[]byte("M"), []byte("README.md"),
+	}, []byte{0})
 
-	plan := parseDiffStatus(input)
-	wantRestore := []string{"pkg/ddl/before.go", "pkg/ddl/index.go", "pkg/ddl/old_helper.go"}
+	plan := parseDiffStatusZ(raw)
+	wantRestore := []string{"pkg/ddl/before.go", "pkg/ddl/café.go", "pkg/ddl/index.go", "pkg/ddl/old_helper.go"}
 	wantRemove := []string{"pkg/ddl/after.go", "pkg/ddl/new_helper.go"}
-	wantTests := []string{"pkg/ddl/index_test.go"}
+	wantTests := []string{"pkg/ddl/café_test.go"}
 
 	if !reflect.DeepEqual(plan.prodRestore, wantRestore) {
 		t.Fatalf("prodRestore = %v, want %v", plan.prodRestore, wantRestore)
@@ -52,7 +54,7 @@ func TestParseDiffStatus(t *testing.T) {
 	}
 }
 
-func TestParseHunkLines(t *testing.T) {
+func TestParseHunkChangesAndWholeTestDeletion(t *testing.T) {
 	diff := strings.Join([]string{
 		"@@ -10,0 +11,3 @@",
 		"+line1",
@@ -61,66 +63,96 @@ func TestParseHunkLines(t *testing.T) {
 		"@@ -20 +23 @@",
 		"-old",
 		"+new",
-		"@@ -30,2 +33,0 @@",
+		"@@ -30,2 +10,0 @@",
 		"-del1",
 		"-del2",
 	}, "\n")
 
-	got := parseHunkLines(diff)
-	want := []int{11, 12, 13, 23, 33}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("parseHunkLines = %v, want %v", got, want)
+	hc := parseHunkChanges(diff)
+	if !reflect.DeepEqual(hc.modified, []int{11, 12, 13, 23}) {
+		t.Fatalf("modified = %v, want [11 12 13 23]", hc.modified)
 	}
-}
+	if !reflect.DeepEqual(hc.pureDeletes, []int{10}) {
+		t.Fatalf("pureDeletes = %v, want [10]", hc.pureDeletes)
+	}
 
-func TestExtractChangedTestsFromFile(t *testing.T) {
+	// Verify deleting a whole TestDeleted right after TestExisting's closing '}' (line 10)
+	// does NOT select TestExisting, whereas deleting a line inside TestExisting (line 9) DOES.
 	dir := t.TempDir()
-
-	normalPath := filepath.Join(dir, "sample_test.go")
-	normalSrc := `package sample
+	path := filepath.Join(dir, "sample_test.go")
+	src := `package sample
 
 import "testing"
 
 func TestMain(m *testing.M) {}
 
-func helper() {}
-
-func TestFirst(t *testing.T) {
-	helper()
-}
-
-func TestSecond(t *testing.T) {
-	t.Run("sub", func(t *testing.T) {
-		helper()
-	})
+func TestExisting(t *testing.T) {
+	// line 8
+	// line 9
 }
 `
-	if err := os.WriteFile(normalPath, []byte(normalSrc), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(src), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	tests, isRealTiKV, err := extractChangedTestsFromFile(normalPath, []int{5, 15})
+	tags := buildTagSet("intest")
+	tests, _, err := extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{10}}, tags)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if isRealTiKV {
-		t.Fatalf("expected normal file not to be flagged as realtikv")
-	}
-	if !reflect.DeepEqual(tests, []string{"TestSecond"}) {
-		t.Fatalf("tests = %v, want [TestSecond]", tests)
+	if len(tests) != 0 {
+		t.Fatalf("expected deletion after closing brace not to select TestExisting, got %v", tests)
 	}
 
+	tests, _, err = extractChangedTestsFromFile(path, hunkChanges{pureDeletes: []int{9}}, tags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(tests, []string{"TestExisting"}) {
+		t.Fatalf("expected deletion inside body to select TestExisting, got %v", tests)
+	}
+}
+
+func TestBuildConstraintEvaluation(t *testing.T) {
+	dir := t.TempDir()
+	longHeader := strings.Repeat("// Copyright license header padding line for >512 bytes.\n", 15)
+	tags := buildTagSet("intest")
+
+	// 1. //go:build realtikv after a >512-byte license header must be skipped when realtikv tag is absent.
 	rtPath := filepath.Join(dir, "rt_test.go")
-	rtSrc := "//go:build realtikv\n\npackage sample\nimport \"testing\"\nfunc TestRT(t *testing.T) {}\n"
+	rtSrc := longHeader + "\n//go:build realtikv\n\npackage sample\nimport \"testing\"\nfunc TestRT(t *testing.T) {}\n"
 	if err := os.WriteFile(rtPath, []byte(rtSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tests, isRealTiKV, err = extractChangedTestsFromFile(rtPath, []int{5})
-	if err != nil {
+	tests, skipped, err := extractChangedTestsFromFile(rtPath, hunkChanges{modified: []int{21}}, tags)
+	if err != nil || !skipped || len(tests) != 0 {
+		t.Fatalf("expected realtikv after long header to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
+	}
+
+	// 2. //go:build !realtikv MUST NOT be skipped when realtikv is absent.
+	notRTPath := filepath.Join(dir, "not_rt_test.go")
+	notRTSrc := longHeader + "\n//go:build !realtikv\n\npackage sample\nimport \"testing\"\nfunc TestNotRT(t *testing.T) {}\n"
+	if err := os.WriteFile(notRTPath, []byte(notRTSrc), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if !isRealTiKV || len(tests) != 0 {
-		t.Fatalf("expected realtikv skip, got isRealTiKV=%v tests=%v", isRealTiKV, tests)
+	tests, skipped, err = extractChangedTestsFromFile(notRTPath, hunkChanges{modified: []int{21}}, tags)
+	if err != nil || skipped || !reflect.DeepEqual(tests, []string{"TestNotRT"}) {
+		t.Fatalf("expected !realtikv to match, got tests=%v skipped=%v err=%v", tests, skipped, err)
+	}
+
+	// 3. Mismatched OS build constraint must be skipped.
+	otherOS := "windows"
+	if runtime.GOOS == "windows" {
+		otherOS = "linux"
+	}
+	osPath := filepath.Join(dir, "os_test.go")
+	osSrc := "//go:build " + otherOS + "\n\npackage sample\nimport \"testing\"\nfunc TestOtherOS(t *testing.T) {}\n"
+	if err := os.WriteFile(osPath, []byte(osSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tests, skipped, err = extractChangedTestsFromFile(osPath, hunkChanges{modified: []int{5}}, tags)
+	if err != nil || !skipped || len(tests) != 0 {
+		t.Fatalf("expected mismatched OS file to skip, got tests=%v skipped=%v err=%v", tests, skipped, err)
 	}
 }
 
@@ -138,52 +170,126 @@ func TestDetectNewFailpoints(t *testing.T) {
 	}
 }
 
-func TestClassifyAndEvaluateVerdict(t *testing.T) {
-	red := classifyBaseOutput("pkg/ddl", []string{"TestBug"}, 1, "=== RUN TestBug\n--- FAIL: TestBug (0.01s)\nFAIL\n", time.Second, nil)
+func TestClassifyGoTestJSONAndEvaluateVerdict(t *testing.T) {
+	// 1. Assertion text containing "cannot use result" must be classified as RED, NOT COMPILE_COUPLED.
+	redJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestBug"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestBug","Output":"    bug_test.go:12: cannot use result\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestBug"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	red := classifyGoTestJSON("pkg/ddl", []string{"TestBug"}, 1, redJSON, time.Second, nil)
 	if red.Outcome != pkgOutcomeRed || !reflect.DeepEqual(red.FailedTests, []string{"TestBug"}) {
-		t.Fatalf("unexpected red classification: %+v", red)
+		t.Fatalf("expected RED for assertion with 'cannot use', got %+v", red)
 	}
 
-	pass := classifyBaseOutput("pkg/ddl", []string{"TestOther"}, 0, "PASS\nok\n", time.Second, nil)
+	// 2. Real build-fail event is classified as COMPILE_COUPLED.
+	buildFailJSON := strings.Join([]string{
+		`{"Action":"build-output","Package":"example/p","Output":"# example/p\n"}`,
+		`{"Action":"build-output","Package":"example/p","Output":"pkg/infoschema/builder_test.go:10: undefined: newFunc\n"}`,
+		`{"Action":"build-fail","Package":"example/p"}`,
+	}, "\n")
+	cc := classifyGoTestJSON("pkg/infoschema", []string{"TestWhiteBox"}, 1, buildFailJSON, time.Second, nil)
+	if cc.Outcome != pkgOutcomeCompileErr || len(cc.CompileLines) == 0 {
+		t.Fatalf("expected COMPILE_COUPLED, got %+v", cc)
+	}
+
+	// 3. TestMain panic before any selected test runs must be SETUP_FAIL, NOT RED.
+	setupPanicJSON := strings.Join([]string{
+		`{"Action":"output","Package":"example/p","Output":"panic: setup failed\n"}`,
+		`{"Action":"fail","Package":"example/p"}`,
+	}, "\n")
+	setupFail := classifyGoTestJSON("pkg/ddl", []string{"TestFakeGreen"}, 1, setupPanicJSON, time.Second, nil)
+	if setupFail.Outcome != pkgOutcomeSetupFail || !strings.Contains(setupFail.TailOutput, "setup failed") {
+		t.Fatalf("expected SETUP_FAIL with tail output, got %+v", setupFail)
+	}
+	if v := evaluateVerdict([]pkgBaseResult{setupFail}, nil); v.Kind != verdictSkip || v.Reason != "SETUP-FAIL" {
+		t.Fatalf("expected SKIP(SETUP-FAIL), got %+v", v)
+	}
+
+	// 4. Exit 0 when no selected test actually executed must be NO_TESTS_RAN, NOT FAKE-GREEN.
+	noRunJSON := `{"Action":"output","Package":"example/p","Output":"testing: warning: no tests to run\n"}` + "\n" + `{"Action":"pass","Package":"example/p"}`
+	noRun := classifyGoTestJSON("pkg/ddl", []string{"TestWinOnly"}, 0, noRunJSON, time.Second, nil)
+	if noRun.Outcome != pkgOutcomeNoTestsRan {
+		t.Fatalf("expected NO_TESTS_RAN, got %+v", noRun)
+	}
+	if v := evaluateVerdict([]pkgBaseResult{noRun}, nil); v.Kind != verdictSkip || v.Reason != "NO-TESTS-RAN" {
+		t.Fatalf("expected SKIP(NO-TESTS-RAN), got %+v", v)
+	}
+
+	// 5. Real pass on base => FAIL (FAKE-GREEN).
+	passJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestWeak"}`,
+		`{"Action":"pass","Package":"example/p","Test":"TestWeak"}`,
+		`{"Action":"pass","Package":"example/p"}`,
+	}, "\n")
+	pass := classifyGoTestJSON("pkg/ddl", []string{"TestWeak"}, 0, passJSON, time.Second, nil)
 	if pass.Outcome != pkgOutcomePass {
-		t.Fatalf("unexpected pass classification: %+v", pass)
+		t.Fatalf("expected PASS, got %+v", pass)
+	}
+	if v := evaluateVerdict([]pkgBaseResult{pass}, nil); v.Kind != verdictFail {
+		t.Fatalf("expected FAIL(FAKE-GREEN), got %+v", v)
 	}
 
-	cc := classifyBaseOutput("pkg/infoschema", []string{"TestWhiteBox"}, 2,
-		"# github.com/pingcap/tidb/pkg/infoschema\npkg/infoschema/builder_test.go:10: undefined: newFunc\nFAIL [build failed]\n", time.Second, nil)
-	if cc.Outcome != pkgOutcomeCompileErr {
-		t.Fatalf("unexpected compile-coupled classification: %+v", cc)
-	}
-
-	fpMissing := classifyBaseOutput("pkg/ddl", []string{"TestNewFP"}, 1,
-		"--- FAIL: TestNewFP (0.00s)\nfailpoint: failpoint \"pkg/ddl/newFP\" does not exist\nFAIL\n", time.Second, []string{"newFP"})
-	if fpMissing.Outcome != pkgOutcomeMissingFP {
-		t.Fatalf("unexpected missing-failpoint classification: %+v", fpMissing)
-	}
-
-	// At-Least-One-Red: one red + one compile-coupled => PASS
+	// 6. At-Least-One-Red: one red + one compile-coupled => PASS.
 	if v := evaluateVerdict([]pkgBaseResult{red, cc}, nil); v.Kind != verdictPass {
 		t.Fatalf("expected PASS for red+compile-coupled, got %+v", v)
 	}
-	// At-Least-One-Red: one red + one pass => PASS
-	if v := evaluateVerdict([]pkgBaseResult{red, pass}, nil); v.Kind != verdictPass {
-		t.Fatalf("expected PASS for red+pass, got %+v", v)
+
+	// 7. Missing newly added failpoint => SKIP(NEW-FAILPOINT).
+	fpMissingJSON := strings.Join([]string{
+		`{"Action":"run","Package":"example/p","Test":"TestNewFP"}`,
+		`{"Action":"output","Package":"example/p","Test":"TestNewFP","Output":"failpoint: failpoint \"pkg/ddl/newFP\" does not exist\n"}`,
+		`{"Action":"fail","Package":"example/p","Test":"TestNewFP"}`,
+	}, "\n")
+	fpMissing := classifyGoTestJSON("pkg/ddl", []string{"TestNewFP"}, 1, fpMissingJSON, time.Second, []string{"newFP"})
+	if fpMissing.Outcome != pkgOutcomeMissingFP {
+		t.Fatalf("expected NEW_FAILPOINT, got %+v", fpMissing)
 	}
-	// All pass on base => FAIL (FAKE-GREEN)
-	if v := evaluateVerdict([]pkgBaseResult{pass}, nil); v.Kind != verdictFail {
-		t.Fatalf("expected FAIL for all-pass, got %+v", v)
-	}
-	// Only compile-coupled => SKIP
-	if v := evaluateVerdict([]pkgBaseResult{cc}, nil); v.Kind != verdictSkip || v.Reason != "COMPILE-COUPLED" {
-		t.Fatalf("expected SKIP(COMPILE-COUPLED), got %+v", v)
-	}
-	// New failpoint missing on base => SKIP(NEW-FAILPOINT), NOT false PASS
 	if v := evaluateVerdict([]pkgBaseResult{fpMissing}, []string{"newFP"}); v.Kind != verdictSkip || v.Reason != "NEW-FAILPOINT" {
-		t.Fatalf("expected SKIP(NEW-FAILPOINT) for missing failpoint, got %+v", v)
-	}
-	// New failpoint with compile failure => SKIP(NEW-FAILPOINT)
-	if v := evaluateVerdict([]pkgBaseResult{cc}, []string{"newFP"}); v.Kind != verdictSkip || v.Reason != "NEW-FAILPOINT" {
 		t.Fatalf("expected SKIP(NEW-FAILPOINT), got %+v", v)
+	}
+}
+
+func TestResolveModuleAndPkg(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module root\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	nested := filepath.Join(root, "pkg", "parser", "ast")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pkg", "parser", "go.mod"), []byte("module root/pkg/parser\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	modDir, pkgArg := resolveModuleAndPkg(root, "pkg/parser/ast")
+	if modDir != filepath.Join(root, "pkg", "parser") || pkgArg != "./ast" {
+		t.Fatalf("nested subpkg = (%q, %q), want (%q, ./ast)", modDir, pkgArg, filepath.Join(root, "pkg", "parser"))
+	}
+	modDir, pkgArg = resolveModuleAndPkg(root, "pkg/parser")
+	if modDir != filepath.Join(root, "pkg", "parser") || pkgArg != "." {
+		t.Fatalf("nested root = (%q, %q), want (%q, .)", modDir, pkgArg, filepath.Join(root, "pkg", "parser"))
+	}
+	modDir, pkgArg = resolveModuleAndPkg(root, "pkg/ddl")
+	if modDir != root || pkgArg != "./pkg/ddl" {
+		t.Fatalf("root subpkg = (%q, %q), want (%q, ./pkg/ddl)", modDir, pkgArg, root)
+	}
+}
+
+func TestSanitizedGitEnv(t *testing.T) {
+	env := []string{
+		"PATH=/usr/bin",
+		"GIT_DIR=/tmp/caller/.git",
+		"GIT_WORK_TREE=/tmp/caller",
+		"GIT_INDEX_FILE=/tmp/caller/.git/index",
+		"HOME=/home/test",
+	}
+	got := sanitizedGitEnv(env)
+	want := []string{"PATH=/usr/bin", "HOME=/home/test"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("sanitizedGitEnv = %v, want %v", got, want)
 	}
 }
 
@@ -209,6 +315,7 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	mustGit := func(args ...string) string {
 		t.Helper()
 		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		cmd.Env = sanitizedGitEnv(os.Environ())
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
@@ -217,8 +324,12 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	}
 
 	mustWrite("go.mod", "module example.com/demo\n\ngo 1.21\n")
-	mustWrite("calc/calc.go", "package calc\n\nfunc Add(a, b int) int { return a - b }\n")
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a - b }\n")
 	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\n")
+	// Nested Go module (like pkg/parser)
+	mustWrite("submod/go.mod", "module example.com/submod\n\ngo 1.21\n")
+	mustWrite("submod/sub.go", "package submod\n\nfunc Double(x int) int { return x }\n")
+	mustWrite("submod/sub_test.go", "package submod\n\nimport \"testing\"\n\nfunc TestSubBase(t *testing.T) {}\n")
 	mustGit("init", "-q")
 	mustGit("config", "user.name", "test")
 	mustGit("config", "user.email", "test@example.com")
@@ -226,22 +337,36 @@ func TestRunCLIEndToEnd(t *testing.T) {
 	mustGit("commit", "-q", "-m", "base")
 	baseSHA := mustGit("rev-parse", "HEAD")
 
-	// 1. Real fix + real regression test => PASS (REVERT-RED)
-	mustWrite("calc/calc.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
-	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestAddFix(t *testing.T) {\n\tif Add(2, 3) != 5 { t.Fatalf(\"got %d\", Add(2, 3)) }\n}\n")
+	// Export poisoned GIT_DIR / GIT_WORK_TREE pointing at repo to verify caller isolation.
+	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
+	t.Setenv("GIT_WORK_TREE", repo)
+
+	// 1. Real fix on non-ASCII file + nested module => PASS (REVERT-RED)
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestAddFix(t *testing.T) {\n\tif Add(2, 3) != 5 { t.Fatalf(\"cannot use result %d\", Add(2, 3)) }\n}\n")
+	mustWrite("submod/sub.go", "package submod\n\nfunc Double(x int) int { return x * 2 }\n")
+	mustWrite("submod/sub_test.go", "package submod\n\nimport \"testing\"\n\nfunc TestSubBase(t *testing.T) {}\nfunc TestDoubleFix(t *testing.T) {\n\tif Double(3) != 6 { t.Fatalf(\"got %d\", Double(3)) }\n}\n")
 	mustGit("add", ".")
 	mustGit("commit", "-q", "-m", "real fix")
 	realFixSHA := mustGit("rev-parse", "HEAD")
+
+	// Leave an uncommitted edit in caller repo to verify GIT_DIR/GIT_WORK_TREE does not clobber it.
+	mustWrite("calc/café.go", "package calc\n\n// uncommitted caller edit\nfunc Add(a, b int) int { return a + b }\n")
 
 	var out, errBuf bytes.Buffer
 	code := runCLI(options{repo: repo, base: baseSHA, head: realFixSHA, timeout: 30 * time.Second}, &out, &errBuf)
 	if code != 0 || !strings.Contains(out.String(), "VERDICT: PASS") {
 		t.Fatalf("expected PASS (exit 0), got code=%d\nout:\n%s\nerr:\n%s", code, out.String(), errBuf.String())
 	}
+	callerBytes, err := os.ReadFile(filepath.Join(repo, "calc/café.go"))
+	if err != nil || !strings.Contains(string(callerBytes), "uncommitted caller edit") {
+		t.Fatalf("caller worktree was clobbered: %q (err=%v)", string(callerBytes), err)
+	}
+	mustGit("checkout", "--", "calc/café.go")
 
 	// 2. Weak fake-green test => FAIL (FAKE-GREEN)
 	mustGit("checkout", "-q", baseSHA)
-	mustWrite("calc/calc.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\n")
 	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestFakeGreen(t *testing.T) {\n\tif Add(2, 0) != 2 { t.Fatal(\"fail\") }\n}\n")
 	mustGit("add", ".")
 	mustGit("commit", "-q", "-m", "fake green")
@@ -256,7 +381,7 @@ func TestRunCLIEndToEnd(t *testing.T) {
 
 	// 3. White-box test calling newly added symbol => SKIP (COMPILE-COUPLED)
 	mustGit("checkout", "-q", baseSHA)
-	mustWrite("calc/calc.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\nfunc NewHelper() int { return 42 }\n")
+	mustWrite("calc/café.go", "package calc\n\nfunc Add(a, b int) int { return a + b }\nfunc NewHelper() int { return 42 }\n")
 	mustWrite("calc/calc_test.go", "package calc\n\nimport \"testing\"\n\nfunc TestExisting(t *testing.T) {}\nfunc TestWhiteBox(t *testing.T) {\n\tif NewHelper() != 42 { t.Fatal(\"fail\") }\n}\n")
 	mustGit("add", ".")
 	mustGit("commit", "-q", "-m", "white box")

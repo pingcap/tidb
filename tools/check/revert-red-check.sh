@@ -27,6 +27,11 @@ Defaults:
   --head "${PULL_PULL_SHA:-HEAD}"
   --tags "intest"
 
+Exit codes:
+  0  PASS (REVERT-RED verified) or SKIP
+  1  FAIL (FAKE-GREEN: changed tests still passed without the production fix)
+  2  ERROR (invalid arguments, git/build setup failure, or HEAD test failure)
+
 Examples:
   tools/check/revert-red-check.sh --base origin/master --head HEAD
   tools/check/revert-red-check.sh --base "$PULL_BASE_SHA" --head "$PULL_PULL_SHA" --pkgs pkg/ddl,pkg/infoschema
@@ -45,5 +50,13 @@ done
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd "${script_dir}/../.." && pwd)"
 
+tmp_dir="$(mktemp -d)"
+trap 'rm -rf "${tmp_dir}"' EXIT
+
 cd "${repo_root}"
-exec go run ./tools/check/revertred --repo "${repo_root}" "$@"
+go build -o "${tmp_dir}/revertred" ./tools/check/revertred
+set +e
+"${tmp_dir}/revertred" --repo "${repo_root}" "$@"
+rc=$?
+set -e
+exit "${rc}"

@@ -17,10 +17,13 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"go/ast"
+	"go/build"
+	"go/build/constraint"
 	"go/parser"
 	"go/token"
 	"io"
@@ -28,6 +31,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -45,6 +49,8 @@ const (
 	pkgOutcomeRed         string      = "RED"
 	pkgOutcomeCompileErr  string      = "COMPILE_COUPLED"
 	pkgOutcomeMissingFP   string      = "NEW_FAILPOINT"
+	pkgOutcomeSetupFail   string      = "SETUP_FAIL"
+	pkgOutcomeNoTestsRan  string      = "NO_TESTS_RAN"
 	pkgOutcomeUnknownFail string      = "UNKNOWN_FAIL"
 )
 
@@ -55,12 +61,26 @@ type diffPlan struct {
 	testFiles   []string // non-deleted *_test.go files in head
 }
 
+type hunkChanges struct {
+	modified    []int // lines added or modified in head (count > 0)
+	pureDeletes []int // anchor line in head for pure deletions (count == 0)
+}
+
+type goTestEvent struct {
+	Action  string `json:"Action"`
+	Package string `json:"Package"`
+	Test    string `json:"Test"`
+	Output  string `json:"Output"`
+}
+
 type pkgBaseResult struct {
 	Pkg          string
 	Tests        []string
 	Outcome      string
 	FailedTests  []string
+	RanTests     []string
 	CompileLines []string
+	TailOutput   string
 	Duration     time.Duration
 }
 
@@ -84,8 +104,18 @@ type options struct {
 var (
 	reHunk      = regexp.MustCompile(`^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@`)
 	reFailpoint = regexp.MustCompile(`failpoint\.Inject(?:Call)?\s*\(\s*"([^"]+)"`)
-	reFailTest  = regexp.MustCompile(`(?m)^--- FAIL:\s+(\S+)`)
 )
+
+var gitOverrideEnvKeys = map[string]bool{
+	"GIT_DIR":                          true,
+	"GIT_WORK_TREE":                    true,
+	"GIT_INDEX_FILE":                   true,
+	"GIT_COMMON_DIR":                   true,
+	"GIT_OBJECT_DIRECTORY":             true,
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES": true,
+	"GIT_PREFIX":                       true,
+	"GIT_SUPER_PREFIX":                 true,
+}
 
 func main() {
 	var opts options
@@ -130,13 +160,13 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		return 2
 	}
 
-	nameStatus, err := gitOutput(repoAbs, "diff", "--name-status", baseSHA+".."+headSHA)
+	nameStatusRaw, err := gitOutputRaw(repoAbs, "diff", "-z", "--name-status", baseSHA+".."+headSHA)
 	if err != nil {
-		fmt.Fprintf(stderr, "git diff --name-status failed: %v\n", err)
+		fmt.Fprintf(stderr, "git diff -z --name-status failed: %v\n", err)
 		return 2
 	}
 
-	plan := parseDiffStatus(nameStatus)
+	plan := parseDiffStatusZ(nameStatusRaw)
 	if len(plan.prodAll) == 0 || len(plan.testFiles) == 0 {
 		fmt.Fprintf(stdout, "VERDICT: %s (not a prod+test diff: prod=%d, test=%d)\n",
 			verdictSkip, len(plan.prodAll), len(plan.testFiles))
@@ -168,7 +198,8 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		_ = os.RemoveAll(wtDir)
 	}()
 
-	pkgTests, skippedRealTiKV, err := collectChangedTests(repoAbs, wtDir, baseSHA, headSHA, plan.testFiles)
+	activeTags := buildTagSet(opts.tags)
+	pkgTests, skippedBuildFiles, err := collectChangedTests(repoAbs, wtDir, baseSHA, headSHA, plan.testFiles, activeTags)
 	if err != nil {
 		fmt.Fprintf(stderr, "extract changed tests: %v\n", err)
 		return 2
@@ -182,8 +213,8 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		}
 	}
 	if len(pkgTests) == 0 {
-		fmt.Fprintf(stdout, "VERDICT: %s (no runnable changed Test* functions; realtikv_skipped=%v)\n",
-			verdictSkip, skippedRealTiKV)
+		fmt.Fprintf(stdout, "VERDICT: %s (no runnable changed Test* functions; build_tag_skipped=%v)\n",
+			verdictSkip, skippedBuildFiles)
 		return 0
 	}
 
@@ -199,18 +230,31 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		}
 	}
 
+	runnablePkgs := make([]string, 0, len(pkgs))
 	if !opts.skipHead {
 		for _, pkg := range pkgs {
 			tests := pkgTests[pkg]
-			rc, out, dur := runGoTest(wtDir, pkg, tests, opts.tags, opts.timeout)
-			fmt.Fprintf(stdout, "  [HEAD] ./%s (%s) -> rc=%d (%s)\n",
-				pkg, strings.Join(tests, ","), rc, dur.Round(100*time.Millisecond))
+			rc, out, dur := runGoTestJSON(wtDir, pkg, tests, opts.tags, opts.timeout)
+			headRes := classifyGoTestJSON(pkg, tests, rc, out, dur, nil)
+			fmt.Fprintf(stdout, "  [HEAD] ./%s (%s) -> rc=%d outcome=%s (%s)\n",
+				pkg, strings.Join(tests, ","), rc, headRes.Outcome, dur.Round(100*time.Millisecond))
 			if rc != 0 {
-				fmt.Fprintf(stdout, "    HEAD test failed:\n%s\n", tailLines(out, 12))
+				fmt.Fprintf(stdout, "    HEAD test failed:\n%s\n", headRes.TailOutput)
 				fmt.Fprintf(stdout, "VERDICT: %s (HEAD tests did not pass)\n", verdictError)
 				return 2
 			}
+			if headRes.Outcome == pkgOutcomeNoTestsRan {
+				fmt.Fprintf(stdout, "    HEAD ran 0 selected tests in ./%s; skipping package\n", pkg)
+				continue
+			}
+			runnablePkgs = append(runnablePkgs, pkg)
 		}
+		if len(runnablePkgs) == 0 {
+			fmt.Fprintf(stdout, "VERDICT: %s (no selected tests executed on HEAD)\n", verdictSkip)
+			return 0
+		}
+	} else {
+		runnablePkgs = pkgs
 	}
 
 	if opts.enableFailpoint {
@@ -232,16 +276,16 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		}
 	}
 
-	results := make([]pkgBaseResult, 0, len(pkgs))
-	for _, pkg := range pkgs {
+	results := make([]pkgBaseResult, 0, len(runnablePkgs))
+	for _, pkg := range runnablePkgs {
 		tests := pkgTests[pkg]
-		rc, out, dur := runGoTest(wtDir, pkg, tests, opts.tags, opts.timeout)
-		r := classifyBaseOutput(pkg, tests, rc, out, dur, newFailpoints)
+		rc, out, dur := runGoTestJSON(wtDir, pkg, tests, opts.tags, opts.timeout)
+		r := classifyGoTestJSON(pkg, tests, rc, out, dur, newFailpoints)
 		results = append(results, r)
 		switch r.Outcome {
 		case pkgOutcomePass:
 			fmt.Fprintf(stdout, "  [BASE] ./%s (%s) -> PASS on base (%s) <-- did not fail!\n",
-				pkg, strings.Join(tests, ","), dur.Round(100*time.Millisecond))
+				pkg, strings.Join(r.RanTests, ","), dur.Round(100*time.Millisecond))
 		case pkgOutcomeRed:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> RED as expected (%s): failed=%v\n",
 				pkg, dur.Round(100*time.Millisecond), r.FailedTests)
@@ -251,9 +295,15 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 		case pkgOutcomeMissingFP:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> NEW-FAILPOINT (%s): %v\n",
 				pkg, dur.Round(100*time.Millisecond), newFailpoints)
+		case pkgOutcomeNoTestsRan:
+			fmt.Fprintf(stdout, "  [BASE] ./%s -> NO_TESTS_RAN (%s)\n",
+				pkg, dur.Round(100*time.Millisecond))
 		default:
 			fmt.Fprintf(stdout, "  [BASE] ./%s -> %s (%s)\n",
 				pkg, r.Outcome, dur.Round(100*time.Millisecond))
+			if r.TailOutput != "" {
+				fmt.Fprintf(stdout, "    base output tail:\n%s\n", r.TailOutput)
+			}
 		}
 	}
 
@@ -269,29 +319,28 @@ func runCLI(opts options, stdout, stderr io.Writer) int {
 	return 0
 }
 
-func parseDiffStatus(nameStatus string) diffPlan {
+func parseDiffStatusZ(raw []byte) diffPlan {
 	var plan diffPlan
 	restoreSet := map[string]bool{}
 	removeSet := map[string]bool{}
 	prodAllSet := map[string]bool{}
 	testSet := map[string]bool{}
 
-	for _, rawLine := range strings.Split(nameStatus, "\n") {
-		line := strings.TrimSpace(rawLine)
-		if line == "" {
+	tokens := bytes.Split(raw, []byte{0})
+	for i := 0; i < len(tokens); {
+		status := string(tokens[i])
+		i++
+		if status == "" {
 			continue
 		}
-		parts := strings.Split(line, "\t")
-		if len(parts) < 2 {
-			continue
-		}
-		status := parts[0]
 		switch {
 		case strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C"):
-			if len(parts) < 3 {
-				continue
+			if i+1 >= len(tokens) {
+				break
 			}
-			oldPath, newPath := parts[1], parts[2]
+			oldPath := string(tokens[i])
+			newPath := string(tokens[i+1])
+			i += 2
 			if strings.HasSuffix(oldPath, ".go") && !strings.HasSuffix(oldPath, "_test.go") {
 				if strings.HasPrefix(status, "R") {
 					restoreSet[oldPath] = true
@@ -307,7 +356,11 @@ func parseDiffStatus(nameStatus string) diffPlan {
 				}
 			}
 		default:
-			path := parts[1]
+			if i >= len(tokens) {
+				break
+			}
+			path := string(tokens[i])
+			i++
 			if !strings.HasSuffix(path, ".go") {
 				continue
 			}
@@ -334,9 +387,10 @@ func parseDiffStatus(nameStatus string) diffPlan {
 	return plan
 }
 
-func parseHunkLines(diff string) []int {
-	seen := map[int]bool{}
-	var lines []int
+func parseHunkChanges(diff string) hunkChanges {
+	modSeen := map[int]bool{}
+	delSeen := map[int]bool{}
+	var hc hunkChanges
 	for _, line := range strings.Split(diff, "\n") {
 		m := reHunk.FindStringSubmatch(line)
 		if m == nil {
@@ -353,21 +407,22 @@ func parseHunkLines(diff string) []int {
 			}
 		}
 		if count <= 0 {
-			if start > 0 && !seen[start] {
-				seen[start] = true
-				lines = append(lines, start)
+			if start > 0 && !delSeen[start] {
+				delSeen[start] = true
+				hc.pureDeletes = append(hc.pureDeletes, start)
 			}
 			continue
 		}
 		for ln := start; ln < start+count; ln++ {
-			if !seen[ln] {
-				seen[ln] = true
-				lines = append(lines, ln)
+			if !modSeen[ln] {
+				modSeen[ln] = true
+				hc.modified = append(hc.modified, ln)
 			}
 		}
 	}
-	sort.Ints(lines)
-	return lines
+	sort.Ints(hc.modified)
+	sort.Ints(hc.pureDeletes)
+	return hc
 }
 
 func detectNewFailpoints(prodDiff string) []string {
@@ -385,31 +440,67 @@ func detectNewFailpoints(prodDiff string) []string {
 	return sortedKeysBool(seen)
 }
 
-func hasRealTiKVBuildTag(src []byte) bool {
-	limit := len(src)
-	if limit > 512 {
-		limit = 512
+func buildTagSet(userTags string) map[string]bool {
+	tags := map[string]bool{
+		runtime.GOOS:   true,
+		runtime.GOARCH: true,
+		"gc":           true,
 	}
-	header := string(src[:limit])
-	for _, line := range strings.Split(header, "\n") {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" || runtime.GOOS == "freebsd" || runtime.GOOS == "openbsd" || runtime.GOOS == "netbsd" {
+		tags["unix"] = true
+	}
+	if build.Default.CgoEnabled {
+		tags["cgo"] = true
+	}
+	for _, rt := range build.Default.ReleaseTags {
+		tags[rt] = true
+	}
+	for _, t := range strings.FieldsFunc(userTags, func(r rune) bool { return r == ',' || r == ' ' }) {
+		if t != "" {
+			tags[t] = true
+		}
+	}
+	return tags
+}
+
+func fileMatchesBuildConstraints(src []byte, activeTags map[string]bool) bool {
+	var goBuildExpr constraint.Expr
+	var plusBuildExprs []constraint.Expr
+
+	for _, line := range strings.Split(string(src), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "package ") {
 			break
 		}
-		if (strings.HasPrefix(trimmed, "//go:build ") || strings.HasPrefix(trimmed, "// +build ")) &&
-			strings.Contains(trimmed, "realtikv") {
-			return true
+		if constraint.IsGoBuild(trimmed) {
+			if expr, err := constraint.Parse(trimmed); err == nil {
+				goBuildExpr = expr
+			}
+		} else if constraint.IsPlusBuild(trimmed) {
+			if expr, err := constraint.Parse(trimmed); err == nil {
+				plusBuildExprs = append(plusBuildExprs, expr)
+			}
 		}
 	}
-	return false
+
+	eval := func(tag string) bool { return activeTags[tag] }
+	if goBuildExpr != nil {
+		return goBuildExpr.Eval(eval)
+	}
+	for _, expr := range plusBuildExprs {
+		if !expr.Eval(eval) {
+			return false
+		}
+	}
+	return true
 }
 
-func extractChangedTestsFromFile(filePath string, changedLines []int) ([]string, bool, error) {
+func extractChangedTestsFromFile(filePath string, hc hunkChanges, activeTags map[string]bool) ([]string, bool, error) {
 	src, err := os.ReadFile(filePath)
 	if err != nil {
 		return nil, false, err
 	}
-	if hasRealTiKVBuildTag(src) {
+	if !fileMatchesBuildConstraints(src, activeTags) {
 		return nil, true, nil
 	}
 	fset := token.NewFileSet()
@@ -430,38 +521,51 @@ func extractChangedTestsFromFile(filePath string, changedLines []int) ([]string,
 		}
 		startLine := fset.Position(fn.Pos()).Line
 		endLine := fset.Position(fn.End()).Line
-		for _, ln := range changedLines {
+		matched := false
+		for _, ln := range hc.modified {
 			if ln >= startLine && ln <= endLine {
-				if !seen[fn.Name.Name] {
-					seen[fn.Name.Name] = true
-					tests = append(tests, fn.Name.Name)
-				}
+				matched = true
 				break
 			}
+		}
+		if !matched {
+			// A zero-length deletion hunk anchors on the preceding surviving line.
+			// Match only if that anchor falls strictly inside the surviving function body,
+			// so deleting a sibling test right after '}' does not select the preceding test.
+			for _, ln := range hc.pureDeletes {
+				if ln > startLine && ln < endLine {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched && !seen[fn.Name.Name] {
+			seen[fn.Name.Name] = true
+			tests = append(tests, fn.Name.Name)
 		}
 	}
 	sort.Strings(tests)
 	return tests, false, nil
 }
 
-func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string) (map[string][]string, []string, error) {
+func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []string, activeTags map[string]bool) (map[string][]string, []string, error) {
 	pkgTestSets := map[string]map[string]bool{}
-	var skippedRealTiKV []string
+	var skippedFiles []string
 	for _, tf := range testFiles {
 		diff, err := gitOutput(repo, "diff", "-U0", baseSHA+".."+headSHA, "--", tf)
 		if err != nil {
 			return nil, nil, err
 		}
-		lines := parseHunkLines(diff)
-		if len(lines) == 0 {
+		hc := parseHunkChanges(diff)
+		if len(hc.modified) == 0 && len(hc.pureDeletes) == 0 {
 			continue
 		}
-		tests, isRealTiKV, err := extractChangedTestsFromFile(filepath.Join(wtDir, tf), lines)
+		tests, skippedByTags, err := extractChangedTestsFromFile(filepath.Join(wtDir, tf), hc, activeTags)
 		if err != nil {
 			return nil, nil, fmt.Errorf("parse %s: %w", tf, err)
 		}
-		if isRealTiKV {
-			skippedRealTiKV = append(skippedRealTiKV, tf)
+		if skippedByTags {
+			skippedFiles = append(skippedFiles, tf)
 			continue
 		}
 		if len(tests) == 0 {
@@ -479,7 +583,7 @@ func collectChangedTests(repo, wtDir, baseSHA, headSHA string, testFiles []strin
 	for pkg, set := range pkgTestSets {
 		result[pkg] = sortedKeysBool(set)
 	}
-	return result, skippedRealTiKV, nil
+	return result, skippedFiles, nil
 }
 
 func revertProductionFiles(wtDir, baseSHA string, plan diffPlan) error {
@@ -498,42 +602,162 @@ func revertProductionFiles(wtDir, baseSHA string, plan diffPlan) error {
 	return nil
 }
 
-func classifyBaseOutput(pkg string, tests []string, rc int, out string, dur time.Duration, newFailpoints []string) pkgBaseResult {
+func resolveModuleAndPkg(wtDir, repoRelPkg string) (string, string) {
+	wtAbs, err := filepath.Abs(wtDir)
+	if err != nil {
+		return wtDir, "./" + repoRelPkg
+	}
+	cur := filepath.Join(wtAbs, filepath.FromSlash(repoRelPkg))
+	for {
+		if _, statErr := os.Stat(filepath.Join(cur, "go.mod")); statErr == nil {
+			rel, relErr := filepath.Rel(cur, filepath.Join(wtAbs, filepath.FromSlash(repoRelPkg)))
+			if relErr != nil || rel == "." {
+				return cur, "."
+			}
+			return cur, "./" + filepath.ToSlash(rel)
+		}
+		if cur == wtAbs {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	if repoRelPkg == "." || repoRelPkg == "" {
+		return wtAbs, "."
+	}
+	return wtAbs, "./" + repoRelPkg
+}
+
+func classifyGoTestJSON(pkg string, selectedTests []string, rc int, rawOut string, dur time.Duration, newFailpoints []string) pkgBaseResult {
 	res := pkgBaseResult{
 		Pkg:      pkg,
-		Tests:    tests,
+		Tests:    selectedTests,
 		Duration: dur,
 	}
+	selectedSet := make(map[string]bool, len(selectedTests))
+	for _, t := range selectedTests {
+		selectedSet[t] = true
+	}
+
+	var buildFail bool
+	var buildLines []string
+	var plainLines []string
+	ranSet := map[string]bool{}
+	failedSet := map[string]bool{}
+	hasPanic := false
+
+	for _, line := range strings.Split(rawOut, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		var ev goTestEvent
+		if strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &ev) == nil && ev.Action != "" {
+			topTest := ev.Test
+			if idx := strings.IndexByte(topTest, '/'); idx >= 0 {
+				topTest = topTest[:idx]
+			}
+			switch ev.Action {
+			case "build-fail":
+				buildFail = true
+			case "build-output":
+				outLine := strings.TrimSpace(ev.Output)
+				if outLine != "" {
+					buildLines = append(buildLines, outLine)
+					plainLines = append(plainLines, outLine)
+				}
+			case "run":
+				if selectedSet[topTest] {
+					ranSet[topTest] = true
+				}
+			case "fail":
+				if ev.Test != "" && selectedSet[topTest] {
+					failedSet[ev.Test] = true
+					ranSet[topTest] = true
+				}
+			case "output":
+				outLine := strings.TrimRight(ev.Output, "\r\n")
+				if outLine != "" {
+					plainLines = append(plainLines, outLine)
+					if strings.Contains(outLine, "panic:") {
+						hasPanic = true
+					}
+				}
+			}
+			continue
+		}
+		// Non-JSON stderr line (e.g. build error or go tool error before JSON stream)
+		plainLines = append(plainLines, trimmed)
+		if strings.Contains(trimmed, "panic:") {
+			hasPanic = true
+		}
+		if strings.Contains(trimmed, "[build failed]") || strings.Contains(trimmed, "[setup failed]") {
+			buildFail = true
+		}
+		if strings.Contains(trimmed, ".go:") {
+			buildLines = append(buildLines, trimmed)
+		}
+	}
+
+	allPlain := strings.Join(plainLines, "\n")
+	res.RanTests = sortedKeysBool(ranSet)
+	res.FailedTests = sortedKeysBool(failedSet)
+	res.TailOutput = tailLines(allPlain, 12)
+
+	if buildFail {
+		res.Outcome = pkgOutcomeCompileErr
+		res.CompileLines = filterCompileLines(buildLines, 3)
+		return res
+	}
 	if rc == 0 {
+		if len(res.RanTests) == 0 {
+			res.Outcome = pkgOutcomeNoTestsRan
+			return res
+		}
 		res.Outcome = pkgOutcomePass
 		return res
 	}
-	if isCompileError(out) {
-		res.Outcome = pkgOutcomeCompileErr
-		res.CompileLines = extractCompileLines(out, 3)
-		return res
-	}
-	if isMissingNewFailpoint(out, newFailpoints) {
+	if isMissingNewFailpoint(allPlain, newFailpoints) {
 		res.Outcome = pkgOutcomeMissingFP
 		return res
 	}
-	matches := reFailTest.FindAllStringSubmatch(out, -1)
-	seen := map[string]bool{}
-	for _, m := range matches {
-		if len(m) >= 2 && !seen[m[1]] {
-			seen[m[1]] = true
-			res.FailedTests = append(res.FailedTests, m[1])
-		}
-	}
-	if len(res.FailedTests) > 0 || strings.Contains(out, "panic:") {
+	if len(res.FailedTests) > 0 {
 		res.Outcome = pkgOutcomeRed
-		if len(res.FailedTests) == 0 {
-			res.FailedTests = []string{"panic"}
-		}
+		return res
+	}
+	if hasPanic && len(res.RanTests) > 0 {
+		res.Outcome = pkgOutcomeRed
+		res.FailedTests = append([]string{"panic"}, res.RanTests...)
+		return res
+	}
+	if len(res.RanTests) == 0 {
+		res.Outcome = pkgOutcomeSetupFail
 		return res
 	}
 	res.Outcome = pkgOutcomeUnknownFail
 	return res
+}
+
+func filterCompileLines(lines []string, limit int) []string {
+	var out []string
+	for _, l := range lines {
+		if strings.Contains(l, ".go:") {
+			out = append(out, l)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	if len(out) == 0 && len(lines) > 0 {
+		if len(lines) > limit {
+			return lines[:limit]
+		}
+		return lines
+	}
+	return out
 }
 
 func isMissingNewFailpoint(out string, newFailpoints []string) bool {
@@ -555,55 +779,29 @@ func isMissingNewFailpoint(out string, newFailpoints []string) bool {
 	return false
 }
 
-func isCompileError(out string) bool {
-	markers := []string{
-		"[build failed]",
-		"undefined:",
-		"cannot use ",
-		"too many arguments",
-		"not enough arguments",
-		"has no field or method",
-		"unknown field ",
-		"cannot find package",
-	}
-	for _, m := range markers {
-		if strings.Contains(out, m) {
-			return true
-		}
-	}
-	return false
-}
-
-func extractCompileLines(out string, limit int) []string {
-	var lines []string
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, ".go:") {
-			lines = append(lines, strings.TrimSpace(line))
-			if len(lines) >= limit {
-				break
-			}
-		}
-	}
-	return lines
-}
-
 func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
 	var redTests []string
 	var compilePkgs []string
-	allPassed := len(results) > 0
+	var missingFPPkgs []string
+	var setupFailPkgs []string
+	var passedPkgs []string
+	noTestsOnly := len(results) > 0
 
 	for _, r := range results {
+		if r.Outcome != pkgOutcomeNoTestsRan {
+			noTestsOnly = false
+		}
 		switch r.Outcome {
 		case pkgOutcomeRed:
-			allPassed = false
 			redTests = append(redTests, r.FailedTests...)
 		case pkgOutcomeCompileErr:
-			allPassed = false
 			compilePkgs = append(compilePkgs, r.Pkg)
+		case pkgOutcomeMissingFP:
+			missingFPPkgs = append(missingFPPkgs, r.Pkg)
+		case pkgOutcomeSetupFail:
+			setupFailPkgs = append(setupFailPkgs, r.Pkg)
 		case pkgOutcomePass:
-			// keep allPassed true unless another package failed
-		default:
-			allPassed = false
+			passedPkgs = append(passedPkgs, r.Pkg)
 		}
 	}
 
@@ -614,14 +812,21 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
 			Detail: strings.Join(redTests, ", "),
 		}
 	}
-	if allPassed {
+	if noTestsOnly {
+		return verdict{
+			Kind:   verdictSkip,
+			Reason: "NO-TESTS-RAN",
+			Detail: "selected tests did not execute under active build constraints",
+		}
+	}
+	if len(passedPkgs) > 0 && len(compilePkgs) == 0 && len(missingFPPkgs) == 0 && len(setupFailPkgs) == 0 && len(passedPkgs) == countNonNoTests(results) {
 		return verdict{
 			Kind:   verdictFail,
 			Reason: "FAKE-GREEN",
-			Detail: "all changed tests still passed after reverting production files to base",
+			Detail: "all executed changed tests still passed after reverting production files to base",
 		}
 	}
-	if len(newFailpoints) > 0 {
+	if len(missingFPPkgs) > 0 || (len(newFailpoints) > 0 && len(compilePkgs) > 0) {
 		return verdict{
 			Kind:   verdictSkip,
 			Reason: "NEW-FAILPOINT",
@@ -635,29 +840,47 @@ func evaluateVerdict(results []pkgBaseResult, newFailpoints []string) verdict {
 			Detail: "white-box tests reference new symbols in " + strings.Join(compilePkgs, ", "),
 		}
 	}
+	if len(setupFailPkgs) > 0 {
+		return verdict{
+			Kind:   verdictSkip,
+			Reason: "SETUP-FAIL",
+			Detail: "base test setup/init failed before selected tests ran in " + strings.Join(setupFailPkgs, ", "),
+		}
+	}
 	return verdict{
 		Kind:   verdictSkip,
 		Reason: "INCONCLUSIVE",
-		Detail: "non-standard failure on base; inspect logs",
+		Detail: "non-standard failure on base; see base output tail above",
 	}
 }
 
-func runGoTest(wtDir, pkg string, tests []string, tags string, timeout time.Duration) (int, string, time.Duration) {
+func countNonNoTests(results []pkgBaseResult) int {
+	n := 0
+	for _, r := range results {
+		if r.Outcome != pkgOutcomeNoTestsRan {
+			n++
+		}
+	}
+	return n
+}
+
+func runGoTestJSON(wtDir, repoRelPkg string, tests []string, tags string, timeout time.Duration) (int, string, time.Duration) {
+	modDir, pkgArg := resolveModuleAndPkg(wtDir, repoRelPkg)
 	escaped := make([]string, len(tests))
 	for i, t := range tests {
 		escaped[i] = regexp.QuoteMeta(t)
 	}
 	pattern := "^(" + strings.Join(escaped, "|") + ")$"
-	args := []string{"test", "-count=1", "-v", "-timeout=" + timeout.String(), "-run", pattern}
+	args := []string{"test", "-json", "-count=1", "-timeout=" + timeout.String(), "-run", pattern}
 	if strings.TrimSpace(tags) != "" {
 		args = append(args, "-tags="+tags)
 	}
-	args = append(args, "./"+pkg)
+	args = append(args, pkgArg)
 
 	ctx, cancel := context.WithTimeout(context.Background(), timeout+3*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = wtDir
+	cmd.Dir = modDir
 	var buf bytes.Buffer
 	cmd.Stdout = &buf
 	cmd.Stderr = &buf
@@ -686,11 +909,35 @@ func runMakeTarget(wtDir, target string) error {
 	return nil
 }
 
-func gitOutput(dir string, args ...string) (string, error) {
+func sanitizedGitEnv(baseEnv []string) []string {
+	clean := make([]string, 0, len(baseEnv))
+	for _, kv := range baseEnv {
+		key := kv
+		if idx := strings.IndexByte(kv, '='); idx >= 0 {
+			key = kv[:idx]
+		}
+		if gitOverrideEnvKeys[key] {
+			continue
+		}
+		clean = append(clean, kv)
+	}
+	return clean
+}
+
+func gitOutputRaw(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+	cmd.Env = sanitizedGitEnv(os.Environ())
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+		return nil, fmt.Errorf("git %s: %w (%s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
+	}
+	return out, nil
+}
+
+func gitOutput(dir string, args ...string) (string, error) {
+	out, err := gitOutputRaw(dir, args...)
+	if err != nil {
+		return "", err
 	}
 	return strings.TrimSpace(string(out)), nil
 }
@@ -739,7 +986,11 @@ func formatListOrNone(items []string) string {
 }
 
 func tailLines(s string, n int) string {
-	lines := strings.Split(strings.TrimRight(s, "\n"), "\n")
+	trimmed := strings.TrimRight(s, "\n")
+	if trimmed == "" {
+		return ""
+	}
+	lines := strings.Split(trimmed, "\n")
 	if len(lines) <= n {
 		return strings.Join(lines, "\n")
 	}
