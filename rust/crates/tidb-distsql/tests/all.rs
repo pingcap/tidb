@@ -18,8 +18,6 @@
 
 // Runs on jemalloc, as the server binary does.
 use tidb_jemalloc as _;
-mod chblock_source;
-mod chunk_decode_source;
 mod cop_paging_source;
 mod copr_cache_source;
 mod coprocessor_request_source;

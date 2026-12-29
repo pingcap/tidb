@@ -20,7 +20,7 @@ use tidb_codec::{encode_value, encode_value_in_timezone};
 use tidb_datatype::{
     parse_datetime, Datum, FieldType, FieldTypeCode, MySqlDuration, SessionTimeZone, TimeType,
 };
-use tidb_distsql::decode_chunk;
+use tidb_distsql::decode_default_rows;
 use tidb_copr::response_channel::ResponseChannel;
 use tidb_context::WarningCollector;
 use tidb_proto::tipb::SelectResponse;
@@ -28,7 +28,7 @@ use tidb_proto::{Chunk, EncodeType};
 
 #[test]
 fn default_chunk_materializes_codec_decode_one_scalar_rows() {
-    // Go sources: pkg/distsql/select_result.go::readRowsData and
+    // Go sources: pkg/distsql/select_result.go::readFromDefault and
     // pkg/util/codec/codec_test.go::TestDecodeOneToChunk. Rows have no
     // RowMeta; field metadata determines each decoded value.
     let field_types = [
@@ -54,12 +54,7 @@ fn default_chunk_materializes_codec_decode_one_scalar_rows() {
         .unwrap(),
     );
 
-    let chunk = Chunk {
-        rows_data: Some((rows_data).into()),
-        rows_meta: Vec::new(),
-    };
-    let raw = decode_chunk(&chunk, EncodeType::TypeDefault).unwrap();
-    let rows = raw.decode_default_datums(&field_types).unwrap();
+    let rows = decode_default_rows(&rows_data, &field_types, SessionTimeZone::utc_ref()).unwrap();
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0][0], Datum::Null);
     assert_eq!(rows[0][1], Datum::new_int(1));
@@ -74,14 +69,10 @@ fn default_chunk_materializes_codec_decode_one_scalar_rows() {
 #[test]
 fn default_chunk_materializes_duration_with_field_fsp() {
     let duration = Datum::new_duration(MySqlDuration::from_nanoseconds(1_230_000_000, 6).unwrap());
-    let chunk = Chunk {
-        rows_data: Some((encode_value(std::slice::from_ref(&duration)).unwrap()).into()),
-        rows_meta: Vec::new(),
-    };
-    let raw = decode_chunk(&chunk, EncodeType::TypeDefault).unwrap();
+    let rows_data = encode_value(std::slice::from_ref(&duration)).unwrap();
+    let field_types = [FieldType::new(FieldTypeCode::Duration).with_decimal(2)];
     assert_eq!(
-        raw.decode_default_datums(&[FieldType::new(FieldTypeCode::Duration).with_decimal(2)])
-            .unwrap(),
+        decode_default_rows(&rows_data, &field_types, SessionTimeZone::utc_ref()).unwrap(),
         vec![vec![Datum::new_duration(
             MySqlDuration::from_nanoseconds(1_230_000_000, 2).unwrap()
         )]]

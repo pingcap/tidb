@@ -177,50 +177,6 @@ pub fn decode_value(input: &[u8]) -> Result<(&[u8], RawValue<'_>), CodecError> {
     Ok((&input[1 + payload_len..], RawValue { flag, payload }))
 }
 
-/// Decodes one default row containing exactly `column_count` values.
-///
-/// The returned suffix starts at the next row because default rows have no
-/// row-level length prefix. Callers must provide the schema's column count;
-/// this function never infers it from payload bytes.
-pub fn decode_default_row(
-    mut input: &[u8],
-    column_count: usize,
-) -> Result<(&[u8], Vec<RawValue<'_>>), CodecError> {
-    let mut row = Vec::with_capacity(column_count);
-    for _ in 0..column_count {
-        let (remain, value) = decode_value(input)?;
-        input = remain;
-        row.push(value);
-    }
-    Ok((input, row))
-}
-
-/// Decodes all default rows from a concatenated value stream.
-///
-/// A zero-column row has no byte representation and therefore cannot delimit
-/// a non-empty stream. Rejecting it avoids the infinite-loop ambiguity that a
-/// permissive decoder would introduce.
-pub fn decode_default_rows(
-    mut input: &[u8],
-    column_count: usize,
-) -> Result<Vec<Vec<RawValue<'_>>>, CodecError> {
-    if column_count == 0 {
-        return if input.is_empty() {
-            Ok(Vec::new())
-        } else {
-            Err(CodecError::InvalidEncoding("zero-column default row"))
-        };
-    }
-
-    let mut rows = Vec::new();
-    while !input.is_empty() {
-        let (remain, row) = decode_default_row(input, column_count)?;
-        input = remain;
-        rows.push(row);
-    }
-    Ok(rows)
-}
-
 fn value_payload_len(flag: u8, input: &[u8]) -> Result<usize, CodecError> {
     match flag {
         VALUE_NIL_FLAG => Ok(0),

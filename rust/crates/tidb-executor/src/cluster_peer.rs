@@ -781,12 +781,10 @@ pub fn decode_select_response_rows(
         }
         return Ok(rows);
     }
-    for chunk in tidb_distsql::decode_response_chunks(response)
-        .map_err(|error| DriverError::unsupported(error.to_string()))?
-    {
+    for chunk in &response.chunks {
+        let data = chunk.rows_data.as_deref().unwrap_or_default();
         rows.extend(
-            chunk
-                .decode_default_datums_in_timezone(types, zone)
+            tidb_distsql::decode_default_rows(data, types, zone)
                 .map_err(|error| DriverError::unsupported(error.to_string()))?,
         );
     }

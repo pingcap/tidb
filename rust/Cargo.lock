@@ -4951,7 +4951,6 @@ dependencies = [
  "tidb-cgroup",
  "tidb-charset",
  "tidb-checksum",
- "tidb-codec",
  "tidb-config-kerneltype",
  "tidb-cpu",
  "tidb-datatype",
