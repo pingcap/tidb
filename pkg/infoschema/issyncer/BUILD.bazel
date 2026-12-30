@@ -59,6 +59,7 @@ go_test(
     flaky = True,
     shard_count = 11,
     deps = [
+        "//pkg/config",
         "//pkg/config/kerneltype",
         "//pkg/ddl/schemaver",
         "//pkg/ddl/systable",

@@ -479,8 +479,7 @@ func (do *Domain) GetSchemaValidator() validatorapi.Validator {
 // the DDL job has moved on. The retention follows the same safe window
 // convention as delayForAsyncCommit in DDL.
 func (do *Domain) RetainMDLForUndeterminedTxn(tableVers map[int64]int64) {
-	cfg := config.GetGlobalConfig().TiKVClient.AsyncCommit
-	do.isSyncer.RetainMDLForUndeterminedTxn(tableVers, cfg.SafeWindow+cfg.AllowedClockDrift)
+	do.isSyncer.RetainMDLForUndeterminedTxn(tableVers)
 }
 
 // LogSlowQuery keeps topN recent slow queries in domain.

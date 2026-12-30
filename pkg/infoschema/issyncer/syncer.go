@@ -26,6 +26,7 @@ import (
 	"github.com/ngaut/pools"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config"
 	"github.com/pingcap/tidb/pkg/config/diagnosticmode"
 	"github.com/pingcap/tidb/pkg/ddl/schemaver"
 	"github.com/pingcap/tidb/pkg/ddl/systable"
@@ -259,7 +260,12 @@ type undeterminedCommitMDLRecords struct {
 // old schema. The retention follows the same safe window convention as
 // delayForAsyncCommit in DDL.
 // The syncer takes ownership of tableVers. Callers must not modify it after this call.
-func (s *Syncer) RetainMDLForUndeterminedTxn(tableVers map[int64]int64, retention time.Duration) {
+func (s *Syncer) RetainMDLForUndeterminedTxn(tableVers map[int64]int64) {
+	cfg := config.GetGlobalConfig().TiKVClient.AsyncCommit
+	s.retainMDLForUndeterminedTxn(tableVers, cfg.SafeWindow+cfg.AllowedClockDrift)
+}
+
+func (s *Syncer) retainMDLForUndeterminedTxn(tableVers map[int64]int64, retention time.Duration) {
 	if len(tableVers) == 0 || retention <= 0 {
 		return
 	}
