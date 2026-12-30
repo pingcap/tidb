@@ -386,3 +386,43 @@ func TestIssue74272ExchangePartitionPartialIndex(t *testing.T) {
 		tk.MustExec(`ADMIN CHECK TABLE events3`)
 	})
 }
+
+func TestIssue75445ExchangePartitionDecimalPrecision(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	newKit := func(t *testing.T) *testkit.TestKit {
+		t.Helper()
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		tk.MustExec("DROP TABLE IF EXISTS pt, nt")
+		return tk
+	}
+
+	t.Run("mismatched precision is rejected", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt (id INT, d DECIMAL(5, 2), UNIQUE KEY ud (d, id)) PARTITION BY HASH(id) PARTITIONS 3`)
+		tk.MustExec(`CREATE TABLE nt (id INT, d DECIMAL(10, 2), UNIQUE KEY ud (d, id))`)
+		tk.MustExec(`INSERT INTO nt VALUES (0, 1.00), (0, 123456.78)`)
+
+		tk.MustGetErrCode(`ALTER TABLE pt EXCHANGE PARTITION p0 WITH TABLE nt WITH VALIDATION`, errno.ErrTablesDifferentMetadata)
+		tk.MustGetErrCode(`ALTER TABLE pt EXCHANGE PARTITION p0 WITH TABLE nt WITHOUT VALIDATION`, errno.ErrTablesDifferentMetadata)
+		// The reverse direction must be rejected as well.
+		tk.MustExec(`DROP TABLE pt, nt`)
+		tk.MustExec(`CREATE TABLE pt (id INT, d DECIMAL(10, 2)) PARTITION BY HASH(id) PARTITIONS 3`)
+		tk.MustExec(`CREATE TABLE nt (id INT, d DECIMAL(5, 2))`)
+		tk.MustGetErrCode(`ALTER TABLE pt EXCHANGE PARTITION p0 WITH TABLE nt WITH VALIDATION`, errno.ErrTablesDifferentMetadata)
+
+		tk.MustQuery(`SELECT COUNT(*) FROM pt`).Check(testkit.Rows("0"))
+	})
+
+	t.Run("same precision is accepted", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE pt (id INT, d DECIMAL(10, 2), UNIQUE KEY ud (d, id)) PARTITION BY HASH(id) PARTITIONS 3`)
+		tk.MustExec(`CREATE TABLE nt (id INT, d DECIMAL(10, 2), UNIQUE KEY ud (d, id))`)
+		tk.MustExec(`INSERT INTO nt VALUES (0, 1.00), (0, 123456.78)`)
+		tk.MustExec(`ALTER TABLE pt EXCHANGE PARTITION p0 WITH TABLE nt WITH VALIDATION`)
+		tk.MustQuery(`SELECT id, d FROM pt IGNORE INDEX (ud) WHERE d = 1.00 AND id = 0`).Check(testkit.Rows("0 1.00"))
+		tk.MustQuery(`SELECT id, d FROM pt FORCE INDEX (ud) WHERE d = 1.00 AND id = 0`).Check(testkit.Rows("0 1.00"))
+		tk.MustExec(`ADMIN CHECK TABLE pt`)
+	})
+}
