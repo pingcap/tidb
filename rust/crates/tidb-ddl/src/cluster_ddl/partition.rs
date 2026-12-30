@@ -24,7 +24,7 @@
 //! An ADD on a HASH or KEY table is a reorganization in Go
 //! (`hashPartitionManagement`): `reorganize_partition.rs`.
 
-use super::add_index::{waiting_step, action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, get_ddl_reorg_handle, reorg_step, AddIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use super::table::{finish_table_job, job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorError, ExecutorResult};
 use super::*;
@@ -33,7 +33,6 @@ use tidb_ddl_build::ddl_executor::{build_added_partition_info, PartitionSpec, Pa
 use tidb_ddl_build::partition_interval::{
     generate_part_defs_from_interval, get_partition_interval_from_table, IntervalStatement,
 };
-use tidb_ddl_build::session_pool::ReorgSessionVars;
 use tidb_model::Ident;
 
 /// A refusal the shared partition implementation raised.
@@ -506,25 +505,10 @@ fn clean_global_index_entries_from_dropped_partitions(
     let outcome = outcome.filter(|outcome| outcome.job_id == active.job.id);
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(old_info.clone_like_go()),
             index_ids: index_ids.clone(),
-            merging: false,
             physical_ids: old_ids.to_vec(),
-            batch_size: job_batch_size(&active.job),
-            concurrency: job_concurrency(&active.job),
-            session_vars: ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: reorg_sub_job(&active.job),
             clean_up_global_index: true,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+            ..AddIndexReorg::of_job(&active.job, stage, old_info.clone_like_go())
         };
     match outcome.map(|outcome| &outcome.result) {
         // The job retries with the error counted.

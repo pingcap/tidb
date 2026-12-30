@@ -79,6 +79,23 @@ impl IndexJoinRangeEnv<'_> {
         }
     }
 
+    /// Go `ranger.BuildColumnRange(conds, sctx, column.RetType, length, rangeMaxSize)`.
+    fn build_column_range<'c>(
+        &self,
+        conds: &'c [Expression],
+        column: &Column,
+        length: i64,
+    ) -> Result<tidb_ranger::ranger::ColumnRangeResult<'c, Expression>, PlanError> {
+        tidb_ranger::ranger::build_column_range_in(
+            conds,
+            &column.ret_type_or_bigint(),
+            length,
+            self.range_max_size,
+            self.evaluate,
+        )
+        .map_err(|error| PlanError::internal(format!("index join range: {error:?}")))
+    }
+
     fn record_range_fallback(&self) {
         if let Some(handler) = self.fallback_handler {
             handler.record_range_fallback(self.range_max_size);
@@ -323,18 +340,7 @@ pub(crate) fn index_join_path_build(
         );
         let mut next_col_range = None;
         if !col_accesses.is_empty() {
-            let field_type = last_possible_col
-                .ret_type
-                .clone()
-                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
-            let built = tidb_ranger::ranger::build_column_range_in(
-                &col_accesses,
-                &field_type,
-                idx_col_lens[last_col_pos],
-                env.range_max_size,
-                env.evaluate,
-            )
-            .map_err(|error| PlanError::internal(format!("index join range: {error:?}")))?;
+            let built = env.build_column_range(&col_accesses, last_possible_col, idx_col_lens[last_col_pos])?;
             let used = built.access_conds.to_vec();
             let left = built.remained_conds.to_vec();
             let ranges = built.ranges;
@@ -630,18 +636,7 @@ fn build_tmp_range(
             i += 1;
         } else {
             let exprs = std::slice::from_ref(&eq_and_in_funcs[j]);
-            let field_type = tmp.cur_not_used_index_cols[j]
-                .ret_type
-                .clone()
-                .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
-            let built = tidb_ranger::ranger::build_column_range_in(
-                exprs,
-                &field_type,
-                tmp.cur_not_used_col_lens[j],
-                env.range_max_size,
-                env.evaluate,
-            )
-            .map_err(|error| PlanError::internal(format!("index join range: {error:?}")))?;
+            let built = env.build_column_range(exprs, &tmp.cur_not_used_index_cols[j], tmp.cur_not_used_col_lens[j])?;
             if built.ranges.is_empty() {
                 return Ok(IndexJoinTmpRange {
                     empty_range: true,

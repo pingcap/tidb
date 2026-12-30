@@ -2999,25 +2999,10 @@ pub(super) fn on_create_materialized_view(
                     error_count: active.job.error_count,
                 };
                 return Ok(super::add_index::reorg_step(&active.job, super::add_index::AddIndexReorg {
-                        job_id: active.job.id,
-                        schema_name: active.job.schema_name.clone(),
-                        query: active.job.query.clone(),
-                        priority: active.job.priority,
-                        stage: super::add_index::ReorgStageRequest::BuildMaterializedView(Box::new(build)),
-                        table: Box::new(mview.clone_like_go()),
-                        index_ids: Vec::new(),
-                        merging: false,
-                        physical_ids: Vec::new(),
                         batch_size: 1,
                         concurrency: 1,
-                        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-                        row_count: active.job.row_count,
-                        column: None,
-                        sub_job: super::add_index::reorg_sub_job(&active.job),
-                        clean_up_global_index: false,
-                        partition_phase: None,
                         schema_id,
-                        metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+                        ..super::add_index::AddIndexReorg::of_job(&active.job, super::add_index::ReorgStageRequest::BuildMaterializedView(Box::new(build)), mview.clone_like_go())
                     }));
                 }
             };

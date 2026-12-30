@@ -167,10 +167,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             );
             // `:174` "since we will change the nullability of source col, proj
             // it with a new col id."
-            let ret_type = expr
-                .static_type()
-                .cloned()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+            let ret_type = expr.static_type_or_bigint();
             let mut column = Column::new(self.column_ids.alloc(), ret_type);
             column.index = proj_columns.len() as i64;
             distinct_gby_col_names.push(name.clone());

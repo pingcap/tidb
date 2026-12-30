@@ -551,10 +551,7 @@ impl DecorrelateSolver {
             .collect();
         let having_expr = compose_cnf_condition(having_items)
             .ok_or_else(|| PlanError::internal("the moved conditions are not empty"))?;
-        let having_type = having_expr
-            .static_type()
-            .cloned()
-            .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+        let having_type = having_expr.static_type_or_bigint();
         let having_col = Column::new(ctx.column_allocator.alloc(), having_type);
         let mut default_schema = schema.clone();
         default_schema.append(std::iter::once(having_col.clone()));

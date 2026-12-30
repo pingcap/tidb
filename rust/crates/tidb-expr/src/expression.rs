@@ -980,6 +980,14 @@ impl Expression {
         value
     }
 
+    /// The type of a column this expression becomes; bigint for an expression
+    /// that names none (Go's `GetType` never returns nil).
+    pub fn static_type_or_bigint(&self) -> tidb_datatype::FieldType {
+        self.static_type()
+            .cloned()
+            .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+    }
+
     /// Go `Expression.GetType` without an `EvalContext`: the expression's static
     /// result type. `None` mirrors a nil `RetType`.
     ///

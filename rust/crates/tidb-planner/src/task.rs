@@ -707,10 +707,7 @@ fn attach2_task_for_mpp_4_physical_hash_join(
         );
         let (exprs, schema) = if pruned_schema.columns.is_empty() && hash_cols.is_empty() {
             let one = Expression::Constant(tidb_expr::constant::Constant::new_one());
-            let ret_type = one
-                .static_type()
-                .cloned()
-                .unwrap_or_else(|| tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong));
+            let ret_type = one.static_type_or_bigint();
             (vec![one], Schema::new(vec![Column::new(ctx.column_ids()?.alloc(), ret_type)]))
         } else {
             let mut schema = pruned_schema;

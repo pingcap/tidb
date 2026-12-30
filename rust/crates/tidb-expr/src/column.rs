@@ -129,6 +129,13 @@ impl Column {
         info
     }
 
+    /// Go `RetType`, which is never nil there; bigint for a column without one.
+    pub fn ret_type_or_bigint(&self) -> tidb_datatype::SharedFieldType {
+        self.ret_type.clone().unwrap_or_else(|| {
+            tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong))
+        })
+    }
+
     /// Go `GetStaticType` / `GetType` (the latter ignores its `EvalContext`),
     /// returning the column's result type (`None` for a nil `RetType`).
     #[must_use]

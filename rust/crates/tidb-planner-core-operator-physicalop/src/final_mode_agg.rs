@@ -500,10 +500,7 @@ fn get_distinct_expr(
         } else {
             Column::new(
                 alloc.alloc(),
-                distinct_arg
-                    .static_type()
-                    .cloned()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong)),
+                distinct_arg.static_type_or_bigint(),
             )
         };
         // 2. Add the group-by item if needed.
@@ -585,10 +582,7 @@ pub fn build_final_mode_aggregation(
         } else {
             Column::new(
                 alloc.alloc(),
-                gby_expr
-                    .static_type()
-                    .cloned()
-                    .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong)),
+                gby_expr.static_type_or_bigint(),
             )
         };
         partial_gby_schema.append([gby_col.clone()]);

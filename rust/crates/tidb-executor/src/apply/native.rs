@@ -46,6 +46,17 @@ pub(crate) type ApplyRuntimeSink = Arc<Mutex<Option<ApplyRuntimeSnapshot>>>;
 pub(super) struct InnerRows {
     pub(super) list: List,
 }
+impl InnerRows {
+    /// Appends the rows of `chunk` the filter `selected`.
+    pub(super) fn append_selected(&mut self, chunk: &Chunk, selected: &[bool]) {
+        for row in 0..chunk.num_rows() {
+            let row = chunk.get_row(row);
+            if selected[row.idx()] {
+                self.list.append_row(row);
+            }
+        }
+    }
+}
 impl Drop for InnerRows {
     fn drop(&mut self) {
         self.list.clear();
@@ -211,12 +222,7 @@ impl NestedLoopApplyExec {
                     &self.inner_chunk,
                     std::mem::take(&mut self.inner_selected),
                 )?;
-                for row in 0..self.inner_chunk.num_rows() {
-                    let row = self.inner_chunk.get_row(row);
-                    if self.inner_selected[row.idx()] {
-                        rows.list.append_row(row);
-                    }
-                }
+                rows.append_selected(&self.inner_chunk, &self.inner_selected);
                 self.memory.check().map_err(ExecError::from)?;
             }
         });

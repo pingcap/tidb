@@ -310,25 +310,10 @@ pub(super) fn on_exchange_table_partition(
                         .load(std::sync::atomic::Ordering::Relaxed),
                 };
                 return Ok(reorg_step(&active.job, AddIndexReorg {
-                        job_id: active.job.id,
-                        schema_name: active.job.schema_name.clone(),
-                        query: active.job.query.clone(),
-                        priority: active.job.priority,
-                        stage: ReorgStageRequest::CheckExchangePartition(Box::new(check)),
-                        table: Box::new(standalone.clone_like_go()),
-                        index_ids: Vec::new(),
-                        merging: false,
-                        physical_ids: Vec::new(),
                         batch_size: 0,
                         concurrency: 1,
-                        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-                        row_count: active.job.row_count,
-                        column: None,
                         sub_job: None,
-                        clean_up_global_index: false,
-                        partition_phase: None,
-                        schema_id: active.job.schema_id,
-                        metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+                        ..AddIndexReorg::of_job(&active.job, ReorgStageRequest::CheckExchangePartition(Box::new(check)), standalone.clone_like_go())
                     }));
             }
             Some(ReorgResult::Checked(Some(error))) => {

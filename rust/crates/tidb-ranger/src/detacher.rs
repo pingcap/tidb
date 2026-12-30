@@ -609,10 +609,7 @@ fn points_2_eq_or_in_cond(
     points: &[Point],
     col: &tidb_expr::column::Column,
 ) -> Option<Expression> {
-    let ret_type = col
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    let ret_type = col.ret_type_or_bigint();
     let ctx = tidb_exprctx::NoColumns;
     let mut args: Vec<Expression> = vec![Expression::Column(col.clone())];
     let mut or_args: Vec<Expression> = Vec::new();
@@ -2937,10 +2934,7 @@ pub fn add_gc_column4_eq_cond(
         .and_then(|info| info.value.clone())
         .unwrap_or(Datum::Null);
     let evaluated = eval_virtual_expr_at(ctx, virtual_expr, &record)?;
-    let ret_type = cols[0]
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    let ret_type = cols[0].ret_type_or_bigint();
     let constant = Expression::Constant(tidb_expr::constant::Constant::new(
         evaluated.clone(),
         ret_type.clone().into_inner(),
@@ -2980,14 +2974,8 @@ pub fn add_gc_column4_in_cond(
         ));
     };
     let and_type = tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::Tiny);
-    let shard_type = cols[0]
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
-    let column_type = in_column
-        .ret_type
-        .clone()
-        .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));
+    let shard_type = cols[0].ret_type_or_bigint();
+    let column_type = in_column.ret_type_or_bigint();
     let mut and_or: Option<Expression> = None;
     for member in &function.args[1..] {
         if !matches!(member, Expression::Constant(_)) {

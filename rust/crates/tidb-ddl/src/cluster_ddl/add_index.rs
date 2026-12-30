@@ -85,6 +85,34 @@ pub struct AddIndexReorg {
     pub metric: crate::backfill_metrics::JobMetricInfo,
 }
 
+impl AddIndexReorg {
+    /// What every reorganization of `job` takes from it: `stage` over `table`,
+    /// covering no index, column or physical table yet.
+    pub(crate) fn of_job(job: &Job, stage: ReorgStageRequest, table: TableInfo) -> Self {
+        Self {
+            job_id: job.id,
+            schema_name: job.schema_name.clone(),
+            query: job.query.clone(),
+            priority: job.priority,
+            stage,
+            table: Box::new(table),
+            index_ids: Vec::new(),
+            merging: false,
+            physical_ids: Vec::new(),
+            batch_size: job_batch_size(job),
+            concurrency: job_concurrency(job),
+            session_vars: ReorgSessionVars::of_job(job),
+            row_count: job.row_count,
+            column: None,
+            sub_job: reorg_sub_job(job),
+            clean_up_global_index: false,
+            partition_phase: None,
+            schema_id: job.schema_id,
+            metric: crate::backfill_metrics::JobMetricInfo::of(job),
+        }
+    }
+}
+
 /// Go `reorgPartitionDataAndIndex`'s phases, in order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PartitionReorgPhase {
@@ -835,7 +863,7 @@ pub(super) fn unsupported_partial_index() -> DdlPlanError {
 
 /// The multi-schema sub-job a reorganization request comes from: its proxy
 /// job's sequence.
-pub(super) fn reorg_sub_job(job: &Job) -> Option<i32> {
+fn reorg_sub_job(job: &Job) -> Option<i32> {
     job.multi_schema_info.as_ref().map(|info| info.read().seq)
 }
 
@@ -881,7 +909,7 @@ pub(crate) fn get_partition_ids(table: &TableInfo) -> Vec<i64> {
 }
 
 /// The physical tables a non-global index's entries live under.
-pub(super) fn physical_ids(table: &TableInfo) -> Vec<i64> {
+pub(crate) fn physical_ids(table: &TableInfo) -> Vec<i64> {
     let partitions = get_partition_ids(table);
     if partitions.is_empty() {
         vec![table.id]
@@ -1815,25 +1843,10 @@ pub(super) fn do_reorg_work_for_create_index(
     }
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(info.clone_like_go()),
             index_ids: indexes.iter().map(|index| index.read().id).collect(),
             merging,
             physical_ids: if merging { merge_physical_ids(info, indexes) } else { physical_ids(info) },
-            batch_size: job_batch_size(&active.job),
-            concurrency: job_concurrency(&active.job),
-            session_vars: ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+            ..AddIndexReorg::of_job(&active.job, stage, info.clone_like_go())
         };
     // Go `runReorgJobAndHandleErr`'s entry, with the job's index infos.
     let mut all_index_infos: Vec<IndexInfo> = indexes.iter().map(|index| index.read().clone()).collect();

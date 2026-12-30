@@ -110,37 +110,13 @@ fn get_tbl_info<S: StoreClient>(
     .map_err(|e| Arc::new(e) as Error)
 }
 pub(super) fn reorg_for_task(meta: &BackfillTaskMeta, table: tidb_model::TableInfo) -> AddIndexReorg {
-    let physical_ids = table.get_partition_info().map_or_else(
-        || vec![table.id],
-        |p| {
-            p.read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|d| d.id)
-                .collect()
-        },
-    );
     AddIndexReorg {
-        job_id: meta.job.id,
-        schema_name: meta.job.schema_name.clone(),
-        query: meta.job.query.clone(),
-        priority: meta.job.priority,
-        stage: ReorgStageRequest::Init,
-        table: Box::new(table),
         index_ids: meta.ele_ids.clone().unwrap_or_default(),
         merging: meta.merge_temp_index,
-        physical_ids,
-        batch_size: crate::cluster_ddl::add_index::job_batch_size(&meta.job),
-        concurrency: crate::cluster_ddl::add_index::job_concurrency(&meta.job),
-        session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&meta.job),
+        physical_ids: crate::cluster_ddl::add_index::physical_ids(&table),
         row_count: 0,
-        column: None,
         sub_job: None,
-        clean_up_global_index: false,
-        partition_phase: None,
-        schema_id: meta.job.schema_id,
-        metric: crate::backfill_metrics::JobMetricInfo::of(&meta.job),
+        ..AddIndexReorg::of_job(&meta.job, ReorgStageRequest::Init, table)
     }
 }
 /// Go `LitBackfillScheduler` with the framework base.

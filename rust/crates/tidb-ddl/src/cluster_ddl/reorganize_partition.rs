@@ -21,7 +21,7 @@
 //! into the new partitions and their indexes built) -> delete-reorganization
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
-use super::add_index::{action_step, job_batch_size, job_concurrency, get_ddl_reorg_handle, reorg_step, reorg_sub_job, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{action_step, get_ddl_reorg_handle, reorg_step, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use tidb_meta::element::COLUMN_ELEMENT_KEY;
 use super::index::allocate_index_id;
 use super::partition::{
@@ -43,7 +43,6 @@ use tidb_ddl_build::partition::{
     PartitionFuncExpr,
 };
 use tidb_model::Ident;
-use tidb_ddl_build::session_pool::ReorgSessionVars;
 use super::*;
 use tidb_hack::GoCaseCompare;
 use tidb_hack::GoToLower;
@@ -977,25 +976,10 @@ fn do_partition_reorg_work(
                    stage: ReorgStageRequest| {
         let (physical_ids, index_ids) = phase_scope(info, phase);
         AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(info.clone_like_go()),
             index_ids,
-            merging: false,
             physical_ids,
-            batch_size: job_batch_size(&active.job),
-            concurrency: job_concurrency(&active.job),
-            session_vars: ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: reorg_sub_job(&active.job),
-            clean_up_global_index: false,
             partition_phase: Some(phase),
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+            ..AddIndexReorg::of_job(&active.job, stage, info.clone_like_go())
         }
     };
     // A phase with nothing to cover is skipped.

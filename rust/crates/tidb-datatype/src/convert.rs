@@ -992,6 +992,20 @@ pub fn json_to_int(
     json_to_int_reported(json, unsigned, target, flags, &mut Diagnostics::new(None))
 }
 
+/// The check `ConvertJSONToInt` and `ConvertJSONToFloat` begin with: a JSON
+/// null, array, object, opaque or temporal value is no number.
+fn refuse_non_numeric_json(json: &BinaryJSON, target: &str, diagnostics: &mut Diagnostics<'_, '_>) -> bool {
+    let refused = json_non_numeric(json.type_code())
+        || (json.type_code() == JSON_TYPE_CODE_LITERAL && json.value().first() == Some(&JSON_LITERAL_NULL));
+    if refused {
+        diagnostics.truncate(|| {
+            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
+                .generate(crate::types_errors::truncated_wrong_value_text(target, &json))
+        });
+    }
+    refused
+}
+
 pub(crate) fn json_to_int_reported(
     json: &BinaryJSON,
     unsigned: bool,
@@ -999,14 +1013,7 @@ pub(crate) fn json_to_int_reported(
     flags: ConversionFlags,
     diagnostics: &mut Diagnostics<'_, '_>,
 ) -> Converted<i64> {
-    if json_non_numeric(json.type_code())
-        || (json.type_code() == JSON_TYPE_CODE_LITERAL
-            && json.value().first() == Some(&JSON_LITERAL_NULL))
-    {
-        diagnostics.truncate(|| {
-            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(crate::types_errors::truncated_wrong_value_text("INTEGER", &json))
-        });
+    if refuse_non_numeric_json(json, "INTEGER", diagnostics) {
         return Converted::truncated(0);
     }
     let converted = match json.type_code() {
@@ -1112,14 +1119,7 @@ pub(crate) fn json_to_float_reported(
     json: &BinaryJSON,
     diagnostics: &mut Diagnostics<'_, '_>,
 ) -> Converted<f64> {
-    if json_non_numeric(json.type_code())
-        || (json.type_code() == JSON_TYPE_CODE_LITERAL
-            && json.value().first() == Some(&JSON_LITERAL_NULL))
-    {
-        diagnostics.truncate(|| {
-            tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE
-                .generate(crate::types_errors::truncated_wrong_value_text("FLOAT", &json))
-        });
+    if refuse_non_numeric_json(json, "FLOAT", diagnostics) {
         return Converted::truncated(0.0);
     }
     match json.type_code() {

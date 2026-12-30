@@ -4530,10 +4530,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `buildProjectionField`'s new column for a computed expression. It
     /// has no `OrigName`: the alias lives on the `FieldName` only.
     fn fresh_projection_column(&self, built: &Expression) -> Column {
-        let ret_type = built
-            .static_type()
-            .cloned()
-            .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+        let ret_type = built.static_type_or_bigint();
         let is_string = ret_type.eval_type() == tidb_datatype::EvalType::String;
         let mut column = Column::new(self.column_ids.alloc(), ret_type);
         // `newCol.SetCoercibility(expr.Coercibility())`, so a `COLLATE`d field

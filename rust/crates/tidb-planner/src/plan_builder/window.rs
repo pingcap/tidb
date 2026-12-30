@@ -1305,10 +1305,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 built.push(expr);
                 continue;
             }
-            let ret_type = expr
-                .static_type()
-                .cloned()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+            let ret_type = expr.static_type_or_bigint();
             built.push(Expression::Column(Column::new(
                 self.column_ids.alloc(),
                 ret_type,
@@ -1407,10 +1404,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 continue;
             }
-            let ret_type = built
-                .static_type()
-                .cloned()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+            let ret_type = built.static_type_or_bigint();
             proj_exprs.push(built);
             proj_names.push(FieldName::default());
             let column = Column::new(self.column_ids.alloc(), ret_type);
@@ -1525,10 +1519,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 }
                 _ => {}
             }
-            let ret_type = built
-                .static_type()
-                .cloned()
-                .unwrap_or_else(|| FieldType::new(FieldTypeCode::LongLong));
+            let ret_type = built.static_type_or_bigint();
             proj_exprs.push(built);
             proj_names.push(FieldName::default());
             let column = Column::new(self.column_ids.alloc(), ret_type);

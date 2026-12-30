@@ -211,12 +211,7 @@ impl ApplyWorker {
                 )?;
                 let rows = Arc::get_mut(self.inner_list.as_mut().unwrap())
                     .expect("new inner list is private");
-                for i in 0..self.inner_chunk.num_rows() {
-                    let row = self.inner_chunk.get_row(i);
-                    if self.inner_selected[row.idx()] {
-                        rows.list.append_row(row);
-                    }
-                }
+                rows.append_selected(&self.inner_chunk, &self.inner_selected);
                 e.memory.check().map_err(ExecError::from)?;
             }
             Ok(())

@@ -1095,40 +1095,8 @@ pub trait ShowExec: crate::simple::account_password::AccountPasswordExec {
     /// alone.
     fn fetch_show_process_list(&self, full: bool) -> Vec<Vec<Datum>> {
         let rows = self.viewer_state().visible_process_rows(full);
-        let nullable_text = |value: String| {
-            if value.is_empty() {
-                Datum::Null
-            } else {
-                Datum::Bytes(value.into_bytes())
-            }
-        };
         rows.into_iter()
-            .map(|row| {
-                vec![
-                    Datum::UInt(row.id),
-                    Datum::Bytes(row.user.into_bytes()),
-                    Datum::Bytes(row.host.into_bytes()),
-                    // Go reports an unselected schema as SQL NULL.
-                    nullable_text(row.db),
-                    Datum::Bytes(row.command.into_bytes()),
-                    Datum::Int(i64::try_from(row.time).unwrap_or(i64::MAX)),
-                    Datum::Bytes(row.state.into_bytes()),
-                    // Go reports an idle connection's statement as NULL,
-                    // and truncates a running one to 100 runes without
-                    // FULL.
-                    // The text carries a byte that is not UTF-8 as its
-                    // `raw_bytes` escape; Go's string holds the byte.
-                    match row.info {
-                        Some(info) => Datum::Bytes(
-                            tidb_hack::raw_bytes::str_to_bytes(
-                                &tidb_sessmgr::truncate_process_info(&info, full),
-                            )
-                            .into_owned(),
-                        ),
-                        None => Datum::Null,
-                    },
-                ]
-            })
+            .map(|mut row| crate::memtable_reader::to_row_for_show(&mut row, full))
             .collect()
     }
 

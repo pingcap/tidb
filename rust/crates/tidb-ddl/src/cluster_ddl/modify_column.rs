@@ -1328,25 +1328,9 @@ pub(super) fn check_step(
     reorg_step(
         &active.job,
         AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(info.clone_like_go()),
-            index_ids: Vec::new(),
-            merging: false,
-            physical_ids: Vec::new(),
             batch_size: 1,
             concurrency: 1,
-            session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
-            column: None,
-            sub_job: add_index::reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+            ..AddIndexReorg::of_job(&active.job, stage, info.clone_like_go())
         },
     )
 }
@@ -3402,25 +3386,9 @@ fn do_reorg_work_for_modify_column(
     }
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
-            job_id: active.job.id,
-            schema_name: active.job.schema_name.clone(),
-            query: active.job.query.clone(),
-            priority: active.job.priority,
-            stage,
-            table: Box::new(target.info.clone_like_go()),
-            index_ids: Vec::new(),
-            merging: false,
             physical_ids: add_index::physical_ids(&target.info),
-            batch_size: add_index::job_batch_size(&active.job),
-            concurrency: add_index::job_concurrency(&active.job),
-            session_vars: tidb_ddl_build::session_pool::ReorgSessionVars::of_job(&active.job),
-            row_count: active.job.row_count,
             column: Some(spec.clone()),
-            sub_job: add_index::reorg_sub_job(&active.job),
-            clean_up_global_index: false,
-            partition_phase: None,
-            schema_id: active.job.schema_id,
-            metric: crate::backfill_metrics::JobMetricInfo::of(&active.job),
+            ..AddIndexReorg::of_job(&active.job, stage, target.info.clone_like_go())
         };
     Ok(match outcome.map(|outcome| &outcome.result) {
         Some(ReorgResult::StepError(error)) => return Err(error.clone()),

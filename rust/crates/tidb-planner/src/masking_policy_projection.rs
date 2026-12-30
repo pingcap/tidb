@@ -1273,7 +1273,7 @@ impl<S: TableSource> MaskingResultBuilder<'_, '_, '_, S> {
         if null_gid_values.is_empty() {
             return Ok(result);
         }
-        let gid_type = gid.ret_type.clone().unwrap_or_else(|| tidb_datatype::SharedFieldType::new(FieldType::new(FieldTypeCode::LongLong)));
+        let gid_type = gid.ret_type_or_bigint();
         let mut null_gids = vec![Expression::Column(gid)];
         for value in null_gid_values {
             null_gids.push(Expression::Constant(Constant::new(Datum::new_uint(value), gid_type.clone().into_inner())));
