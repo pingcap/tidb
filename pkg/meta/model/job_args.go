@@ -1707,8 +1707,15 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 	indexOption := make([]*ast.IndexOption, n)
 	hiddenCols := make([][]*ColumnInfo, n)
 	global := make([]bool, n)
+	var conditions []string
 
 	for i, arg := range a.IndexArgs {
+		if arg.ConditionString != "" {
+			if conditions == nil {
+				conditions = make([]string, n)
+			}
+			conditions[i] = arg.ConditionString
+		}
 		unique[i] = arg.Unique
 		indexName[i] = arg.IndexName
 		indexPartSpecification[i] = arg.IndexPartSpecifications
@@ -1717,12 +1724,18 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 		global[i] = arg.Global
 	}
 
-	// This is to make the args compatible with old logic
+	// Keep both legacy shapes unchanged unless a predicate must survive
+	// serialization. IndexOption omits the condition AST from JSON.
+	var args []any
 	if n == 1 {
-		return []any{unique[0], indexName[0], indexPartSpecification[0], indexOption[0], hiddenCols[0], global[0]}
+		args = []any{unique[0], indexName[0], indexPartSpecification[0], indexOption[0], hiddenCols[0], global[0]}
+	} else {
+		args = []any{unique, indexName, indexPartSpecification, indexOption, hiddenCols, global}
 	}
-
-	return []any{unique, indexName, indexPartSpecification, indexOption, hiddenCols, global}
+	if conditions != nil {
+		args = append(args, conditions)
+	}
+	return args
 }
 
 func (a *ModifyIndexArgs) decodeV1(job *Job) error {
@@ -1780,19 +1793,28 @@ func (a *ModifyIndexArgs) decodeAddIndexV1(job *Job) error {
 	indexOptions := make([]*ast.IndexOption, 1)
 	hiddenCols := make([][]*ColumnInfo, 1)
 	globals := make([]bool, 1)
+	var conditions []string
 
 	if err := job.decodeArgs(
 		&uniques, &indexNames, &indexPartSpecifications,
-		&indexOptions, &hiddenCols, &globals); err != nil {
+		&indexOptions, &hiddenCols, &globals, &conditions); err != nil {
 		if err = job.decodeArgs(
 			&uniques[0], &indexNames[0], &indexPartSpecifications[0],
-			&indexOptions[0], &hiddenCols[0], &globals[0]); err != nil {
+			&indexOptions[0], &hiddenCols[0], &globals[0], &conditions); err != nil {
 			return errors.Trace(err)
 		}
 	}
 
+	if conditions != nil && len(conditions) != len(uniques) {
+		return errors.New("invalid predicate count for add index")
+	}
 	for i, unique := range uniques {
+		var condition string
+		if conditions != nil {
+			condition = conditions[i]
+		}
 		a.IndexArgs = append(a.IndexArgs, &IndexArg{
+			ConditionString:         condition,
 			Unique:                  unique,
 			IndexName:               indexNames[i],
 			IndexPartSpecifications: indexPartSpecifications[i],
