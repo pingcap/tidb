@@ -138,7 +138,9 @@ func TestCheckRecoverTableForeignKeys(t *testing.T) {
 			}},
 		{name: "incoming target reference", reads: 1, permanent: true, wantError: dbterror.ErrGeneralUnsupportedDDL.Equal,
 			change: func(_ *model.RecoverTableInfo, _ *recoverTableForeignKeySnapshotReader, is *recoverTableForeignKeyInfoSchema) {
-				is.referred = []*model.ReferredFKInfo{{}}
+				child := &model.TableInfo{ID: 43, Name: ast.NewCIStr("child"), State: model.StatePublic}
+				is.InfoSchema = infoschema.MockInfoSchema([]*model.TableInfo{child})
+				is.referred = []*model.ReferredFKInfo{{ChildSchema: ast.NewCIStr("test"), ChildTable: child.Name}}
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -156,13 +158,24 @@ func TestCheckRecoverTableForeignKeys(t *testing.T) {
 			if tc.change != nil {
 				tc.change(info, reader, is)
 			}
-			err := checkRecoverTableForeignKeys(is, "test", info, reader)
+			job := &model.Job{
+				Type:        model.ActionRecoverTable,
+				State:       model.JobStateRunning,
+				SchemaState: model.StateWriteOnly,
+			}
+			err := validateFK(is, job, fkOpRecover{
+				schema: "test",
+				info:   info,
+				snap:   reader,
+			})
+			require.Equal(t, tc.permanent, isFKError(err))
+			err = handleFKError(job, job.SchemaState, err)
 			if tc.wantError == nil {
 				require.NoError(t, err)
 			} else {
 				require.True(t, tc.wantError(err), "unexpected error type: %v", err)
 			}
-			require.Equal(t, tc.permanent, isPermanentRecoverTableForeignKeyError(err))
+			require.Equal(t, tc.permanent, job.IsCancelled())
 			require.Equal(t, tc.reads, reader.reads)
 			if reader.reads > 0 {
 				require.Equal(t, info.SchemaID, reader.schemaID)
