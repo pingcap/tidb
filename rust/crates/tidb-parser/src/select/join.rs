@@ -170,13 +170,13 @@ impl<'sql> Parser<'sql> {
     fn parse_index_hint(&mut self) -> PResult<tidb_ast::IndexHint> {
         let kind = if self.is_kw(kw::USE) {
             self.advance();
-            tidb_ast::IndexHintKind::Use
+            tidb_ast::IndexHintType::Use
         } else if self.is_kw(kw::FORCE) {
             self.advance();
-            tidb_ast::IndexHintKind::Force
+            tidb_ast::IndexHintType::Force
         } else {
             self.advance(); // IGNORE
-            tidb_ast::IndexHintKind::Ignore
+            tidb_ast::IndexHintType::Ignore
         };
         if self.is_kw(kw::INDEX) || self.is_kw(kw::KEY) {
             self.advance();

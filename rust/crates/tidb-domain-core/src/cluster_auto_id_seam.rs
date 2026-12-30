@@ -40,7 +40,7 @@ use tidb_table::sequence::SequenceAllocator;
 use tidb_model::{GoShared, TableInfo};
 use tidb_store_driver_txn::transaction::TikvStorage;
 
-use tidb_table::table_from_meta::{AutoIdKind, TableAutoIds};
+use tidb_table::table_from_meta::TableAutoIds;
 
 /// This node's allocators, keyed by table id.
 ///
@@ -55,7 +55,7 @@ where
 {
     opener: TikvStorage<S>,
     service: Option<Arc<dyn tidb_autoid::service_rpc::AutoIdServiceRpc>>,
-    allocators: Mutex<HashMap<(i64, AutoIdKind), (AllocatorMark, TableAutoId)>>,
+    allocators: Mutex<HashMap<(i64, tidb_autoid::AllocatorType), (AllocatorMark, TableAutoId)>>,
     /// The same lifetime rule for SEQUENCE allocators: one per sequence table
     /// id and published `TableInfo` (its `update_ts`), so a reserved cache
     /// batch is never abandoned by a catalog rebuild, and is abandoned by an
@@ -144,7 +144,7 @@ where
     S: StoreClient,
 {
     fn allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId {
-        self.allocator(db_id, table, AutoIdKind::AutoIncrement)
+        self.allocator(db_id, table, tidb_autoid::AllocatorType::AutoIncrement)
     }
 
     fn row_allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId {
@@ -152,15 +152,15 @@ where
             db_id,
             table,
             if table.sep_auto_inc() {
-                AutoIdKind::RowId
+                tidb_autoid::AllocatorType::RowId
             } else {
-                AutoIdKind::AutoIncrement
+                tidb_autoid::AllocatorType::AutoIncrement
             },
         )
     }
 
     fn random_allocator_for(&self, db_id: i64, table: &TableInfo) -> TableAutoId {
-        self.allocator(db_id, table, AutoIdKind::AutoRandom)
+        self.allocator(db_id, table, tidb_autoid::AllocatorType::AutoRandom)
     }
 
     fn sequence_allocator_for(&self, db_id: i64, table: &GoShared<TableInfo>) -> Option<SequenceDef> {
@@ -168,16 +168,16 @@ where
     }
 
     fn rebuild_allocators(&self, table_id: i64, action: tidb_model::ActionType) {
-        let kinds: &[AutoIdKind] = match action {
-            tidb_model::ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => &[AutoIdKind::AutoRandom],
+        let kinds: &[tidb_autoid::AllocatorType] = match action {
+            tidb_model::ActionType::ACTION_REBASE_AUTO_RANDOM_BASE => &[tidb_autoid::AllocatorType::AutoRandom],
             tidb_model::ActionType::ACTION_MODIFY_TABLE_AUTO_IDCACHE
             | tidb_model::ActionType::ACTION_RECOVER_TABLE
             | tidb_model::ActionType::ACTION_REPAIR_TABLE
             | tidb_model::ActionType::ACTION_EXCHANGE_TABLE_PARTITION
             | tidb_model::ActionType::ACTION_RECOVER_SCHEMA => {
-                &[AutoIdKind::AutoIncrement, AutoIdKind::RowId, AutoIdKind::AutoRandom]
+                &[tidb_autoid::AllocatorType::AutoIncrement, tidb_autoid::AllocatorType::RowId, tidb_autoid::AllocatorType::AutoRandom]
             }
-            _ => &[AutoIdKind::AutoIncrement, AutoIdKind::RowId],
+            _ => &[tidb_autoid::AllocatorType::AutoIncrement, tidb_autoid::AllocatorType::RowId],
         };
         let allocators = self
             .allocators
@@ -208,7 +208,7 @@ impl<S> ClusterTableAutoIds<S>
 where
     S: StoreClient,
 {
-    fn allocator(&self, db_id: i64, table: &TableInfo, kind: AutoIdKind) -> TableAutoId {
+    fn allocator(&self, db_id: i64, table: &TableInfo, kind: tidb_autoid::AllocatorType) -> TableAutoId {
         let db_id = tidb_autoid::cluster_auto_id::auto_id_schema(db_id, table);
         let mut allocators = self
             .allocators
@@ -245,14 +245,14 @@ where
                 return allocator;
             }
         }
-        let step = if kind == AutoIdKind::RowId {
+        let step = if kind == tidb_autoid::AllocatorType::RowId {
             tidb_autoid::get_step()
-        } else if kind == AutoIdKind::AutoIncrement && table.sep_auto_inc() {
+        } else if kind == tidb_autoid::AllocatorType::AutoIncrement && table.sep_auto_inc() {
             1
         } else {
             step_for(table)
         };
-        if kind == AutoIdKind::AutoIncrement && table.sep_auto_inc() {
+        if kind == tidb_autoid::AllocatorType::AutoIncrement && table.sep_auto_inc() {
             if let Some(service) = &self.service {
                 let unsigned = table.is_auto_inc_col_unsigned();
                 let allocator = TableAutoId::service(Arc::new(
@@ -268,13 +268,13 @@ where
                 return allocator;
             }
         }
-        let store = if kind == AutoIdKind::RowId {
+        let store = if kind == tidb_autoid::AllocatorType::RowId {
             ClusterAutoIdStore::over_key(
                 Arc::new(self.opener.clone()),
                 tidb_meta::key::auto_table_id_kv_key(db_id, table.id),
             )
             .shared()
-        } else if kind == AutoIdKind::AutoRandom {
+        } else if kind == tidb_autoid::AllocatorType::AutoRandom {
             ClusterAutoIdStore::new_random(Arc::new(self.opener.clone()), db_id, table).shared()
         } else {
             ClusterAutoIdStore::new(Arc::new(self.opener.clone()), db_id, table).shared()
@@ -299,12 +299,12 @@ struct AllocatorMark {
 }
 
 impl AllocatorMark {
-    fn of(schema_id: i64, table: &TableInfo, kind: AutoIdKind) -> Self {
+    fn of(schema_id: i64, table: &TableInfo, kind: tidb_autoid::AllocatorType) -> Self {
         AllocatorMark {
             schema_id,
-            single_point: kind == AutoIdKind::AutoIncrement && table.sep_auto_inc(),
+            single_point: kind == tidb_autoid::AllocatorType::AutoIncrement && table.sep_auto_inc(),
             cache: table.auto_id_cache,
-            base: if kind == AutoIdKind::AutoRandom {
+            base: if kind == tidb_autoid::AllocatorType::AutoRandom {
                 table.auto_rand_id
             } else {
                 table.auto_inc_id

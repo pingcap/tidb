@@ -684,18 +684,9 @@ pub fn rebase_allocator_bases(
     plan: &super::Plan,
     logger: &Logger,
 ) -> Result<(), crate::DriverError> {
-    use tidb_lightning_backend_kv::AllocatorType;
     let ids: Vec<String> = max_ids
         .iter()
-        .map(|(tp, id)| {
-            // Go `autoid.AllocatorType`'s values.
-            let code = match tp {
-                AllocatorType::RowId => 0,
-                AllocatorType::AutoIncrement => 1,
-                AllocatorType::AutoRandom => 2,
-            };
-            format!("\"{code}\":{id}")
-        })
+        .map(|(tp, id)| format!("\"{}\":{id}", *tp as u8))
         .collect();
     let logger = logger.with_fields(&[Field::new("maxIDs", Value::Reflect(format!("{{{}}}", ids.join(","))))]);
     let task = tidb_lightning_log::begin_logutil_task(logger, "rebase allocators");

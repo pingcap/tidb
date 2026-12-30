@@ -54,21 +54,21 @@ impl FakeRegistry {
         vars.insert(
             "autocommit".to_owned(),
             SysVar {
-                scope: SysVarScope::Other,
+                scope: tidb_variable::sysvar::SCOPE_GLOBAL | tidb_variable::sysvar::SCOPE_SESSION,
                 value: ON.to_owned(),
             },
         );
         vars.insert(
             SUPER_READ_ONLY.to_owned(),
             SysVar {
-                scope: SysVarScope::Global,
+                scope: tidb_variable::sysvar::SCOPE_GLOBAL,
                 value: OFF.to_owned(),
             },
         );
         vars.insert(
             TIDB_MEM_QUOTA_QUERY.to_owned(),
             SysVar {
-                scope: SysVarScope::Session,
+                scope: tidb_variable::sysvar::SCOPE_SESSION,
                 value: "1073741824".to_owned(),
             },
         );
@@ -77,7 +77,7 @@ impl FakeRegistry {
         vars.insert(
             TIDB_ENABLE_ENHANCED_SECURITY.to_owned(),
             SysVar {
-                scope: SysVarScope::None,
+                scope: tidb_variable::sysvar::SCOPE_NONE,
                 value: OFF.to_owned(),
             },
         );

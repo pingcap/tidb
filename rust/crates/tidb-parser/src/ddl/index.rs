@@ -18,7 +18,7 @@ use tidb_ast::{
     MatchType, ReferenceDef,
     IndexConstraintDefinition, IndexConstraintKind, IndexKind,
     IndexOnlineDdl, IndexOptions, IndexPart, IndexPreSplitRegions, IndexType, IndexVisibility,
-    PrimaryKeyStorage, ReferOptionType,
+    PrimaryKeyType, ReferOptionType,
 };
 use tidb_lexer::kw;
 
@@ -141,10 +141,10 @@ impl<'sql> Parser<'sql> {
                 options.visibility = Some(IndexVisibility::Invisible);
             } else if self.is_kw(kw::CLUSTERED) {
                 self.advance();
-                options.primary_key_storage = Some(PrimaryKeyStorage::Clustered);
+                options.primary_key_tp = PrimaryKeyType::Clustered;
             } else if self.is_kw(kw::NONCLUSTERED) {
                 self.advance();
-                options.primary_key_storage = Some(PrimaryKeyStorage::NonClustered);
+                options.primary_key_tp = PrimaryKeyType::NonClustered;
             } else if self.is_kw(kw::PRE_SPLIT_REGIONS) {
                 self.advance();
                 self.accept_eq();

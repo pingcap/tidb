@@ -240,9 +240,9 @@ impl<'sql> Parser<'sql> {
     /// Go `ResourceGroupRunawayWatchOption`.
     pub(crate) fn parse_runaway_watch_type(&mut self) -> PResult<RunawayWatchType> {
         let watch_type = match self.peek().keyword {
-            kw::EXACT => RunawayWatchType::Exact,
-            kw::SIMILAR => RunawayWatchType::Similar,
-            kw::PLAN => RunawayWatchType::Plan,
+            kw::EXACT => RunawayWatchType::EXACT,
+            kw::SIMILAR => RunawayWatchType::SIMILAR,
+            kw::PLAN => RunawayWatchType::PLAN,
             _ => return Err(self.err_here("expected SIMILAR, EXACT, or PLAN")),
         };
         self.advance();

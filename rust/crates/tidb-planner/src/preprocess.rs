@@ -700,7 +700,7 @@ impl Preprocessor<'_> {
             }
         }
         if let DdlStmt::DropTable(drop) = ddl {
-            if drop.temporary == tidb_ast::DropTemporary::Global {
+            if drop.temporary == tidb_ast::TemporaryKeyword::Global {
                 for path in &drop.names {
                     if self.ctx.is_not_global_temporary_table(path)? {
                         return Err(PlanError::from(
@@ -1792,7 +1792,7 @@ pub fn resolve_show_stmt(
 
 use tidb_ast::{
     AlterPartitionAction, AlterTableAction, ColumnDef, ColumnOption, ColumnTypeArg,
-    CreateTableStmt, CreateTableTemporary, DdlStmt, IndexConstraintKind, IndexPart, Stmt,
+    CreateTableStmt, TemporaryKeyword, DdlStmt, IndexConstraintKind, IndexPart, Stmt,
     TableConstraint, TableOption,
 };
 use tidb_datatype::FieldTypeCode;
@@ -2004,7 +2004,7 @@ fn check_create_table(create: &CreateTableStmt, strict: bool) -> Result<(), Mysq
 
 /// Go `checkCreateTableGrammar`, and the CREATE TABLE's constraint nodes.
 fn check_create_table_grammar(create: &CreateTableStmt, strict: bool) -> Result<(), MysqlError> {
-    let temporary = create.temporary != CreateTableTemporary::None;
+    let temporary = create.temporary != TemporaryKeyword::None;
     if temporary {
         for option in &create.table_options {
             match option {
@@ -3018,7 +3018,7 @@ pub fn check_create_view_with_select(
 /// (`checkReferInfoForTemporaryTable`).
 pub fn check_create_table_like_source(
     source: &tidb_model::TableInfo,
-    temporary: tidb_ast::CreateTableTemporary,
+    temporary: tidb_ast::TemporaryKeyword,
 ) -> Result<(), tidb_terror::MysqlError> {
     if source.temp_table_type != tidb_model::TempTableType::NONE {
         return Err(tidb_terror::MysqlError::from_terror(
@@ -3026,7 +3026,7 @@ pub fn check_create_table_like_source(
                 .gen_with_stack_by_args(&["create table like".into()]),
         ));
     }
-    if temporary == tidb_ast::CreateTableTemporary::None {
+    if temporary == tidb_ast::TemporaryKeyword::None {
         return Ok(());
     }
     if source.auto_random_bits != 0 {

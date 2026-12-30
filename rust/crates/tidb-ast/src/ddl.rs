@@ -116,7 +116,7 @@ impl From<&IndexOptions> for IndexOption {
                 Some(crate::IndexVisibility::Visible) => 1,
                 Some(crate::IndexVisibility::Invisible) => Self::INVISIBLE,
             },
-            primary_key_tp: options.primary_key_storage.map_or(0, crate::PrimaryKeyStorage::tp),
+            primary_key_tp: options.primary_key_tp.tp(),
             global: options.global,
             secondary_engine_attr: options.secondary_engine_attribute.clone().unwrap_or_default(),
             add_columnar_replica_on_demand: options.add_columnar_replica_on_demand,
@@ -277,7 +277,7 @@ pub use create_split::CreateTableSplit;
 #[path = "ddl/create.rs"]
 mod create;
 pub use create::{
-    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, CreateTableTemporary,
+    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, TemporaryKeyword,
 };
 
 // Partition payloads are shared by CREATE/ALTER table grammar, but their
@@ -381,7 +381,7 @@ impl RenameTableStmt {
 pub struct DropTableStmt {
     /// The `TEMPORARY` / `GLOBAL TEMPORARY` modifier (restored before
     /// `TABLE`). Execution splits session-local targets from persisted ones.
-    pub temporary: DropTemporary,
+    pub temporary: TemporaryKeyword,
     /// Suppresses the "table doesn't exist" error for any name in `names`
     /// that isn't in the catalog — each name is still checked
     /// independently, so a mix of existing and missing names still drops
@@ -392,25 +392,12 @@ pub struct DropTableStmt {
     pub names: Vec<crate::NamePath>,
 }
 
-/// The temporary-ness of a `DROP ... TABLE` (`DROP TABLE` vs `DROP
-/// TEMPORARY TABLE` vs `DROP GLOBAL TEMPORARY TABLE`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DropTemporary {
-    /// A plain `DROP TABLE`.
-    #[default]
-    None,
-    /// `DROP TEMPORARY TABLE`.
-    Local,
-    /// `DROP GLOBAL TEMPORARY TABLE`.
-    Global,
-}
-
 impl DropTableStmt {
     pub(crate) fn restore_into(&self, out: &mut String, context: &crate::RestoreContext) {
         out.push_str(match self.temporary {
-            DropTemporary::None => "DROP TABLE ",
-            DropTemporary::Local => "DROP TEMPORARY TABLE ",
-            DropTemporary::Global => "DROP GLOBAL TEMPORARY TABLE ",
+            TemporaryKeyword::None => "DROP TABLE ",
+            TemporaryKeyword::Local => "DROP TEMPORARY TABLE ",
+            TemporaryKeyword::Global => "DROP GLOBAL TEMPORARY TABLE ",
         });
         if self.if_exists {
             out.push_str("IF EXISTS ");
@@ -1678,7 +1665,6 @@ impl TableConstraint {
 crate::visitable!(struct DropIndexStmt { is_hypo: _, if_exists: _, name: _, table: _, online });
 crate::visitable!(struct RenameTableStmt { pairs: _ });
 crate::visitable!(struct DropTableStmt { temporary, if_exists: _, names: _ });
-crate::visitable!(leaf DropTemporary);
 
 crate::visitable!(enum IndexPart {
     Column { qualifier: _, name: _, prefix_len: _, desc: _, parsers: _ },

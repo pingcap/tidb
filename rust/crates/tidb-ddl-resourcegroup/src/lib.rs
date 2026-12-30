@@ -18,7 +18,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
-use tidb_model::{ResourceGroupRunawayAction, ResourceGroupRunawayWatch, ResourceGroupSettings};
+use tidb_ast::{RunawayActionType, RunawayWatchType};
+use tidb_model::ResourceGroupSettings;
 use tikv_client::proto::resource_manager as rmpb;
 
 /// Go `MaxGroupNameLength`.
@@ -97,17 +98,17 @@ pub fn new_group_from_options(
         {
             return Err(Error::ResourceGroupRunawayRuleIsEmpty);
         }
-        if runaway.action == ResourceGroupRunawayAction::NONE {
+        if runaway.action == RunawayActionType::NONE {
             return Err(Error::UnknownResourceGroupRunawayAction);
         }
-        if runaway.action == ResourceGroupRunawayAction::SWITCH_GROUP
+        if runaway.action == RunawayActionType::SWITCH_GROUP
             && runaway.switch_group_name.is_empty()
         {
             return Err(Error::UnknownResourceGroupRunawaySwitchGroupName);
         }
 
         let watch =
-            (runaway.watch_type != ResourceGroupRunawayWatch::NONE).then(|| rmpb::RunawayWatch {
+            (runaway.watch_type != RunawayWatchType::NONE).then(|| rmpb::RunawayWatch {
                 r#type: runaway.watch_type.0,
                 lasting_duration_ms: runaway.watch_duration_ms,
             });

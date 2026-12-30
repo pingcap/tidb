@@ -1182,7 +1182,7 @@ fn gen_table_refs_ast(schema: &str, table: &str, idx: Option<&str>) -> tidb_ast:
         hints: idx
             .filter(|idx| !idx.is_empty())
             .map(|idx| tidb_ast::IndexHint {
-                kind: tidb_ast::IndexHintKind::Use,
+                kind: tidb_ast::IndexHintType::Use,
                 scope: tidb_ast::IndexHintScope::All,
                 indexes: vec![idx.to_owned()],
             })

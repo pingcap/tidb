@@ -401,8 +401,8 @@ impl QueryWatchTextOption {
             out.push_str(" TO ");
         } else {
             out.push_str(match self.watch_type {
-                crate::RunawayWatchType::Similar => "SQL DIGEST ",
-                crate::RunawayWatchType::Plan => "PLAN DIGEST ",
+                crate::RunawayWatchType::SIMILAR => "SQL DIGEST ",
+                crate::RunawayWatchType::PLAN => "PLAN DIGEST ",
                 _ => "",
             });
         }

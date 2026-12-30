@@ -40,7 +40,7 @@ pub use check::{
 };
 pub use ddl_job_alter::{AdminAlterDdlJobOption, AdminAlterDdlJobsStmt};
 pub use ddl_job_control::{AdminDdlJobControlKind, AdminDdlJobControlStmt};
-pub use flush_plan_cache::AdminPlanCacheScope;
+pub use flush_plan_cache::StatementScope;
 pub use grant::{
     GrantLevel, ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantStmt, RevokeStmt,
     };
@@ -119,7 +119,7 @@ pub enum AdminStmt {
     ///
     /// This is unrelated to ordinary `FLUSH` commands: Go owns it in the
     /// ADMIN statement family and carries an explicit statement scope.
-    FlushPlanCache(AdminPlanCacheScope),
+    FlushPlanCache(StatementScope),
     /// `DO expr [, expr ...]`.
     ///
     /// Go owns this in its simple-statement executor, but it parses alongside

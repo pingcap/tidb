@@ -115,7 +115,7 @@ pub fn build_table_info_with_like(
     schema: &str,
     table: &str,
     refer: &TableInfo,
-    temporary: tidb_ast::CreateTableTemporary,
+    temporary: tidb_ast::TemporaryKeyword,
     on_commit_delete: bool,
 ) -> Result<TableInfo, MysqlError> {
     // Go names the TARGET schema with the source's name here
@@ -170,7 +170,7 @@ pub fn build_table_info_with_like(
     // Go master 53dfbb9d6d: a copy of an importing or restoring table is a
     // normal table.
     info.mode = tidb_model::TableMode::NORMAL;
-    if temporary == tidb_ast::CreateTableTemporary::None {
+    if temporary == tidb_ast::TemporaryKeyword::None {
         if let Some(replica) = &info.tiflash_replica {
             // Go copies the replica before clearing availability, so the
             // source's metadata stays as it is.
@@ -1937,14 +1937,14 @@ fn column_def_to_col<'a>(
                 has_null_flag = true;
             }
             ColumnOption::InlineKey(inline) => match inline.kind {
-                InlineKeyKind::Primary { storage } => {
+                InlineKeyKind::Primary { primary_key_tp } => {
                     if field_type.has_flag(FieldTypeFlags::PRI_KEY) {
                         continue;
                     }
                     constraints.push(inline_key(
                         ConstraintType::PrimaryKey,
                         Some(IndexOption {
-                            primary_key_tp: storage.map_or(0, tidb_ast::PrimaryKeyStorage::tp),
+                            primary_key_tp: primary_key_tp.tp(),
                             global: inline.global,
                             ..IndexOption::default()
                         }),
@@ -3069,7 +3069,7 @@ mod full_text_tests {
         ));
         assert!(should_build_clustered_index(
             ClusteredIndexDefMode::INT_ONLY,
-            tidb_ast::PrimaryKeyStorage::Clustered.tp(),
+            tidb_ast::PrimaryKeyType::Clustered.tp(),
             true,
         ));
         let mut disabled = (*previous).clone();
@@ -3088,7 +3088,7 @@ mod full_text_tests {
     }
 
     fn like(source: &TableInfo) -> TableInfo {
-        build_table_info_with_like("other", "base", source, tidb_ast::CreateTableTemporary::None, false).unwrap()
+        build_table_info_with_like("other", "base", source, tidb_ast::TemporaryKeyword::None, false).unwrap()
     }
 
     fn definition(id: i64, less_than: &[&str], in_values: Option<&[&str]>) -> tidb_model::PartitionDefinition {

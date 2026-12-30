@@ -15,12 +15,12 @@
 //! Go `ddl/table.go`: the owner steps of the ALTER TABLE actions that change
 //! the table itself, and the table write every step ends with.
 
+use tidb_autoid::AllocatorType;
 use super::add_index::action_step;
 use super::alter_table::{
     adjust_new_base_to_next_global_id, alter_temporary_table_cache, cant_reset_auto_increment,
     check_alter_table_charset, check_columnar_storage_enabled, check_tiflash_replica_count, driver_refusal,
     partition_mode_on_cache_table, rebase_auto_increment_counter,
-    AutoIdKind,
 };
 use super::*;
 use tidb_ddl_systable::ddl_job_table::ActiveDdlJob;
@@ -203,7 +203,7 @@ pub(super) fn on_rebase_auto_increment_id_type(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    on_rebase_auto_id(txn, active, AutoIdKind::Increment)
+    on_rebase_auto_id(txn, active, AllocatorType::AutoIncrement)
 }
 
 /// Go `onRebaseAutoRandomType`.
@@ -211,14 +211,14 @@ pub(super) fn on_rebase_auto_random_type(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
-    on_rebase_auto_id(txn, active, AutoIdKind::Random)
+    on_rebase_auto_id(txn, active, AllocatorType::AutoRandom)
 }
 
 /// Go `onRebaseAutoID`.
 fn on_rebase_auto_id(
     txn: &mut JobTxn<'_>,
     active: &mut ActiveDdlJob,
-    tp: AutoIdKind,
+    tp: AllocatorType,
 ) -> Result<PersistedDdlActionStep, DdlPlanError> {
     let args = job_args(active, tidb_model::get_rebase_auto_id_args)?;
     let (mut new_base, force) = {
@@ -242,9 +242,10 @@ fn on_rebase_auto_id(
         }
         new_base = adjusted;
     }
-    match tp {
-        AutoIdKind::Increment => info.auto_inc_id = new_base,
-        AutoIdKind::Random => info.auto_rand_id = new_base,
+    if tp == AllocatorType::AutoRandom {
+        info.auto_rand_id = new_base;
+    } else {
+        info.auto_inc_id = new_base;
     }
     let mut counter_writes = Vec::new();
     rebase_auto_increment_counter(txn, tp, schema_id, &info, new_base, force, &mut counter_writes)

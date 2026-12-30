@@ -1161,7 +1161,7 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
     use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint;
 
     let hint = DataSourceIndexHint {
-        kind: tidb_ast::IndexHintKind::Use,
+        kind: tidb_ast::IndexHintType::Use,
         index_names: vec!["idx_b".to_owned()],
         partitions: Vec::new(),
         push_down_lookup: true,

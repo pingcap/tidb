@@ -3291,19 +3291,17 @@ impl PhysicalTableScan {
     /// Go `PhysicalTableScan.GetScanRowSize`.
     #[must_use]
     pub fn get_scan_row_size(&self, enable_chunk_rpc: bool) -> f64 {
-        use tidb_planner_cardinality::row_size::RowSizeStore;
         let hist = self.tbl_col_hists.as_deref().map(tidb_planner_property::stats_info::TableColHists::get);
         if self.store_type == tidb_kv::store_type::StoreType::TiKv {
             // _tidb_commit_ts is not a real extra column stored in the disk, and it should not bring extra
             // cost, so we exclude it from the cost here.
             let cols = self.tbl_cols.iter().filter(|col| col.id != tidb_model::column::EXTRA_COMMIT_TS_ID);
-            return table_avg_row_size(hist, cols, RowSizeStore::TiKv, true, enable_chunk_rpc);
+            return table_avg_row_size(hist, cols, tidb_kv::store_type::StoreType::TiKv, true, enable_chunk_rpc);
         }
         // If `p.handleCol` is nil, then the schema of tableScan doesn't have handle column.
         // This logic can be ensured in column pruning.
-        let store = if self.store_type == tidb_kv::store_type::StoreType::TiFlash { RowSizeStore::TiFlash } else { RowSizeStore::TiDb };
         let cols = self.base.base.schema().into_iter().flat_map(|schema| &schema.columns);
-        table_avg_row_size(hist, cols, store, self.handle_cols.is_some(), enable_chunk_rpc)
+        table_avg_row_size(hist, cols, self.store_type, self.handle_cols.is_some(), enable_chunk_rpc)
     }
 }
 
@@ -3311,7 +3309,7 @@ impl PhysicalTableScan {
 fn table_avg_row_size<'a>(
     hist: Option<&tidb_planner_property::stats_info::HistColl>,
     cols: impl Iterator<Item = &'a Column>,
-    store: tidb_planner_cardinality::row_size::RowSizeStore,
+    store: tidb_kv::store_type::StoreType,
     handle_in_cols: bool,
     enable_chunk_rpc: bool,
 ) -> f64 {
@@ -4286,7 +4284,6 @@ impl PhysicalPlan {
     /// Go PointGetPlan/BatchPointGetPlan.GetAvgRowSize; fast plans have no accessCols.
     #[must_use]
     pub fn point_avg_row_size(&self, enable_chunk_rpc: bool) -> f64 {
-        use tidb_planner_cardinality::row_size::RowSizeStore;
         let access_cols = match self {
             Self::PointGet(point) => &point.access_cols,
             Self::BatchPointGet(point) => &point.access_cols,
@@ -4296,7 +4293,7 @@ impl PhysicalPlan {
         match access_cols {
             None => 0.0,
             Some(PointAccessCols::Row(cols)) => {
-                table_avg_row_size(hist, cols.iter(), RowSizeStore::TiKv, true, enable_chunk_rpc)
+                table_avg_row_size(hist, cols.iter(), tidb_kv::store_type::StoreType::TiKv, true, enable_chunk_rpc)
             }
             Some(PointAccessCols::Index(cols)) => index_avg_row_size(hist, cols.iter(), true, enable_chunk_rpc),
         }

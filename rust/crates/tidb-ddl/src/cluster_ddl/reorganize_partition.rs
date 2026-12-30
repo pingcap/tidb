@@ -21,6 +21,7 @@
 //! into the new partitions and their indexes built) -> delete-reorganization
 //! -> public -> none, DML double writing both partition sets meanwhile.
 
+use super::add_index::ReorgWork;
 use super::add_index::{action_step, get_ddl_reorg_handle, reorg_step, AddIndexReorg, PartitionReorgPhase, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use tidb_meta::element::COLUMN_ELEMENT_KEY;
 use super::index::allocate_index_id;
@@ -459,11 +460,11 @@ pub(super) fn on_reorganize_partition(
         }
         SchemaState::WRITE_REORGANIZATION => {
             match backfill_reorganize_partition(txn, active, &info, &part_names, reorg_outcome)? {
-                PartitionReorgWork::Step(step) => return Ok(step),
-                PartitionReorgWork::Failed(error) => {
+                ReorgWork::Step(step) => return Ok(step),
+                ReorgWork::Failed(error) => {
                     return rollback_reorganize_partition_with_err(txn, active, error);
                 }
-                PartitionReorgWork::Done => {}
+                ReorgWork::Done => {}
             }
             // The copies are done, but other nodes still see the dropping
             // definitions as ordinary ones: one more version of double
@@ -720,17 +721,17 @@ fn backfill_reorganize_partition(
     info: &TableInfo,
     part_names: &[String],
     reorg_outcome: Option<&ReorgOutcome>,
-) -> Result<PartitionReorgWork, DdlPlanError> {
+) -> Result<ReorgWork, DdlPlanError> {
     reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail1")?;
     if let Some(error) = reorg_part_rollback("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback3") {
-        return Ok(PartitionReorgWork::Failed(error));
+        return Ok(ReorgWork::Failed(error));
     }
     let work = do_partition_reorg_work(txn, active, info, reorg_outcome)?;
-    if !matches!(work, PartitionReorgWork::Done) {
+    if !matches!(work, ReorgWork::Done) {
         return Ok(work);
     }
     if let Some(error) = reorg_part_rollback("github.com/pingcap/tidb/pkg/ddl/reorgPartRollback4") {
-        return Ok(PartitionReorgWork::Failed(error));
+        return Ok(ReorgWork::Failed(error));
     }
     let mut partition = reorganized_partition(info).write();
     set_index_states(info, |index| match get_partition_index_role(&partition, index.id) {
@@ -753,7 +754,7 @@ fn backfill_reorganize_partition(
     }
     drop(partition);
     reorg_part_fail(active, "github.com/pingcap/tidb/pkg/ddl/reorgPartFail2")?;
-    Ok(PartitionReorgWork::Done)
+    Ok(ReorgWork::Done)
 }
 
 /// Go's three assignments that exchange a table's partitioning with the one
@@ -905,12 +906,6 @@ fn new_stats_ddl_event_for_job(
     }
 }
 
-enum PartitionReorgWork {
-    Step(PersistedDdlActionStep),
-    Done,
-    Failed(DdlPlanError),
-}
-
 /// The partitions and indexes each reorganization phase covers.
 fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i64>) {
     let partition = info.partition.as_ref().expect("a reorganized table").read();
@@ -956,7 +951,7 @@ fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i
     }
 }
 
-/// Go `doPartitionReorgWork` (`reorgPartitionDataAndIndex`): the rows of the
+/// Go `doReorgWork` (`reorgPartitionDataAndIndex`): the rows of the
 /// dropping partitions copied into the adding ones, then every index built
 /// on the adding partitions, then the new global indexes filled from the
 /// untouched partitions, each a resumable reorganization the owner runs
@@ -966,7 +961,7 @@ fn do_partition_reorg_work(
     active: &mut ActiveDdlJob,
     info: &TableInfo,
     outcome: Option<&ReorgOutcome>,
-) -> Result<PartitionReorgWork, DdlPlanError> {
+) -> Result<ReorgWork, DdlPlanError> {
     // Go's `job.ReorgMeta.ReorgTp = model.ReorgTypeTxn`.
     if let Some(meta) = &active.job.reorg_meta {
         meta.write().reorg_type = tidb_model::ReorgType::TXN;
@@ -1022,8 +1017,8 @@ fn do_partition_reorg_work(
         // snapshot and the handle.
         None if active.job.snapshot_version == 0 => Ok(
             match start_from(active, Some(PartitionReorgPhase::CopyRows)) {
-                Some(step) => PartitionReorgWork::Step(step),
-                None => PartitionReorgWork::Done,
+                Some(step) => ReorgWork::Step(step),
+                None => ReorgWork::Done,
             },
         ),
         Some((ReorgResult::Initialized(version), _)) => {
@@ -1031,7 +1026,7 @@ fn do_partition_reorg_work(
             // The count of the phases before this one, not yet persisted.
             active.job.row_count =
                 outcome.map_or(active.job.row_count, |outcome| outcome.row_count);
-            Ok(PartitionReorgWork::Step(action_step(job_only_write(
+            Ok(ReorgWork::Step(action_step(job_only_write(
                 active.job.id,
                 Vec::new(),
             ))))
@@ -1048,11 +1043,11 @@ fn do_partition_reorg_work(
                 PartitionReorgPhase::UntouchedGlobalIndexes
             };
             let reorg = request(active, phase, ReorgStageRequest::Run(handle));
-            Ok(PartitionReorgWork::Step(reorg_step(&active.job, reorg)))
+            Ok(ReorgWork::Step(reorg_step(&active.job, reorg)))
         }
         Some((ReorgResult::Progress(rows), _)) => {
             active.job.row_count = *rows;
-            Ok(PartitionReorgWork::Step(action_step(job_only_write(
+            Ok(ReorgWork::Step(action_step(job_only_write(
                 active.job.id,
                 Vec::new(),
             ))))
@@ -1066,8 +1061,8 @@ fn do_partition_reorg_work(
             };
             let phase = phase.expect("filtered to partition phases");
             Ok(match start_from(active, next_phase(phase)) {
-                Some(step) => PartitionReorgWork::Step(step),
-                None => PartitionReorgWork::Done,
+                Some(step) => ReorgWork::Step(step),
+                None => ReorgWork::Done,
             })
         }
         Some((ReorgResult::Failed { error, rows }, _)) => {
@@ -1082,7 +1077,7 @@ fn do_partition_reorg_work(
                     tidb_logutil::zap_error(error),
                 ],
             );
-            Ok(PartitionReorgWork::Failed(error.clone()))
+            Ok(ReorgWork::Failed(error.clone()))
         }
         Some((ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_), _)) => Err(DdlPlanError::Encode(
             "a partition reorganization got a check's outcome".to_owned(),

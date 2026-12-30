@@ -32,7 +32,7 @@ use tidb_objstore_recording::AccessStats;
 use crate::metrics::METRICS_MANAGER;
 use crate::planner::build_controller_for_plan;
 use crate::proto::{
-    BaseExternalMeta as _, self, allocator_type_code, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
+    BaseExternalMeta as _, self, Checksum, ImportStepMeta, MergeSortStepMeta, PostProcessStepMeta, TaskMeta, WriteIngestStepMeta,
 };
 use crate::{plain, Error};
 
@@ -493,7 +493,7 @@ impl ImportStepExecutor {
         }
         let checksum = shared.checksum.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner);
         meta.checksum = Some(checksum.get_inner_checksums().iter().map(|(id, c)| (*id, Checksum::from_kv_checksum(c))).collect());
-        meta.max_ids = Some(ti.max_ids().into_iter().map(|(tp, v)| (allocator_type_code(tp), v)).collect());
+        meta.max_ids = Some(ti.max_ids().into_iter().map(|(tp, v)| (tp as i32, v)).collect());
         {
             let mut sorted = shared.sorted.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             meta.sorted_data_meta = Some(std::mem::take(&mut sorted.data));

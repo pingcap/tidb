@@ -29,7 +29,7 @@
 
 use tidb_model::job_enums::modify_type;
 
-use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{waiting_step, action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, ReorgWork, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -2900,13 +2900,13 @@ fn do_modify_column_index_reorg(
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
                     match do_reorg_work_for_create_index(txn, active, &mut target.info, &changing_indexes, outcome)? {
-                        CreateIndexReorg::Step(step) => return Ok(with_args(active, args, step)),
-                        CreateIndexReorg::Failed(error) => {
+                        ReorgWork::Step(step) => return Ok(with_args(active, args, step)),
+                        ReorgWork::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
                             active.job.fill_args(Some(GoShared::new(args.clone())));
                             return Err(error);
                         }
-                        CreateIndexReorg::Done => {
+                        ReorgWork::Done => {
                             set_reorg_stage(
                                 &active.job,
                                 tidb_model::reorg::ReorgStage::MODIFY_COLUMN_COMPLETED,
@@ -3180,13 +3180,13 @@ fn do_modify_column_type_with_data(
                         &changing,
                         outcome,
                     )? {
-                        ColumnReorgVisit::Step(step) => return Ok(with_args(active, args, step)),
-                        ColumnReorgVisit::Failed(error) => {
+                        ReorgWork::Step(step) => return Ok(with_args(active, args, step)),
+                        ReorgWork::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
                             active.job.fill_args(Some(GoShared::new(args.clone())));
                             return Err(error);
                         }
-                        ColumnReorgVisit::Done => {
+                        ReorgWork::Done => {
                             if changing_indexes.is_empty() {
                                 set_reorg_stage(
                                     &active.job,
@@ -3209,13 +3209,13 @@ fn do_modify_column_type_with_data(
                 }
                 if stage == tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX {
                     match do_reorg_work_for_create_index(txn, active, &mut target.info, &changing_indexes, outcome)? {
-                        CreateIndexReorg::Step(step) => return Ok(with_args(active, args, step)),
-                        CreateIndexReorg::Failed(error) => {
+                        ReorgWork::Step(step) => return Ok(with_args(active, args, step)),
+                        ReorgWork::Failed(error) => {
                             active.job.state = JobState::ROLLINGBACK;
                             active.job.fill_args(Some(GoShared::new(args.clone())));
                             return Err(error);
                         }
-                        CreateIndexReorg::Done => {
+                        ReorgWork::Done => {
                             set_reorg_stage(
                                 &active.job,
                                 tidb_model::reorg::ReorgStage::MODIFY_COLUMN_COMPLETED,
@@ -3352,13 +3352,6 @@ fn do_modify_column_type_with_data(
     }
 }
 
-/// What one visit of the row rewrite came to.
-enum ColumnReorgVisit {
-    Step(PersistedDdlActionStep),
-    Done,
-    Failed(DdlPlanError),
-}
-
 /// Go `doReorgWorkForModifyColumn`: the row rewrite into the changing
 /// column, in the owner's own batched transactions; the warnings it met are
 /// merged into the job's `ReorgMeta`.
@@ -3368,7 +3361,7 @@ fn do_reorg_work_for_modify_column(
     target: &ModifyTarget,
     changing: &GoShared<tidb_model::ColumnInfo>,
     outcome: Option<&ReorgOutcome>,
-) -> Result<ColumnReorgVisit, DdlPlanError> {
+) -> Result<ReorgWork, DdlPlanError> {
     let spec = ColumnReorgSpec {
         old_column_id: target.old.read().id,
         changing_column_id: changing.read().id,
@@ -3387,32 +3380,32 @@ fn do_reorg_work_for_modify_column(
         };
     Ok(match outcome.map(|outcome| &outcome.result) {
         Some(ReorgResult::StepError(error)) => return Err(error.clone()),
-        None if active.job.snapshot_version == 0 => ColumnReorgVisit::Step(reorg_step(
+        None if active.job.snapshot_version == 0 => ReorgWork::Step(reorg_step(
             &active.job,
             request(active, ReorgStageRequest::Init),
         )),
         Some(ReorgResult::Initialized(version)) => {
             active.job.snapshot_version = *version;
-            ColumnReorgVisit::Step(waiting_step(&active.job))
+            ReorgWork::Step(waiting_step(&active.job))
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = add_index::get_ddl_reorg_handle(snapshot, active)?;
             // Go: a failpoint to pause here and verify other components
             // (`curl -X PUT -d "pause" .../mockDelayInModifyColumnTypeWithData`).
             tidb_failpoint::inject("github.com/pingcap/tidb/pkg/ddl/mockDelayInModifyColumnTypeWithData", |_| {});
-            ColumnReorgVisit::Step(reorg_step(
+            ReorgWork::Step(reorg_step(
                 &active.job,
                 request(active, ReorgStageRequest::Run(handle)),
             ))
         }
         Some(ReorgResult::Progress(rows)) => {
             active.job.row_count = *rows;
-            ColumnReorgVisit::Step(waiting_step(&active.job))
+            ReorgWork::Step(waiting_step(&active.job))
         }
-        Some(ReorgResult::Skipped) => ColumnReorgVisit::Done,
+        Some(ReorgResult::Skipped) => ReorgWork::Done,
         Some(ReorgResult::Done(rows)) => {
             active.job.row_count = *rows;
-            ColumnReorgVisit::Done
+            ReorgWork::Done
         }
         Some(ReorgResult::Failed { error, rows }) => {
             active.job.row_count = *rows;
@@ -3429,7 +3422,7 @@ fn do_reorg_work_for_modify_column(
                     tidb_logutil::zap_error(error),
                 ],
             );
-            ColumnReorgVisit::Failed(error.clone())
+            ReorgWork::Failed(error.clone())
         }
         Some(ReorgResult::Checked(_) | ReorgResult::AutoPaused { .. } | ReorgResult::Built(_)) => {
             return Err(DdlPlanError::Encode(

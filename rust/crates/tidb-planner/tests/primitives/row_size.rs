@@ -14,7 +14,7 @@
 
 //! Direct translation of `pkg/planner/cardinality/row_size_test.go`.
 
-use tidb_planner_cardinality::row_size::{avg_col_size, avg_col_size_chunk_format, avg_col_size_data_in_disk_by_rows, get_avg_row_size, get_avg_row_size_data_in_disk_by_rows, get_index_avg_row_size, get_table_avg_row_size, RowSizeColumn, RowSizeStore};
+use tidb_planner_cardinality::row_size::{avg_col_size, avg_col_size_chunk_format, avg_col_size_data_in_disk_by_rows, get_avg_row_size, get_avg_row_size_data_in_disk_by_rows, get_index_avg_row_size, get_table_avg_row_size, RowSizeColumn};
 use tidb_planner_property::stats_info::{RowSizeColumnStats, RowSizeType};
 
 fn stats(kind: RowSizeType, total_column_size: i64, null_count: i64) -> RowSizeColumnStats {
@@ -124,11 +124,11 @@ fn row_size_wrappers_preserve_source_accounting() {
         38.0
     );
     assert_eq!(
-        get_table_avg_row_size(&columns, false, 1, RowSizeStore::TiKv, true, false),
+        get_table_avg_row_size(&columns, false, 1, tidb_kv::store_type::StoreType::TiKv, true, false),
         22.0
     );
     assert_eq!(
-        get_table_avg_row_size(&columns, false, 1, RowSizeStore::TiFlash, false, false),
+        get_table_avg_row_size(&columns, false, 1, tidb_kv::store_type::StoreType::TiFlash, false, false),
         19.0
     );
 }

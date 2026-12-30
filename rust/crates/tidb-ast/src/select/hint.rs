@@ -110,7 +110,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for HintList<T> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexHint {
     /// `USE` / `FORCE` / `IGNORE`.
-    pub kind: IndexHintKind,
+    pub kind: IndexHintType,
     /// The optional `FOR JOIN`/`FOR ORDER BY`/`FOR GROUP BY` scope
     /// qualifier restricting when the hint applies; `All` if omitted.
     pub scope: IndexHintScope,
@@ -122,16 +122,19 @@ pub struct IndexHint {
     pub indexes: Vec<String>,
 }
 
-/// [`IndexHint`]'s own kind.
+/// Go `ast.IndexHintType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum IndexHintKind {
-    /// `USE INDEX` (or the `USE KEY` synonym, which normalizes to this on
-    /// restore, confirmed via `godump restore`).
+pub enum IndexHintType {
+    /// Go `HintUse`: `USE INDEX` or `USE KEY`.
     Use,
-    /// `FORCE INDEX` (or `FORCE KEY`).
-    Force,
-    /// `IGNORE INDEX` (or `IGNORE KEY`).
+    /// Go `HintIgnore`: `IGNORE INDEX` or `IGNORE KEY`.
     Ignore,
+    /// Go `HintForce`: `FORCE INDEX` or `FORCE KEY`.
+    Force,
+    /// Go `HintOrderIndex`; only an optimizer hint spells it.
+    Order,
+    /// Go `HintNoOrderIndex`; only an optimizer hint spells it.
+    NoOrder,
 }
 
 /// [`IndexHint`]'s own optional scope qualifier.
@@ -696,7 +699,7 @@ impl HintTable {
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
 crate::visitable!(struct IndexHint { kind, scope, indexes: _ });
-crate::visitable!(leaf IndexHintKind);
+crate::visitable!(leaf IndexHintType);
 crate::visitable!(leaf IndexHintScope);
 crate::visitable!(struct Hint { name: _, written_name: _, kind });
 

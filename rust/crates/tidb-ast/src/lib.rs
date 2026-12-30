@@ -301,7 +301,7 @@ pub(crate) use visitor::visitable;
 pub use admin::{
     AdminAlterDdlJobOption, AdminAlterDdlJobsStmt, AdminBindingControlKind, AdminCheckHandleRange,
     AdminCheckStmt, AdminChecksumStmt, CleanupTableLockStmt, AdminDdlJobControlKind,
-    AdminDdlJobControlStmt, AdminPlanCacheScope, AdminRecoverIndexStmt, AdminReloadKind,
+    AdminDdlJobControlStmt, StatementScope, AdminRecoverIndexStmt, AdminReloadKind,
     AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt, AdminShowNextRowIdStmt, AdminShowSlowMode,
     AdminShowSlowStmt, AdminShowSlowTopScope, AdminStmt, BdrRole, DropStatsStmt, GrantLevel,
     ObjectTypeType, GrantPrivilege, GrantProxyStmt, GrantRoleStmt, GrantStmt, LoadStatsStmt,
@@ -333,7 +333,7 @@ pub use flush::{FlushLogType, FlushStmt, FlushStmtType};
 pub use format::RestoreContext;
 use tidb_parser_format::RestoreFlags;
 pub use load_data::{
-    ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOnDuplicate, LoadDataOption,
+    ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOption,
     LoadDataStmt,
 };
 pub use masking::{

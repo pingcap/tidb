@@ -46,7 +46,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
 
     /// Go `executor.CreateTable`.
     pub(crate) fn create_table(&mut self, statement: &CreateTableStmt) -> ExecutorResult {
-        if statement.temporary == tidb_ast::CreateTableTemporary::Local {
+        if statement.temporary == tidb_ast::TemporaryKeyword::Local {
             return Err(MysqlError::unknown("LOCAL temporary-table DDL belongs to the session catalog").into());
         }
         let (schema_name, name) = split_name(&statement.name, self.current_db)?;

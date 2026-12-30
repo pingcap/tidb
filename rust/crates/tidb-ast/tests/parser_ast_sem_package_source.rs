@@ -21,7 +21,7 @@
 
 use tidb_ast::{
     AdminAlterDdlJobsStmt, AdminBindingControlKind, AdminCheckHandleRange, AdminCheckStmt,
-    AdminChecksumStmt, AdminDdlJobControlKind, AdminDdlJobControlStmt, AdminPlanCacheScope,
+    AdminChecksumStmt, AdminDdlJobControlKind, AdminDdlJobControlStmt, StatementScope,
     AdminRecoverIndexStmt, AdminReloadKind, AdminShowDdlJobQueriesStmt, AdminShowDdlJobsStmt,
     AdminShowNextRowIdStmt, AdminShowSlowMode, AdminShowSlowStmt, AdminStmt, BdrRole,
     BrieKind, BrieStmt, NodeBox, Stmt, UserSpec,
@@ -472,7 +472,7 @@ fn admin_command() {
             "ADMIN RELOAD STATS_EXTENDED",
         ),
         (
-            AdminStmt::FlushPlanCache(AdminPlanCacheScope::Session),
+            AdminStmt::FlushPlanCache(StatementScope::Session),
             "ADMIN FLUSH PLAN_CACHE",
         ),
         (

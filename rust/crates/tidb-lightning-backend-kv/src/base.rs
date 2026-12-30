@@ -11,7 +11,8 @@ use tidb_table::column::Column;
 use tidb_table::tables::{AddRecordOpt, DupKeyCheckMode, TableCommon};
 use tidb_terror::TerrorError;
 
-use crate::allocator::{AllocatorType, PanickingAllocators};
+use crate::allocator::PanickingAllocators;
+use tidb_autoid::AllocatorType;
 use crate::session::Session;
 
 /// Why a row did not encode: Go's error, as `Error()` prints it.

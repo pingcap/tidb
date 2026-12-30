@@ -731,7 +731,7 @@ fn test_full_update_lookup_index_hint_uses_all_supporting_indexes() {
         panic!("inner base side is not a table");
     };
     assert_eq!(base_table_name.hints.len(), 1);
-    assert_eq!(base_table_name.hints[0].kind, tidb_ast::IndexHintKind::Use);
+    assert_eq!(base_table_name.hints[0].kind, tidb_ast::IndexHintType::Use);
     assert_eq!(base_table_name.hints[0].scope, tidb_ast::IndexHintScope::All);
     assert_eq!(base_table_name.hints[0].indexes, index_names);
 }

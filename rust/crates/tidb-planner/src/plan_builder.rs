@@ -429,7 +429,7 @@ struct IndexMergeHint {
 struct IndexHint {
     db_name: Option<String>,
     table_name: String,
-    kind: tidb_ast::IndexHintKind,
+    kind: tidb_ast::IndexHintType,
     index_names: Vec<String>,
     partitions: Vec<String>,
     push_down_lookup: bool,
@@ -472,8 +472,8 @@ fn index_hints_from_plan(
         .iter()
         .map(|hint| {
             let (kind, force_keep_order, force_no_keep_order, hint_name) = match hint.kind {
-                tidb_hint::IndexHintType::Use => (
-                    tidb_ast::IndexHintKind::Use,
+                tidb_ast::IndexHintType::Use => (
+                    tidb_ast::IndexHintType::Use,
                     false,
                     false,
                     if hint.push_down_lookup {
@@ -482,20 +482,20 @@ fn index_hints_from_plan(
                         "USE_INDEX"
                     },
                 ),
-                tidb_hint::IndexHintType::Ignore => (
-                    tidb_ast::IndexHintKind::Ignore,
+                tidb_ast::IndexHintType::Ignore => (
+                    tidb_ast::IndexHintType::Ignore,
                     false,
                     false,
                     "IGNORE_INDEX",
                 ),
-                tidb_hint::IndexHintType::Force => {
-                    (tidb_ast::IndexHintKind::Force, false, false, "FORCE_INDEX")
+                tidb_ast::IndexHintType::Force => {
+                    (tidb_ast::IndexHintType::Force, false, false, "FORCE_INDEX")
                 }
-                tidb_hint::IndexHintType::Order => {
-                    (tidb_ast::IndexHintKind::Use, true, false, "ORDER_INDEX")
+                tidb_ast::IndexHintType::Order => {
+                    (tidb_ast::IndexHintType::Use, true, false, "ORDER_INDEX")
                 }
-                tidb_hint::IndexHintType::NoOrder => {
-                    (tidb_ast::IndexHintKind::Use, false, true, "NO_ORDER_INDEX")
+                tidb_ast::IndexHintType::NoOrder => {
+                    (tidb_ast::IndexHintType::Use, false, true, "NO_ORDER_INDEX")
                 }
             };
             IndexHint {

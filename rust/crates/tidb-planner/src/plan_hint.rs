@@ -33,23 +33,6 @@ pub trait HintCatalog {
     fn has_clustered_primary_key(&self, table_id: i64) -> bool;
 }
 
-/// Go's `flatOperator.StoreType`: root operators run in TiDB.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Store {
-    TiDb,
-    TiKv,
-    TiFlash,
-}
-
-impl Store {
-    fn of_reader(store: StoreType) -> Self {
-        match store {
-            StoreType::TiFlash => Self::TiFlash,
-            _ => Self::TiKv,
-        }
-    }
-}
-
 /// Go `GenHintsFromFlatPlan`.
 ///
 /// `block_as_names` is Go's `PlannerSelectBlockAsName`: the alias a derived
@@ -78,7 +61,7 @@ pub fn gen_hints_from_physical_plan(
     };
     let mut flat = Vec::new();
     let mut ctes = Vec::new();
-    flatten(select_plan, Store::TiDb, &mut flat, &mut ctes);
+    flatten(select_plan, StoreType::TiDb, &mut flat, &mut ctes);
 
     let context = HintContext {
         catalog,
@@ -104,10 +87,10 @@ pub fn gen_hints_from_physical_plan(
             .into_iter()
             .flatten()
         {
-            flatten(part, Store::TiDb, &mut cte_flat, &mut nested);
+            flatten(part, StoreType::TiDb, &mut cte_flat, &mut nested);
         }
         // The definition itself and every coprocessor operator are skipped.
-        for (operator, store) in cte_flat.iter().filter(|(_, store)| *store == Store::TiDb) {
+        for (operator, store) in cte_flat.iter().filter(|(_, store)| *store == StoreType::TiDb) {
             context.gen_hints_from_single(operator, *store, &mut hints);
             if operator.get_join_type().is_some() {
                 if let Some(hint) = context.gen_join_order_hint_from_root_physical_join(operator, &mut visited_join_ids) {
@@ -123,47 +106,47 @@ pub fn gen_hints_from_physical_plan(
 /// operator's store type.
 fn flatten<'a>(
     plan: &'a PhysicalPlan,
-    store: Store,
-    out: &mut Vec<(&'a PhysicalPlan, Store)>,
+    store: StoreType,
+    out: &mut Vec<(&'a PhysicalPlan, StoreType)>,
     ctes: &mut Vec<&'a tidb_planner_core_operator_physicalop::PhysicalCTE>,
 ) {
     out.push((plan, store));
     match plan {
         PhysicalPlan::TableReader(reader) => {
             if let Some(table_plan) = reader.table_plan.as_ref() {
-                flatten(table_plan, Store::of_reader(reader.store_type), out, ctes);
+                flatten(table_plan, reader.store_type, out, ctes);
             }
         }
         PhysicalPlan::IndexReader(reader) => {
             if let Some(index_plan) = reader.index_plan.as_ref() {
-                flatten(index_plan, Store::TiKv, out, ctes);
+                flatten(index_plan, StoreType::TiKv, out, ctes);
             }
         }
         PhysicalPlan::IndexLookUpReader(reader) => {
             if let Some(index_plan) = reader.index_plan.as_ref() {
-                flatten(index_plan, Store::TiKv, out, ctes);
+                flatten(index_plan, StoreType::TiKv, out, ctes);
             }
             if let Some(table_plan) = reader.table_plan.as_ref() {
-                flatten(table_plan, Store::TiKv, out, ctes);
+                flatten(table_plan, StoreType::TiKv, out, ctes);
             }
         }
         PhysicalPlan::IndexMergeReader(reader) => {
             for partial in &reader.partial_plans_raw {
-                flatten(partial, Store::TiKv, out, ctes);
+                flatten(partial, StoreType::TiKv, out, ctes);
             }
             if let Some(table_plan) = reader.table_plan.as_ref() {
-                flatten(table_plan, Store::TiKv, out, ctes);
+                flatten(table_plan, StoreType::TiKv, out, ctes);
             }
         }
         PhysicalPlan::ShuffleReceiver(receiver) => {
             // The receiver's data source is rendered below it, outside the
             // workers.
-            flatten(&receiver.data_source, Store::TiDb, out, ctes);
+            flatten(&receiver.data_source, StoreType::TiDb, out, ctes);
         }
         PhysicalPlan::CTE(cte) => {
             // Only a CTE executed in TiDB is flattened separately.
             let id_for_storage = cte.cte.read().unwrap().id_for_storage;
-            if store == Store::TiDb
+            if store == StoreType::TiDb
                 && !ctes.iter().any(|seen| seen.cte.read().unwrap().id_for_storage == id_for_storage)
             {
                 ctes.push(cte);
@@ -251,14 +234,14 @@ impl HintContext<'_> {
     }
 
     /// Go `genHintsFromSingle`.
-    fn gen_hints_from_single(&self, plan: &PhysicalPlan, store: Store, res: &mut Vec<Hint>) {
+    fn gen_hints_from_single(&self, plan: &PhysicalPlan, store: StoreType, res: &mut Vec<Hint>) {
         let Some(qb_name) = self.qb_name(plan.query_block_offset()) else {
             return;
         };
         let qb = || Some(qb_name.clone());
         match plan {
             PhysicalPlan::Limit(_) | PhysicalPlan::TopN(_) => {
-                if store == Store::TiKv {
+                if store == StoreType::TiKv {
                     res.push(hint("LIMIT_TO_COP", HintKind::Nullary { qb_name: qb() }));
                 }
             }
@@ -341,13 +324,13 @@ impl HintContext<'_> {
             }
             PhysicalPlan::HashAgg(_) => {
                 res.push(hint("HASH_AGG", HintKind::Nullary { qb_name: qb() }));
-                if store == Store::TiKv {
+                if store == StoreType::TiKv {
                     res.push(hint("AGG_TO_COP", HintKind::Nullary { qb_name: qb() }));
                 }
             }
             PhysicalPlan::StreamAgg(_) => {
                 res.push(hint("STREAM_AGG", HintKind::Nullary { qb_name: qb() }));
-                if store == Store::TiKv {
+                if store == StoreType::TiKv {
                     res.push(hint("AGG_TO_COP", HintKind::Nullary { qb_name: qb() }));
                 }
             }

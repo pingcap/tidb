@@ -596,7 +596,7 @@ fn create_shadow_like(stack: &UnistoreClusterStack, tk: &mut Session, view: &str
         "test",
         shadow_name,
         &mview,
-        tidb_ast::CreateTableTemporary::None,
+        tidb_ast::TemporaryKeyword::None,
         false,
     )
     .unwrap();

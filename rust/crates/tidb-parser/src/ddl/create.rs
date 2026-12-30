@@ -18,7 +18,7 @@
 //! partitioning, and creation-side SPLIT remain shared parser leaves.
 
 use tidb_ast::{
-    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, CreateTableTemporary,
+    CreateTableAsQuery, OnDuplicateKeyHandlingType, CreateTableStmt, TemporaryKeyword,
 };
 
 use tidb_lexer::kw;
@@ -36,13 +36,13 @@ impl<'sql> Parser<'sql> {
         self.expect_kw(kw::CREATE)?;
         let temporary = if self.is_kw(kw::TEMPORARY) {
             self.advance();
-            CreateTableTemporary::Local
+            TemporaryKeyword::Local
         } else if self.is_kw(kw::GLOBAL) {
             self.advance();
             self.expect_kw(kw::TEMPORARY)?;
-            CreateTableTemporary::Global
+            TemporaryKeyword::Global
         } else {
-            CreateTableTemporary::None
+            TemporaryKeyword::None
         };
         self.expect_kw(kw::TABLE)?;
         let if_not_exists = if self.is_kw(kw::IF) {

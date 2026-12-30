@@ -421,7 +421,7 @@ use tidb_store_driver_txn::cluster_storage::ClusterTableStorage;
             "app",
             "copy",
             &loaded.read_meta(),
-            tidb_ast::CreateTableTemporary::None,
+            tidb_ast::TemporaryKeyword::None,
             false,
         )
         .unwrap();

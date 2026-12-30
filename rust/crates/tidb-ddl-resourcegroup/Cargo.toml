@@ -11,6 +11,7 @@ description = "Go pkg/ddl/resourcegroup settings-to-kvproto conversion."
 workspace = true
 
 [dependencies]
+tidb-ast = { path = "../tidb-ast" }
 tidb-model = { path = "../tidb-model" }
 tikv-client.workspace = true
 

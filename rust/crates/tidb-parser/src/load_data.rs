@@ -15,7 +15,7 @@
 //! Direct translation of `pkg/parser/ddl_load_data_parser.go`.
 
 use tidb_ast::{
-    ColumnOrUserVar, LoadDataFields, LoadDataLines, LoadDataOnDuplicate, LoadDataOption,
+    ColumnOrUserVar, LoadDataFields, LoadDataLines, OnDuplicateKeyHandlingType, LoadDataOption,
     LoadDataStmt,
 };
 use tidb_hack::raw_bytes;
@@ -55,15 +55,15 @@ impl<'sql> Parser<'sql> {
         };
         let mut on_duplicate = if self.is_kw(kw::REPLACE) {
             self.advance();
-            LoadDataOnDuplicate::Replace
+            OnDuplicateKeyHandlingType::Replace
         } else if self.is_kw(kw::IGNORE) {
             self.advance();
-            LoadDataOnDuplicate::Ignore
+            OnDuplicateKeyHandlingType::Ignore
         } else {
-            LoadDataOnDuplicate::Error
+            OnDuplicateKeyHandlingType::Error
         };
-        if local && on_duplicate == LoadDataOnDuplicate::Error {
-            on_duplicate = LoadDataOnDuplicate::Ignore;
+        if local && on_duplicate == OnDuplicateKeyHandlingType::Error {
+            on_duplicate = OnDuplicateKeyHandlingType::Ignore;
         }
         self.expect_kw(kw::INTO)?;
         self.expect_kw(kw::TABLE)?;

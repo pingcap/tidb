@@ -15,22 +15,7 @@
 //! `LOAD DATA` payloads translated from `pkg/parser/ast/dml.go`.
 
 use crate::util::{back_quote, double_quotes, push_name_path, restore_list};
-use crate::{Assignment, Expr};
-
-/// TiDB's duplicate-key action in `LOAD DATA`.
-///
-/// This is deliberately not an `INSERT` option: local-file loads gain an
-/// AST-visible implicit `IGNORE` action in Go's parser, whereas ordinary
-/// server-side loads retain the error action when neither modifier is written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadDataOnDuplicate {
-    /// No modifier was written for a server-side load.
-    Error,
-    /// `REPLACE`.
-    Replace,
-    /// Explicit `IGNORE`, or Go's implicit `LOCAL` default.
-    Ignore,
-}
+use crate::{Assignment, Expr, OnDuplicateKeyHandlingType};
 
 /// A target-column or source user-variable in a file-load mapping.
 ///
@@ -179,7 +164,7 @@ pub struct LoadDataStmt {
     /// Optional decoded `FORMAT` string.
     pub format: Option<String>,
     /// Duplicate-key action, including LOCAL's parser default.
-    pub on_duplicate: LoadDataOnDuplicate,
+    pub on_duplicate: OnDuplicateKeyHandlingType,
     /// Target table name path.
     pub table: crate::NamePath,
     /// Optional canonical charset name.
@@ -214,9 +199,9 @@ impl LoadDataStmt {
             restore_load_string(out, format);
         }
         match self.on_duplicate {
-            LoadDataOnDuplicate::Error => {}
-            LoadDataOnDuplicate::Replace => out.push_str(" REPLACE"),
-            LoadDataOnDuplicate::Ignore => out.push_str(" IGNORE"),
+            OnDuplicateKeyHandlingType::Error => {}
+            OnDuplicateKeyHandlingType::Replace => out.push_str(" REPLACE"),
+            OnDuplicateKeyHandlingType::Ignore => out.push_str(" IGNORE"),
         }
         out.push_str(" INTO TABLE ");
         crate::select::restore_table_name(&self.table, out, context);
@@ -261,7 +246,6 @@ fn restore_load_string(out: &mut String, value: &str) {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-crate::visitable!(leaf LoadDataOnDuplicate);
 
 crate::visitable!(enum ColumnOrUserVar {
     Column(_),

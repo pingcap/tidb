@@ -395,7 +395,7 @@ struct CreateTableStub;
 impl CreateTableStub {
     fn empty() -> tidb_ast::CreateTableStmt {
         tidb_ast::CreateTableStmt {
-            temporary: tidb_ast::CreateTableTemporary::None,
+            temporary: tidb_ast::TemporaryKeyword::None,
             on_commit_delete: false,
             if_not_exists: false,
             name: tidb_ast::name_path(["t"]),
@@ -429,7 +429,7 @@ struct DropTableStub;
 impl DropTableStub {
     fn empty() -> tidb_ast::DropTableStmt {
         tidb_ast::DropTableStmt {
-            temporary: tidb_ast::DropTemporary::None,
+            temporary: tidb_ast::TemporaryKeyword::None,
             if_exists: false,
             names: Vec::new(),
         }
@@ -1346,7 +1346,7 @@ fn add_query_watch_stmt_restore() {
         watch(vec![
             QueryWatchOption::Action(ResourceGroupRunawayAction::Kill),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Exact,
+                watch_type: RunawayWatchType::EXACT,
                 pattern: pattern("select * from test.t2"),
                 type_specified: true,
             }),
@@ -1354,7 +1354,7 @@ fn add_query_watch_stmt_restore() {
         watch(vec![
             QueryWatchOption::ResourceGroup("rg1".to_string()),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Similar,
+                watch_type: RunawayWatchType::SIMILAR,
                 pattern: pattern("select * from test.t2"),
                 type_specified: true,
             }),
@@ -1363,7 +1363,7 @@ fn add_query_watch_stmt_restore() {
             QueryWatchOption::ResourceGroup("rg1".to_string()),
             QueryWatchOption::Action(ResourceGroupRunawayAction::Cooldown),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Plan,
+                watch_type: RunawayWatchType::PLAN,
                 pattern: pattern(
                     "d08bc323a934c39dc41948b0a073725be3398479b6fa4f6dd1db2a9b115f7f57",
                 ),
@@ -1375,7 +1375,7 @@ fn add_query_watch_stmt_restore() {
                 "rg1".to_string(),
             )),
             QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Exact,
+                watch_type: RunawayWatchType::EXACT,
                 pattern: pattern("select * from test.t1"),
                 type_specified: true,
             }),
@@ -1395,7 +1395,7 @@ fn add_query_watch_stmt_restore() {
     let digest_with_intro = admin(AdminStmt::AddQueryWatch(Box::new(
         tidb_ast::AddQueryWatchStmt {
             options: vec![QueryWatchOption::Text(QueryWatchTextOption {
-                watch_type: RunawayWatchType::Plan,
+                watch_type: RunawayWatchType::PLAN,
                 pattern: string("digest"),
                 type_specified: false,
             })],

@@ -2235,7 +2235,7 @@ pub trait MviewRefreshExec: MvSession {
                 schema,
                 &shadow_name,
                 info,
-                tidb_ast::CreateTableTemporary::None,
+                tidb_ast::TemporaryKeyword::None,
                 false,
             )
             .map_err(|error| DriverError::Mysql(error))?;

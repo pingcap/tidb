@@ -1174,7 +1174,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 );
             }
             DdlStmt::CreateTable(create) => {
-                let temporary = create.temporary != tidb_ast::CreateTableTemporary::None;
+                let temporary = create.temporary != tidb_ast::TemporaryKeyword::None;
                 let has_fk = create
                     .table_constraints
                     .iter()
@@ -1188,7 +1188,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 let (database, table, _) = self.qualified(&create.name);
                 // The privilege check of a LOCAL temporary table is towards
                 // the database (`VisitInfo4PrivCheck`).
-                let mut auth_err = if create.temporary == tidb_ast::CreateTableTemporary::Local {
+                let mut auth_err = if create.temporary == tidb_ast::TemporaryKeyword::Local {
                     db_denied(&database)
                 } else {
                     table_denied("CREATE", &table)
@@ -1813,7 +1813,7 @@ pub fn visit_info_4_priv_check(
                 .into_iter()
                 .filter_map(|visit| {
                     if visit.privilege == tidb_mysql::CreatePriv {
-                        if create.temporary == tidb_ast::CreateTableTemporary::Local {
+                        if create.temporary == tidb_ast::TemporaryKeyword::Local {
                             // `CREATE TEMPORARY TABLE` privilege is required
                             // from the database, not the table.
                             Some(VisitInfo {
@@ -1830,7 +1830,7 @@ pub fn visit_info_4_priv_check(
                 })
                 .collect(),
             DdlStmt::DropTable(drop) => {
-                if drop.temporary == tidb_ast::DropTemporary::Local {
+                if drop.temporary == tidb_ast::TemporaryKeyword::Local {
                     // Dropping a local temporary table doesn't need any
                     // privileges.
                     Vec::new()

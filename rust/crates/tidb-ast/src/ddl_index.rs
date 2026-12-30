@@ -18,7 +18,7 @@
 //! vocabulary without yet changing an existing statement envelope: the parser
 //! and executor can switch to one lossless contract atomically.
 
-use crate::{AlgorithmType, IndexType, LockType, PrimaryKeyStorage, ReferOptionType};
+use crate::{AlgorithmType, IndexType, LockType, PrimaryKeyType, ReferOptionType};
 
 use super::{
     back_quote, double_quotes, push_index_parts,  Expr, IndexPart,
@@ -176,7 +176,7 @@ pub struct IndexOptions {
     pub visibility: Option<IndexVisibility>,
     /// Explicit primary-key storage mode, shared with the existing typed
     /// `CLUSTERED`/`NONCLUSTERED` representation.
-    pub primary_key_storage: Option<PrimaryKeyStorage>,
+    pub primary_key_tp: PrimaryKeyType,
     /// `GLOBAL`; Go accepts `LOCAL` but records it as this false default.
     pub global: bool,
     /// `PRE_SPLIT_REGIONS = ...`, retaining its bare-count versus
@@ -198,7 +198,7 @@ impl IndexOptions {
     /// `ADD_COLUMNAR_REPLICA_ON_DEMAND` for this decision.  Preserve that
     /// observable behavior rather than inventing a more intuitive one.
     pub(crate) fn is_empty_for_statement_restore(&self) -> bool {
-        self.primary_key_storage.is_none()
+        self.primary_key_tp == PrimaryKeyType::Default
             && self.key_block_size.unwrap_or_default() == 0
             && self.index_type.is_none()
             && self.full_text_parser.is_none()
@@ -253,14 +253,10 @@ impl IndexOptions {
             push_separator(out);
             out.push_str("ADD_COLUMNAR_REPLICA_ON_DEMAND");
         }
-        if let Some(storage) = self.primary_key_storage {
+        if self.primary_key_tp != PrimaryKeyType::Default {
             push_separator(out);
             context.write_with_tidb_special_comment(out, FEATURE_CLUSTERED_INDEX, |out| {
-                out.push_str(match storage {
-                    PrimaryKeyStorage::Clustered => "CLUSTERED",
-                    PrimaryKeyStorage::NonClustered => "NONCLUSTERED",
-                    PrimaryKeyStorage::Unknown(_) => "",
-                });
+                out.push_str(self.primary_key_tp.sql());
             });
         }
         if let Some(size) = self.key_block_size.filter(|size| *size > 0) {
@@ -605,7 +601,7 @@ crate::visitable!(enum IndexPreSplitRegions {
 });
 
 crate::visitable!(struct IndexOptions {
-    key_block_size: _, index_type, full_text_parser: _, comment: _, visibility, primary_key_storage,
+    key_block_size: _, index_type, full_text_parser: _, comment: _, visibility, primary_key_tp,
     global: _, pre_split_regions, secondary_engine_attribute: _, add_columnar_replica_on_demand: _,
     condition,
 });
@@ -628,7 +624,7 @@ crate::visitable!(struct ForeignKeyConstraintDefinition {
 mod tests {
     use super::*;
     use crate::{
-        AlterTableAction, AlterTableStmt, CreateIndexStmt, CreateTableStmt, CreateTableTemporary,
+        AlterTableAction, AlterTableStmt, CreateIndexStmt, CreateTableStmt, TemporaryKeyword,
         IndexPart, TableConstraint,
     };
 
@@ -651,7 +647,7 @@ mod tests {
     fn restore_create_table(constraint: TableConstraint) -> String {
         let mut out = String::new();
         CreateTableStmt {
-            temporary: CreateTableTemporary::None,
+            temporary: TemporaryKeyword::None,
             on_commit_delete: false,
             if_not_exists: false,
             name: crate::name_path(["child"]),
@@ -675,7 +671,7 @@ mod tests {
             full_text_parser: Some(crate::FullTextParserSpec::by_sql_name("ngram`parser")),
             comment: Some("a'b\\c".to_string()),
             visibility: Some(IndexVisibility::Invisible),
-            primary_key_storage: Some(PrimaryKeyStorage::Clustered),
+            primary_key_tp: PrimaryKeyType::Clustered,
             global: true,
             pre_split_regions: Some(IndexPreSplitRegions::Boundaries(SplitOption::By(vec![
                 vec![Expr::Int("1".into())],

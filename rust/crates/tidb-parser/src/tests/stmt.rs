@@ -776,8 +776,8 @@ fn clustered_primary_key_restore() {
                 table.table_constraints.as_slice(),
                 [tidb_ast::TableConstraint::Index(index)]
                     if index.kind == tidb_ast::IndexConstraintKind::PrimaryKey
-                        && index.options.primary_key_storage
-                            == Some(tidb_ast::PrimaryKeyStorage::Clustered)
+                        && index.options.primary_key_tp
+                            == tidb_ast::PrimaryKeyType::Clustered
             ))
     ));
     let inline_pk = parse("create table t (a int primary key nonclustered)").expect("parse");
@@ -789,7 +789,7 @@ fn clustered_primary_key_restore() {
                 table.columns[0].options.as_slice(),
                 [tidb_ast::ColumnOption::InlineKey(tidb_ast::InlineKeyOption {
                     kind: tidb_ast::InlineKeyKind::Primary {
-                        storage: Some(tidb_ast::PrimaryKeyStorage::NonClustered),
+                        primary_key_tp: tidb_ast::PrimaryKeyType::NonClustered,
                     },
                     global: false,
                 })]
@@ -824,8 +824,8 @@ fn clustered_primary_key_preserves_prefix_index_parts() {
         panic!("expected clustered primary key");
     };
     assert_eq!(
-        index.options.primary_key_storage,
-        Some(tidb_ast::PrimaryKeyStorage::Clustered)
+        index.options.primary_key_tp,
+        tidb_ast::PrimaryKeyType::Clustered
     );
     assert_eq!(
         index.parts,

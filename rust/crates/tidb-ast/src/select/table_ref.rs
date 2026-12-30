@@ -177,9 +177,11 @@ impl crate::IndexHint {
     /// Go `(*ast.IndexHint).Restore`.
     pub fn restore_into(&self, out: &mut String) {
         out.push_str(match self.kind {
-            IndexHintKind::Use => "USE INDEX",
-            IndexHintKind::Force => "FORCE INDEX",
-            IndexHintKind::Ignore => "IGNORE INDEX",
+            IndexHintType::Use => "USE INDEX",
+            IndexHintType::Force => "FORCE INDEX",
+            IndexHintType::Ignore => "IGNORE INDEX",
+            IndexHintType::Order => "ORDER INDEX",
+            IndexHintType::NoOrder => "NO ORDER INDEX",
         });
         out.push_str(match self.scope {
             IndexHintScope::All => "",

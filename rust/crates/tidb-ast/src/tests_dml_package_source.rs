@@ -21,7 +21,7 @@
 
 use crate::{
     Assignment, DeleteKind, DeleteStmt, DmlStmt, Expr, ImportIntoStmt, ImportSource, JoinNode,
-    Limit, LoadDataOnDuplicate, LoadDataStmt, NodeBox, OrderItem, QueryStmt, SelectField,
+    Limit, OnDuplicateKeyHandlingType, LoadDataStmt, NodeBox, OrderItem, QueryStmt, SelectField,
     SetOprStmt, Stmt, TableRef, UpdateKind, UpdateStmt,
 };
 
@@ -205,7 +205,7 @@ fn dml_visitor_cover() {
         local: false,
         path: String::new(),
         format: None,
-        on_duplicate: LoadDataOnDuplicate::Error,
+        on_duplicate: OnDuplicateKeyHandlingType::Error,
         table: crate::name_path(["t"]),
         charset: None,
         fields: Default::default(),

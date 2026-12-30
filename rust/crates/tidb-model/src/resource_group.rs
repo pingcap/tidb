@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 
 use serde::de::MapAccess;
 use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use tidb_ast::{
     priority_value_to_name, CiString, RunawayActionType, RunawayWatchType, MEDIUM_PRIORITY_VALUE,
 };
@@ -35,90 +35,6 @@ use crate::setting_builder::{write_setting_integer_to_builder, write_setting_ite
 /// Go `unlimitedRURate`: the RU-rate sentinel meaning unlimited.
 pub(crate) const UNLIMITED_RU_RATE: u64 = i32::MAX as u64;
 
-/// An open `int32` representation of Go's `ast.RunawayActionType`.
-///
-/// `tidb_ast::RunawayActionType` is currently a closed Rust enum. SessionExtendedInfoSchema JSON
-/// must nevertheless preserve future/unknown Go ordinals, so the stored model
-/// uses this open representation at the persistence boundary.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ResourceGroupRunawayAction(pub i32);
-
-impl ResourceGroupRunawayAction {
-    /// Go `ast.RunawayActionNone`.
-    pub const NONE: Self = Self(0);
-    /// Go `ast.RunawayActionDryRun`.
-    pub const DRY_RUN: Self = Self(1);
-    /// Go `ast.RunawayActionCooldown`.
-    pub const COOLDOWN: Self = Self(2);
-    /// Go `ast.RunawayActionKill`.
-    pub const KILL: Self = Self(3);
-    /// Go `ast.RunawayActionSwitchGroup`.
-    pub const SWITCH_GROUP: Self = Self(4);
-
-    /// Go's `String()` spelling.
-    pub fn sql(self) -> &'static str {
-        match self {
-            Self::DRY_RUN => "DRYRUN",
-            Self::COOLDOWN => "COOLDOWN",
-            Self::KILL => "KILL",
-            Self::SWITCH_GROUP => "SWITCH_GROUP",
-            _ => "DRYRUN",
-        }
-    }
-}
-
-impl From<RunawayActionType> for ResourceGroupRunawayAction {
-    fn from(value: RunawayActionType) -> Self {
-        match value {
-            RunawayActionType::None => Self::NONE,
-            RunawayActionType::DryRun => Self::DRY_RUN,
-            RunawayActionType::Cooldown => Self::COOLDOWN,
-            RunawayActionType::Kill => Self::KILL,
-            RunawayActionType::SwitchGroup => Self::SWITCH_GROUP,
-            RunawayActionType::Unknown(raw) => Self(raw as i32),
-        }
-    }
-}
-
-/// An open `int32` representation of Go's `ast.RunawayWatchType`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct ResourceGroupRunawayWatch(pub i32);
-
-impl ResourceGroupRunawayWatch {
-    /// Go `ast.WatchNone`.
-    pub const NONE: Self = Self(0);
-    /// Go `ast.WatchExact`.
-    pub const EXACT: Self = Self(1);
-    /// Go `ast.WatchSimilar`.
-    pub const SIMILAR: Self = Self(2);
-    /// Go `ast.WatchPlan`.
-    pub const PLAN: Self = Self(3);
-
-    /// Go's `String()` spelling.
-    pub fn sql(self) -> &'static str {
-        match self {
-            Self::EXACT => "EXACT",
-            Self::SIMILAR => "SIMILAR",
-            Self::PLAN => "PLAN",
-            _ => "NONE",
-        }
-    }
-}
-
-impl From<RunawayWatchType> for ResourceGroupRunawayWatch {
-    fn from(value: RunawayWatchType) -> Self {
-        match value {
-            RunawayWatchType::None => Self::NONE,
-            RunawayWatchType::Exact => Self::EXACT,
-            RunawayWatchType::Similar => Self::SIMILAR,
-            RunawayWatchType::Plan => Self::PLAN,
-            RunawayWatchType::Unknown(raw) => Self(raw as i32),
-        }
-    }
-}
-
 /// Go `ResourceGroupRunawaySettings`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct ResourceGroupRunawaySettings {
@@ -129,11 +45,11 @@ pub struct ResourceGroupRunawaySettings {
     /// Request-unit limit.
     pub request_unit: i64,
     /// Runaway action, preserving every Go `int32` ordinal.
-    pub action: ResourceGroupRunawayAction,
+    pub action: RunawayActionType,
     /// Destination group for `SWITCH_GROUP`.
     pub switch_group_name: String,
     /// Watch type, preserving every Go `int32` ordinal.
-    pub watch_type: ResourceGroupRunawayWatch,
+    pub watch_type: RunawayWatchType,
     /// Watch duration in milliseconds.
     pub watch_duration_ms: i64,
 }
@@ -289,7 +205,7 @@ impl std::fmt::Display for ResourceGroupSettings {
                 }
                 let _ = write!(builder, "RU={}", runaway.request_unit);
             }
-            if runaway.action == ResourceGroupRunawayAction::SWITCH_GROUP {
+            if runaway.action == RunawayActionType::SWITCH_GROUP {
                 write_setting_item_to_builder(
                     &mut builder,
                     &format!(
@@ -304,7 +220,7 @@ impl std::fmt::Display for ResourceGroupSettings {
                     &format!("ACTION={}", runaway.action.sql()), " ",
                 );
             }
-            if runaway.watch_type != ResourceGroupRunawayWatch::NONE {
+            if runaway.watch_type != RunawayWatchType::NONE {
                 write_setting_item_to_builder(
                     &mut builder,
                     &format!("WATCH={}", runaway.watch_type.sql()), " ",

@@ -17,8 +17,8 @@
 use tidb_ast::{
     AdminStmt, AlterOrderItem, AlterPartitionAction, AlterTableAction,
     AlterTableStmt, AnalyzeTableStmt, ColumnOption, ColumnPosition, CompactReplicaKind,
-    CreateTableTemporary, CreateViewStmt, DatabaseOption, DdlStmt, 
-    DropIndexStmt, DropTableStmt, DropTemporary, Expr, FlashbackDatabaseStmt,
+    TemporaryKeyword, CreateViewStmt, DatabaseOption, DdlStmt, 
+    DropIndexStmt, DropTableStmt, Expr, FlashbackDatabaseStmt,
     FlashbackTableStmt, FlashbackToTimestampStmt, OptimizeTableStmt,
     RecoverTableStmt, RenameTableStmt, RepairTableStmt, SplitOption, SplitRegionStmt,
     Stmt, TableConstraint, TableLock, TableLockType, UserSpec, ViewAlgorithm, ViewCheckOption, ViewSecurity,
@@ -607,7 +607,7 @@ impl<'sql> Parser<'sql> {
     /// whether the rows go at commit.
     fn parse_global_temporary_on_commit(
         &mut self,
-        temporary: CreateTableTemporary,
+        temporary: TemporaryKeyword,
     ) -> PResult<bool> {
         let on_commit = if self.is_kw(kw::ON) {
             self.advance();
@@ -622,7 +622,7 @@ impl<'sql> Parser<'sql> {
         } else {
             None
         };
-        if on_commit.is_some() != (temporary == CreateTableTemporary::Global) && self.at_statement_end() {
+        if on_commit.is_some() != (temporary == TemporaryKeyword::Global) && self.at_statement_end() {
             return Err(self.err_action(
                 "GLOBAL TEMPORARY and ON COMMIT DELETE ROWS must appear together",
             ));
@@ -1164,12 +1164,12 @@ impl<'sql> Parser<'sql> {
         let temporary = if self.is_kw(kw::GLOBAL) {
             self.advance();
             self.expect_kw(kw::TEMPORARY)?;
-            DropTemporary::Global
+            TemporaryKeyword::Global
         } else if self.is_kw(kw::TEMPORARY) {
             self.advance();
-            DropTemporary::Local
+            TemporaryKeyword::Local
         } else {
-            DropTemporary::None
+            TemporaryKeyword::None
         };
         if self.is_kw(kw::TABLE) || self.is_kw(kw::TABLES) {
             self.advance();

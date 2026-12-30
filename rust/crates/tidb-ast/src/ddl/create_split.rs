@@ -49,7 +49,7 @@ crate::visitable!(struct CreateTableSplit { target, option });
 #[cfg(test)]
 mod tests {
     use crate::{
-        CreateTableSplit, CreateTableStmt, CreateTableTemporary, Expr,
+        CreateTableSplit, CreateTableStmt, TemporaryKeyword, Expr,
         SplitOption,
     };
 
@@ -57,7 +57,7 @@ mod tests {
     fn create_table_split_restores_before_on_commit() {
         let mut out = String::new();
         CreateTableStmt {
-            temporary: CreateTableTemporary::Global,
+            temporary: TemporaryKeyword::Global,
             on_commit_delete: true,
             if_not_exists: false,
             name: crate::name_path(["t"]),

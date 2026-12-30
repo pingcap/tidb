@@ -1172,7 +1172,7 @@ pub(crate) fn create_materialized_view_job(
         options: tidb_ast::IndexOptions::default(),
     };
     let create = tidb_ast::CreateTableStmt {
-        temporary: tidb_ast::CreateTableTemporary::None,
+        temporary: tidb_ast::TemporaryKeyword::None,
         on_commit_delete: false,
         if_not_exists: false,
         name: tidb_ast::name_path([plan.schema.name.original(), plan.view_name.as_str()]),

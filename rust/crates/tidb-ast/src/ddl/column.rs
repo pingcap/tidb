@@ -16,7 +16,7 @@
 
 use crate::util::restore_list;
 use crate::util::{back_quote, double_quotes, escape_string_literal};
-use crate::{Expr, PrimaryKeyStorage, RestoreContext};
+use crate::{Expr, PrimaryKeyType, RestoreContext};
 use super::field_type::{ColumnTypeArg, RestoreMember};
 
 use super::{CheckConstraintDefinition, ColumnType, ReferenceDef};
@@ -226,8 +226,8 @@ pub enum InlineKeyKind {
     /// `PRIMARY KEY` (or its Go-compatible `KEY` spelling), with the
     /// optional TiDB storage layout that only this key class accepts.
     Primary {
-        /// Explicit `CLUSTERED` or `NONCLUSTERED`; absent for the Go default.
-        storage: Option<PrimaryKeyStorage>,
+        /// Go `ColumnOption.PrimaryKeyTp`.
+        primary_key_tp: PrimaryKeyType,
     },
     /// `UNIQUE` or `UNIQUE KEY`; Go restores either spelling as `UNIQUE KEY`.
     Unique,
@@ -246,9 +246,9 @@ pub struct InlineKeyOption {
 
 impl InlineKeyOption {
     /// Constructs an inline primary-key option.
-    pub fn primary(storage: Option<PrimaryKeyStorage>, global: bool) -> Self {
+    pub fn primary(primary_key_tp: PrimaryKeyType, global: bool) -> Self {
         Self {
-            kind: InlineKeyKind::Primary { storage },
+            kind: InlineKeyKind::Primary { primary_key_tp },
             global,
         }
     }
@@ -273,11 +273,11 @@ impl InlineKeyOption {
 
     fn restore_into(&self, out: &mut String) {
         match self.kind {
-            InlineKeyKind::Primary { storage } => {
+            InlineKeyKind::Primary { primary_key_tp } => {
                 out.push_str("PRIMARY KEY");
-                if let Some(storage) = storage {
+                if primary_key_tp != PrimaryKeyType::Default {
                     out.push(' ');
-                    out.push_str(storage.sql());
+                    out.push_str(primary_key_tp.sql());
                 }
             }
             InlineKeyKind::Unique => out.push_str("UNIQUE KEY"),
@@ -291,18 +291,16 @@ impl InlineKeyOption {
 
     fn restore_into_with_context(&self, out: &mut String, context: &RestoreContext) {
         match self.kind {
-            InlineKeyKind::Primary {
-                storage: Some(storage),
-            } => {
+            InlineKeyKind::Primary { primary_key_tp } if primary_key_tp != PrimaryKeyType::Default => {
                 out.push_str("PRIMARY KEY ");
                 context.write_with_tidb_special_comment(out, "clustered_index", |out| {
-                    out.push_str(storage.sql());
+                    out.push_str(primary_key_tp.sql());
                 });
+                if self.global {
+                    out.push_str(" GLOBAL");
+                }
             }
             _ => self.restore_into(out),
-        }
-        if matches!(self.kind, InlineKeyKind::Primary { storage: Some(_) }) && self.global {
-            out.push_str(" GLOBAL");
         }
     }
 }
@@ -485,7 +483,7 @@ crate::visitable!(leaf ColumnStorage);
 crate::visitable!(struct AutoRandomOption { shard_bits: _, range_bits: _ });
 
 crate::visitable!(enum InlineKeyKind {
-    Primary { storage },
+    Primary { primary_key_tp },
     Unique,
 });
 

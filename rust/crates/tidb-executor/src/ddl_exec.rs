@@ -698,7 +698,7 @@ pub trait TemporaryTableDdlExec:
         };
         let next = match ddl {
             DdlStmt::CreateTable(create)
-                if create.temporary == tidb_ast::CreateTableTemporary::Local =>
+                if create.temporary == tidb_ast::TemporaryKeyword::Local =>
             {
                 Some(DdlExecNext::CreateSessionTemporaryTable(create))
             }
@@ -727,7 +727,7 @@ pub trait TemporaryTableDdlExec:
         let (persistent, local) = tidb_ddl_build::table_lifecycle::split_drop_table_targets(drop, |path| {
             self.local_temporary_path(path)
         });
-        if drop.temporary == tidb_ast::DropTemporary::Local && !persistent.names.is_empty() {
+        if drop.temporary == tidb_ast::TemporaryKeyword::Local && !persistent.names.is_empty() {
             return DdlExecNext::DropTemporaryNonLocal {
                 names: persistent.names,
                 if_exists: drop.if_exists,
@@ -758,7 +758,7 @@ pub trait TemporaryTableDdlExec:
             self.check_latest_schema_read_only(schema)
         };
         match &**ddl {
-            DdlStmt::CreateTable(create) if create.temporary == tidb_ast::CreateTableTemporary::Local => check(&create.name),
+            DdlStmt::CreateTable(create) if create.temporary == tidb_ast::TemporaryKeyword::Local => check(&create.name),
             DdlStmt::DropTable(drop) => {
                 drop.names.iter().filter(|path| self.local_temporary_path(path)).try_for_each(|path| check(path))
             }

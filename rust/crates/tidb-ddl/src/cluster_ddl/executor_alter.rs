@@ -520,7 +520,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 TableOption::AutoIncrement(value) | TableOption::ForceAutoIncrement(value) => self.rebase_auto_id(
                     ident,
                     uint_value(value, "AUTO_INCREMENT")? as i64,
-                    alter_table::AutoIdKind::Increment,
+                    tidb_autoid::AllocatorType::AutoIncrement,
                     matches!(option, TableOption::ForceAutoIncrement(_)),
                 )?,
                 TableOption::AutoIdCache(value) => {
@@ -531,7 +531,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 TableOption::AutoRandomBase(value) | TableOption::ForceAutoRandomBase(value) => self.rebase_auto_id(
                     ident,
                     uint_value(value, "AUTO_RANDOM_BASE")? as i64,
-                    alter_table::AutoIdKind::Random,
+                    tidb_autoid::AllocatorType::AutoRandom,
                     matches!(option, TableOption::ForceAutoRandomBase(_)),
                 )?,
                 TableOption::Comment(comment) => self.alter_table_comment(ident, comment)?,

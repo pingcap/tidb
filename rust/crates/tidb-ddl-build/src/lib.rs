@@ -191,12 +191,12 @@ pub fn create_table_ttl_info(
 /// `TempTableType` from the statement's `TEMPORARY` keyword, refusing a
 /// GLOBAL temporary table that asked to preserve its rows on commit.
 pub fn set_temporary_type(
-    temporary: tidb_ast::CreateTableTemporary,
+    temporary: tidb_ast::TemporaryKeyword,
     on_commit_delete: bool,
 ) -> Result<tidb_model::TempTableType, MysqlError> {
     match temporary {
-        tidb_ast::CreateTableTemporary::None => Ok(tidb_model::TempTableType::NONE),
-        tidb_ast::CreateTableTemporary::Global => {
+        tidb_ast::TemporaryKeyword::None => Ok(tidb_model::TempTableType::NONE),
+        tidb_ast::TemporaryKeyword::Global => {
             if on_commit_delete {
                 Ok(tidb_model::TempTableType::GLOBAL)
             } else {
@@ -206,7 +206,7 @@ pub fn set_temporary_type(
                 ))
             }
         }
-        tidb_ast::CreateTableTemporary::Local => Ok(tidb_model::TempTableType::LOCAL),
+        tidb_ast::TemporaryKeyword::Local => Ok(tidb_model::TempTableType::LOCAL),
     }
 }
 

@@ -716,7 +716,7 @@ pub fn apply_table_index_hints(
     isolation_read_engines_value: &str,
     warnings: &mut dyn FnMut(u16, String),
 ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
-    use tidb_ast::{IndexHintKind, IndexHintScope};
+    use tidb_ast::{IndexHintType, IndexHintScope};
 
     // Go hands out pointers into `publicPaths`: a hint's flags land on the
     // shared path, and `available` lists those paths. Here `available` holds
@@ -788,7 +788,7 @@ pub fn apply_table_index_hints(
         if !tikv_in_isolation_read && indexes.is_empty() {
             continue;
         }
-        if indexes.is_empty() && kind != IndexHintKind::Ignore {
+        if indexes.is_empty() && kind != IndexHintType::Ignore {
             if let Some(position) = get_table_path(&public_paths) {
                 has_use_or_force = true;
                 public_paths[position].forced = true;
@@ -813,7 +813,7 @@ pub fn apply_table_index_hints(
                 ));
             };
             let path = &mut public_paths[position];
-            if kind == IndexHintKind::Ignore {
+            if kind == IndexHintType::Ignore {
                 if let Some(index) = &path.index {
                     ignored.insert(index.read().name.lowercase().to_owned());
                 }
@@ -899,7 +899,7 @@ pub fn index_is_available_by_hints(
     comment_hints: &[tidb_ast::Hint],
     table_hints: &[tidb_ast::IndexHint],
 ) -> bool {
-    use tidb_ast::{HintKind, IndexHintKind, IndexHintScope};
+    use tidb_ast::{HintKind, IndexHintType, IndexHintScope};
 
     let matches_target = |name: &str| match index_name {
         Some(index) => tidb_mysql::lowercase_equal(index, name),
@@ -913,17 +913,17 @@ pub fn index_is_available_by_hints(
     let mut saw_hint = table_hints
         .iter()
         .any(|hint| hint.scope == IndexHintScope::All);
-    let mut apply = |kind: IndexHintKind, scope: IndexHintScope, indexes: &[String]| {
+    let mut apply = |kind: IndexHintType, scope: IndexHintScope, indexes: &[String]| {
         if scope != IndexHintScope::All {
             return None;
         }
-        if kind == IndexHintKind::Ignore && !indexes.is_empty() {
+        if kind == IndexHintType::Ignore && !indexes.is_empty() {
             is_ignore = true;
             if indexes.iter().any(|name| matches_target(name)) {
                 return Some(false);
             }
         }
-        if matches!(kind, IndexHintKind::Use | IndexHintKind::Force)
+        if matches!(kind, IndexHintType::Use | IndexHintType::Force)
             && !indexes.is_empty()
             && indexes.iter().any(|name| matches_target(name))
         {
@@ -943,9 +943,9 @@ pub fn index_is_available_by_hints(
         };
         // Go switches on `h.HintName.L`.
         let kind = match hint.lower_name().as_str() {
-            "use_index" => IndexHintKind::Use,
-            "ignore_index" => IndexHintKind::Ignore,
-            "force_index" => IndexHintKind::Force,
+            "use_index" => IndexHintType::Use,
+            "ignore_index" => IndexHintType::Ignore,
+            "force_index" => IndexHintType::Force,
             _ => continue,
         };
         // The fast path has a single table, so a hint without a database

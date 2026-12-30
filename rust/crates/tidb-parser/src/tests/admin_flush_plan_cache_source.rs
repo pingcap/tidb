@@ -43,19 +43,19 @@ fn admin_flush_plan_cache_retains_scope_as_typed_state() {
     for (sql, expected_scope) in [
         (
             "admin flush plan_cache",
-            tidb_ast::AdminPlanCacheScope::Session,
+            tidb_ast::StatementScope::Session,
         ),
         (
             "admin flush instance plan_cache",
-            tidb_ast::AdminPlanCacheScope::Instance,
+            tidb_ast::StatementScope::Instance,
         ),
         (
             "admin flush session plan_cache",
-            tidb_ast::AdminPlanCacheScope::Session,
+            tidb_ast::StatementScope::Session,
         ),
         (
             "admin flush global plan_cache",
-            tidb_ast::AdminPlanCacheScope::Global,
+            tidb_ast::StatementScope::Global,
         ),
     ] {
         let tidb_ast::Stmt::Admin(admin) = parse(sql).expect("parse Go source form") else {

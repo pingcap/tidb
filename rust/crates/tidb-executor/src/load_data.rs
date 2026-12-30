@@ -23,7 +23,7 @@
 
 use std::io::Read;
 
-use tidb_ast::{LoadDataOnDuplicate, LoadDataStmt};
+use tidb_ast::{OnDuplicateKeyHandlingType, LoadDataStmt};
 use tidb_datatype::Datum;
 use tidb_executor_importer::{ASTArgs, LoadDataController, LoadDataReaderInfo, Plan};
 use tidb_expr::expression::Expression;
@@ -163,7 +163,7 @@ fn new_plan_from_load_data_plan(load: &LoadDataStmt, database: &str, env: &LoadD
         path: load.path.clone(),
         format: tidb_executor_importer::DATA_FORMAT_DELIMITED_DATA.to_owned(),
         data_source_type: "file".to_owned(),
-        restrictive: env.sql_mode.has_strict_mode() && load.on_duplicate != LoadDataOnDuplicate::Ignore,
+        restrictive: env.sql_mode.has_strict_mode() && load.on_duplicate != OnDuplicateKeyHandlingType::Ignore,
         field_null_def,
         null_value_opt_enclosed,
         fields_terminated_by: text(&info.fields_terminated_by),
@@ -193,7 +193,7 @@ pub struct LoadDataWorker {
     controller: LoadDataController,
     database: String,
     /// Go `LoadDataController.OnDuplicate`.
-    on_duplicate: LoadDataOnDuplicate,
+    on_duplicate: OnDuplicateKeyHandlingType,
     /// Go `LoadDataExec.FileLocRef` is `FileLocClient`.
     local: bool,
 }
@@ -347,7 +347,7 @@ impl LoadDataWorker {
         let insert = tidb_ast::InsertStmt {
             hints: Default::default(),
             priority: tidb_mysql::Priority::None,
-            ignore: self.on_duplicate == LoadDataOnDuplicate::Ignore,
+            ignore: self.on_duplicate == OnDuplicateKeyHandlingType::Ignore,
             table: tidb_ast::name_path([self.database.as_str(), table.as_str()]),
             partitions: Vec::new(),
             columns: insert_columns.iter().map(|column| tidb_ast::name_path([column])).collect(),
@@ -360,7 +360,7 @@ impl LoadDataWorker {
             column_aliases: Vec::new(),
             returning: Default::default(),
             set_syntax: false,
-            replace: self.on_duplicate == LoadDataOnDuplicate::Replace,
+            replace: self.on_duplicate == OnDuplicateKeyHandlingType::Replace,
         };
         let layout = resolve_insert_target(&insert, catalog, &self.database, ctx)?;
         let mlogs = MLogTables::wrap(
@@ -596,7 +596,7 @@ impl EncodeWorker<'_> {
 
 /// Go `commitWorker`: a sub-worker of [`LoadDataWorker`] that commits data.
 struct CommitWorker {
-    on_duplicate: LoadDataOnDuplicate,
+    on_duplicate: OnDuplicateKeyHandlingType,
     task_cnt: u64,
 }
 
@@ -656,9 +656,9 @@ impl CommitWorker {
             store.stmt_for_update_ts()?;
         }
         match self.on_duplicate {
-            LoadDataOnDuplicate::Replace => values.batch_check_and_insert(rows, true)?,
-            LoadDataOnDuplicate::Ignore => values.batch_check_and_insert(rows, false)?,
-            LoadDataOnDuplicate::Error => values.add_records(rows)?,
+            OnDuplicateKeyHandlingType::Replace => values.batch_check_and_insert(rows, true)?,
+            OnDuplicateKeyHandlingType::Ignore => values.batch_check_and_insert(rows, false)?,
+            OnDuplicateKeyHandlingType::Error => values.add_records(rows)?,
         }
         crate::txn_may_flush(values.ctx)
     }
@@ -693,13 +693,13 @@ pub trait LoadDataExec: crate::show::exec::ShowExec {
         &self,
         schema: &str,
         table: &str,
-        on_duplicate: LoadDataOnDuplicate,
+        on_duplicate: OnDuplicateKeyHandlingType,
     ) -> Result<(), DriverError> {
         let Some((_, user, host)) = self.privilege_context() else {
             return Ok(());
         };
         let mut required = vec![tidb_mysql::InsertPriv];
-        if on_duplicate == LoadDataOnDuplicate::Replace {
+        if on_duplicate == OnDuplicateKeyHandlingType::Replace {
             required.push(tidb_mysql::DeletePriv);
         }
         for privilege in required {

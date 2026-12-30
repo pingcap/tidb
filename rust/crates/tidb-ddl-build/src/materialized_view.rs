@@ -17,7 +17,7 @@
 //! schedule and alert clauses it stores.
 
 use tidb_ast::{
-    ColumnDef, ColumnType, CreateMaterializedViewLogStmt, CreateTableStmt, CreateTableTemporary, Expr,
+    ColumnDef, ColumnType, CreateMaterializedViewLogStmt, CreateTableStmt, TemporaryKeyword, Expr,
     MLogAccumulationAlertClause, MLogPurgeClause,
 };
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags};
@@ -442,7 +442,7 @@ pub fn build_materialized_view_log_table_info(
     }
 
     let create = CreateTableStmt {
-        temporary: CreateTableTemporary::None,
+        temporary: TemporaryKeyword::None,
         on_commit_delete: false,
         if_not_exists: false,
         name: tidb_ast::name_path([schema_name, mlog_name.original()]),

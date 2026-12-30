@@ -24,25 +24,21 @@ use crate::{QueryStmt, RestoreContext};
 use super::field_type::RestoreMember;
 use super::{ColumnDef, ColumnTypeArg, CreateTableSplit, TableConstraint, TableOption, TablePartitioning};
 
-/// The temporary-table modifier of a `CREATE TABLE` declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateTableTemporary {
-    /// An ordinary persistent table.
+/// Go `ast.TemporaryKeyword`: the temporary modifier of `CREATE TABLE` and
+/// `DROP TABLE`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TemporaryKeyword {
+    /// Go `TemporaryNone`.
+    #[default]
     None,
-    /// `CREATE TEMPORARY TABLE`, whose session-local catalog is not modelled.
-    Local,
-    /// `CREATE GLOBAL TEMPORARY TABLE`, which always carries an `ON COMMIT`
-    /// policy in the Go grammar.
+    /// Go `TemporaryGlobal`.
     Global,
+    /// Go `TemporaryLocal`.
+    Local,
 }
 
-/// Go's `OnDuplicateKeyHandlingType` as attached to a `CREATE TABLE ...
-/// [IGNORE|REPLACE] AS <result-set>` statement.
-///
-/// The policy belongs to CTAS rather than to the base table declaration: Go
-/// only restores it when `CreateTableStmt.Select` is non-nil. Keeping it in
-/// the same payload as the result source prevents a dangling `IGNORE` from
-/// being restored for the source-accepted `CREATE TABLE t IGNORE` form.
+/// Go `ast.OnDuplicateKeyHandlingType`: how `CREATE TABLE ... SELECT` and
+/// `LOAD DATA` handle a duplicate key.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OnDuplicateKeyHandlingType {
     /// The source's ordinary error-on-duplicate policy; restores as `AS`.
@@ -79,10 +75,10 @@ pub struct CreateTableAsQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CreateTableStmt {
     /// The declaration's temporary-table kind.
-    pub temporary: CreateTableTemporary,
+    pub temporary: TemporaryKeyword,
     /// The global temporary table's required `ON COMMIT` policy. `true` is
     /// `DELETE ROWS`; `false` is `PRESERVE ROWS`. It is meaningful only for
-    /// [`CreateTableTemporary::Global`], mirroring Go's `OnCommitDelete`
+    /// [`TemporaryKeyword::Global`], mirroring Go's `OnCommitDelete`
     /// field.
     pub on_commit_delete: bool,
     /// Whether `IF NOT EXISTS` was specified.
@@ -136,9 +132,9 @@ impl CreateTableStmt {
     /// members.
     fn restore_with_members(&self, out: &mut String, context: &RestoreContext, member: &mut RestoreMember<'_>) {
         out.push_str(match self.temporary {
-            CreateTableTemporary::None => "CREATE TABLE ",
-            CreateTableTemporary::Local => "CREATE TEMPORARY TABLE ",
-            CreateTableTemporary::Global => "CREATE GLOBAL TEMPORARY TABLE ",
+            TemporaryKeyword::None => "CREATE TABLE ",
+            TemporaryKeyword::Local => "CREATE TEMPORARY TABLE ",
+            TemporaryKeyword::Global => "CREATE GLOBAL TEMPORARY TABLE ",
         });
         if self.if_not_exists {
             out.push_str("IF NOT EXISTS ");
@@ -147,7 +143,7 @@ impl CreateTableStmt {
         if let Some(source) = &self.like_table {
             out.push_str(" LIKE ");
             crate::select::restore_table_name(source, out, context);
-            if self.temporary == CreateTableTemporary::Global {
+            if self.temporary == TemporaryKeyword::Global {
                 out.push_str(if self.on_commit_delete {
                     " ON COMMIT DELETE ROWS"
                 } else {
@@ -218,7 +214,7 @@ impl CreateTableStmt {
             });
             ctas.query.restore_into_with_context(out, context);
         }
-        if self.temporary == CreateTableTemporary::Global {
+        if self.temporary == TemporaryKeyword::Global {
             out.push_str(if self.on_commit_delete {
                 " ON COMMIT DELETE ROWS"
             } else {
@@ -242,7 +238,7 @@ impl CreateTableStmt {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-crate::visitable!(leaf CreateTableTemporary);
+crate::visitable!(leaf TemporaryKeyword);
 crate::visitable!(leaf OnDuplicateKeyHandlingType);
 crate::visitable!(struct CreateTableAsQuery { on_duplicate, query });
 

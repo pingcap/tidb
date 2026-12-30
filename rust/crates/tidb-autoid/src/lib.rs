@@ -59,6 +59,19 @@ pub mod cluster_auto_id;
 mod counter_txn;
 pub mod auto_id_client;
 
+/// Go `autoid.AllocatorType`: the counter an allocator serves, by the number
+/// Go stores.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum AllocatorType {
+    /// Go `RowIDAllocType`.
+    RowId = 0,
+    /// Go `AutoIncrementType`.
+    AutoIncrement = 1,
+    /// Go `AutoRandomType`.
+    AutoRandom = 2,
+}
+
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;

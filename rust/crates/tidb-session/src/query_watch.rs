@@ -108,10 +108,10 @@ impl Session {
                     .eval_watch_string(&text.pattern)?
                     .ok_or_else(|| unknown("invalid watch text expression"))?;
                 record.watch = match text.watch_type {
-                    tidb_ast::RunawayWatchType::Exact => rmpb::RunawayWatchType::Exact,
-                    tidb_ast::RunawayWatchType::Similar => rmpb::RunawayWatchType::Similar,
-                    tidb_ast::RunawayWatchType::Plan => rmpb::RunawayWatchType::Plan,
-                    tidb_ast::RunawayWatchType::None | tidb_ast::RunawayWatchType::Unknown(_) => {
+                    tidb_ast::RunawayWatchType::EXACT => rmpb::RunawayWatchType::Exact,
+                    tidb_ast::RunawayWatchType::SIMILAR => rmpb::RunawayWatchType::Similar,
+                    tidb_ast::RunawayWatchType::PLAN => rmpb::RunawayWatchType::Plan,
+                    _ => {
                         rmpb::RunawayWatchType::NoneWatch
                     }
                 };
@@ -123,12 +123,12 @@ impl Session {
                     }
                     let sql = String::from_utf8_lossy(stmts[0].text()).into_owned();
                     record.watch_text = match text.watch_type {
-                        tidb_ast::RunawayWatchType::Exact => sql,
-                        tidb_ast::RunawayWatchType::Similar => {
+                        tidb_ast::RunawayWatchType::EXACT => sql,
+                        tidb_ast::RunawayWatchType::SIMILAR => {
                             tidb_parser::normalize_digest(&sql).1.as_str().to_owned()
                         }
-                        tidb_ast::RunawayWatchType::Plan => self.plan_digest_of(&sql)?,
-                        tidb_ast::RunawayWatchType::None | tidb_ast::RunawayWatchType::Unknown(_) => {
+                        tidb_ast::RunawayWatchType::PLAN => self.plan_digest_of(&sql)?,
+                        _ => {
                             return Err(unknown("watch type must be specified"))
                         }
                     };

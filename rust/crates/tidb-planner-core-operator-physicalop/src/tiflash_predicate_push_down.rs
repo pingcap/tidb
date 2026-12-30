@@ -310,7 +310,7 @@ pub fn handle_tiflash_predicate_push_down(
             continue;
         }
         match hint.kind {
-            tidb_ast::IndexHintKind::Use => {
+            tidb_ast::IndexHintType::Use => {
                 for name in &hint.indexes {
                     let count = index_map.entry(tidb_hack::go_to_lower(name)).or_insert(0);
                     if *count != i64::MAX {
@@ -318,7 +318,7 @@ pub fn handle_tiflash_predicate_push_down(
                     }
                 }
             }
-            tidb_ast::IndexHintKind::Ignore => {
+            tidb_ast::IndexHintType::Ignore => {
                 for name in &hint.indexes {
                     let count = index_map.entry(tidb_hack::go_to_lower(name)).or_insert(0);
                     if *count != i64::MAX {
@@ -326,11 +326,12 @@ pub fn handle_tiflash_predicate_push_down(
                     }
                 }
             }
-            tidb_ast::IndexHintKind::Force => {
+            tidb_ast::IndexHintType::Force => {
                 for name in &hint.indexes {
                     index_map.insert(tidb_hack::go_to_lower(name), i64::MAX);
                 }
             }
+            tidb_ast::IndexHintType::Order | tidb_ast::IndexHintType::NoOrder => {}
         }
     }
     let hinted = |name: &str| index_map.get(name).copied().unwrap_or(0);

@@ -84,7 +84,7 @@ pub struct DataSourceIndexMergeHint {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DataSourceIndexHint {
     /// Go `IndexHint.HintType`.
-    pub kind: tidb_ast::IndexHintKind,
+    pub kind: tidb_ast::IndexHintType,
     /// Go `IndexHint.IndexNames`.
     pub index_names: Vec<String>,
     /// Go `HintedIndex.Partitions`.

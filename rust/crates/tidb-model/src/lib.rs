@@ -145,8 +145,8 @@ pub use affinity_table_group::{
     MAX_AFFINITY_TABLE_GROUP_MEMBER_SLOTS, MAX_AFFINITY_TABLE_GROUP_PARTITIONS,
 };
 pub use resource_group::{
-    ResourceGroupBackgroundSettings, ResourceGroupInfo, ResourceGroupRunawayAction,
-    ResourceGroupRunawaySettings, ResourceGroupRunawayWatch, ResourceGroupSettings,
+    ResourceGroupBackgroundSettings, ResourceGroupInfo,
+    ResourceGroupRunawaySettings, ResourceGroupSettings,
     DEFAULT_RESOURCE_GROUP_NAME,
 };
 pub use schema_diff::{AffectedOption, SchemaDiff};

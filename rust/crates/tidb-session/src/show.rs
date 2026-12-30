@@ -286,7 +286,7 @@ impl tidb_executor::admin::AdminExec for Session {
 
     fn execute_admin_flush_plan_cache(
         &mut self,
-        scope: tidb_ast::AdminPlanCacheScope,
+        scope: tidb_ast::StatementScope,
     ) -> Result<(), DriverError> {
         Session::execute_admin_flush_plan_cache(self, scope)
     }

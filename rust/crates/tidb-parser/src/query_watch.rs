@@ -74,12 +74,12 @@ impl<'sql> Parser<'sql> {
         let (watch_type, type_specified) = if self.is_kw(kw::PLAN) {
             self.advance();
             self.expect_kw(kw::DIGEST)?;
-            (RunawayWatchType::Plan, false)
+            (RunawayWatchType::PLAN, false)
         } else if self.is_kw(kw::SQL) {
             self.advance();
             if self.is_kw(kw::DIGEST) {
                 self.advance();
-                (RunawayWatchType::Similar, false)
+                (RunawayWatchType::SIMILAR, false)
             } else {
                 self.expect_kw(kw::TEXT)?;
                 let watch_type = self.parse_runaway_watch_type()?;

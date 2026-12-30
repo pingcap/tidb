@@ -21,6 +21,7 @@
 //! plans against the table's indexes and handle, which a metadata-only
 //! stand-in does not carry.
 
+use tidb_autoid::AllocatorType;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -100,19 +101,7 @@ pub struct LocalTableAutoIds {
     allocators: Mutex<LocalTableAutoIdMap>,
 }
 
-/// Which of a table's counters an allocator serves (Go
-/// `autoid.AllocatorType`).
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
-pub enum AutoIdKind {
-    /// `AutoIncrementType`.
-    AutoIncrement,
-    /// `RowIDAllocType`, distinct from AUTO_INCREMENT under `SepAutoInc`.
-    RowId,
-    /// `AutoRandomType`.
-    AutoRandom,
-}
-
-type LocalTableAutoIdMap = std::collections::HashMap<(i64, AutoIdKind), (i64, TableAutoId)>;
+type LocalTableAutoIdMap = std::collections::HashMap<(i64, AllocatorType), (i64, TableAutoId)>;
 
 fn auto_id_step(table: &TableInfo) -> u64 {
     if table.auto_id_cache > 0 {
@@ -124,7 +113,7 @@ fn auto_id_step(table: &TableInfo) -> u64 {
 
 impl TableAutoIds for LocalTableAutoIds {
     fn allocator_for(&self, _db_id: i64, table: &TableInfo) -> TableAutoId {
-        local_allocator_for(&self.allocators, table, AutoIdKind::AutoIncrement)
+        local_allocator_for(&self.allocators, table, AllocatorType::AutoIncrement)
     }
 
     fn row_allocator_for(&self, _db_id: i64, table: &TableInfo) -> TableAutoId {
@@ -132,28 +121,28 @@ impl TableAutoIds for LocalTableAutoIds {
             &self.allocators,
             table,
             if table.sep_auto_inc() {
-                AutoIdKind::RowId
+                AllocatorType::RowId
             } else {
-                AutoIdKind::AutoIncrement
+                AllocatorType::AutoIncrement
             },
         )
     }
     fn random_allocator_for(&self, _db_id: i64, table: &TableInfo) -> TableAutoId {
-        local_allocator_for(&self.allocators, table, AutoIdKind::AutoRandom)
+        local_allocator_for(&self.allocators, table, AllocatorType::AutoRandom)
     }
 }
 
 fn local_allocator_for(
     allocators: &Mutex<LocalTableAutoIdMap>,
     table: &TableInfo,
-    kind: AutoIdKind,
+    kind: AllocatorType,
 ) -> TableAutoId {
     let mut allocators = allocators.lock().expect("local auto id map poisoned");
     if let Some((cache, allocator)) = allocators.get(&(table.id, kind)) {
         if *cache == table.auto_id_cache {
             return allocator.clone();
         }
-        let allocator = allocator.with_step(if kind == AutoIdKind::RowId {
+        let allocator = allocator.with_step(if kind == AllocatorType::RowId {
             tidb_autoid::get_step()
         } else {
             auto_id_step(table)
@@ -163,7 +152,7 @@ fn local_allocator_for(
     }
     let allocator = TableAutoId::over(
         Arc::new(tidb_autoid::LocalAutoIdStore::new()),
-        if kind == AutoIdKind::RowId {
+        if kind == AllocatorType::RowId {
             tidb_autoid::get_step()
         } else {
             auto_id_step(table)

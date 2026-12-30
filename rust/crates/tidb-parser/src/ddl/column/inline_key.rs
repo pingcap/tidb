@@ -19,7 +19,7 @@
 //! and `LOCAL` is consumed without becoming AST state, just as Go leaves an
 //! empty `ColumnOption.StrValue` for both local and omitted locality.
 
-use tidb_ast::{ColumnOption, InlineKeyOption, PrimaryKeyStorage};
+use tidb_ast::{ColumnOption, InlineKeyOption, PrimaryKeyType};
 use tidb_lexer::kw;
 
 use crate::{PResult, Parser};
@@ -32,7 +32,7 @@ impl<'sql> Parser<'sql> {
             self.advance();
             self.expect_kw(kw::KEY)?;
             return Ok(ColumnOption::InlineKey(InlineKeyOption::primary(
-                self.parse_inline_primary_key_storage(),
+                self.parse_inline_primary_key_tp(),
                 self.parse_inline_key_global_local(),
             )));
         }
@@ -42,7 +42,7 @@ impl<'sql> Parser<'sql> {
             // column option. It is not merely an alias in table constraints.
             self.advance();
             return Ok(ColumnOption::InlineKey(InlineKeyOption::primary(
-                self.parse_inline_primary_key_storage(),
+                self.parse_inline_primary_key_tp(),
                 self.parse_inline_key_global_local(),
             )));
         }
@@ -59,15 +59,15 @@ impl<'sql> Parser<'sql> {
     /// The primary-only storage suffix. Its position before locality follows
     /// Go `parseColumnOptions`: `CLUSTERED`/`NONCLUSTERED`, then
     /// `parseGlobalLocalOption`.
-    fn parse_inline_primary_key_storage(&mut self) -> Option<PrimaryKeyStorage> {
+    fn parse_inline_primary_key_tp(&mut self) -> PrimaryKeyType {
         if self.is_kw(kw::CLUSTERED) {
             self.advance();
-            Some(PrimaryKeyStorage::Clustered)
+            PrimaryKeyType::Clustered
         } else if self.is_kw(kw::NONCLUSTERED) {
             self.advance();
-            Some(PrimaryKeyStorage::NonClustered)
+            PrimaryKeyType::NonClustered
         } else {
-            None
+            PrimaryKeyType::Default
         }
     }
 

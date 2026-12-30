@@ -17,7 +17,8 @@ pub mod base;
 pub mod session;
 pub mod sql2kv;
 
-pub use allocator::{AllocatorType, PanickingAllocator, PanickingAllocators};
+pub use tidb_autoid::AllocatorType;
+pub use allocator::{PanickingAllocator, PanickingAllocators};
 pub use base::{get_auto_record_id, is_auto_inc_col, BaseKVEncoder, EncodeError};
 pub use session::Session;
 pub use sql2kv::{Pairs, TableKVEncoder};

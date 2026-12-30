@@ -108,7 +108,7 @@ pub fn set_full_update_lookup_index_hint(sel: &mut SelectStmt, index_names: &[St
         return Err("mview full-update lookup template: no index hint names".to_owned());
     }
     base_table_name.hints = vec![tidb_ast::IndexHint {
-        kind: tidb_ast::IndexHintKind::Use,
+        kind: tidb_ast::IndexHintType::Use,
         scope: tidb_ast::IndexHintScope::All,
         indexes: index_names.to_vec(),
     }];

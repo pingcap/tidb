@@ -14,11 +14,12 @@
 
 //! Go-oracle boundaries for `pkg/meta/model/resource_group.go`.
 
+use tidb_ast::{RunawayActionType, RunawayWatchType};
 use tidb_ast::CiString;
 use tidb_model::serde_helpers::to_go_json;
 use tidb_model::{
-    ResourceGroupBackgroundSettings, ResourceGroupInfo, ResourceGroupRunawayAction,
-    ResourceGroupRunawaySettings, ResourceGroupRunawayWatch, ResourceGroupSettings,
+    ResourceGroupBackgroundSettings, ResourceGroupInfo,
+    ResourceGroupRunawaySettings, ResourceGroupSettings,
     GoShared, SchemaState,
 };
 
@@ -71,9 +72,9 @@ fn info_nil_embedding_and_full_json_match_go() {
                 exec_elapsed_time_ms: u64::MAX,
                 processed_keys: i64::MIN,
                 request_unit: i64::MAX,
-                action: ResourceGroupRunawayAction(i32::MAX),
+                action: RunawayActionType(i32::MAX),
                 switch_group_name: "NeXt".to_owned(),
-                watch_type: ResourceGroupRunawayWatch(i32::MIN),
+                watch_type: RunawayWatchType(i32::MIN),
                 watch_duration_ms: -7,
             })),
             background: Some(GoShared::new(ResourceGroupBackgroundSettings {
@@ -127,8 +128,8 @@ fn decode_matches_go_embedding_null_case_duplicate_and_ci_string_rules() {
     .unwrap();
     let settings = nested.settings.unwrap();
     let runaway = settings.runaway.unwrap();
-    assert_eq!(runaway.read().action, ResourceGroupRunawayAction::COOLDOWN);
-    assert_eq!(runaway.read().watch_type, ResourceGroupRunawayWatch::EXACT);
+    assert_eq!(runaway.read().action, RunawayActionType::COOLDOWN);
+    assert_eq!(runaway.read().watch_type, RunawayWatchType::EXACT);
     let background = settings.background.unwrap();
     assert_eq!(background.read().job_types, None);
     assert_eq!(background.read().resource_util_limit, 2);
@@ -207,9 +208,9 @@ fn settings_string_pins_every_source_branch_boundary() {
                         exec_elapsed_time_ms: 1,
                         processed_keys: 2,
                         request_unit: 3,
-                        action: ResourceGroupRunawayAction::SWITCH_GROUP,
+                        action: RunawayActionType::SWITCH_GROUP,
                         switch_group_name: "g\"x".to_owned(),
-                        watch_type: ResourceGroupRunawayWatch::EXACT,
+                        watch_type: RunawayWatchType::EXACT,
                         watch_duration_ms: 4,
                     }
                     .into(),
@@ -224,8 +225,8 @@ fn settings_string_pins_every_source_branch_boundary() {
                 runaway: Some(
                     ResourceGroupRunawaySettings {
                         exec_elapsed_time_ms: u64::MAX,
-                        action: ResourceGroupRunawayAction(i32::MAX),
-                        watch_type: ResourceGroupRunawayWatch(i32::MAX),
+                        action: RunawayActionType(i32::MAX),
+                        watch_type: RunawayWatchType(i32::MAX),
                         watch_duration_ms: i64::MAX,
                         ..ResourceGroupRunawaySettings::default()
                     }
@@ -240,8 +241,8 @@ fn settings_string_pins_every_source_branch_boundary() {
                 priority: 8,
                 runaway: Some(
                     ResourceGroupRunawaySettings {
-                        action: ResourceGroupRunawayAction::KILL,
-                        watch_type: ResourceGroupRunawayWatch::EXACT,
+                        action: RunawayActionType::KILL,
+                        watch_type: RunawayWatchType::EXACT,
                         watch_duration_ms: 0,
                         ..ResourceGroupRunawaySettings::default()
                     }

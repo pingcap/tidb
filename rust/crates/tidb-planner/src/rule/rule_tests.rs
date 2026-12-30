@@ -2061,7 +2061,7 @@ mod partition_index_hints {
     #[test]
     fn ordinary_index_hints_are_resolved_per_static_partition() {
         let hinted = |name: &str, partitions: &[&str]| DataSourceIndexHint {
-            kind: tidb_ast::IndexHintKind::Use,
+            kind: tidb_ast::IndexHintType::Use,
             index_names: vec![name.to_owned()],
             partitions: partitions.iter().map(|name| (*name).to_owned()).collect(),
             push_down_lookup: false,
@@ -2136,7 +2136,7 @@ mod partition_index_hints {
                 ..tidb_model::IndexInfo::default()
             })]).into_iter().map(Some).collect()), ..tidb_model::TableInfo::default() })),
             ast_index_hints: vec![tidb_ast::IndexHint {
-                kind: tidb_ast::IndexHintKind::Use,
+                kind: tidb_ast::IndexHintType::Use,
                 scope: tidb_ast::IndexHintScope::All,
                 indexes: vec!["ia".to_owned()],
             }],

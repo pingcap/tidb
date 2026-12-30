@@ -23,6 +23,7 @@
 //! integers at this boundary; conversion happens only where Go converts them
 //! to `float64` for arithmetic.
 
+use tidb_kv::store_type::StoreType;
 use tidb_planner_property::stats_info::{HistColl, HistCollExt, RowSizeColumnStats};
 
 
@@ -69,19 +70,6 @@ impl RowSizeColumn {
             estimated_width,
         }
     }
-}
-
-/// Store engines used by `GetTableAvgRowSize`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RowSizeStore {
-    /// TiKV row keys carry the 19-byte table/record prefix.
-    TiKv,
-    /// TiFlash may carry an 8-byte row ID when the handle is absent.
-    TiFlash,
-    /// TiDB's in-memory/global-view store with no additional row-key accounting.
-    TiDb,
-    /// Unknown store type with no additional row-key accounting.
-    Unspecified,
 }
 
 const PSEUDO_COL_SIZE: f64 = 8.0;
@@ -230,7 +218,7 @@ pub fn get_table_avg_row_size(
     columns: &[RowSizeColumn],
     pseudo: bool,
     realtime_count: i64,
-    store: RowSizeStore,
+    store: StoreType,
     handle_in_cols: bool,
     enable_chunk_rpc: bool,
 ) -> f64 {
@@ -243,12 +231,12 @@ pub fn get_table_avg_row_size(
         enable_chunk_rpc,
     );
     match store {
-        RowSizeStore::TiKv => {
+        StoreType::TiKv => {
             size += RECORD_ROW_KEY_LEN;
             size -= 8.0;
         }
-        RowSizeStore::TiFlash if !handle_in_cols => size += 8.0,
-        RowSizeStore::TiFlash | RowSizeStore::TiDb | RowSizeStore::Unspecified => {}
+        StoreType::TiFlash if !handle_in_cols => size += 8.0,
+        StoreType::TiFlash | StoreType::TiDb | StoreType::Unspecified => {}
     }
     tidb_mathutil::float_max(0.0, size)
 }

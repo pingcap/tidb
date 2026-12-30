@@ -134,19 +134,7 @@ impl Checksum {
     }
 }
 
-/// Go `autoid.AllocatorType` as `MaxIDs` keys it: row ID 0, auto-increment
-/// 1, auto-random 2.
-#[must_use]
-pub fn allocator_type_code(tp: tidb_lightning_backend_kv::AllocatorType) -> i32 {
-    use tidb_lightning_backend_kv::AllocatorType;
-    match tp {
-        AllocatorType::RowId => 0,
-        AllocatorType::AutoIncrement => 1,
-        AllocatorType::AutoRandom => 2,
-    }
-}
-
-/// The inverse of [`allocator_type_code`].
+/// The allocator type `MaxIDs` keys by its number.
 #[must_use]
 pub fn allocator_type_of(code: i32) -> Option<tidb_lightning_backend_kv::AllocatorType> {
     use tidb_lightning_backend_kv::AllocatorType;

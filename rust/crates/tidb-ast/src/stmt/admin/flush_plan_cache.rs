@@ -14,9 +14,9 @@
 
 //! `ADMIN FLUSH ... PLAN_CACHE` scopes from Go's `AdminFlushPlanCache` AST.
 
-/// The source-owned scoped plan-cache flush forms in this vertical slice.
+/// Go `ast.StatementScope`; the parser turns an absent scope into `Session`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AdminPlanCacheScope {
+pub enum StatementScope {
     /// `ADMIN FLUSH SESSION PLAN_CACHE`.
     Session,
     /// `ADMIN FLUSH INSTANCE PLAN_CACHE`.
@@ -25,7 +25,7 @@ pub enum AdminPlanCacheScope {
     Global,
 }
 
-impl AdminPlanCacheScope {
+impl StatementScope {
     pub(crate) fn restore_into(self, out: &mut String) {
         out.push_str("ADMIN FLUSH ");
         out.push_str(match self {
@@ -39,5 +39,5 @@ impl AdminPlanCacheScope {
 
 // BEGIN GENERATED AST VISITOR IMPLEMENTATIONS
 
-crate::visitable!(leaf AdminPlanCacheScope);
+crate::visitable!(leaf StatementScope);
 // END GENERATED AST VISITOR IMPLEMENTATIONS

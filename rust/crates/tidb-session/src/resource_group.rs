@@ -22,7 +22,7 @@
 use tidb_ast::{
     AlterResourceGroupStmt, CreateResourceGroupStmt, DropResourceGroupStmt,
     ResourceGroupBackgroundOption, ResourceGroupBurstable, ResourceGroupOption,
-    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction as AstRunawayAction,
+    ResourceGroupPriority, ResourceGroupRate, ResourceGroupRunawayAction, RunawayActionType,
     ResourceGroupRunawayOption, ResourceGroupRunawayRule,
 };
 use tidb_config_configtypes::parse_duration;
@@ -31,7 +31,7 @@ use tidb_terror::MysqlError;
 use tidb_hack::GoToLower;
 use tidb_model::{
     ResourceGroupBackgroundSettings, ResourceGroupInfo,
-    ResourceGroupRunawayAction as RunawayAction, ResourceGroupRunawaySettings,
+    ResourceGroupRunawaySettings,
     ResourceGroupSettings, GoShared, DEFAULT_RESOURCE_GROUP_NAME,
 };
 
@@ -140,10 +140,10 @@ fn set_direct_resource_group_runaway_option(
         }
         ResourceGroupRunawayOption::Action(action) => {
             let (action, switch_group) = match action {
-                AstRunawayAction::DryRun => (RunawayAction::DRY_RUN, String::new()),
-                AstRunawayAction::Cooldown => (RunawayAction::COOLDOWN, String::new()),
-                AstRunawayAction::Kill => (RunawayAction::KILL, String::new()),
-                AstRunawayAction::SwitchGroup(name) => (RunawayAction::SWITCH_GROUP, name.clone()),
+                ResourceGroupRunawayAction::DryRun => (RunawayActionType::DRY_RUN, String::new()),
+                ResourceGroupRunawayAction::Cooldown => (RunawayActionType::COOLDOWN, String::new()),
+                ResourceGroupRunawayAction::Kill => (RunawayActionType::KILL, String::new()),
+                ResourceGroupRunawayAction::SwitchGroup(name) => (RunawayActionType::SWITCH_GROUP, name.clone()),
             };
             settings.action = action;
             settings.switch_group_name = switch_group;

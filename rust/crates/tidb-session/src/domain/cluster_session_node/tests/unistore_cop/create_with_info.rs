@@ -115,7 +115,7 @@ fn test_create_table_like_placement_policy_isolation() {
         "test",
         "dst",
         &source,
-        tidb_ast::CreateTableTemporary::None,
+        tidb_ast::TemporaryKeyword::None,
         false,
     )
     .unwrap();

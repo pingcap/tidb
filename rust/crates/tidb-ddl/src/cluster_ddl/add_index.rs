@@ -704,8 +704,8 @@ impl<E: ExecutorStore> Executor<'_, E> {
                 .into());
         }
         if matches!(
-            statement.options.primary_key_storage,
-            Some(tidb_ast::PrimaryKeyStorage::Clustered)
+            statement.options.primary_key_tp,
+            tidb_ast::PrimaryKeyType::Clustered
         ) {
             return Err(tidb_dbterror::ERR_UNSUPPORTED_MODIFY_PRIMARY_KEY
                 .gen_with_stack(
@@ -1700,13 +1700,13 @@ fn plan_write_reorganization(
         });
     if analyze_state == tidb_model::reorg::analyze_state::NONE {
         match do_reorg_work_for_create_index(txn, active, &mut info, &indexes, outcome)? {
-            CreateIndexReorg::Step(step) => return Ok(step),
-            CreateIndexReorg::Failed(error) => {
+            ReorgWork::Step(step) => return Ok(step),
+            ReorgWork::Failed(error) => {
                 // Go `runReorgJobAndHandleErr` turns a non-retryable failure
                 // into a rollback.
                 return rollback_add_index_step(txn, active, &mut info, &indexes, error);
             }
-            CreateIndexReorg::Done => {}
+            ReorgWork::Done => {}
         }
         // For multi-schema change, analyze is done by parent job.
         if active.job.multi_schema_info.is_none() && super::analyze::check_need_analyze(&active.job, &info) {
@@ -1780,13 +1780,13 @@ fn plan_write_reorganization(
     Ok(finish_add_index(active, write, &info, index_args))
 }
 
-/// What one visit of Go `doReorgWorkForCreateIndex` came to.
-pub(super) enum CreateIndexReorg {
+/// What one visit of a reorganization (Go `doReorgWorkForCreateIndex`,
+/// `doReorgWorkForModifyColumn`, `doPartitionReorgWork`) came to.
+pub(super) enum ReorgWork {
     /// The step to take: a reorganization request, a recorded count, or a
     /// backfill-state change.
     Step(PersistedDdlActionStep),
-    /// The indexes are backfilled (and merged); the caller moves on in this
-    /// same visit.
+    /// The work is done; the caller moves on in this same visit.
     Done,
     /// The reorganization failed with this error; the job's row count is
     /// recorded.
@@ -1804,7 +1804,7 @@ pub(super) fn do_reorg_work_for_create_index(
     info: &mut TableInfo,
     indexes: &[GoShared<IndexInfo>],
     outcome: Option<&ReorgOutcome>,
-) -> Result<CreateIndexReorg, DdlPlanError> {
+) -> Result<ReorgWork, DdlPlanError> {
     let reorg_type = pick_backfill_type(&active.job)?;
     let backfill_state = indexes[0].read().backfill_state;
     let merging =
@@ -1826,7 +1826,7 @@ pub(super) fn do_reorg_work_for_create_index(
         }
         active.job.snapshot_version = 0;
         let write = update_version_and_table_info(txn, active, info, true)?;
-        return Ok(CreateIndexReorg::Step(action_step(write)));
+        return Ok(ReorgWork::Step(action_step(write)));
     }
     let request =
         |active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob, stage: ReorgStageRequest| AddIndexReorg {
@@ -1857,17 +1857,17 @@ pub(super) fn do_reorg_work_for_create_index(
         // Go `getReorgInfo`: the first visit persists the txn.
         None if active.job.snapshot_version == 0 => {
             let reorg = request(active, ReorgStageRequest::Init);
-            return Ok(CreateIndexReorg::Step(reorg_step(&active.job, reorg)));
+            return Ok(ReorgWork::Step(reorg_step(&active.job, reorg)));
         }
         Some(ReorgResult::Initialized(version)) => {
             active.job.snapshot_version = *version;
             let write = job_only_write(active.job.id, Vec::new());
-            return Ok(CreateIndexReorg::Step(action_step(write)));
+            return Ok(ReorgWork::Step(action_step(write)));
         }
         None | Some(ReorgResult::Interrupted) => {
             let handle = get_ddl_reorg_handle(txn, active)?;
             let reorg = request(active, ReorgStageRequest::Run(handle));
-            return Ok(CreateIndexReorg::Step(reorg_step(&active.job, reorg)));
+            return Ok(ReorgWork::Step(reorg_step(&active.job, reorg)));
         }
         Some(ReorgResult::Progress(rows)) => {
             // Go `onCreateIndex` on `ErrWaitReorgTimeout`: the job keeps
@@ -1876,14 +1876,14 @@ pub(super) fn do_reorg_work_for_create_index(
             if backfill_state == tidb_model::BackfillState::RUNNING {
                 after_run_ingest_reorg_job(&active.job, reorg_type, false);
             }
-            return Ok(CreateIndexReorg::Step(action_step(job_only_write(
+            return Ok(ReorgWork::Step(action_step(job_only_write(
                 active.job.id,
                 Vec::new(),
             ))));
         }
         Some(ReorgResult::AutoPaused{task_id,error}) => {
             crate::index::auto_pause_add_index_job_on_kv_disk_full(&mut active.job,*task_id,error.as_ref().map(|e|e.as_ref() as &(dyn std::error::Error+'static)));
-            return Ok(CreateIndexReorg::Step(action_step(job_only_write(active.job.id,Vec::new()))));
+            return Ok(ReorgWork::Step(action_step(job_only_write(active.job.id,Vec::new()))));
         }
         Some(ReorgResult::Checked(_) | ReorgResult::Built(_)) => {
             return Err(DdlPlanError::Encode(
@@ -1932,14 +1932,14 @@ pub(super) fn do_reorg_work_for_create_index(
             }
             let write = update_version_and_table_info(txn, active, info, true);
             tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/ddl/afterBackfillStateRunningDone", &mut active.job);
-            return Ok(CreateIndexReorg::Step(action_step(write?)));
+            return Ok(ReorgWork::Step(action_step(write?)));
         }
         // The merge finished: no more double writes.
         for index in indexes {
             index.write().backfill_state = tidb_model::BackfillState::INAPPLICABLE;
         }
     }
-    Ok(CreateIndexReorg::Done)
+    Ok(ReorgWork::Done)
 }
 
 /// The fields of Go `doReorgWorkForCreateIndex`'s "index backfill state …"
@@ -1965,7 +1965,7 @@ fn backfill_state_fields(
 fn run_reorg_job_error(
     active: &tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     error: DdlPlanError,
-) -> Result<CreateIndexReorg, DdlPlanError> {
+) -> Result<ReorgWork, DdlPlanError> {
     let retryable =
         crate::real_tikv_ddl::is_retryable_job_error(&error, active.job.error_count, tidb_vardef::ddl_error_count_limit());
     if !retryable {
@@ -1998,7 +1998,7 @@ fn run_reorg_job_error(
     if retryable {
         Err(error)
     } else {
-        Ok(CreateIndexReorg::Failed(error))
+        Ok(ReorgWork::Failed(error))
     }
 }
 

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use tidb_ast::{Hint, HintKind, LeadingElement};
+use tidb_ast::{Hint, HintKind, IndexHintType, LeadingElement};
 
 use crate::query_block::hint_tables;
 use crate::statement::{filter_restricted_hints, should_warn_restricted_hint_in_parse_stmt_hints};
@@ -142,21 +142,6 @@ impl HintedTable {
                 || self.database_name == "*"
                 || other.database_name == "*")
     }
-}
-
-/// Go `ast.IndexHintType` values used by `HintedIndex`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum IndexHintType {
-    /// USE_INDEX.
-    Use,
-    /// IGNORE_INDEX.
-    Ignore,
-    /// FORCE_INDEX.
-    Force,
-    /// ORDER_INDEX.
-    Order,
-    /// NO_ORDER_INDEX.
-    NoOrder,
 }
 
 /// Go `HintedIndex`.

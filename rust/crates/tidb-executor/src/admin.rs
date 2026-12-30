@@ -799,7 +799,7 @@ pub trait AdminExec: crate::index_advisor::RecommendIndexExec {
     /// Go `SimpleExec.executeAdminFlushPlanCache`.
     fn execute_admin_flush_plan_cache(
         &mut self,
-        scope: tidb_ast::AdminPlanCacheScope,
+        scope: tidb_ast::StatementScope,
     ) -> Result<(), DriverError>;
     /// Go `executor.TakeSnapshot`, which the workload repository installs.
     fn take_snapshot(&self) -> Option<TakeSnapshot>;

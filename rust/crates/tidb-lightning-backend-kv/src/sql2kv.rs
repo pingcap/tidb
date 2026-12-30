@@ -4,7 +4,8 @@ use tidb_datatype::Datum;
 use tidb_lightning_backend_encode::{EncodingConfig, Encoder};
 use tidb_lightning_verification::{KvChecksum, KvPair};
 
-use crate::allocator::{AllocatorType, PanickingAllocators};
+use crate::allocator::PanickingAllocators;
+use tidb_autoid::AllocatorType;
 use crate::base::{BaseKVEncoder, EncodeError};
 
 /// Go `Pairs`: one or more encoded rows' KV pairs.

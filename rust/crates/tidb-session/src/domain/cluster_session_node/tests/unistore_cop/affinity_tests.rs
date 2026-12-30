@@ -759,7 +759,7 @@ fn test_affinity_mview_out_of_place_cutover_cleanup() {
             "test",
             shadow_name,
             &old_mv,
-            tidb_ast::CreateTableTemporary::None,
+            tidb_ast::TemporaryKeyword::None,
             false,
         )
         .unwrap();

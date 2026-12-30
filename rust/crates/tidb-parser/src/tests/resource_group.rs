@@ -883,7 +883,7 @@ fn resource_group_payload_is_typed_end_to_end() {
                 ),
                 tidb_ast::ResourceGroupRunawayOption::Watch(
                     tidb_ast::ResourceGroupRunawayWatch {
-                        watch_type: tidb_ast::RunawayWatchType::Plan,
+                        watch_type: tidb_ast::RunawayWatchType::PLAN,
                         duration: None,
                     }
                 )

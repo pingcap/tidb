@@ -2225,7 +2225,7 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
             rules.push(format!("RU={}", runaway.request_unit));
         }
         query_limit = rules.join(", ");
-        use tidb_model::ResourceGroupRunawayAction as Action;
+        use tidb_ast::RunawayActionType as Action;
         match runaway.action {
             Action::DRY_RUN | Action::COOLDOWN | Action::KILL => {
                 query_limit.push_str(&format!(", ACTION={}", runaway.action.sql()));
@@ -2238,7 +2238,7 @@ fn resource_group_row(group: &tidb_model::ResourceGroupInfo) -> Vec<Datum> {
             _ => {}
         }
         // `NewGroupFromOptions` keeps a watch only for a watch type.
-        if runaway.watch_type != tidb_model::ResourceGroupRunawayWatch::NONE {
+        if runaway.watch_type != tidb_ast::RunawayWatchType::NONE {
             if runaway.watch_duration_ms > 0 {
                 query_limit.push_str(&format!(
                     ", WATCH={} DURATION='{}'",

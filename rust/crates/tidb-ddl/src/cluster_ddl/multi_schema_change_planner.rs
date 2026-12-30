@@ -22,7 +22,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use tidb_ast::{
     AlterPartitionAction, AlterTableAction, ColumnDef, ColumnOption, ColumnPosition, Expr, IndexConstraintKind,
-    IndexPart, IndexType, JobColumnPosition, PrimaryKeyStorage, TableOption,
+    IndexPart, IndexType, JobColumnPosition, PrimaryKeyType, TableOption,
 };
 use tidb_ddl_jobsubmit::JobSpec;
 use tidb_model::{ColumnInfo, Ident, IndexColumn, MultiSchemaInfo};
@@ -710,7 +710,7 @@ impl MultiSchemaPlanner {
                 if !created
                     || table.pk_is_handle
                     || table.is_common_handle
-                    || index.options.primary_key_storage == Some(PrimaryKeyStorage::Clustered)
+                    || index.options.primary_key_tp == PrimaryKeyType::Clustered
                 {
                     return Err(run_multi_schema_changes("dependent primary key"));
                 }
