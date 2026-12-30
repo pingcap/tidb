@@ -189,19 +189,17 @@ fn type_infer_4_avg_sum_follows_a_division_argument_through() {
         ft.set_decimal(0);
         col_typed(0, ft)
     };
-    let div_ret =
-        tidb_expr::builtin_arithmetic::infer_arithmetic_type("div", &div_arg(20), &div_arg(5))
-            .expect("div infers");
+    let div_node = tidb_expr::new_function_base(
+        &tidb_exprctx::NoColumns,
+        "div",
+        FieldType::new(FieldTypeCode::Unspecified),
+        vec![div_arg(20), div_arg(5)],
+    ).unwrap();
+    let div_ret = div_node.static_type().expect("a function has a type").clone();
     assert_eq!(div_ret.flen(), 25);
     assert_eq!(div_ret.decimal(), 4);
 
     // AVG over exactly that argument adds one more increment: 29 / 8.
-    let div_node = tidb_expr::new_function_base(
-        &tidb_exprctx::NoColumns,
-        "div",
-        div_ret.clone(),
-        vec![div_arg(20), div_arg(5)],
-    ).unwrap();
     let mut avg = BaseFuncDesc::new(&NoColumns, names::AVG, vec![div_node]).unwrap();
     assert_eq!(avg.ret_type.flen(), 29);
     assert_eq!(avg.ret_type.decimal(), 8);

@@ -28,13 +28,11 @@ use crate::expression::Expression;
 
 /// One evaluation of `name(args)` over an empty row, Go's
 /// `getFunction` + `evalBuiltinFunc(sig, ctx, chunk.Row{})`. The return type
-/// comes from the crate's own arithmetic inference -- Go's `getFunction`
-/// computes exactly that type and the result is coerced into it.
+/// is the function class's.
 fn go_eval(name: &str, args: &[Datum]) -> Result<Datum, crate::EvalError> {
     let exprs = datums_to_constants(args);
     assert_eq!(exprs.len(), 2, "binary arithmetic only");
-    let ret_type = crate::builtin_arithmetic::infer_arithmetic_type(name, &exprs[0], &exprs[1])
-        .unwrap_or_else(|| panic!("{name}: no inferred type"));
+    let ret_type = FieldType::new(C::Unspecified);
     let cols = tidb_exprctx::context::ZonedNoColumns(tidb_datatype::SessionTimeZone::utc());
     let function = crate::new_function::new_function_base(&cols, name, ret_type, exprs)?;
     let empty = tidb_chunk::chunk::Chunk::new_chunk_with_capacity(&[], 1);
@@ -555,8 +553,7 @@ fn hybrid_arithmetic_uses_go_typed_numeric_arguments() {
                     _ => Datum::Int(1),
                 };
                 let right = column(1, integer.clone());
-                let output =
-                    crate::builtin_arithmetic::infer_arithmetic_type(op, &left, &right).unwrap();
+                let output = FieldType::new(C::Unspecified);
                 let expr = match crate::new_function::new_function(
                     &Strict,
                     op,
@@ -641,8 +638,7 @@ fn hybrid_arithmetic_preserves_null_and_selection_order() {
             for selected in [false, true] {
                 let left = column(0);
                 let right = column(1);
-                let output =
-                    crate::builtin_arithmetic::infer_arithmetic_type(op, &left, &right).unwrap();
+                let output = FieldType::new(C::Unspecified);
                 let expression = crate::new_function::new_function_base(
                     &crate::NoColumns,
                     op,
@@ -729,9 +725,7 @@ fn temporal_json_arithmetic_uses_go_numeric_casts() {
                     let integer = FieldType::new(C::LongLong);
                     let left = column(0, field.clone());
                     let right = column(1, integer.clone());
-                    let output =
-                        crate::builtin_arithmetic::infer_arithmetic_type(op, &left, &right)
-                            .unwrap();
+                    let output = FieldType::new(C::Unspecified);
                     let expr = crate::new_function::new_function_base(
                         &crate::NoColumns,
                         op,

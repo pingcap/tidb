@@ -280,6 +280,7 @@ fn try_to_eliminate_outer_join(
     }
     // Go touches the outer schema only under `len(parentCols) > 0` and the
     // inner schema under `len(aggCols) > 0`; a nil schema panics there.
+    // `IsColsAllFromOuterTable`, then `IsColFromInnerTable`.
     if !parent_columns.is_empty() {
         let outer_schema = outer
             .schema()

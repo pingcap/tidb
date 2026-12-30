@@ -66,7 +66,7 @@ func	pkg/lightning/backend/tidb	9
 func	pkg/lightning/common	17
 func	pkg/lightning/config	8
 func	pkg/lightning/duplicate	3
-func	pkg/lightning/metric	1
+func	pkg/lightning/metric	2
 func	pkg/lightning/mydump	47
 func	pkg/lightning/tikv	7
 func	pkg/meta	11

@@ -1960,13 +1960,10 @@ mod tests {
                             Expression::Column(column)
                         })
                         .collect::<Vec<_>>();
-                    let output =
-                        crate::builtin_arithmetic::infer_arithmetic_type(name, &args[0], &args[1])
-                            .unwrap();
                     let expression = crate::new_function::new_function_base(
                         &crate::NoColumns,
                         name,
-                        output,
+                        FieldType::new(FieldTypeCode::Unspecified),
                         args,
                     ).unwrap();
                     let mut chunk = Chunk::new_chunk_with_capacity(&[field.clone(), field], 2);

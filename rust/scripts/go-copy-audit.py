@@ -489,9 +489,11 @@ def reached_in(_):
                     reach(method)
 
     def mention(word, crate, place):
-        """A file's own item is meant before one of the same name elsewhere."""
+        """A file's own item is meant before one of the same name elsewhere, but
+        not where the file imports that one under another name."""
         word, on_value, in_path = word.lstrip('.:'), word[0] == '.', word[0] == ':'
         for name in (word, *renamed.get((crate, word), ())):
+            elsewhere = in_path or name != word
             free = []
             for which in named.get(name, ()):
                 item = functions[which]
@@ -499,10 +501,10 @@ def reached_in(_):
                     reach(which)
                 elif not on_value and (item.crate == crate or item.public and item.crate in crates[crate]):
                     free.append(which)
-            for which in [one for one in free if file_of(functions[one]) == place and not in_path] or free:
+            for which in [one for one in free if file_of(functions[one]) == place and not elsewhere] or free:
                 reach(which)
             seen = [which for which in typed.get(name, ()) if types[which].crate == crate or types[which].crate in crates[crate]]
-            for which in [one for one in seen if types[one].place == place and not in_path] or seen:
+            for which in [one for one in seen if types[one].place == place and not elsewhere] or seen:
                 reach_type(which)
 
     starts = {id(item) for item in first}

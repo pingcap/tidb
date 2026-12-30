@@ -83,12 +83,11 @@ fn resolve<'a>(
 /// The physical ids the statement covers, and whether a global index makes the
 /// logical table's own id part of them. Go `fetchShowTableRegions` and
 /// `fetchShowDistributions` share this resolution of `PARTITION (...)`.
-fn physical_ids(
+fn covered_ids(
     target: &Target<'_>,
     partitions: &[String],
 ) -> Result<(Vec<i64>, bool), DriverError> {
-    let partitioned = target.table.and_then(|table| Some((table, table.read_meta().get_partition_info()?)));
-    let Some((table, pi)) = partitioned else {
+    let Some(table) = target.table.filter(|table| table.read_meta().get_partition_info().is_some()) else {
         if !partitions.is_empty() {
             return Err(DriverError::from(
                 tidb_plannererrors::ERR_PARTITION_CLAUSE_ON_NONPARTITIONED
@@ -97,17 +96,7 @@ fn physical_ids(
         }
         return Ok((vec![target.id], false));
     };
-    let definitions = pi.read().definitions.snapshot();
-    let mut ids = Vec::new();
-    for name in partitions {
-        ids.push(tidb_table::partition_routing::find_partition_by_name(&table.read_meta(), name)?);
-    }
-    if ids.is_empty() {
-        ids = definitions
-            .iter()
-            .map(|definition| definition.id)
-            .collect();
-    }
+    let ids = crate::split_region::physical_ids(&table.read_meta(), partitions)?;
     let has_global_index = table.indexes().iter().any(|index| index.read().global);
     Ok((ids, has_global_index))
 }
@@ -333,7 +322,7 @@ pub fn fetch_show_table_regions(
     index: Option<&str>,
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let target = resolve(catalog, database, table_name, "show table regions")?;
-    let (mut physical_ids, has_global_index) = physical_ids(&target, partitions)?;
+    let (mut physical_ids, has_global_index) = covered_ids(&target, partitions)?;
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
     match index.filter(|name| !name.is_empty()) {
@@ -419,7 +408,7 @@ pub fn fetch_show_distributions(
     partitions: &[String],
 ) -> Result<Vec<Vec<Datum>>, DriverError> {
     let target = resolve(catalog, database, table_name, "show table distributions")?;
-    let (physical_ids, _) = physical_ids(&target, partitions)?;
+    let (physical_ids, _) = covered_ids(&target, partitions)?;
     // Go: the named partitions (lowercased) or every definition, else the
     // table's own lowercased name.
     let partition_names: Vec<String> = match target.table.and_then(|table| table.read_meta().get_partition_info()) {

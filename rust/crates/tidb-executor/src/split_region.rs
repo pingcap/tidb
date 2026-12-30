@@ -80,14 +80,14 @@ pub fn split_region(
         Some(index_name) if !index_name.is_empty() => {
             let (index, values) =
                 plan_index_split(stmt, index_name, table, table_name, &converter)?;
-            physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
+            physical_ids(&meta, &stmt.partitions)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
                 index_split_keys(&meta, index, physical_id, &values, &zone, keys)
             })?
         }
         _ => {
             let values = plan_table_split(stmt, table, &converter)?;
             let handle_cols = build_handle_cols_for_split(&meta)?;
-            physical_ids(stmt, &meta)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
+            physical_ids(&meta, &stmt.partitions)?.into_iter().try_fold(Vec::new(), |keys, physical_id| {
                 table_split_keys(&meta, &handle_cols, physical_id, &values, &zone, keys)
             })?
         }
@@ -324,19 +324,19 @@ fn checked_region_num(regions: i64, what: &str) -> Result<usize, DriverError> {
     Ok(regions as usize)
 }
 
-/// The physical tables the executor splits: the table itself, every
+/// The physical tables a statement on regions covers: the table itself, every
 /// partition, or the named ones.
-fn physical_ids(
-    stmt: &tidb_ast::SplitRegionStmt,
+pub(crate) fn physical_ids(
     tb_info: &tidb_model::TableInfo,
+    partitions: &[String],
 ) -> Result<Vec<i64>, DriverError> {
     let Some(pi) = tb_info.get_partition_info() else {
         return Ok(vec![tb_info.id]);
     };
-    if stmt.partitions.is_empty() {
+    if partitions.is_empty() {
         return Ok(pi.read().definitions.map_visible(|definition| definition.id));
     }
-    stmt.partitions
+    partitions
         .iter()
         .map(|name| Ok(tidb_table::partition_routing::find_partition_by_name(tb_info, name)?))
         .collect()

@@ -319,6 +319,10 @@ class GoCopyAudit(unittest.TestCase):
                          {"a::second"})
         rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
         self.assertEqual(dead(rust), set())
+        # But not under the other name its file imports the namesake with.
+        rust["a/src/lib.rs"] = "use other::second as shared;\npub fn run() { second(1); }\n" + function("second", "shared")
+        self.assertEqual(dead(rust), set())
+        rust["a/src/lib.rs"] = "pub fn run() { other::second(1); }\n" + function("second", "open")
         # A file for tests.
         rust["a/src/more.rs"] = "#![cfg(test)]\n" + function("fourth", "close")
         self.assertEqual(dead(rust), set())

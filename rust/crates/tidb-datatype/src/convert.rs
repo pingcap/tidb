@@ -580,88 +580,50 @@ pub fn float_string_to_integer_string(
     }
 }
 
-/// `getValidIntPrefix`.
-///
-/// `truncate_as_warning` mirrors the source `Context` truncation flag, and it
-/// is a parameter rather than a caller-side policy because the two policies
-/// return DIFFERENT VALUES. Go returns early with the *float* prefix when
-/// `HandleTruncate` turns the truncation into a statement error, and otherwise
-/// falls through to `floatStrToIntStr` and returns the *integer* prefix beside
-/// a warning: `"123..34"` is `"123."` in strict mode and `"123"` in warning
-/// mode. Handing the caller one prefix plus an error would make one of those
-/// two answers unreachable.
-pub fn valid_integer_prefix(
-    input: &str,
-    is_function_cast: bool,
-    truncate_as_warning: bool,
-) -> Result<Converted<String>, (String, ScalarConversionError)> {
-    if !is_function_cast {
-        let float = valid_float_prefix(input, false);
-        if float.truncated && !truncate_as_warning {
-            return Err((
-                float.value,
-                ScalarConversionError::InvalidUnsignedInteger(input.to_owned()),
-            ));
-        }
-        let event = float.truncated.then_some(ScalarConversionEvent::Truncated);
-        return float_string_to_integer_string(float.value(), input)
-            .map(|value| Converted { value, event });
-    }
-
-    let mut valid_len = 0;
-    for (index, byte) in input.bytes().enumerate() {
-        if matches!(byte, b'+' | b'-') && index == 0 {
-            continue;
-        }
-        if byte.is_ascii_digit() {
-            valid_len = index + 1;
-            continue;
-        }
-        break;
-    }
-    let value = if valid_len == 0 {
-        "0".to_owned()
-    } else {
-        input[..valid_len].to_owned()
-    };
-    if valid_len == 0 || valid_len != input.len() {
-        if truncate_as_warning {
-            return Ok(Converted::truncated(value));
-        }
-        return Err((
-            value,
-            ScalarConversionError::InvalidUnsignedInteger(input.to_owned()),
-        ));
-    }
-    Ok(Converted::exact(value))
+/// What Go `getValidIntPrefix` answers.
+pub struct IntPrefix {
+    /// The prefix, `"0"` when there is none.
+    pub value: String,
+    /// The text goes on past the prefix, which Go hands to
+    /// `Context.HandleTruncate`.
+    pub truncated: bool,
+    /// `floatStrToIntStr`'s range error, beside its saturated prefix.
+    pub error: Option<ScalarConversionError>,
 }
 
-/// `getValidIntPrefix`'s `isFuncCast` arm, byte for byte.
-///
-/// Go advances the valid length ONLY on a digit, so a leading `+`/`-` that no
-/// digit follows leaves the length at zero and the prefix becomes `"0"` -- the
-/// sign is never the accepted prefix on its own. Returns the prefix and
-/// whether the scan consumed the whole input, which is the `validLen == 0 ||
-/// validLen != len(str)` condition Go hands to `Context.HandleTruncate`.
-fn function_cast_integer_prefix(input: &[u8]) -> (String, bool) {
-    let mut valid_len = 0;
-    for (index, byte) in input.iter().copied().enumerate() {
-        if matches!(byte, b'+' | b'-') && index == 0 {
-            continue;
-        }
-        if byte.is_ascii_digit() {
-            valid_len = index + 1;
-            continue;
-        }
-        break;
+/// Go `getValidIntPrefix`'s `isFuncCast` arm: the sign and digits `input`
+/// starts with, `"0"` when no digit follows the sign, and whether the text
+/// goes on past them.
+pub fn func_cast_int_prefix(input: &[u8]) -> (&str, bool) {
+    let sign = usize::from(matches!(input.first(), Some(b'+' | b'-')));
+    let digits = input[sign..].iter().take_while(|byte| byte.is_ascii_digit()).count();
+    if digits == 0 {
+        return ("0", true);
     }
-    let consumed_all = valid_len != 0 && valid_len == input.len();
-    let prefix = if valid_len == 0 {
-        "0".to_owned()
-    } else {
-        std::str::from_utf8(&input[..valid_len]).expect("a numeric prefix is ASCII").to_owned()
-    };
-    (prefix, consumed_all)
+    let valid = std::str::from_utf8(&input[..sign + digits]).expect("a numeric prefix is ASCII");
+    (valid, valid.len() != input.len())
+}
+
+/// Go `getValidIntPrefix`.
+///
+/// `truncate_as_warning` is `Context.HandleTruncate`'s answer: where the
+/// truncation is the statement's error Go returns the FLOAT prefix, else it
+/// goes on to `floatStrToIntStr`: `"123..34"` is `"123."` under strict mode
+/// and `"123"` beside a warning.
+pub fn get_valid_int_prefix(input: &[u8], is_function_cast: bool, truncate_as_warning: bool) -> IntPrefix {
+    if is_function_cast {
+        let (value, truncated) = func_cast_int_prefix(input);
+        return IntPrefix { value: value.to_owned(), truncated, error: None };
+    }
+    let float = valid_float_prefix(input, false);
+    let truncated = float.truncated();
+    if truncated && !truncate_as_warning {
+        return IntPrefix { value: float.value, truncated, error: None };
+    }
+    match float_string_to_integer_string(float.value(), input) {
+        Ok(value) => IntPrefix { value, truncated, error: None },
+        Err((value, error)) => IntPrefix { value, truncated, error: Some(error) },
+    }
 }
 
 /// `StrToInt`, preserving the best-effort value and truncation/overflow event.
@@ -695,29 +657,14 @@ pub(crate) fn str_to_int_reported(
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<i64> {
     let input = trim_space(input);
-    let float = valid_float_prefix(input, is_function_cast);
-    if float.truncated() {
+    let IntPrefix { value: integer, truncated, error } =
+        get_valid_int_prefix(input, is_function_cast, truncate_as_warning);
+    if truncated && !is_function_cast {
         diagnostics.truncated_numeric_input(input);
     }
-    let mut function_cast_consumed_all = true;
-    let mut prefix_error = None;
-    let integer = if is_function_cast {
-        let (prefix, consumed_all) = function_cast_integer_prefix(input);
-        function_cast_consumed_all = consumed_all;
-        prefix
-    } else if float.truncated() && !truncate_as_warning {
-        float.value().to_owned()
-    } else {
-        match float_string_to_integer_string(float.value(), input) {
-            Ok(value) => value,
-            Err((value, error)) => {
-                // Go still ParseInts the bounded prefix. If that fails, its
-                // overflow replaces floatStrToIntStr's original-input error.
-                prefix_error = Some(ScalarConversionEvent::Overflow(error));
-                value
-            }
-        }
-    };
+    // Go still ParseInts the bounded prefix. If that fails, its overflow
+    // replaces floatStrToIntStr's original-input error.
+    let prefix_error = error.map(ScalarConversionEvent::Overflow);
     match integer.parse::<i64>() {
         Ok(value) if prefix_error.is_some() => {
             diagnostics.parsed_integer(prefix_error.as_ref());
@@ -726,7 +673,7 @@ pub(crate) fn str_to_int_reported(
                 event: prefix_error,
             }
         }
-        Ok(value) if float.truncated() || (is_function_cast && !function_cast_consumed_all) => {
+        Ok(value) if truncated => {
             Converted::truncated(value)
         }
         Ok(value) => Converted::exact(value),
@@ -774,31 +721,18 @@ pub(crate) fn str_to_uint_reported(
     diagnostics: &mut crate::datum_convert::diagnostics::Diagnostics<'_, '_>,
 ) -> Converted<u64> {
     let input = trim_space(input);
-    let float = valid_float_prefix(input, is_function_cast);
-    if float.truncated() {
+    let IntPrefix { value: integer, truncated, error } =
+        get_valid_int_prefix(input, is_function_cast, truncate_as_warning);
+    if truncated && !is_function_cast {
         diagnostics.truncated_numeric_input(input);
     }
-    let mut function_cast_consumed_all = true;
-    let mut prefix_error = None;
-    let integer = if is_function_cast {
-        let (prefix, consumed_all) = function_cast_integer_prefix(input);
-        function_cast_consumed_all = consumed_all;
-        prefix
-    } else if float.truncated() && !truncate_as_warning {
-        float.value().to_owned()
-    } else {
-        match float_string_to_integer_string(float.value(), input) {
-            Ok(value) => value,
-            Err((value, error)) => {
-                diagnostics.error(|| {
-                    crate::types_errors::ERR_OVERFLOW
-                        .generate(crate::types_errors::overflow_text("BIGINT", String::from_utf8_lossy(input)))
-                });
-                prefix_error = Some(ScalarConversionEvent::Overflow(error));
-                value
-            }
-        }
-    };
+    if error.is_some() {
+        diagnostics.error(|| {
+            crate::types_errors::ERR_OVERFLOW
+                .generate(crate::types_errors::overflow_text("BIGINT", String::from_utf8_lossy(input)))
+        });
+    }
+    let prefix_error = error.map(ScalarConversionEvent::Overflow);
     let unsigned = integer.strip_prefix('+').unwrap_or(&integer);
     if let Some(magnitude) = unsigned.strip_prefix('-') {
         if magnitude.bytes().any(|byte| byte != b'0') {
@@ -813,14 +747,14 @@ pub(crate) fn str_to_uint_reported(
                 ))),
             };
         }
-        return if float.truncated() {
+        return if truncated {
             Converted::truncated(0)
         } else {
             Converted::exact(0)
         };
     }
     match unsigned.parse::<u64>() {
-        Ok(value) if float.truncated() || (is_function_cast && !function_cast_consumed_all) => {
+        Ok(value) if truncated => {
             Converted {
                 value,
                 event: prefix_error.or(Some(ScalarConversionEvent::Truncated)),
@@ -1603,14 +1537,10 @@ mod tests {
             ("123e+", "123", true, true),
             ("123de", "123", true, true),
         ] {
-            let actual = valid_integer_prefix(input, false, true)
-                .unwrap_or_else(|error| panic!("{input:?} must not error: {error:?}"));
+            let actual = get_valid_int_prefix(input.as_bytes(), false, true);
+            assert!(actual.error.is_none(), "{input:?} must not error");
             assert_eq!(actual.value, expected, "{input:?}");
-            assert_eq!(
-                actual.event == Some(ScalarConversionEvent::Truncated),
-                warned,
-                "{input:?}"
-            );
+            assert_eq!(actual.truncated, warned, "{input:?}");
             if signed {
                 assert!(actual.value.parse::<i64>().is_ok(), "{input:?}");
             } else {
@@ -1624,7 +1554,7 @@ mod tests {
     /// same inputs under `DefaultStmtFlags`, where a truncation IS the
     /// statement error. Go stops at the float prefix, so `"123..34"` answers
     /// `"123."` here and `"123"` above -- the reason the policy is a parameter
-    /// of `valid_integer_prefix` rather than something its caller applies.
+    /// of `get_valid_int_prefix` rather than something its caller applies.
     ///
     /// The Rust helper keeps the source value boundary while representing the
     /// numeric error as a typed event. Caller-level tests separately verify
@@ -1652,17 +1582,9 @@ mod tests {
             ("123e+", "123", true),
             ("123de", "123", true),
         ] {
-            match valid_integer_prefix(input, false, false) {
-                Ok(prefix) => {
-                    assert!(!errored, "{input:?} must error");
-                    assert_eq!(prefix.value, expected, "{input:?}");
-                    assert_eq!(prefix.event, None, "{input:?}");
-                }
-                Err((value, _)) => {
-                    assert!(errored, "{input:?} must not error");
-                    assert_eq!(value, expected, "{input:?}");
-                }
-            }
+            let actual = get_valid_int_prefix(input.as_bytes(), false, false);
+            assert!(actual.error.is_none(), "{input:?}");
+            assert_eq!((actual.value.as_str(), actual.truncated), (expected, errored), "{input:?}");
         }
     }
 
