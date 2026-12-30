@@ -92,6 +92,12 @@ func TestParquetWriterWritesArrowReadableRows(t *testing.T) {
 		_, err := NewWriter(nil, columns)
 		require.ErrorContains(t, err, "parquet output buffer is nil")
 
+		_, err = NewWriter(&bytes.Buffer{}, nil)
+		require.ErrorContains(t, err, "parquet schema requires at least one column")
+
+		_, err = NewWriter(&bytes.Buffer{}, []*ColumnInfo{})
+		require.ErrorContains(t, err, "parquet schema requires at least one column")
+
 		_, err = NewWriter(&bytes.Buffer{}, []*ColumnInfo{nil})
 		require.ErrorContains(t, err, "parquet column info is nil")
 

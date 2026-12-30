@@ -509,6 +509,12 @@ func WriteInsertInParquet(
 	w objectio.Writer,
 	metrics *metrics,
 ) (n uint64, err error) {
+	columns := meta.ColumnInfos()
+	if meta.SelectedField() == "" || len(columns) == 0 {
+		return 0, errors.Errorf("cannot export %s.%s: Parquet requires at least one selected column. Use SQL or CSV for tables with only generated columns",
+			meta.DatabaseName(), meta.TableName())
+	}
+
 	fileRowIter := tblIR.Rows()
 	if !fileRowIter.HasNext() {
 		return 0, fileRowIter.Error()
@@ -520,17 +526,16 @@ func WriteInsertInParquet(
 		parquetfile.WithDataPageSize(cfg.ParquetPageSize),
 		parquetfile.WithRowGroupMemoryLimit(cfg.ParquetRowGroupSize),
 	}
-	writer, err := parquetfile.NewWriter(newSink(pCtx.Context, w), meta.ColumnInfos(), opts...)
+	writer, err := parquetfile.NewWriter(newSink(pCtx.Context, w), columns, opts...)
 	if err != nil {
 		return 0, errors.Trace(err)
 	}
 
 	var (
-		row            = MakeRowReceiver(meta.ColumnTypes())
-		counter        uint64
-		lastCounter    uint64
-		finishedSize   uint64
-		selectedFields = meta.SelectedField()
+		row          = MakeRowReceiver(meta.ColumnTypes())
+		counter      uint64
+		lastCounter  uint64
+		finishedSize uint64
 	)
 
 	defer func() {
@@ -557,17 +562,11 @@ func WriteInsertInParquet(
 	// Add rows to parquet writer; it flushes when accounted in-memory bytes reach
 	// the configured row-group memory limit.
 	for fileRowIter.HasNext() {
-		// When all table columns are generated, selectedFields is empty.
-		// Dumpling still iterates source rows via SELECT '' and writes no parquet
-		// rows in this branch.
-		if selectedFields != "" {
-			if err = fileRowIter.Decode(row); err != nil {
-				return counter, errors.Trace(err)
-			}
-			err = writer.Write((*row).GetRawBytes())
-			if err != nil {
-				return counter, errors.Trace(err)
-			}
+		if err = fileRowIter.Decode(row); err != nil {
+			return counter, errors.Trace(err)
+		}
+		if err = writer.Write((*row).GetRawBytes()); err != nil {
+			return counter, errors.Trace(err)
 		}
 		counter++
 		if counter%1000 == 0 {
