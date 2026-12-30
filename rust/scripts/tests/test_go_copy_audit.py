@@ -481,6 +481,38 @@ class GoCopyAudit(unittest.TestCase):
         go = {f"{package}/x.go": f"package {package}\n\ntype ParsedRow struct {{\n}}\n" for package in ("one", "two")}
         self.assertNotIn("type", {kind for kind, _ in self.found(rust, go)})
 
+    def test_an_enum_turned_into_its_copy(self):
+        one = "pub enum Lane {\n    Fast,\n    Slow,\n    Parked,\n}\n"
+        two = "pub enum Track {\n    Fast,\n    Slow,\n    Parked,\n}\n"
+        turn = "fn {}(lane: a::Lane) -> Track {{\n    match lane {{\n        Lane::Fast => Track::Fast,\n        Lane::Slow => Track::Slow,\n        Lane::Parked => Track::Parked,\n    }}\n}}\n"
+        rust = {"a/src/lib.rs": one, "b/src/lib.rs": two + turn.format("track_of")}
+        self.assertIn(("cast", "Lane Track"), self.found(rust))
+        go = {"a/x.go": "package a\n\ntype Lane int\n\ntype Track int\n"}
+        self.assertNotIn(("cast", "Lane Track"), self.found(rust, go))
+        # Go converts once.
+        rust["c/src/lib.rs"] = turn.format("lane_track")
+        self.assertIn(("cast", "Lane Track"), self.found(rust, go))
+
+    def test_the_values_of_one_go_type_declared_twice(self):
+        # No function turns one into the other, and one is a number with constants.
+        one = "pub enum Lane {\n    Fast,\n    Slow,\n    HalfParked,\n}\n"
+        two = "pub struct Track(u8);\n\nimpl Track {\n    pub const FAST: Self = Self(0);\n    pub const SLOW: Self = Self(1);\n    pub const HALF_PARKED: Self = Self(2);\n}\n"
+        self.assertIn(("enum", "Lane Track"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}))
+        go = {"a/x.go": "package a\n\ntype Lane int\n\ntype Track int\n"}
+        self.assertNotIn(("enum", "Lane Track"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}, go))
+        other = one.replace("Fast", "Left").replace("Slow", "Right")
+        self.assertNotIn("enum", {kind for kind, _ in self.found({"a/src/lib.rs": one, "b/src/lib.rs": other.replace("Lane", "Side")})})
+
+    def test_a_table_of_names_written_twice(self):
+        one = "fn lane_text(lane: Lane) -> &'static str {\n    match lane {\n        Lane::Fast => \"FAST\",\n        Lane::Slow(_) => \"SLOW\",\n        Lane::Parked => \"PARKED\",\n    }\n}\n"
+        two = "fn write(out: &mut String, lane: &Lane) {\n    out.push_str(match lane {\n        Lane::Fast => \"fast\",\n        Lane::Parked => \"parked\",\n        Lane::Slow(by) => {\n            \"slow\"\n        }\n    });\n}\n"
+        self.assertIn(("rows", "a::lane_text b::write"), self.found({"a/src/lib.rs": one, "b/src/lib.rs": two}))
+        inverse = "fn lane_of(text: &str) -> Option<Lane> {\n    Some(match text {\n        \"fast\" => Lane::Fast,\n        \"slow\" => Lane::Slow(0),\n        \"parked\" => Lane::Parked,\n        _ => return None,\n    })\n}\n"
+        self.assertNotIn("rows", {kind for kind, _ in self.found({"a/src/lib.rs": one, "b/src/lib.rs": inverse})})
+        # The arguments of a call pair nothing.
+        calls = "fn log{}(&self) {{\n    self.field(Fast, \"fast\");\n    self.field(Slow, \"slow\");\n    self.field(Parked, \"parked\");\n}}\n"
+        self.assertNotIn("rows", {kind for kind, _ in self.found({"a/src/lib.rs": calls.format(1), "b/src/lib.rs": calls.format(2)})})
+
     def test_different_code_is_no_copy(self):
         self.assertEqual(self.found({"a/src/lib.rs": ADD, "b/src/lib.rs": COMPARE.format(
             name="compare", trim="trim", decode="decode", weigh="weight", order="Ordering"),
