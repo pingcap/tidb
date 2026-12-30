@@ -100,7 +100,13 @@ fn sem_stmt_kind(stmt: &Stmt) -> tidb_sem_v2::StmtKind {
             },
             _ => StmtKind::Other,
         },
-        Stmt::Admin(_) | Stmt::Session(_) => StmtKind::Other,
+        Stmt::Admin(admin) => match admin.as_ref() {
+            tidb_ast::AdminStmt::Explain(explain) => StmtKind::Explain {
+                replayer_file: matches!(explain.target, tidb_ast::ExplainTarget::ExploreReplayer(_)),
+            },
+            _ => StmtKind::Other,
+        },
+        Stmt::Session(_) => StmtKind::Other,
     }
 }
 
