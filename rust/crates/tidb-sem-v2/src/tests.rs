@@ -16,16 +16,14 @@
 //!
 //! Go's tests reach the process-wide `variable` registry, `mysql`'s release
 //! version, and `globalSem`; Rust runs tests in parallel, so each test takes
-//! [`GLOBAL_STATE`] and installs the [`FakeRegistry`] that stands in for
-//! `pkg/sessionctx/variable`'s sysvar registry.
+//! [`lock_global_state`].
 //!
 //! Go's `TestSQLRules` parses eleven statements with the real parser and feeds
 //! the AST to each rule. This crate cannot depend on the parser, so each case
 //! carries the [`StmtView`] that statement parses to, with the SQL kept in a
 //! comment.
 
-use std::collections::HashMap;
-use tidb_goruntime::sync::{Mutex, MutexGuard};
+use tidb_goruntime::sync::MutexGuard;
 use tidb_vardef::sysvar::SUPER_READ_ONLY;
 
 use super::*;
@@ -40,73 +38,11 @@ fn lock_global_state() -> MutexGuard<'static, ()> {
 /// Go `vardef.TiDBMemQuotaQuery`.
 const TIDB_MEM_QUOTA_QUERY: &str = "tidb_mem_quota_query";
 
-/// The subset of `pkg/sessionctx/variable`'s registry these tests need.
-#[derive(Debug)]
-struct FakeRegistry {
-    vars: Mutex<HashMap<String, SysVar>>,
-}
-
-impl FakeRegistry {
-    fn install() -> Arc<Self> {
-        let mut vars = HashMap::new();
-        // `autocommit` is a tunable session/global variable, so SEM rejects a
-        // configured value for it.
-        vars.insert(
-            "autocommit".to_owned(),
-            SysVar {
-                scope: tidb_variable::sysvar::SCOPE_GLOBAL | tidb_variable::sysvar::SCOPE_SESSION,
-                value: ON.to_owned(),
-            },
-        );
-        vars.insert(
-            SUPER_READ_ONLY.to_owned(),
-            SysVar {
-                scope: tidb_variable::sysvar::SCOPE_GLOBAL,
-                value: OFF.to_owned(),
-            },
-        );
-        vars.insert(
-            TIDB_MEM_QUOTA_QUERY.to_owned(),
-            SysVar {
-                scope: tidb_variable::sysvar::SCOPE_SESSION,
-                value: "1073741824".to_owned(),
-            },
-        );
-        // The one variable SEM writes: read-only, so a configured value is
-        // accepted.
-        vars.insert(
-            TIDB_ENABLE_ENHANCED_SECURITY.to_owned(),
-            SysVar {
-                scope: tidb_variable::sysvar::SCOPE_NONE,
-                value: OFF.to_owned(),
-            },
-        );
-        let registry = Arc::new(Self {
-            vars: Mutex::new(vars),
-        });
-        set_sys_var_registry(Some(Arc::clone(&registry) as Arc<dyn SysVarRegistry>));
-        registry
-    }
-}
-
-impl SysVarRegistry for FakeRegistry {
-    fn get_sys_var(&self, name: &str) -> Option<SysVar> {
-        self.vars
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(name)
-            .cloned()
-    }
-
-    fn set_sys_var(&self, name: &str, value: &str) {
-        let mut vars = self
-            .vars
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(var) = vars.get_mut(name) {
-            var.value = value.to_owned();
-        }
-    }
+/// Go `variable.GetSysVar(vardef.TiDBEnableEnhancedSecurity).Value`.
+fn enhanced_security() -> String {
+    tidb_variable::sysvar::effective_default(
+        tidb_variable::sysvar::get_sys_var(TIDB_ENABLE_ENHANCED_SECURITY).unwrap(),
+    )
 }
 
 /// Restores every piece of process-wide state a test touches.
@@ -115,7 +51,6 @@ struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
         disable();
-        set_sys_var_registry(None);
         set_tidb_release_version(None);
     }
 }
@@ -217,7 +152,6 @@ fn parse_config_with_different_format() {
 #[test]
 fn validate_config() {
     let _guard = lock_global_state();
-    let _registry = FakeRegistry::install();
     let _restore = Restore;
     set_tidb_release_version(Some("v9.0.0".to_owned()));
 
@@ -300,7 +234,6 @@ fn validate_config() {
 #[test]
 fn sem_methods() {
     let _guard = lock_global_state();
-    let _registry = FakeRegistry::install();
     let _restore = Restore;
 
     let sem = build_sem_from_config(&test_config());
@@ -326,12 +259,12 @@ fn sem_methods() {
 
     // Test overrideRestrictedVariable
     assert_eq!(
-        get_sys_var(TIDB_ENABLE_ENHANCED_SECURITY).unwrap().value,
+        enhanced_security(),
         OFF
     );
     sem.override_restricted_variable();
     assert_eq!(
-        get_sys_var(TIDB_ENABLE_ENHANCED_SECURITY).unwrap().value,
+        enhanced_security(),
         ON
     );
 }
@@ -340,13 +273,12 @@ fn sem_methods() {
 #[test]
 fn enable_sem() {
     let _guard = lock_global_state();
-    let _registry = FakeRegistry::install();
     let _restore = Restore;
     set_tidb_release_version(Some("v9.0.0".to_owned()));
 
     assert!(!is_enabled());
     assert_eq!(
-        get_sys_var(TIDB_ENABLE_ENHANCED_SECURITY).unwrap().value,
+        enhanced_security(),
         OFF
     );
 
@@ -379,7 +311,7 @@ fn enable_sem() {
 
     // Test overrideRestrictedVariable
     assert_eq!(
-        get_sys_var(TIDB_ENABLE_ENHANCED_SECURITY).unwrap().value,
+        enhanced_security(),
         CONFIG
     );
 }

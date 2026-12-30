@@ -42,10 +42,6 @@
 //!   `LOAD DATA`. Those become [`StmtView`] and its enums in [`sql_rule`], a
 //!   narrowed statement view the parser crate can build. `ast.StmtNode`'s
 //!   `SEMCommand()` becomes [`StmtView::sem_command`].
-//! - **`pkg/sessionctx/variable`'s sysvar registry.** `GetSysVar`/`SetSysVar`
-//!   are narrowed to the [`SysVarRegistry`] trait, installed once with
-//!   [`set_sys_var_registry`]. Without a registry every variable reads as
-//!   unknown, which is exactly Go's `nil` `SysVar` branch.
 //! - **`pkg/sessionctx/vardef`.** Only five constants are referenced; their
 //!   string values are inlined here (verified against
 //!   `pkg/sessionctx/vardef`), the same treatment `tidb_sem` gives them.
@@ -91,6 +87,7 @@ use tidb_log::Value;
 use tidb_logutil as logutil;
 use tidb_hack::go_to_lower;
 use tidb_vardef::tidb_vars::{OFF, TIDB_ENABLE_ENHANCED_SECURITY};
+use tidb_variable::sysvar::set_sys_var;
 use sql_rule::sql_rule_by_name;
 
 // Go `vardef` constants, inlined (see the module boundaries).
@@ -98,53 +95,6 @@ use sql_rule::sql_rule_by_name;
 pub const CONFIG: &str = "CONFIG";
 /// The `RESTRICTED_` privilege prefix.
 const RESTRICTED_PRIV_PREFIX: &str = "RESTRICTED_";
-
-/// Go `variable.SysVar`, narrowed to the two fields SEM reads.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct SysVar {
-    /// Go `SysVar.Scope`, a `vardef.ScopeFlag`.
-    pub scope: u8,
-    /// Go `SysVar.Value`.
-    pub value: String,
-}
-
-// boundary: `pkg/sessionctx/variable`'s process-wide system variable registry.
-/// The registry `variable.GetSysVar` / `variable.SetSysVar` reach.
-pub trait SysVarRegistry: Send + Sync {
-    /// Go `variable.GetSysVar`.
-    fn get_sys_var(&self, name: &str) -> Option<SysVar>;
-    /// Go `variable.SetSysVar`.
-    fn set_sys_var(&self, name: &str, value: &str);
-}
-
-static SYS_VAR_REGISTRY: RwLock<Option<Arc<dyn SysVarRegistry>>> = RwLock::new(None);
-
-/// Installs the registry SEM reads and writes system variables through.
-pub fn set_sys_var_registry(registry: Option<Arc<dyn SysVarRegistry>>) {
-    *SYS_VAR_REGISTRY
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = registry;
-}
-
-/// The installed registry, or the session variable registry Go's
-/// `variable` package is when none is installed.
-fn sys_var_registry() -> Arc<dyn SysVarRegistry> {
-    SYS_VAR_REGISTRY
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-        .unwrap_or_else(|| Arc::new(VariableRegistry))
-}
-
-/// Go `variable.GetSysVar`.
-pub fn get_sys_var(name: &str) -> Option<SysVar> {
-    sys_var_registry().get_sys_var(name)
-}
-
-/// Go `variable.SetSysVar`.
-pub fn set_sys_var(name: &str, value: &str) {
-    sys_var_registry().set_sys_var(name, value);
-}
 
 /// The current TiDB release version, overriding [`tidb_mysql::TIDB_RELEASE_VERSION`].
 static TIDB_RELEASE_VERSION_OVERRIDE: RwLock<Option<String>> = RwLock::new(None);
@@ -484,31 +434,6 @@ pub fn is_enabled() -> bool {
 pub fn disable() {
     store_global_sem(None);
     set_sys_var(TIDB_ENABLE_ENHANCED_SECURITY, OFF);
-}
-
-
-/// Go `variable.GetSysVar` / `variable.SetSysVar`, which sem/v2 calls
-/// directly: the session variable registry as this package's
-/// [`SysVarRegistry`].
-struct VariableRegistry;
-
-impl SysVarRegistry for VariableRegistry {
-    fn get_sys_var(&self, name: &str) -> Option<SysVar> {
-        let definition = tidb_variable::sysvar::get_sys_var(name)?;
-        Some(SysVar {
-            scope: definition.scope,
-            value: tidb_variable::sysvar::effective_default(definition),
-        })
-    }
-
-    fn set_sys_var(&self, name: &str, value: &str) {
-        tidb_variable::sysvar::set_sys_var(name, value);
-    }
-}
-
-/// Points this package at the session variable registry.
-pub fn install_variable_registry() {
-    set_sys_var_registry(Some(Arc::new(VariableRegistry)));
 }
 
 #[cfg(test)]

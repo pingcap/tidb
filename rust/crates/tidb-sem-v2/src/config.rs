@@ -17,7 +17,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::sql_rule::sql_rule_by_name;
-use super::{get_sys_var, tidb_release_version};
+use super::tidb_release_version;
+use tidb_variable::sysvar::get_sys_var;
 
 /// Go `Config`: the configuration for SEM.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

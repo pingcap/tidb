@@ -94,7 +94,6 @@ pub fn open_spill_storage(
         config.deadlock_history_capacity,
         config.deadlock_history_collect_retryable,
     );
-    tidb_sem_v2::install_variable_registry();
     if config.sem_enabled && !config.sem_config.is_empty() {
         tidb_sem::disable();
         tidb_sem_v2::enable(&config.sem_config)
