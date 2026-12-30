@@ -1401,7 +1401,7 @@ impl TxnManager {
     ) -> Result<
         (
             Option<CachedTableRenewLease>,
-            Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+            Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::StagingHandle)>,
         ),
         MysqlError,
     > {

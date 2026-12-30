@@ -471,7 +471,7 @@ fn column_from_json(
                         &tidb_datatype::ConversionContext::new(
                             STATS_CONVERSION_FLAGS,
                             tidb_datatype::ConversionLocation::UTC,
-                            &tidb_context::IGNORE_CONVERSION_WARNINGS,
+                            &tidb_context::IGNORE_WARN,
                         ),
                         SessionTimeZone::utc_ref(),
                     )

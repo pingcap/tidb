@@ -832,9 +832,9 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
             // Go `SQLCPUUsages.GetCPUUsages()`: every coprocessor
             // response's process time (`selectResult.updateCopRuntimeStats`)
             // and every point reader's (`PointGetExecutor.Close`).
-            cpu_usages: tidb_variable::slow_log::CpuUsages {
-                tikv_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tikv_cpu_time()).unwrap_or(0)),
-                tidb_cpu_time: Duration::from_nanos(u64::try_from(self.sql_tidb_cpu_time()).unwrap_or(0)),
+            cpu_usages: tidb_ppcpuusage::CpuUsages {
+                tikv_cpu_time: self.sql_tikv_cpu_time(),
+                tidb_cpu_time: self.sql_tidb_cpu_time(),
             },
             storage_kv,
             storage_mpp,

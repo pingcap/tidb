@@ -2682,7 +2682,8 @@ fn fk_access_batch_common_primary_prefix_and_exact_lookup() {
 #[test]
 fn fk_access_batch_read_errors_are_not_success_or_ignored_violations() {
     use std::collections::HashMap;
-    use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
+    use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+    use tidb_kv::StagingHandle;
     use tidb_kv::Key;
     /// The session's transaction store, whose reads of the parent table's
     /// keys fail (Go injects the same failure into the transaction's reads).

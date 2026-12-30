@@ -2834,7 +2834,7 @@ pub fn parse_read_timestamp(
     let conversion = tidb_datatype::ConversionContext::new(
         tidb_datatype::STRICT_FLAGS,
         tidb_datatype::ConversionLocation::from_time_zone(zone),
-        &tidb_context::IGNORE_CONVERSION_WARNINGS,
+        &tidb_context::IGNORE_WARN,
     );
     let parsed = tidb_datatype::Datum::new_string_datum(value)
         .convert_to_in_context(&target, &conversion, zone)

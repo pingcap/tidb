@@ -3588,7 +3588,7 @@ impl TableCommon {
     /// its indexes are written (and, with the mutation checker on, checked).
     pub(crate) fn with_staging<T>(
         store: &dyn TableStorage,
-        write: impl FnOnce(tidb_kv::storage::StagingHandle) -> Result<T, KvTableError>,
+        write: impl FnOnce(tidb_kv::StagingHandle) -> Result<T, KvTableError>,
     ) -> Result<T, KvTableError> {
         let sh = store.staging();
         let written = write(sh);

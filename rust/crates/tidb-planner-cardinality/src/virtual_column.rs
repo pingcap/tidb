@@ -415,11 +415,10 @@ fn fraction_of_base_points_inner(
     };
     let location = ctx.evaluate.location();
     // Go truncates the warnings the conversion adds.
-    let warnings = tidb_context::IgnoreConversionWarnings;
     let conversion = tidb_datatype::ConversionContext::new(
         ctx.evaluate.type_flags(),
         tidb_datatype::ConversionLocation::from_time_zone(&location),
-        &warnings,
+        &tidb_context::IGNORE_WARN,
     );
     let mut points: Vec<Datum> = Vec::with_capacity(base_conds.len());
     for cond in base_conds {

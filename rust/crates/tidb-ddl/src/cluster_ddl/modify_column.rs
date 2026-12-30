@@ -1260,7 +1260,7 @@ fn convert_origin_default_strictly(
             &tidb_datatype::ConversionContext::new(
                 flags,
                 tidb_datatype::ConversionLocation::UTC,
-                &tidb_context::IGNORE_CONVERSION_WARNINGS,
+                &tidb_context::IGNORE_WARN,
             ),
             tidb_datatype::SessionTimeZone::utc_ref(),
         )

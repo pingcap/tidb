@@ -15,8 +15,7 @@
 //! Go `pkg/expression/exprstatic/evalctx.go`: the static evaluation context.
 //!
 //! See the module header of [`super`] for the package's boundaries and the
-//! two structural adaptations (the warning bridge, and `CurrentTime`
-//! returning an instant).
+//! structural adaptations (`CurrentTime` returns an instant).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -25,15 +24,10 @@ use tidb_goruntime::sync::Mutex;
 
 use chrono::{DateTime, Utc};
 use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum, STRICT_FLAGS};
-use tidb_context::ConversionWarningAppender;
-use tidb_errctx::{
-    new_context_with_levels, Context as ErrCtxContext, LevelMap, SharedError,
-    WarnAppender as ErrCtxWarnAppender,
-};
-use tidb_terror::TerrorError;
+use tidb_errctx::{new_context_with_levels, Context as ErrCtxContext, LevelMap};
 use tidb_mysql::consts::{get_sql_mode, DefaultSQLMode, SqlMode};
 use tidb_context::WarnHandler;
-use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnAppender, WarnErr};
+use tidb_context::{gen_context_id, SqlWarn, StaticWarnHandler, WarnErr};
 use tidb_timeutil::{parse_time_zone, zone_name, SessionTimeZone};
 use tidb_vardef::defaults::{
     DEF_DEFAULT_WEEK_FORMAT, DEF_DIV_PRECISION_INCREMENT, DEF_GROUP_CONCAT_MAX_LEN,
@@ -133,41 +127,6 @@ impl TimeOnce {
         };
         *cached = Some(time);
         Ok(time)
-    }
-}
-
-/// The one sink Go reaches by passing the `EvalContext` itself to
-/// `types.NewContext` and `errctx.NewContext`: every warning raised through
-/// the type context, the error context or the eval context lands in the
-/// context's own [`WarnHandler`].
-struct WarnBridge(Arc<dyn WarnHandler + Send + Sync>);
-
-impl WarnAppender for WarnBridge {
-    fn append_warning(&self, err: WarnErr) {
-        self.0.append_warning(err);
-    }
-
-    fn append_note(&self, err: WarnErr) {
-        self.0.append_note(err);
-    }
-}
-
-impl ConversionWarningAppender for WarnBridge {
-    fn append_conversion_warning(&self, warning: TerrorError) {
-        self.0.append_warning(WarnErr::Terror(warning));
-    }
-}
-
-impl ErrCtxWarnAppender for WarnBridge {
-    /// `errctx` hands over an opaque `SharedError`, so a typed terror that
-    /// arrived that way is flattened to its message. Go keeps the error value
-    /// itself; only the `SQLWarn.Err` identity differs, never the text.
-    fn append_warning(&self, err: SharedError) {
-        self.0.append_warning(WarnErr::Message(err.to_string()));
-    }
-
-    fn append_note(&self, err: SharedError) {
-        self.0.append_note(WarnErr::Message(err.to_string()));
     }
 }
 
@@ -321,10 +280,6 @@ pub fn default_sql_mode() -> SqlMode {
 pub struct EvalContext {
     id: u64,
     state: EvalCtxState,
-    /// The shared sink of [`EvalContext::type_ctx`] and
-    /// [`EvalContext::err_ctx`], rebuilt whenever the handler may have
-    /// changed. Go instead passes the context itself to both.
-    bridge: Arc<WarnBridge>,
 }
 
 impl fmt::Debug for EvalContext {
@@ -372,8 +327,7 @@ impl EvalContext {
     }
 
     fn seal(id: u64, state: EvalCtxState) -> EvalContext {
-        let bridge = Arc::new(WarnBridge(Arc::clone(&state.warn_handler)));
-        EvalContext { id, state, bridge }
+        EvalContext { id, state }
     }
 
     /// Go `CtxID`.
@@ -394,7 +348,7 @@ impl EvalContext {
         ConversionContext::new(
             self.state.flags,
             ConversionLocation::named(zone_name(&self.state.location)),
-            &*self.bridge,
+            &*self.state.warn_handler,
         )
     }
 
@@ -407,7 +361,7 @@ impl EvalContext {
     /// Go `ErrCtx`.
     #[must_use]
     pub fn err_ctx(&self) -> ErrCtxContext {
-        new_context_with_levels(self.state.level_map, Arc::clone(&self.bridge) as _)
+        new_context_with_levels(self.state.level_map, Arc::clone(&self.state.warn_handler) as _)
     }
 
     /// The level map of [`EvalContext::err_ctx`], Go `ErrCtx().LevelMap()`.
@@ -876,14 +830,15 @@ pub fn make_eval_context_static(ctx: &dyn StaticConvertibleEvalContext) -> EvalC
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_context::WarnAppender;
     use tidb_expropt::{
         CurrentUserPropProvider, CurrentUserPropReader, DdlOwnerInfoProvider, DdlOwnerPropReader,
         InfoSchemaPropProvider,
     };
     use tidb_infoschema_context::MetaOnlyInfoSchema;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use tidb_errctx::{ErrGroup, Level};
-    use tidb_terror::TerrorCode;
+    use tidb_errctx::{ErrGroup, Level, SharedError};
+    use tidb_terror::{TerrorCode, TerrorError};
     use tidb_mysql::consts::{
         ModeAllowInvalidDates, ModeNoZeroDate, ModeOnlyFullGroupBy, ModeStrictTransTables,
     };

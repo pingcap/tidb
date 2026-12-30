@@ -1921,6 +1921,7 @@ mod go_tests;
 
 #[cfg(test)]
 mod tests {
+    use tidb_context::{WarnHandler as _, WarnHandlerExt as _};
     /// Go `ProduceStrWithSpecifiedTp` for a CHAR column: its length counts
     /// characters, and white space past it is cut without an error.
     #[test]
@@ -1979,13 +1980,7 @@ mod tests {
 
     #[test]
     fn calendar_batch_context_retains_parser_warning_and_unsigned_error() {
-        struct Warnings(std::cell::RefCell<Vec<tidb_terror::TerrorError>>);
-        impl tidb_context::ConversionWarningAppender for Warnings {
-            fn append_conversion_warning(&self, e: tidb_terror::TerrorError) {
-                self.0.borrow_mut().push(e);
-            }
-        }
-        let warnings = Warnings(Default::default());
+        let warnings = tidb_context::StaticWarnHandler::default();
         let ctx = crate::ConversionContext::new(
             crate::STRICT_FLAGS,
             crate::ConversionLocation::UTC,
@@ -2000,9 +1995,9 @@ mod tests {
             "2015-01-01 00:00:00.000"
         );
         assert!(parsed.error.is_none());
-        assert_eq!(warnings.0.borrow().len(), 1);
+        assert_eq!(warnings.warning_count(), 1);
         assert_eq!(
-            warnings.0.borrow()[0].to_sql_error().message,
+            warnings.get_warnings()[0].err.to_sql_error().message,
             "Truncated incorrect datetime value: '150101.a'"
         );
         let overflow = Datum::UInt(u64::MAX)
@@ -2017,13 +2012,7 @@ mod tests {
 
     #[test]
     fn calendar_batch_context_distinguishes_typed_and_string_dst() {
-        struct Warnings(std::cell::RefCell<Vec<tidb_terror::TerrorError>>);
-        impl tidb_context::ConversionWarningAppender for Warnings {
-            fn append_conversion_warning(&self, e: tidb_terror::TerrorError) {
-                self.0.borrow_mut().push(e);
-            }
-        }
-        let warnings = Warnings(Default::default());
+        let warnings = tidb_context::StaticWarnHandler::default();
         let zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
         let ctx = crate::ConversionContext::new(
             crate::STRICT_FLAGS,
@@ -2040,13 +2029,13 @@ mod tests {
             .unwrap();
         assert!(typed.error.is_none());
         assert_eq!(typed.value.sql_string().unwrap(), "2011-03-13 03:00:00");
-        assert_eq!(warnings.0.borrow().len(), 1);
-        assert_eq!(warnings.0.borrow()[0].to_sql_error().code, 8179);
+        assert_eq!(warnings.warning_count(), 1);
+        assert_eq!(warnings.get_warnings()[0].err.to_sql_error().code, 8179);
         let string = Datum::new_string_datum(text)
             .convert_to_in_context(&field, &ctx, &zone)
             .unwrap();
         assert_eq!(string.error.unwrap().to_sql_error().code, 8179);
-        assert_eq!(warnings.0.borrow().len(), 1);
+        assert_eq!(warnings.warning_count(), 1);
     }
 
     #[test]
@@ -2095,7 +2084,7 @@ mod tests {
         let context = crate::ConversionContext::new(
             crate::DEFAULT_STATEMENT_FLAGS,
             crate::ConversionLocation::UTC,
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
+            &tidb_context::IGNORE_WARN,
         );
         for (input, expected) in [(8_390_000, "838:59:59"), (-8_390_000, "")] {
             let result = crate::Datum::Int(input)

@@ -13,6 +13,7 @@ workspace = true
 [dependencies]
 tidb-ddl-util = { path = "../tidb-ddl-util" }
 tidb-meta = { path = "../tidb-meta" }
+tidb-model = { path = "../tidb-model" }
 tidb-util = { path = "../tidb-util" }
 tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-go-http = { path = "../tidb-go-http" }
@@ -75,7 +76,6 @@ base64.workspace = true
 tidb-failpoint = { path = "../tidb-failpoint", features = ["failpoints"] }
 tidb-jemalloc = { path = "../tidb-jemalloc", features = ["count-allocations"] }
 tidb-sqlexec-mock = { path = "../tidb-sqlexec-mock" }
-tidb-model = { path = "../tidb-model" }
 tidb-parser = { path = "../tidb-parser" }
 # The upstream ru_stats test pins Asia/Shanghai and Australia/Lord_Howe.
 tidb-go-zoneinfo = { path = "../tidb-go-zoneinfo" }

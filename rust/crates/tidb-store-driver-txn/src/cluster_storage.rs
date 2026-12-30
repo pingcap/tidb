@@ -70,7 +70,8 @@ use tidb_kv::Key;
 
 use tidb_kv::cluster_storage::{ClusterSnapshot, DuplicateKeyHint, SnapshotPairs};
 use tidb_kv::table_info_cache::TableInfoCache;
-use tidb_kv::storage::{StagingHandle, StorageError, StorageIterator, TableStorage};
+use tidb_kv::storage::{StorageError, StorageIterator, TableStorage};
+use tidb_kv::StagingHandle;
 
 
 /// A whole [`MutationBuffer`] as of one moment: what
@@ -1648,18 +1649,18 @@ impl TableStorage for ClusterTableStorage {
     }
 
     fn staging(&self) -> StagingHandle {
-        StagingHandle(self.shared.buffer.staging())
+        StagingHandle::new(self.shared.buffer.staging())
     }
 
     fn cleanup(&self, handle: StagingHandle) {
-        if handle.0 != 0 {
-            self.shared.buffer.cleanup(handle.0);
+        if let Some(stage) = handle.index() {
+            self.shared.buffer.cleanup(stage);
         }
     }
 
     fn release(&self, handle: StagingHandle) {
-        if handle.0 != 0 {
-            self.shared.buffer.release_staging(handle.0);
+        if let Some(stage) = handle.index() {
+            self.shared.buffer.release_staging(stage);
         }
     }
 
@@ -1668,8 +1669,8 @@ impl TableStorage for ClusterTableStorage {
         handle: StagingHandle,
         inspect: &mut dyn FnMut(&Key, tidb_kv::KeyFlags, &[u8]),
     ) {
-        if handle.0 != 0 {
-            self.shared.buffer.inspect_stage(handle.0, inspect);
+        if let Some(stage) = handle.index() {
+            self.shared.buffer.inspect_stage(stage, inspect);
         }
     }
 

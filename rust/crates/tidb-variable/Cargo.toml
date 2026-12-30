@@ -57,6 +57,7 @@ tidb-dxf = { path = "../tidb-dxf" }
 tidb-hack = { path = "../tidb-hack" }
 tidb-model = { path = "../tidb-model" }
 tidb-mysql = { path = "../tidb-mysql" }
+tidb-ppcpuusage = { path = "../tidb-ppcpuusage" }
 tidb-naming = { path = "../tidb-naming" }
 tidb-parser = { path = "../tidb-parser" }
 tidb-sessionstates = { path = "../tidb-sessionstates" }

@@ -15,6 +15,7 @@ test = false
 workspace = true
 
 [dependencies]
+tidb-context = { path = "../tidb-context" }
 tidb-errno = { path = "../tidb-errno" }
 tidb-terror = { path = "../tidb-terror" }
 

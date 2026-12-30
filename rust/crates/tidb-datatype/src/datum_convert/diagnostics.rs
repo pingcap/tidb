@@ -34,15 +34,18 @@ mod tests {
         ConversionLocation, DatumKind, FieldType, FieldTypeCode, FieldTypeFlags, SessionTimeZone,
         DEFAULT_STATEMENT_FLAGS,
     };
-    use tidb_context::ConversionWarningAppender;
+    use tidb_context::{WarnAppender, WarnErr};
     use std::cell::RefCell;
 
     #[derive(Default)]
     struct Warnings(RefCell<Vec<String>>);
 
-    impl ConversionWarningAppender for Warnings {
-        fn append_conversion_warning(&self, error: TerrorError) {
+    impl WarnAppender for Warnings {
+        fn append_warning(&self, error: WarnErr) {
             self.0.borrow_mut().push(error.to_string());
+        }
+        fn append_note(&self, error: WarnErr) {
+            panic!("a conversion appends no note: {error}");
         }
     }
 

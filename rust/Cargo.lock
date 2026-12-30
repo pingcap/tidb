@@ -8226,6 +8226,7 @@ dependencies = [
 name = "tidb-errctx"
 version = "0.0.0"
 dependencies = [
+ "tidb-context",
  "tidb-dev-unify",
  "tidb-errno",
  "tidb-goruntime",
@@ -18209,6 +18210,7 @@ dependencies = [
  "tidb-objstore-endpoint",
  "tidb-parser",
  "tidb-plancodec",
+ "tidb-ppcpuusage",
  "tidb-privilege-ldap",
  "tidb-proto",
  "tidb-redact",

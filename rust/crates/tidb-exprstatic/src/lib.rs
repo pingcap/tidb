@@ -71,10 +71,9 @@
 //! - Go's `EvalContext` passes *itself* as the warning sink of its
 //!   `types.Context` and `errctx.Context`, so replacing the handler through
 //!   `Apply` is picked up by both. Here the two contexts are derived on
-//!   access from the current handler through one `WarnBridge`, which reaches
-//!   the same late binding without a self-referential struct — and makes
-//!   Go's "typeCtx and errCtx should be reset because warn handler changed"
-//!   step in `Apply` unnecessary.
+//!   access from the current handler, the same late binding without a
+//!   self-referential struct, which makes Go's "typeCtx and errCtx should be
+//!   reset because warn handler changed" step in `Apply` unnecessary.
 //! - `CurrentTime` returns the instant only. Go returns a `time.Time` already
 //!   converted `.In(ctx.Location())`; the conversion changes no instant, and
 //!   the location is [`EvalContext::location`], so the pair carries the same

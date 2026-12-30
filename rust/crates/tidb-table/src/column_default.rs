@@ -883,6 +883,7 @@ pub fn get_col_default_value_from_nil(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tidb_context::{StaticWarnHandler, WarnHandler as _};
     use tidb_datatype::{CoreTime, Time, TimeType, STRICT_FLAGS};
     use tidb_model::column::COLUMN_INFO_VERSION0;
 
@@ -893,17 +894,7 @@ mod tests {
         }
     }
 
-    /// Records what the conversion appends (Go's `ctx.AppendWarning`).
-    #[derive(Default)]
-    struct Warnings(std::cell::RefCell<Vec<tidb_terror::TerrorError>>);
-
-    impl tidb_context::ConversionWarningAppender for Warnings {
-        fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-            self.0.borrow_mut().push(warning);
-        }
-    }
-
-    fn strict_in<'a>(zone: &SessionTimeZone, warnings: &'a Warnings) -> tidb_datatype::ConversionContext<'a> {
+    fn strict_in<'a>(zone: &SessionTimeZone, warnings: &'a StaticWarnHandler) -> tidb_datatype::ConversionContext<'a> {
         tidb_datatype::ConversionContext::new(
             STRICT_FLAGS,
             tidb_datatype::ConversionLocation::from_time_zone(zone),
@@ -931,7 +922,7 @@ mod tests {
             (&utc, "2020-01-02 00:00:00"),
             (&plus_eight, "2020-01-02 08:00:00"),
         ] {
-            let warnings = Warnings::default();
+            let warnings = StaticWarnHandler::default();
             let converted = materialize_stored_literal(
                 &stored,
                 &field_type,
@@ -942,7 +933,7 @@ mod tests {
             .unwrap();
             assert_eq!(materialized_time_text(&converted), expected);
             assert!(converted.error.is_none());
-            assert!(warnings.0.borrow().is_empty());
+            assert_eq!(warnings.warning_count(), 0);
         }
     }
 
@@ -951,7 +942,7 @@ mod tests {
         let stored = Datum::new_string_datum("2020-01-02 08:00:00");
         let field_type = FieldType::new(FieldTypeCode::Timestamp);
         let system_plus_eight = fixed_zone("System", 8 * 60 * 60);
-        let warnings = Warnings::default();
+        let warnings = StaticWarnHandler::default();
         let converted = materialize_stored_literal_with_system_zone(
             &stored,
             &field_type,
@@ -999,7 +990,7 @@ mod tests {
             (&utc, Datum::Int(20_110_313_020_000)),
             (&los_angeles, Datum::Int(20_110_313_030_000)),
         ] {
-            let warnings = Warnings::default();
+            let warnings = StaticWarnHandler::default();
             let converted = materialize_stored_literal(
                 &temporal,
                 &field_type,
@@ -1015,7 +1006,7 @@ mod tests {
         // `ErrTruncatedWrongVal` through `HandleTruncate`.
         let stored = Datum::new_string_datum("12x");
         let consumer = fixed_zone("+08:00", 8 * 60 * 60);
-        let warnings = Warnings::default();
+        let warnings = StaticWarnHandler::default();
         let converted = materialize_stored_literal(
             &stored,
             &field_type,
@@ -1047,7 +1038,7 @@ mod tests {
         );
         let field_type = FieldType::new(FieldTypeCode::Timestamp);
         let system_zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
-        let warnings = Warnings::default();
+        let warnings = StaticWarnHandler::default();
         let converted = materialize_stored_literal_with_system_zone(
             &stored,
             &field_type,
@@ -1061,7 +1052,7 @@ mod tests {
         assert_eq!(materialized_time_text(&converted), "2011-03-13 10:00:00");
         // Go appends `ErrTimestampInDSTTransition` as a warning.
         assert!(converted.error.is_none());
-        assert_eq!(warnings.0.borrow().len(), 1);
+        assert_eq!(warnings.warning_count(), 1);
     }
 
     #[test]
@@ -1079,7 +1070,7 @@ mod tests {
         );
         let field_type = FieldType::new(FieldTypeCode::Timestamp);
         let system_zone = SessionTimeZone::Named(tidb_go_zoneinfo::Location::load("America/Los_Angeles").unwrap());
-        let warnings = Warnings::default();
+        let warnings = StaticWarnHandler::default();
         let error = materialize_stored_literal_with_system_zone(
             &stored,
             &field_type,

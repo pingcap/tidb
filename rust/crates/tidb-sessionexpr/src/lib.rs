@@ -118,12 +118,7 @@ use std::sync::{Arc, Weak};
 
 use chrono::{DateTime, Utc};
 use tidb_datatype::{str_to_float, ConversionContext, ConversionFlags, ConversionLocation, Datum};
-use tidb_context::ConversionWarningAppender;
-use tidb_errctx::{
-    new_context_with_levels, Context as ErrCtxContext, LevelMap, SharedError,
-    WarnAppender as ErrCtxWarnAppender,
-};
-use tidb_terror::TerrorError;
+use tidb_errctx::{new_context_with_levels, Context as ErrCtxContext, LevelMap};
 use tidb_mysql::consts::SqlMode;
 use tidb_mysql::privilege::PrivilegeType;
 use tidb_parser::auth::RoleIdentity;
@@ -310,28 +305,6 @@ impl WarnAppender for SessionWarnBridge {
 
     fn append_note(&self, err: WarnErr) {
         self.handler().append_note(err);
-    }
-}
-
-impl ConversionWarningAppender for SessionWarnBridge {
-    fn append_conversion_warning(&self, warning: TerrorError) {
-        self.handler().append_warning(WarnErr::Terror(warning));
-    }
-}
-
-impl ErrCtxWarnAppender for SessionWarnBridge {
-    /// `errctx` hands over an opaque `SharedError`, so a typed terror that
-    /// arrived that way is flattened to its message, exactly as
-    /// [`tidb_exprstatic`] does. Only the `SQLWarn.Err` identity differs,
-    /// never the text.
-    fn append_warning(&self, err: SharedError) {
-        self.handler()
-            .append_warning(WarnErr::Message(err.to_string()));
-    }
-
-    fn append_note(&self, err: SharedError) {
-        self.handler()
-            .append_note(WarnErr::Message(err.to_string()));
     }
 }
 
@@ -929,7 +902,7 @@ pub fn get_stmt_timestamp(sctx: &Arc<dyn SessionContext>) -> Result<DateTime<Utc
         let type_ctx = ConversionContext::new(
             vars.type_flags(),
             ConversionLocation::named(zone_name(&vars.location())),
-            &tidb_context::IGNORE_CONVERSION_WARNINGS,
+            &tidb_context::IGNORE_WARN,
         );
         let truncated = tidb_parser_types::parser_types_errors::ERR_TRUNCATED_WRONG_VALUE.gen_with_stack(tidb_datatype::types_errors::truncated_wrong_value_text("DOUBLE", tidb_datatype::float_warning_input(&timestamp_str)));
         if let Some(err) = type_ctx.handle_truncate(Some(truncated)) {
@@ -1117,7 +1090,7 @@ mod tests {
 
     use tidb_datatype::STRICT_FLAGS;
     use tidb_errctx::{ErrGroup, Level};
-    use tidb_terror::TerrorCode;
+    use tidb_terror::{TerrorCode, TerrorError};
     use tidb_mysql::consts::{get_sql_mode, ModeNoZeroDate, ModeStrictTransTables};
     use tidb_mysql::privilege::{CreatePriv, SuperPriv};
     use tidb_context::{

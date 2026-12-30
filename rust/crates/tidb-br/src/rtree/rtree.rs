@@ -21,6 +21,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::{Mutex, MutexGuard};
 
 use tidb_tablecodec::table_key::decode_key_head;
+use crate::metautil::ChecksumStats;
 use tidb_proto::{backup::File, kvrpcpb};
 use tikv_client::request::decode_api_key;
 
@@ -548,20 +549,6 @@ impl RangeTree {
             });
         }
     }
-}
-
-/// Go `metautil.ChecksumStats`.
-///
-/// boundary: a flat three-`uint64` struct in a package whose real subject is
-/// object-storage metafile serialization.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ChecksumStats {
-    /// Go `ChecksumStats.Crc64Xor`.
-    pub crc64_xor: u64,
-    /// Go `ChecksumStats.TotalKvs`.
-    pub total_kvs: u64,
-    /// Go `ChecksumStats.TotalBytes`.
-    pub total_bytes: u64,
 }
 
 /// Go's `metautil.MetaWriter`, narrowed to the one call this package makes:

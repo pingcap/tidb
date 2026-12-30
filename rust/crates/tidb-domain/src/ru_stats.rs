@@ -60,9 +60,9 @@
 //!   [`RuStatsDeps::resource_group_by_name`]. `ast.NewCIStr` builds a
 //!   case-insensitive string whose lowercase form is the lookup key, so the
 //!   implementor owns the case folding; it is named in that method's doc.
-//!   There is no Rust `infoschema` yet. The returned
-//!   [`ResourceGroupInfo`] carries `ID` and `Name.O` — the *original-case*
-//!   name, which is what gets written into the table, not the probe name.
+//!   The returned [`ResourceGroupInfo`]'s
+//!   `Name.O` -- the *original-case* name -- is what gets written into the
+//!   table, not the probe name.
 //! - `// boundary:` Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetRUStats()`
 //!   → [`RuStatsDeps::load_ru_stats`], and Go `kv.RunInNewTxn(...,
 //!   meta.NewMutator(txn).SetRUStats(stats))` →
@@ -146,9 +146,11 @@
 //!   `isLatestDataInserted`, which returns before reaching this comparison.
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 
 use chrono::{DateTime, Datelike as _, Duration, LocalResult, NaiveDate, Offset as _, TimeZone};
 use tidb_log::{Field, Value};
+use tidb_model::ResourceGroupInfo;
 use tidb_meta::transaction::{Consumption, DailyRuStats, GroupRuStats, RuStats};
 
 /// Go `maxRetryCount` (`ru_stats.go:37`). The write is retried while
@@ -210,18 +212,6 @@ pub struct ResourceGroupWithRuStats {
     pub ru_stats: Option<Consumption>,
 }
 
-/// The two fields of Go `model.ResourceGroupInfo` this file reads.
-///
-/// boundary: Go `pkg/meta/model.ResourceGroupInfo`.
-#[derive(Clone, Debug, PartialEq)]
-pub struct ResourceGroupInfo {
-    /// Go `ResourceGroupInfo.ID`.
-    pub id: i64,
-    /// Go `ResourceGroupInfo.Name.O` — the original-case name. This, not the
-    /// name PD reported, is what lands in the table.
-    pub name: String,
-}
-
 /// Everything `ru_stats.go` reaches for through its `*Domain`-derived fields.
 ///
 /// boundary: Go `pkg/domain.RUStatsWriter`'s `RMClient`, `InfoCache`,
@@ -241,7 +231,7 @@ pub trait RuStatsDeps {
     /// The Go key is a `CIStr`, matched on its lowercase form, so the
     /// implementor owns the case folding. `None` is Go's `exists == false`,
     /// which makes the caller drop the group entirely.
-    fn resource_group_by_name(&self, name: &str) -> Option<ResourceGroupInfo>;
+    fn resource_group_by_name(&self, name: &str) -> Option<Arc<ResourceGroupInfo>>;
 
     /// boundary: Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion)).GetRUStats()`.
     ///
@@ -481,7 +471,7 @@ impl<D: RuStatsDeps, Tz: TimeZone> RuStatsWriter<D, Tz> {
             };
             res.push(GroupRuStats {
                 id: group_info.id,
-                name: group_info.name,
+                name: group_info.name.original().to_owned(),
                 ru_consumption: g.ru_stats,
             });
         }
@@ -812,11 +802,12 @@ mod tests {
         ) -> Result<Vec<ResourceGroupWithRuStats>, RuStatsError> {
             Ok(self.groups.borrow().clone())
         }
-        fn resource_group_by_name(&self, name: &str) -> Option<ResourceGroupInfo> {
+        fn resource_group_by_name(&self, name: &str) -> Option<Arc<ResourceGroupInfo>> {
             self.infoschema
                 .iter()
-                .find(|g| g.name.eq_ignore_ascii_case(name))
+                .find(|g| g.name.lowercase() == name.to_lowercase())
                 .cloned()
+                .map(Arc::new)
         }
         fn load_ru_stats(&self) -> Result<Option<RuStats>, RuStatsError> {
             Ok(self.stored.borrow().clone())
@@ -999,11 +990,13 @@ mod tests {
             infoschema: vec![
                 ResourceGroupInfo {
                     id: 1,
-                    name: "default".to_owned(),
+                    name: "default".into(),
+                    ..Default::default()
                 },
                 ResourceGroupInfo {
                     id: 2,
-                    name: "test".to_owned(),
+                    name: "test".into(),
+                    ..Default::default()
                 },
             ],
             ..MockDeps::default()
@@ -1331,7 +1324,8 @@ mod tests {
             ]),
             infoschema: vec![ResourceGroupInfo {
                 id: 1,
-                name: "default".to_owned(),
+                name: "default".into(),
+                ..Default::default()
             }],
             ..MockDeps::default()
         };

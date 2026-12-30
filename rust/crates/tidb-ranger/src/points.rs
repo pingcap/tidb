@@ -512,10 +512,14 @@ where
 /// Go `TypeCtx`'s warning sink over a ranger context.
 struct RangerWarnings<'a>(&'a ExpressionEvaluator<'a>);
 
-impl tidb_context::ConversionWarningAppender for RangerWarnings<'_> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let error = warning.to_sql_error();
+impl tidb_context::WarnAppender for RangerWarnings<'_> {
+    fn append_warning(&self, err: tidb_context::WarnErr) {
+        let error = err.to_sql_error();
         self.0.append_warning(error.code, &error.message);
+    }
+
+    fn append_note(&self, err: tidb_context::WarnErr) {
+        unreachable!("a point's conversion appends no note: {err}");
     }
 }
 

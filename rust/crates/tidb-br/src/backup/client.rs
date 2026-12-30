@@ -718,20 +718,7 @@ impl Client {
                 "backup ranges done but some ranges are in complete",
             ));
         }
-        Ok(tree
-            .get_checksum_map()
-            .iter()
-            .map(|(k, v)| {
-                (
-                    *k,
-                    metautil::ChecksumStats {
-                        crc64_xor: v.crc64_xor,
-                        total_kvs: v.total_kvs,
-                        total_bytes: v.total_bytes,
-                    },
-                )
-            })
-            .collect())
+        Ok(tree.get_checksum_map().clone())
     }
 
     /// Go `getBackupStores`: every TiKV store, or the stores matching the

@@ -173,10 +173,16 @@ pub fn settle_column_default(
 /// The DDL context's warnings as a conversion's sink; none without one.
 struct ContextWarnings<'a>(Option<&'a tidb_metabuild::Context>);
 
-impl tidb_context::ConversionWarningAppender for ContextWarnings<'_> {
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
+impl tidb_context::WarnAppender for ContextWarnings<'_> {
+    fn append_warning(&self, err: tidb_context::WarnErr) {
         if let Some(ctx) = self.0 {
-            ctx.append_warning(tidb_context::WarnErr::Terror(warning));
+            ctx.append_warning(err);
+        }
+    }
+
+    fn append_note(&self, err: tidb_context::WarnErr) {
+        if let Some(ctx) = self.0 {
+            ctx.append_note(err);
         }
     }
 }
@@ -328,14 +334,8 @@ pub fn get_default_value(
             // statement's warning and the default is kept. A TIME goes through
             // `ConvertTo`, whose own error is the statement's.
             let duration = field_type.code() == tidb_datatype::FieldTypeCode::Duration;
-            #[derive(Default)]
-            struct Warnings(std::cell::RefCell<Vec<tidb_terror::TerrorError>>);
-            impl tidb_context::ConversionWarningAppender for Warnings {
-                fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-                    self.0.borrow_mut().push(warning);
-                }
-            }
-            let warnings = Warnings::default();
+            use tidb_context::WarnHandler as _;
+            let warnings = tidb_context::StaticWarnHandler::default();
             let context = tidb_datatype::ConversionContext::new(
                 flags,
                 tidb_datatype::ConversionLocation::from_time_zone(zone),
@@ -348,8 +348,8 @@ pub fn get_default_value(
                 return Err(if duration { MysqlError::from_terror(&error) } else { invalid() });
             }
             if let Some(ctx) = ctx {
-                for warning in warnings.0.into_inner() {
-                    ctx.append_warning(tidb_context::WarnErr::Terror(warning));
+                for warning in warnings.truncate_warnings(0) {
+                    ctx.append_warning(warning.err);
                 }
             }
             converted.value

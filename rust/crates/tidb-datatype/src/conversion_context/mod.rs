@@ -20,7 +20,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use tidb_terror::TerrorError;
-use tidb_context::{ConversionWarningAppender, IGNORE_CONVERSION_WARNINGS};
+use tidb_context::{WarnAppender, WarnErr, IGNORE_WARN};
 
 pub use flags::{ConversionFlags, DateModes, DEFAULT_STATEMENT_FLAGS, STRICT_FLAGS};
 
@@ -69,7 +69,7 @@ impl ConversionLocation {
 pub struct ConversionContext<'a> {
     flags: ConversionFlags,
     location: ConversionLocation,
-    warning_appender: &'a dyn ConversionWarningAppender,
+    warning_appender: &'a dyn WarnAppender,
 }
 
 impl<'a> ConversionContext<'a> {
@@ -79,7 +79,7 @@ impl<'a> ConversionContext<'a> {
     pub fn new(
         flags: ConversionFlags,
         location: ConversionLocation,
-        warning_appender: &'a dyn ConversionWarningAppender,
+        warning_appender: &'a dyn WarnAppender,
     ) -> Self {
         Self {
             flags,
@@ -122,7 +122,7 @@ impl<'a> ConversionContext<'a> {
 
     /// Publishes one warning through the existing caller-owned sink.
     pub fn append_warning(&self, warning: TerrorError) {
-        self.warning_appender.append_conversion_warning(warning);
+        self.warning_appender.append_warning(WarnErr::Terror(warning));
     }
 }
 
@@ -133,7 +133,7 @@ impl ConversionContext<'static> {
         Self::new(
             STRICT_FLAGS,
             ConversionLocation::UTC,
-            &IGNORE_CONVERSION_WARNINGS,
+            &IGNORE_WARN,
         )
     }
 
@@ -143,7 +143,7 @@ impl ConversionContext<'static> {
         Self::new(
             flags,
             ConversionLocation::from_time_zone(zone),
-            &IGNORE_CONVERSION_WARNINGS,
+            &IGNORE_WARN,
         )
     }
 
@@ -153,7 +153,7 @@ impl ConversionContext<'static> {
         Self::new(
             DEFAULT_STATEMENT_FLAGS,
             ConversionLocation::UTC,
-            &IGNORE_CONVERSION_WARNINGS,
+            &IGNORE_WARN,
         )
     }
 }

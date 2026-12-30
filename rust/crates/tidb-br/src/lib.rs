@@ -64,8 +64,8 @@
 //!   [`rtree::Range`] and the metadata sink use that same concrete owner.
 //!   Missing-range APIs return generated `kvrpcpb.KeyRange`; Go's separate
 //!   local algebra type remains [`rtree::KeyRange`].
-//! - The range-tree call boundary remains the [`rtree::MetaWriter`] trait
-//!   and flat [`rtree::ChecksumStats`]. The concrete metadata reader/writer
+//! - The range-tree call boundary remains the [`rtree::MetaWriter`] trait.
+//!   The concrete metadata reader/writer
 //!   lives in [`metautil`]; physical runner integration remains absent.
 //! - `br/pkg/logutil` and `go.uber.org/zap` carry no semantics; the two
 //!   renderings that tests assert on are reproduced directly

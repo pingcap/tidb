@@ -498,12 +498,13 @@ pub(crate) fn round_decimal(value: &tidb_datatype::Decimal, scale: i32, mode: ti
 /// Borrow the active evaluator's warning sink; no per-conversion warning store.
 pub struct ConversionWarnings<'a, C: ?Sized>(pub &'a C);
 
-impl<C: crate::Columns + ?Sized> tidb_context::ConversionWarningAppender
-    for ConversionWarnings<'_, C>
-{
-    fn append_conversion_warning(&self, warning: tidb_terror::TerrorError) {
-        let warning = warning.to_sql_error();
-        self.0.append_sql_warn(tidb_context::SqlWarn::of_sql_error(tidb_context::WarningLevel::Warning, &warning));
+impl<C: crate::Columns + ?Sized> tidb_context::WarnAppender for ConversionWarnings<'_, C> {
+    fn append_warning(&self, err: tidb_context::WarnErr) {
+        self.0.append_sql_warn(tidb_context::SqlWarn::new(tidb_context::WarningLevel::Warning, err));
+    }
+
+    fn append_note(&self, err: tidb_context::WarnErr) {
+        self.0.append_sql_warn(tidb_context::SqlWarn::new(tidb_context::WarningLevel::Note, err));
     }
 }
 

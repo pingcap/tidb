@@ -149,7 +149,7 @@ impl Session {
         &self,
         buffer: &tidb_store_driver_txn::cluster_storage::MutationBuffer,
     ) -> Result<
-        Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+        Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::StagingHandle)>,
         tidb_kv::storage::StorageError,
     > {
         let modified: Vec<i64> = self
@@ -205,7 +205,7 @@ impl Session {
 
     /// The second half of Go `commitTxnWithTemporaryData`.
     pub(crate) fn finish_temporary_data_commit(
-        staged: Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::storage::StagingHandle)>,
+        staged: Option<(tidb_variable::temporary_table_data::SessionData, tidb_kv::StagingHandle)>,
         committed: bool,
     ) {
         let Some((session_data, stage)) = staged else {

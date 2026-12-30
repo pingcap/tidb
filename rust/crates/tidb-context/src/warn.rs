@@ -37,6 +37,23 @@ pub enum WarnErr {
     Message(String),
 }
 
+impl WarnErr {
+    /// Go `terror.ToSQLError(errors.Cause(err).(*terror.Error))`; a plain
+    /// error is `ErrUnknown`.
+    #[must_use]
+    pub fn to_sql_error(&self) -> tidb_mysql::errors::SqlError {
+        match self {
+            WarnErr::Terror(error) => error.to_sql_error(),
+            WarnErr::Message(message) => tidb_mysql::errors::SqlError::new_f(
+                tidb_mysql::errors::errcode::ErrUnknown,
+                "%s",
+                &[],
+                &[message.as_str().into()],
+            ),
+        }
+    }
+}
+
 impl fmt::Display for WarnErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -254,28 +271,6 @@ pub trait WarnAppender {
     fn append_note(&self, err: WarnErr);
 }
 
-/// Go `WarnAppender.AppendWarning`, the half of it `types.Context` (Rust
-/// `tidb_datatype::ConversionContext`) publishes conversion warnings through.
-///
-/// This is an input port, not warning storage. Executor/session warning
-/// handlers implement it and remain the sole owners of warning ordering,
-/// caps, levels, snapshots, and publication.
-pub trait ConversionWarningAppender {
-    /// Appends one original generated conversion error as a warning.
-    fn append_conversion_warning(&self, warning: TerrorError);
-}
-
-/// Source `contextutil.IgnoreWarn` for dependency-leaf contexts.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct IgnoreConversionWarnings;
-
-impl ConversionWarningAppender for IgnoreConversionWarnings {
-    fn append_conversion_warning(&self, _warning: TerrorError) {}
-}
-
-/// Shared no-op warning sink used by strict/default dependency-leaf contexts.
-pub static IGNORE_CONVERSION_WARNINGS: IgnoreConversionWarnings = IgnoreConversionWarnings;
-
 /// Appends and reads warnings (Go `WarnHandler`).
 pub trait WarnHandler: WarnAppender {
     /// Gets the warning count.
@@ -335,22 +330,14 @@ impl StaticWarnHandler {
         self.warnings.lock().unwrap().clear();
     }
 
-    fn append_with_level(&self, level: &str, err: WarnErr) {
+    fn append_with_level(&self, level: &'static str, err: WarnErr) {
         let mut warnings = self.warnings.lock().unwrap();
         if warnings.len() < u16::MAX as usize {
             warnings.push(SqlWarn {
-                level: level.to_string().into(),
+                level: level.into(),
                 err,
             });
         }
-    }
-}
-
-/// Go's `StaticWarnHandler` is the `WarnAppender` a `types.Context` appends
-/// its conversion warnings to.
-impl ConversionWarningAppender for StaticWarnHandler {
-    fn append_conversion_warning(&self, warning: TerrorError) {
-        self.append_warning(WarnErr::Terror(warning));
     }
 }
 

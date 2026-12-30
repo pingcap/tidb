@@ -26,13 +26,14 @@
 use std::sync::{Arc, Weak};
 
 use tidb_domain::ru_stats::{
-    ResourceGroupInfo, ResourceGroupWithRuStats, RuStatsDeps, RuStatsError, RuStatsWriter,
+    ResourceGroupWithRuStats, RuStatsDeps, RuStatsError, RuStatsWriter,
 };
 use tikv_client::pd_resource_group::controller::ResourceGroupProvider;
 use tikv_client::pd_resource_manager::with_ru_stats;
 use tidb_meta::transaction::{new_reader, Consumption, KvTransaction, Mutator, RuStats, SnapshotReader};
 use tidb_store_driver_txn::transaction::{TikvStorage, StoreClient};
 use tidb_kv::kv_storage::Storage;
+use tidb_model::ResourceGroupInfo;
 use tidb_kv::{run_in_new_txn, INTERNAL_TXN_OTHERS};
 
 use super::runaway_owner::RunawaySessions;
@@ -114,16 +115,12 @@ where
     /// info schema is built from the meta resource-group hash, read here at
     /// a fresh snapshot; the match is on the lowercase form, as a `CIStr` key
     /// is, and the original-case name is what the row keeps.
-    fn resource_group_by_name(&self, name: &str) -> Option<ResourceGroupInfo> {
+    fn resource_group_by_name(&self, name: &str) -> Option<Arc<ResourceGroupInfo>> {
         let wanted = name.to_lowercase();
         self.read_meta(|meta| meta.resource_groups())
         .ok()?
         .into_iter()
         .find(|group| group.name.lowercase() == wanted)
-        .map(|group| ResourceGroupInfo {
-            id: group.id,
-            name: group.name.original().to_owned(),
-        })
     }
 
     fn load_ru_stats(&self) -> Result<Option<RuStats>, RuStatsError> {
