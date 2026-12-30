@@ -18,18 +18,9 @@
 
 use std::fmt;
 
-use crate::TXN_RETRYABLE_MARK;
+use tidb_mysql::errors::RedactionMode;
 
-/// Diagnostic redaction policy applied to transaction key material.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Redaction {
-    /// Emits decoded and hexadecimal key material without redaction markers.
-    Disabled,
-    /// Replaces all key material with the fixed `????` placeholder.
-    Enabled,
-    /// Wraps sensitive key material in TiDB redaction marker delimiters.
-    Marker,
-}
+use crate::TXN_RETRYABLE_MARK;
 
 /// Structured fields returned by TiKV for one write conflict.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -62,11 +53,11 @@ pub enum RedactArg {
 impl RedactArg {
     /// Go `RedactErrorArg` applied to one argument at a redacted position.
     #[must_use]
-    pub fn redact(self, redaction: Redaction) -> Self {
+    pub fn redact(self, redaction: RedactionMode) -> Self {
         match redaction {
-            Redaction::Disabled => self,
-            Redaction::Enabled => Self::Str("?".to_owned()),
-            Redaction::Marker => Self::Marked(Box::new(self)),
+            RedactionMode::Disabled => self,
+            RedactionMode::Enabled => Self::Str("?".to_owned()),
+            RedactionMode::Marker => Self::Marked(Box::new(self)),
         }
     }
 }
@@ -124,7 +115,7 @@ impl WriteConflictArgs {
     /// from an earlier error: `RedactErrorArg` runs again on the key
     /// positions.
     #[must_use]
-    pub fn fast_gen_by_args(self, redaction: Redaction) -> Self {
+    pub fn fast_gen_by_args(self, redaction: RedactionMode) -> Self {
         Self {
             key_table_id: self.key_table_id.redact(redaction),
             key_rest: self.key_rest.redact(redaction),
@@ -156,18 +147,5 @@ impl WriteConflictArgs {
     #[must_use]
     pub fn message(&self) -> String {
         format!("Write conflict, {} {TXN_RETRYABLE_MARK}", self.detail())
-    }
-}
-
-impl Redaction {
-    /// The process redaction mode (Go `errors.RedactLogEnabled`).
-    #[must_use]
-    pub fn current() -> Self {
-        use tidb_mysql::errors::{redaction_mode, RedactionMode};
-        match redaction_mode() {
-            RedactionMode::Disabled => Self::Disabled,
-            RedactionMode::Enabled => Self::Enabled,
-            RedactionMode::Marker => Self::Marker,
-        }
     }
 }

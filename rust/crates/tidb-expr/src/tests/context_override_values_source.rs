@@ -44,7 +44,7 @@ fn test_ctx_with_handle_truncate_err_level() {
     };
     use tidb_datatype::DEFAULT_STATEMENT_FLAGS;
     use tidb_errctx::{ErrGroup, Level, LevelMap};
-    use tidb_timeutil::TimeZone;
+    use tidb_timeutil::SessionTimeZone;
 
     for level in [Level::Warn, Level::Ignore, Level::Error] {
         let mut original_flags = DEFAULT_STATEMENT_FLAGS;
@@ -61,8 +61,8 @@ fn test_ctx_with_handle_truncate_err_level() {
             Level::Ignore => original_flags.with_ignore_truncate_err(true),
         };
         let expected_levels = original_levels.with_err_group_level(ErrGroup::Truncate, level);
-        let original_location = TimeZone::Fixed {
-            name: "tz1".to_owned(),
+        let original_location = SessionTimeZone::Fixed {
+            name: "tz1".into(),
             offset_secs: 7200,
         };
         let eval_ctx = Arc::new(EvalContext::new([

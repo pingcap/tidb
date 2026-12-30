@@ -83,7 +83,7 @@ impl MysqlTimeTarget<'_> {
 
     fn dst_transition(&self, text: &str) -> TerrorError {
         crate::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-            .fast_gen_by_args(&[text.into(), self.zone.dag_zone().0.into()])
+            .fast_gen_by_args(&[text.into(), self.zone.zone().0.into()])
     }
 
     /// `KindMysqlTime`.

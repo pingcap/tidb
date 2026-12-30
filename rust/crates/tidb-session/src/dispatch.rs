@@ -33,7 +33,7 @@ use tidb_driver_error::DriverError;
 pub(crate) use tidb_executor::compiler::explain::variant_name;
 use crate::record_set::{PendingExecution, PendingQuery, QueryTransactionEnd};
 use crate::{
-    statement_kind_of, Session, StatementKind, StmtOutput,
+    statement_class_of, Session, StatementClass, StmtOutput,
 };
 
 /// The `SELECT <exprs>` whose execution is Go `buildDo`'s Projection over a
@@ -1188,7 +1188,7 @@ impl Session {
             self.activate_statement_resource_group();
             self.check_table_privilege_requests(prepared.privilege_requests())?;
             self.vars.statement_insert_id = 0;
-            self.statement_kind = StatementKind::Select;
+            self.statement_class = StatementClass::Select;
             self.statement_read_only = statement.is_read_only(true);
             // With autocommit off the read joins a transaction.
             self.begin_implicit_transaction()?;
@@ -2330,7 +2330,7 @@ impl Session {
             // `begin_statement_execution` normalized this statement already.
             self.statement_normalized_sql
                 .take()
-                .unwrap_or_else(|| tidb_parser::normalize(sql, tidb_parser::RedactMode::Enabled))
+                .unwrap_or_else(|| tidb_parser::normalize(sql, tidb_parser::RedactionMode::Enabled))
         } else {
             String::new()
         };
@@ -2345,7 +2345,7 @@ impl Session {
             .vars
             .keys_examined
             .saturating_add(finished.load(std::sync::atomic::Ordering::Relaxed));
-        self.statement_in_select = self.statement_kind == StatementKind::Select;
+        self.statement_in_select = self.statement_class == StatementClass::Select;
     }
 
 
@@ -2837,7 +2837,7 @@ impl Session {
         // With autocommit OFF a read or a write joins a transaction rather
         // than standing alone; DDL is left out because it commits the open
         // transaction instead of joining it.
-        if self.statement_kind != StatementKind::Other {
+        if self.statement_class.is_dml() || self.statement_class == StatementClass::Select {
             self.begin_implicit_transaction()?;
         }
         // Go's `CheckPrivilege` runs on the `visitInfo` the planner
@@ -3148,7 +3148,7 @@ impl Session {
     /// Go `ResetContextOfStmt`'s classification of a statement, `EXECUTE`'s
     /// prepared one included: its `In*Stmt` bits and `StmtCtx.IsReadOnly`.
     pub(crate) fn classify_statement(&mut self, stmt: &Stmt) {
-        self.statement_kind = statement_kind_of(stmt);
+        self.statement_class = statement_class_of(stmt);
         self.statement_read_only = stmt.is_read_only(true);
     }
 

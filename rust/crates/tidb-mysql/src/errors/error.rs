@@ -15,7 +15,8 @@ pub const ERR_BAD_CONN: &str = "connection was bad";
 pub const ERR_MALFORM_PACKET: &str = "malform packet error";
 
 
-/// Global argument-redaction mode used by source error constructors.
+/// Go `errors.RedactLogEnable`, `RedactLogDisable` and `RedactLogMarker`, the
+/// values of `tidb_redact_log`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
 pub enum RedactionMode {
@@ -26,6 +27,31 @@ pub enum RedactionMode {
     Enabled = 1,
     /// Surround sensitive arguments with redaction markers.
     Marker = 2,
+}
+
+impl RedactionMode {
+    /// The mode `tidb_redact_log`'s value names; anything but `ON` and
+    /// `MARKER` leaves values as they are.
+    #[must_use]
+    pub fn parse(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("ON") {
+            Self::Enabled
+        } else if value.eq_ignore_ascii_case("MARKER") {
+            Self::Marker
+        } else {
+            Self::Disabled
+        }
+    }
+
+    /// The `tidb_redact_log` value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disabled => "OFF",
+            Self::Enabled => "ON",
+            Self::Marker => "MARKER",
+        }
+    }
 }
 
 static REDACTION_MODE: AtomicU8 = AtomicU8::new(RedactionMode::Disabled as u8);

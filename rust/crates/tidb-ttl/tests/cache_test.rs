@@ -1727,11 +1727,11 @@ impl tidb_ttl::session::SessionContext for GlobalTimeZoneContext {
         Ok(self.global_time_zone.to_owned())
     }
 
-    fn time_zone(&self) -> Option<tidb_timeutil::TimeZone> {
+    fn time_zone(&self) -> Option<tidb_timeutil::SessionTimeZone> {
         None
     }
 
-    fn location(&self) -> tidb_timeutil::TimeZone {
+    fn location(&self) -> tidb_timeutil::SessionTimeZone {
         tidb_timeutil::parse_time_zone(self.global_time_zone).unwrap()
     }
 

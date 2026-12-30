@@ -111,7 +111,7 @@ pub struct Task {
 
 impl Task {
     /// Go `cache.RowToTTLTask(loc, row)`.
-    pub fn from_row(location: &tidb_timeutil::TimeZone, row: &[Datum]) -> Result<Self> {
+    pub fn from_row(location: &tidb_timeutil::SessionTimeZone, row: &[Datum]) -> Result<Self> {
         let task = tidb_ttl::cache::task::row_to_ttl_task(row).map_err(|err| err.to_string())?;
         let resolve = |time: Option<tidb_datatype::Time>| {
             time.map_or_else(GoTime::zero, |time| tidb_timer_tablestore::store::mysql_time_to_go(time, location))
@@ -185,15 +185,6 @@ pub struct TtlScanTaskExecResult {
     pub err: Option<String>,
     /// Go `reason`.
     pub reason: TaskTerminateReason,
-}
-
-/// Go `Location().String()`.
-pub(crate) fn location_string(location: &tidb_timeutil::TimeZone) -> String {
-    match location {
-        tidb_timeutil::TimeZone::Local => "Local".to_owned(),
-        tidb_timeutil::TimeZone::Named(zone) => zone.name().to_owned(),
-        tidb_timeutil::TimeZone::Fixed { name, .. } => name.clone(),
-    }
 }
 
 impl TtlScanTask {
@@ -355,7 +346,7 @@ impl TtlScanTask {
                 interval_expr,
                 TimeUnitType::from_i64(interval_unit).as_str(),
                 now.unix(),
-                location_string(now.location()),
+                now.location().name().to_owned(),
             ));
         }
 

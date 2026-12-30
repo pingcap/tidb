@@ -86,7 +86,7 @@ pub use index::{
 pub use job::{
     AdminCommandOperator, HistoryInfo, InvolvingSchemaInfo,
     InvolvingSchemaInfoMode, Job, JobMeta, JobPauseReason, JobResumeReason, JobW, JobWarnings,
-    MultiSchemaInfo, PersistedRawJson, ResolvedTimeZone, SubJob, TimeZoneLocation, TraceInfo,
+    MultiSchemaInfo, PersistedRawJson, SubJob, TimeZoneLocation, TraceInfo,
 };
 pub use job_args::{
     fill_roll_back_args_for_add_column, fill_rollback_args_for_add_partition,

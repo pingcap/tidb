@@ -785,7 +785,7 @@ impl CommitHooks for NodeCommitHooks {
             .catalog()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let redaction = tidb_kv::driver::transaction_error::Redaction::current();
+        let redaction = tidb_mysql::errors::redaction_mode();
         transactions::try_replace_write_conflict_error(error, redaction, |table_id| {
             catalog
                 .table_names_by_id(table_id)
@@ -2791,14 +2791,7 @@ impl NodeRestrictedSql {
         // (`s.EnableRedactLog = val; errors.RedactLogEnabled.Store(val)`).
         // Reading the GLOBAL tier here instead can load it through restricted
         // SQL, which re-enters this function.
-        session.vars.set_enable_redact_log(
-            match tidb_mysql::errors::redaction_mode() {
-                tidb_mysql::errors::RedactionMode::Enabled => tidb_vardef::tidb_vars::ON,
-                tidb_mysql::errors::RedactionMode::Marker => tidb_vardef::tidb_vars::MARKER,
-                tidb_mysql::errors::RedactionMode::Disabled => tidb_vardef::tidb_vars::OFF,
-            }
-            .to_owned(),
-        );
+        session.vars.set_enable_redact_log(tidb_mysql::errors::redaction_mode().as_str().to_owned());
         self.issuer
             .inherit(&mut session)
             .map_err(|error| -> tidb_sqlexec::SqlExecError { error.to_mysql_error().message.into() })?;

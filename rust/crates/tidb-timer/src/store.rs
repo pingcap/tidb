@@ -22,7 +22,6 @@ use tidb_goruntime::chan::Receiver;
 use tidb_gocontext::GoContext as _;
 use tidb_gocontext::{CancelFunc, Context as GoContext};
 
-use tidb_timeutil::TimeZone;
 
 use crate::error::{Result, TimerError};
 use crate::go_time::GoTime;
@@ -647,6 +646,3 @@ pub trait TimerWatchEventNotifier: Send + Sync {
     /// Go `Close`.
     fn close(&self);
 }
-
-/// Re-exported so `store.rs` callers can name the zone type in signatures.
-pub type StoreTimeZone = TimeZone;

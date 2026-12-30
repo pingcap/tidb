@@ -182,7 +182,7 @@ fn log_runtime_materialized_view_log_purge_next_unix_seconds_update_null(schema:
     }
     // Go `parser.Normalize(nextExpr, errors.RedactLogEnable)`: pingcap/errors'
     // constant `"ON"`, so the expression's literals never reach the log.
-    let redact = tidb_parser::RedactMode::Enabled;
+    let redact = tidb_parser::RedactionMode::Enabled;
     tidb_logutil::bg_logger().error(
         "purge materialized view log: automatic purge schedule disabled because NEXT expression evaluated to NULL, updating NEXT_PURGE_UNIX_SECONDS to NULL",
         &[

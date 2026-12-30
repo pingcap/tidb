@@ -110,11 +110,11 @@ impl PasswordLocking {
     }
 }
 
-fn process_local_zone() -> &'static tidb_timeutil::TimeZone {
-    static ZONE: std::sync::LazyLock<tidb_timeutil::TimeZone> =
+fn process_local_zone() -> &'static tidb_timeutil::SessionTimeZone {
+    static ZONE: std::sync::LazyLock<tidb_timeutil::SessionTimeZone> =
         std::sync::LazyLock::new(|| {
             tidb_timeutil::load_location(&tidb_timeutil::infer_system_tz())
-                .unwrap_or(tidb_timeutil::TimeZone::Local)
+                .unwrap_or(tidb_timeutil::SessionTimeZone::Local)
         });
     &ZONE
 }
@@ -125,7 +125,7 @@ fn parse_unix_date(value: &str) -> Result<i64, String> {
 
 fn parse_unix_date_in_zone(
     value: &str,
-    zone: &tidb_timeutil::TimeZone,
+    zone: &tidb_timeutil::SessionTimeZone,
 ) -> Result<i64, String> {
     // Go resolves the abbreviation against Local; an unknown one has offset
     // zero.
@@ -134,7 +134,7 @@ fn parse_unix_date_in_zone(
         return Ok(time.to_datetime().timestamp());
     };
     match zone {
-        tidb_timeutil::TimeZone::Named(zone) => {
+        tidb_timeutil::SessionTimeZone::Named(zone) => {
             for instant in [
                 zone.from_local_datetime(&naive).earliest(),
                 zone.from_local_datetime(&naive).latest(),
@@ -147,7 +147,7 @@ fn parse_unix_date_in_zone(
                 }
             }
         }
-        tidb_timeutil::TimeZone::Local => {
+        tidb_timeutil::SessionTimeZone::Local => {
             for instant in [
                 Local.from_local_datetime(&naive).earliest(),
                 Local.from_local_datetime(&naive).latest(),
@@ -160,7 +160,7 @@ fn parse_unix_date_in_zone(
                 }
             }
         }
-        tidb_timeutil::TimeZone::Fixed { name: zone_name, offset_secs } if zone_name == name => {
+        tidb_timeutil::SessionTimeZone::Fixed { name: zone_name, offset_secs } if zone_name == name => {
             return Ok(naive.and_utc().timestamp() - i64::from(*offset_secs))
         }
         _ => {}
@@ -176,7 +176,7 @@ pub fn locking_epoch_text(epoch: i64) -> String {
         .single()
         .expect("valid account lock epoch");
     match process_local_zone() {
-        tidb_timeutil::TimeZone::Named(zone) => instant
+        tidb_timeutil::SessionTimeZone::Named(zone) => instant
             .with_timezone(zone)
             .format("%a %b %e %H:%M:%S %Z %Y")
             .to_string(),

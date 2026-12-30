@@ -1319,7 +1319,7 @@ const MIN_CONNECTION_ALIVE_CHECK_BEFORE_COMMIT_DURATION: std::time::Duration = s
 fn should_check_connection_alive_before_commit(session: &Session) -> bool {
     session.is_autocommit()
         && !session.in_transaction()
-        && session.statement_kind == crate::classify::StatementKind::Dml
+        && session.statement_class.is_dml()
         && session
             .statement_observation
             .as_ref()
@@ -1349,7 +1349,7 @@ pub(crate) fn handle_pending_sql_killer_signal(session: &Session) -> Option<Mysq
 #[cfg(test)]
 mod finish_stmt_kill_tests {
     use super::handle_pending_sql_killer_signal;
-    use crate::classify::StatementKind;
+    use crate::classify::StatementClass;
 
     /// Go `finishStmt`: an autocommit DML that ran for a second and whose
     /// client is gone ends with the interruption instead of its commit; a
@@ -1366,14 +1366,14 @@ mod finish_stmt_kill_tests {
             session.begin_statement_observation("insert into t values (1)");
             session.statement_observation.as_mut().expect("the statement is observed").started =
                 tidb_goruntime::time::Instant::now() - std::time::Duration::from_millis(started_ago);
-            session.statement_kind = kind;
+            session.statement_class = kind;
             handle_pending_sql_killer_signal(&session).map(|error| error.code)
         };
-        assert_eq!(answer(StatementKind::Dml, 1_500, "1"), Some(1317));
-        assert_eq!(answer(StatementKind::Dml, 0, "1"), None);
-        assert_eq!(answer(StatementKind::Select, 1_500, "1"), None);
-        assert_eq!(answer(StatementKind::Other, 1_500, "1"), None);
-        assert_eq!(answer(StatementKind::Dml, 1_500, "0"), None);
+        assert_eq!(answer(StatementClass::Insert, 1_500, "1"), Some(1317));
+        assert_eq!(answer(StatementClass::Insert, 0, "1"), None);
+        assert_eq!(answer(StatementClass::Select, 1_500, "1"), None);
+        assert_eq!(answer(StatementClass::Other, 1_500, "1"), None);
+        assert_eq!(answer(StatementClass::Insert, 1_500, "0"), None);
     }
 }
 

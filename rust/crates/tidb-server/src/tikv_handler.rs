@@ -229,13 +229,13 @@ fn local_profile_time(time: chrono::DateTime<chrono::FixedOffset>) -> tidb_execu
     use chrono::Offset as _;
     let offset = time.offset().local_minus_utc();
     let zone_abbreviation = match tidb_timeutil::system_location() {
-        tidb_timeutil::TimeZone::Named(tz) => {
+        tidb_timeutil::SessionTimeZone::Named(tz) => {
             let local = time.with_timezone(&tz);
             (local.offset().fix().local_minus_utc() == offset).then(|| local.format("%Z").to_string())
         }
-        tidb_timeutil::TimeZone::Fixed { name, offset_secs } => (offset_secs == offset).then_some(name),
+        tidb_timeutil::SessionTimeZone::Fixed { name, offset_secs } => (offset_secs == offset).then(|| name.into_owned()),
         // chrono names no abbreviation for the process-local zone.
-        tidb_timeutil::TimeZone::Local => None,
+        tidb_timeutil::SessionTimeZone::Local => None,
     };
     tidb_executor::inspection_profile::ProfileTime { time, zone_abbreviation }
 }

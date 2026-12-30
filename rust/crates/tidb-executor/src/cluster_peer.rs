@@ -792,7 +792,7 @@ pub fn decode_select_response_rows(
 }
 
 fn dag_context(ctx: &StmtContext, zone: &SessionTimeZone) -> tipb::DagRequest {
-    let (name, offset) = zone.dag_zone();
+    let (name, offset) = zone.zone();
     tipb::DagRequest {
         time_zone_name: Some(name),
         time_zone_offset: Some(offset),

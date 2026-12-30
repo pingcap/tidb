@@ -72,7 +72,8 @@ use tidb_store_driver_txn::session_commit_protocol::SessionTransactionOptions;
 use tidb_kv::cluster_storage::ClusterSnapshot;
 use tidb_kv::storage::StorageError;
 use tidb_kv::kv_storage::Transaction;
-use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
+use tidb_kv::driver::transaction_error::{RedactArg};
+use tidb_mysql::errors::RedactionMode;
 
 
 /// Go `session.tryReplaceWriteConflictError` (`pkg/session/session.go:913`):
@@ -89,13 +90,13 @@ use tidb_kv::driver::transaction_error::{RedactArg, Redaction};
 /// arguments again, as Go's `FastGenByArgs` does.
 pub fn try_replace_write_conflict_error(
     mut error: MysqlError,
-    redaction: Redaction,
+    redaction: RedactionMode,
     table_by_id: impl Fn(i64) -> Option<(Option<String>, String)>,
 ) -> MysqlError {
     let Some(args) = error.cause_of::<tidb_kv::driver::transaction_error::WriteConflictArgs>() else {
         return error;
     };
-    if redaction == Redaction::Enabled {
+    if redaction == RedactionMode::Enabled {
         return error;
     }
     let mut args = args.clone();
@@ -592,13 +593,14 @@ mod write_conflict_rewrite_tests {
         encode_index_seek_key, encode_row_key_with_handle, hex, TableHandle,
     };
     use tidb_store_driver_txn::txn_error::{new_write_conflict_args, pretty_write_key};
-    use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict};
+    use tidb_kv::driver::transaction_error::{RedactArg, WriteConflict};
+use tidb_mysql::errors::RedactionMode;
 
     use super::try_replace_write_conflict_error;
     use tidb_terror::MysqlError;
 
     /// The commit error `sql_error` hands the session for one conflict.
-    fn commit_error(key: &[u8], primary: &[u8], redaction: Redaction) -> MysqlError {
+    fn commit_error(key: &[u8], primary: &[u8], redaction: RedactionMode) -> MysqlError {
         let args = new_write_conflict_args(
             &WriteConflict {
                 start_ts: 10,
@@ -629,8 +631,8 @@ mod write_conflict_rewrite_tests {
         // An index key of table 28 whose one value is the integer 7.
         let index = encode_index_seek_key(28, 2, &[0x03, 0x80, 0, 0, 0, 0, 0, 0, 0x07]);
         let error = try_replace_write_conflict_error(
-            commit_error(&index, &record, Redaction::Disabled),
-            Redaction::Disabled,
+            commit_error(&index, &record, RedactionMode::Disabled),
+            RedactionMode::Disabled,
             tables,
         );
         let (_, index_rest) = pretty_write_key(&index);
@@ -664,8 +666,8 @@ mod write_conflict_rewrite_tests {
         let missing = encode_row_key_with_handle(404, &TableHandle::Int(1));
         let orphan = encode_row_key_with_handle(29, &TableHandle::Int(2));
         let error = try_replace_write_conflict_error(
-            commit_error(&missing, &orphan, Redaction::Disabled),
-            Redaction::Disabled,
+            commit_error(&missing, &orphan, RedactionMode::Disabled),
+            RedactionMode::Disabled,
             tables,
         );
         assert!(
@@ -687,8 +689,8 @@ mod write_conflict_rewrite_tests {
     #[test]
     fn keys_without_a_table_id_are_left_alone() {
         let raw = b"not a table key".to_vec();
-        let before = commit_error(&raw, &raw, Redaction::Disabled);
-        let after = try_replace_write_conflict_error(before.clone(), Redaction::Disabled, tables);
+        let before = commit_error(&raw, &raw, RedactionMode::Disabled);
+        let after = try_replace_write_conflict_error(before.clone(), RedactionMode::Disabled, tables);
         assert_eq!(after, before);
     }
 
@@ -696,8 +698,8 @@ mod write_conflict_rewrite_tests {
     #[test]
     fn redaction_on_skips_the_rewrite() {
         let record = encode_row_key_with_handle(28, &TableHandle::Int(20));
-        let before = commit_error(&record, &record, Redaction::Enabled);
-        let after = try_replace_write_conflict_error(before.clone(), Redaction::Enabled, tables);
+        let before = commit_error(&record, &record, RedactionMode::Enabled);
+        let after = try_replace_write_conflict_error(before.clone(), RedactionMode::Enabled, tables);
         assert_eq!(after, before);
         assert_eq!(
             after.message,
@@ -712,7 +714,7 @@ mod write_conflict_rewrite_tests {
     fn redaction_marker_names_no_table_and_marks_again() {
         let record = encode_row_key_with_handle(28, &TableHandle::Int(20));
         let original = hex(&record);
-        let before = commit_error(&record, &record, Redaction::Marker);
+        let before = commit_error(&record, &record, RedactionMode::Marker);
         assert_eq!(
             before.message,
             format!(
@@ -722,7 +724,7 @@ mod write_conflict_rewrite_tests {
                  reason=Optimistic [try again later]"
             )
         );
-        let after = try_replace_write_conflict_error(before, Redaction::Marker, tables);
+        let after = try_replace_write_conflict_error(before, RedactionMode::Marker, tables);
         assert_eq!(
             after.message,
             format!(
@@ -738,7 +740,7 @@ mod write_conflict_rewrite_tests {
     fn errors_without_conflict_arguments_pass_through() {
         let error = MysqlError::new(9007, *b"HY000", "Write conflict");
         assert_eq!(
-            try_replace_write_conflict_error(error.clone(), Redaction::Disabled, tables),
+            try_replace_write_conflict_error(error.clone(), RedactionMode::Disabled, tables),
             error
         );
     }

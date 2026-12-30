@@ -16473,6 +16473,7 @@ dependencies = [
  "tidb-memory",
  "tidb-metrics",
  "tidb-model",
+ "tidb-mysql",
  "tidb-pd-client",
  "tidb-plancodec",
  "tidb-printer",

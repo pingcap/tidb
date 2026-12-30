@@ -244,7 +244,7 @@ impl SamplingSchema {
         let data = tipb::AnalyzeReq {
             tp: Some(tipb::AnalyzeType::TypeFullSampling as i32),
             flags: Some(flags),
-            time_zone_offset: Some(ctx.time_zone().dag_zone().1),
+            time_zone_offset: Some(ctx.time_zone().zone().1),
             col_req: Some(tipb::AnalyzeColumnsReq {
                 bucket_size: Some(options.histogram.num_buckets as i64),
                 sample_size: Some(options.num_samples as i64),
@@ -590,7 +590,7 @@ where
                             index.column_positions.len(),
                             primary,
                             statement.eval_context.push_down_flags(),
-                            statement.eval_context.session_zone().dag_zone().1,
+                            statement.eval_context.session_zone().zone().1,
                         ),
                         num_buckets: 1,
                         num_topn: 0,

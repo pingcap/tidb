@@ -21,18 +21,8 @@
 
 use crate::auth::sha256_hash;
 use std::borrow::Cow;
+use tidb_mysql::errors::RedactionMode;
 use tidb_lexer::{BorrowedToken, Lexer, TokenKind, decode_quoted_string};
-
-/// Literal-redaction behavior accepted by [`normalize`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RedactMode {
-    /// Return the input byte-for-byte without lexing it.
-    Disabled,
-    /// Replace literal values with `?` and collapse literal lists.
-    Enabled,
-    /// Wrap each literal in `‹...›`, doubling marker delimiters in the value.
-    Marker,
-}
 
 /// A fixed-length statement digest and its cached lowercase hexadecimal text.
 /// Immutable and shared: a clone is a reference (Go's `*parser.Digest`),
@@ -103,7 +93,7 @@ impl std::fmt::Display for Digest {
 /// Generates the digest of the enabled-redaction normalized SQL.
 #[deprecated(note = "use normalize_digest")]
 pub fn digest_hash(sql: &str) -> Digest {
-    digest_normalized(&Normalizer::new(sql, false).normalize(RedactMode::Enabled, false, false))
+    digest_normalized(&Normalizer::new(sql, false).normalize(RedactionMode::Enabled, false, false))
 }
 
 /// Generates a digest from SQL that is already normalized.
@@ -112,8 +102,8 @@ pub fn digest_normalized(normalized: &str) -> Digest {
 }
 
 /// Normalizes SQL according to the requested redaction mode.
-pub fn normalize(sql: &str, redact: RedactMode) -> String {
-    if redact == RedactMode::Disabled {
+pub fn normalize(sql: &str, redact: RedactionMode) -> String {
+    if redact == RedactionMode::Disabled {
         return sql.to_owned();
     }
     Normalizer::new(sql, false).normalize(redact, false, false)
@@ -121,17 +111,17 @@ pub fn normalize(sql: &str, redact: RedactMode) -> String {
 
 /// Normalizes SQL with binding-specific list reduction rules.
 pub fn normalize_for_binding(sql: &str, for_plan_replayer_reload: bool) -> String {
-    Normalizer::new(sql, false).normalize(RedactMode::Enabled, true, for_plan_replayer_reload)
+    Normalizer::new(sql, false).normalize(RedactionMode::Enabled, true, for_plan_replayer_reload)
 }
 
 /// Normalizes SQL while retaining optimizer-hint comments.
 pub fn normalize_keep_hint(sql: &str) -> String {
-    Normalizer::new(sql, true).normalize(RedactMode::Enabled, false, false)
+    Normalizer::new(sql, true).normalize(RedactionMode::Enabled, false, false)
 }
 
 /// Normalizes SQL and computes its digest in one pass-equivalent operation.
 pub fn normalize_digest(sql: &str) -> (String, Digest) {
-    let normalized = normalize(sql, RedactMode::Enabled);
+    let normalized = normalize(sql, RedactionMode::Enabled);
     let digest = digest_normalized(&normalized);
     (normalized, digest)
 }
@@ -297,7 +287,7 @@ impl<'a> Normalizer<'a> {
 
     fn normalize(
         mut self,
-        redact: RedactMode,
+        redact: RedactionMode,
         for_binding: bool,
         for_plan_replayer: bool,
     ) -> String {
@@ -422,14 +412,14 @@ impl<'a> Normalizer<'a> {
     fn reduce_literal(
         &mut self,
         token: &mut NormalToken<'a>,
-        redact: RedactMode,
+        redact: RedactionMode,
         for_binding: bool,
         for_plan_replayer: bool,
     ) {
         if !self.is_literal(token) {
             return;
         }
-        if redact == RedactMode::Marker && !for_binding && !for_plan_replayer {
+        if redact == RedactionMode::Marker && !for_binding && !for_plan_replayer {
             if matches!(token.literal.as_ref(), "?" | "*") {
                 return;
             }

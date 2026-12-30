@@ -18,6 +18,7 @@
 //! which its RPCs charge and its summary and Top RU read. Plan digest and
 //! RPC/network/CPU measurements are not connected yet; their empty values do
 //! not certify those execution-detail contracts.
+use tidb_sessionctx::StatementClass;
 use crate::session_log::StatementFailure;
 use crate::*;
 use tidb_executor::exec_stmt_observation::{
@@ -978,7 +979,7 @@ impl Session {
                 self.publish_statement_start(sql);
             }
             // Go `ResetContextOfStmt` classifies the statement an EXECUTE runs.
-            self.routed_statement_kind = Some(crate::classify::statement_kind_of(self.execute_target(stmt)));
+            self.routed_statement_class = Some(crate::classify::statement_class_of(self.execute_target(stmt)));
         }
         self.routed_statement_observation_depth += 1;
     }
@@ -1012,7 +1013,7 @@ impl Session {
         if self.routed_statement_observation_depth == 0 {
             // Go `ResetContextOfStmt`: after SET, DDL or transaction control
             // the next `ROW_COUNT()` reads 0 (captured: after SET).
-            if self.routed_statement_kind.take() == Some(crate::classify::StatementKind::Other)
+            if self.routed_statement_class.take().is_some_and(|class| !class.is_dml() && class != StatementClass::Select)
                 && !self.vars.in_set_session_states_stmt
             {
                 self.vars.prev_row_count = 0;
@@ -1279,7 +1280,7 @@ impl Session {
         if prepared {
             return sql;
         }
-        tidb_parser::normalize(&sql, tidb_parser::RedactMode::Enabled)
+        tidb_parser::normalize(&sql, tidb_parser::RedactionMode::Enabled)
     }
 
     /// Go `executor.FormatSQL`.

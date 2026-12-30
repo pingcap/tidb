@@ -1790,7 +1790,7 @@ fn cast_to_time_value_in(
     let dst_transition = |clock: &str| {
         EvalError::Conversion(
             tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION
-                .fast_gen_by_args(&[clock.into(), ctx.time_zone().dag_zone().0.into()]),
+                .fast_gen_by_args(&[clock.into(), ctx.time_zone().zone().0.into()]),
         )
     };
     let parsed = parse_time_by_source(v, &s, kind, fsp, ctx.type_flags(), &ctx.time_zone());
@@ -1977,7 +1977,7 @@ fn cast_time_as_time(
     if adjusted {
         ctx.append_go_warning(
             &tidb_datatype::types_errors::ERR_TIMESTAMP_IN_DST_TRANSITION,
-            &format!("Timestamp is not valid, since it is in Daylight Saving Time transition '{:?}' for time zone '{}'", value.core_time(), zone.dag_zone().0),
+            &format!("Timestamp is not valid, since it is in Daylight Saving Time transition '{:?}' for time zone '{}'", value.core_time(), zone.zone().0),
         );
     }
     let time = match fsp {

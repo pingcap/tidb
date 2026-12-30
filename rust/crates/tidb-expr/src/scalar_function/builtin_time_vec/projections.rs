@@ -5,23 +5,11 @@
 use super::super::{vec_eval, ScalarFunction};
 use super::week::invalid_date;
 use crate::arg_eval_type::{eval_string_bytes, eval_time};
-use crate::expression::Expression;
 use crate::{Columns, EvalError};
 use std::borrow::Cow;
 use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{Datum, EvalType, MySqlDuration, Time, TimeType, TimestampInterval};
 use tidb_proto::tipb::ScalarFuncSig;
-
-fn literal_string(expression: &Expression) -> Option<Option<&[u8]>> {
-    let Expression::Constant(constant) = expression else {
-        return None;
-    };
-    match constant.literal_value()? {
-        value @ (Datum::String(_) | Datum::Bytes(_)) => Some(Some(value.go_bytes())),
-        Datum::Null => Some(None),
-        _ => None,
-    }
-}
 
 fn interval(unit: &[u8]) -> Option<TimestampInterval> {
     use TimestampInterval::*;
@@ -126,7 +114,7 @@ pub(super) fn difference(
             |left, right| write_difference::<false>(ctx, input, result, left, right, None, None),
         );
     }
-    let literal = literal_string(&function.args[0]);
+    let literal = function.args[0].literal_string();
     let units = if literal.is_none() {
         Some(vec_eval::read_argument(
             &function.args[0],
@@ -299,7 +287,7 @@ pub(super) fn format(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     let dates = vec_eval::read_argument(&function.args[0], EvalType::Datetime, ctx, input)?;
-    let literal = literal_string(&function.args[1]).map(|layout| layout.map(utf8_layout));
+    let literal = function.args[1].literal_string().map(|layout| layout.map(utf8_layout));
     let layouts = if literal.is_none() {
         Some(vec_eval::read_argument(
             &function.args[1],
@@ -406,7 +394,7 @@ mod tests {
             .map(|(index, field)| {
                 let mut column = ExpressionColumn::new(index as i64 + 1, field);
                 column.index = index as i64;
-                Expression::Column(column)
+                crate::expression::Expression::Column(column)
             })
             .collect();
         let expr = new_function_base(&NoColumns, "timestampdiff", integer.clone(), args).unwrap();

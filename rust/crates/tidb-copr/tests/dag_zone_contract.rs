@@ -43,7 +43,7 @@
 //!
 //! Every stamper is pinned through this one function so the two cannot drift:
 //! a site that stopped deriving its pair from
-//! `SessionTimeZone::dag_zone` fails here whichever site it was.
+//! `SessionTimeZone::zone` fails here whichever site it was.
 
 use tidb_datatype::SessionTimeZone;
 

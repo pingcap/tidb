@@ -42,7 +42,7 @@ const DEFAULT_DIST_SQL_SCAN_CONCURRENCY: u64 =
 
 use tidb_variable::mem_quota::StatementMemory;
 use tidb_vardef::OomAction;
-use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, push_down_flags, PushDownFlagsInput, StatementKind};
+use tidb_stmtctx::statement_pushdown::{init_from_pb_flags, push_down_flags, PushDownFlagsInput};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_spill_storage::SpillStorage;
 
@@ -87,38 +87,7 @@ pub type SessionPrivilegeCheck =
 
 use tidb_variable::MdlRelatedTableRecorder;
 
-/// Which of Go's mutually exclusive `StatementContext` statement-kind
-/// booleans this statement sets (`InInsertStmt`, `InUpdateStmt`/
-/// `InDeleteStmt`, `InSelectStmt`, `InLoadDataStmt`).
-///
-/// Go keeps four independent flags and `PushDownFlags` reads them in a fixed
-/// precedence; `ResetContextOfStmt` only ever sets one, so one value says the
-/// same thing without the unreachable combinations.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatementClass {
-    /// A statement whose `ResetContextOfStmt` arm sets no kind flag -- `SHOW`,
-    /// `SET`, DDL, and the `default` arm.
-    #[default]
-    Other,
-    /// `*ast.InsertStmt`, including `INSERT ... SELECT` and `REPLACE`.
-    Insert,
-    /// `*ast.UpdateStmt`.
-    Update,
-    /// `*ast.DeleteStmt`: shares UPDATE's TiKV bit, but not all type flags.
-    Delete,
-    /// `*ast.SelectStmt` and `*ast.SetOprStmt`.
-    Select,
-    /// `*ast.LoadDataStmt`.
-    LoadData,
-}
-
-impl StatementClass {
-    /// Go `InInsertStmt || InUpdateStmt || InDeleteStmt`.
-    #[must_use]
-    pub fn is_dml(self) -> bool {
-        matches!(self, Self::Insert | Self::Update | Self::Delete)
-    }
-}
+pub use tidb_stmtctx::statement_pushdown::StatementClass;
 
 /// Go `retryInfoAutoIDs`: the ids the statement's attempts gave their rows,
 /// in order, and how far the running attempt has read them.
@@ -4969,12 +4938,7 @@ impl StmtContext {
         push_down_flags(PushDownFlagsInput {
             type_flags,
             err_levels,
-            statement_kind: match self.statement_class {
-                StatementClass::Insert => StatementKind::Insert,
-                StatementClass::Update | StatementClass::Delete => StatementKind::UpdateOrDelete,
-                StatementClass::Select => StatementKind::Select,
-                StatementClass::Other | StatementClass::LoadData => StatementKind::None,
-            },
+            statement_class: self.statement_class,
             in_load_data_stmt: self.statement_class == StatementClass::LoadData,
             in_restricted_sql: self.in_restricted_sql,
             enable_tikv_short_circuit_expression: self.vars.enable_tikv_short_circuit_expression,
@@ -7295,12 +7259,7 @@ impl StmtContext {
     #[must_use]
     pub fn init_from_pb_flag_and_tz(mut self, flags: u64, time_zone: tidb_datatype::SessionTimeZone) -> Self {
         let statement = init_from_pb_flags(flags, LevelMap::strict());
-        self.statement_class = match statement.statement_kind() {
-            StatementKind::Insert => StatementClass::Insert,
-            StatementKind::UpdateOrDelete => StatementClass::Delete,
-            StatementKind::Select => StatementClass::Select,
-            StatementKind::None => StatementClass::Other,
-        };
+        self.statement_class = statement.statement_class();
         self.division_by_zero = statement.err_levels[ErrGroup::DividedByZero];
         self.truncate = if statement.type_flags.ignore_truncate_err() {
             Level::Ignore

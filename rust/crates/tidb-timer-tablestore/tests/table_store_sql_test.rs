@@ -43,7 +43,7 @@ use tidb_timer::timer::{
 };
 use tidb_timer::Result;
 use tidb_timer::TimerError;
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 
 /// Go `strings.Count(sql, "%?")`.
 fn count_placeholders(sql: &str) -> usize {
@@ -846,8 +846,8 @@ impl SessionContext for MockSession {
         *self.index_merge.lock().unwrap() = enable;
     }
 
-    fn location(&self) -> TimeZone {
-        TimeZone::Named(tidb_go_zoneinfo::Location::UTC)
+    fn location(&self) -> SessionTimeZone {
+        SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
     }
 
     fn get_global_system_var(&self, _name: &str) -> Result<String> {
@@ -904,7 +904,7 @@ impl SessionContext for RoutedSessionContext {
         self.exec.set_enable_index_merge(enable);
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         self.exec.location()
     }
 

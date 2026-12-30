@@ -129,7 +129,7 @@ use tidb_mysql::privilege::PrivilegeType;
 use tidb_parser::auth::RoleIdentity;
 use tidb_context::{PlanCacheTracker, SqlWarn, WarnAppender, WarnErr, WarnHandler};
 use tidb_mathutil::MysqlRng;
-use tidb_timeutil::{zone_name, TimeZone};
+use tidb_timeutil::{zone_name, SessionTimeZone};
 use tidb_vardef::defaults::DEF_BLOCK_ENCRYPTION_MODE;
 
 use tidb_exprctx::{
@@ -464,7 +464,7 @@ impl EvalContext {
 
     /// Go `Location`.
     #[must_use]
-    pub fn location(&self) -> TimeZone {
+    pub fn location(&self) -> SessionTimeZone {
         self.vars().location()
     }
 
@@ -644,7 +644,7 @@ impl StaticConvertibleEvalContext for EvalContext {
         EvalContext::type_flags(self)
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         EvalContext::location(self)
     }
 
@@ -1255,7 +1255,7 @@ mod tests {
     }
 
     impl SessionVarsSnapshot for MockSessionVars {
-        fn location(&self) -> TimeZone {
+        fn location(&self) -> SessionTimeZone {
             SessionVarsSnapshot::location(&*self.systems.lock().unwrap())
         }
         fn sql_mode(&self) -> SqlMode {
@@ -1656,8 +1656,8 @@ mod tests {
         assert_eq!(eval_ctx.location(), vars.location());
         assert_eq!(
             eval_ctx.location(),
-            TimeZone::Fixed {
-                name: String::new(),
+            SessionTimeZone::Fixed {
+                name: "".into(),
                 offset_secs: 11 * 3600,
             }
         );

@@ -28,7 +28,7 @@ use std::sync::Arc;
 use tidb_datatype::{Datum, DatumRow as _, Time};
 use tidb_kv::INTERNAL_TIMER;
 use tidb_sqlescape::SqlArg;
-use tidb_timeutil::{parse_time_zone, system_location, TimeZone};
+use tidb_timeutil::{parse_time_zone, system_location, SessionTimeZone};
 
 use tidb_timer::error::{Result, TimerError};
 use tidb_timer::go_time::GoTime;
@@ -51,7 +51,7 @@ use super::sql::{
 };
 
 /// Go `types.Time.GoTime(loc)`: a stored wall clock resolved in `location`.
-pub fn mysql_time_to_go(time: Time, location: &TimeZone) -> GoTime {
+pub fn mysql_time_to_go(time: Time, location: &SessionTimeZone) -> GoTime {
     let core = time.core_time();
     GoTime::date(
         core.year(),
@@ -88,7 +88,7 @@ pub trait SessionContext: tidb_syssession::SessionContext {
     /// Go `sessVars.SetEnableIndexMerge(v)`.
     fn set_enable_index_merge(&self, enable: bool);
     /// Go `sessVars.Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
     /// Go `sessVars.GetGlobalSystemVar(ctx, name)`.
     fn get_global_system_var(&self, name: &str) -> Result<String>;
 }

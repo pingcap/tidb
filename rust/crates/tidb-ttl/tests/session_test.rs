@@ -49,7 +49,7 @@ use tidb_goruntime::sync::Mutex;
 
 
 use tidb_sqlkiller::{KillSignal, SqlKiller};
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 
 use tidb_ttl::session::{
     Session, SessionContext, SessionError, TtlSession, TxnMode,
@@ -64,7 +64,7 @@ struct MockContext {
     statement_job_ids: Mutex<Vec<String>>,
     /// SQL text that must fail, with the error it fails with.
     fail_on: Option<(String, String)>,
-    session_time_zone: Option<TimeZone>,
+    session_time_zone: Option<SessionTimeZone>,
     global_time_zone_var: String,
     session_time_zone_var: String,
     killer: SqlKiller,
@@ -95,7 +95,7 @@ impl MockContext {
 }
 
 /// `Asia/Shanghai`, resolved the way `GlobalTimeZone` resolves it.
-fn shanghai() -> TimeZone {
+fn shanghai() -> SessionTimeZone {
     tidb_timeutil::parse_time_zone("Asia/Shanghai").unwrap()
 }
 
@@ -126,13 +126,13 @@ impl SessionContext for MockContext {
         Ok(self.session_time_zone_var.clone())
     }
 
-    fn time_zone(&self) -> Option<TimeZone> {
+    fn time_zone(&self) -> Option<SessionTimeZone> {
         self.session_time_zone.clone()
     }
 
-    fn location(&self) -> TimeZone {
-        self.session_time_zone.clone().unwrap_or(TimeZone::Fixed {
-            name: String::new(),
+    fn location(&self) -> SessionTimeZone {
+        self.session_time_zone.clone().unwrap_or(SessionTimeZone::Fixed {
+            name: "".into(),
             offset_secs: 0,
         })
     }
@@ -342,8 +342,8 @@ fn test_session_global_time_zone() {
     let se = TtlSession::new(sctx, Box::new(|| {}));
     assert_eq!(
         se.global_time_zone(&tidb_gocontext::Context::background()).unwrap(),
-        TimeZone::Fixed {
-            name: String::new(),
+        SessionTimeZone::Fixed {
+            name: "".into(),
             offset_secs: 2 * 3600,
         }
     );

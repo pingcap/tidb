@@ -299,7 +299,7 @@ impl Manager {
             Err(error) => return log_error("delete system table failed", error.to_string()),
         };
         // Go `time.Now().Add(-expiredDuration)`: a local-zone time.
-        let expired_time = tidb_timer::go_time::GoTime::from_instant(expired_time, &tidb_timeutil::TimeZone::Local);
+        let expired_time = tidb_timer::go_time::GoTime::from_instant(expired_time, &tidb_timeutil::SessionTimeZone::Local);
         let mut generator = match tidb_ttl::sql_builder::ScanQueryGenerator::new(&tb, &expired_time, &[], &[]) {
             Ok(generator) => generator,
             Err(error) => return log_error("delete system table failed", error.to_string()),

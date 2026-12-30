@@ -94,20 +94,29 @@ impl SessionTimeZone {
     /// A named zone's offset is a property of the INSTANT (daylight saving),
     /// so Go takes it at `time.Now()` and so does this.
     #[must_use]
-    pub fn dag_zone(&self) -> (String, i64) {
+    pub fn zone(&self) -> (String, i64) {
         let name = match self {
-            Self::Local => "System".to_owned(),
             // Go's `SystemLocation()` keeps its own name, which `Zone`
             // rewrites from `"Local"` to `"System"`; every other fixed zone
             // this session builds is the anonymous offset one.
+            Self::Local => "System".to_owned(),
             Self::Fixed { name, .. } if name.starts_with(['+', '-']) => String::new(),
-            Self::Fixed { name, .. } => name.to_string(),
-            Self::Named(zone) => zone.name().to_owned(),
+            zone => zone.name().to_owned(),
         };
         (name, self.offset_now())
     }
 
-    /// Seconds east of UTC at this moment ([`Self::dag_zone`]'s offset).
+    /// Go `Location.String`: the zone's name, `Local` for the process's own.
+    #[must_use]
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Local => "Local",
+            Self::Fixed { name, .. } => name,
+            Self::Named(zone) => zone.name(),
+        }
+    }
+
+    /// Seconds east of UTC at this moment ([`Self::zone`]'s offset).
     #[must_use]
     pub fn offset_now(&self) -> i64 {
         i64::from(match self {

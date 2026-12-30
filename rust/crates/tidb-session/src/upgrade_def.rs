@@ -909,7 +909,7 @@ fn update_bind_info(rows: &[Vec<Datum>], bind_map: &mut Vec<(String, BindInfo)>)
         let stmt = tidb_parser::parse(&bind)
             .map_err(|error| format!("updateBindInfo error: {}", error.message))?;
         let restored = tidb_parser::util_parser::restore_with_default_db(&stmt, &db, &bind);
-        let origin_with_db = tidb_parser::normalize(&restored, tidb_parser::RedactMode::Enabled);
+        let origin_with_db = tidb_parser::normalize(&restored, tidb_parser::RedactionMode::Enabled);
         if bind_map.iter().any(|(original, _)| *original == origin_with_db) {
             // The results are sorted in descending order of time.
             // And in the following cases, duplicate originWithDB may occur

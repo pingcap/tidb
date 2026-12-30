@@ -279,7 +279,7 @@ struct ProcessEntry {
     snapshot_ts: u64,
     resource_group_name: String,
     session_alias: String,
-    redact_sql: tidb_parser::RedactMode,
+    redact_sql: tidb_parser::RedactionMode,
     affected_rows: u64,
     oom_alarm_variables_info: OOMAlarmVariablesInfo,
     kill: Option<Arc<dyn ProcessKillTarget>>,
@@ -888,7 +888,7 @@ impl ProcessRegistry {
             snapshot_ts: 0,
             resource_group_name: "default".to_owned(),
             session_alias: String::new(),
-            redact_sql: tidb_parser::RedactMode::Disabled,
+            redact_sql: tidb_parser::RedactionMode::Disabled,
             affected_rows: 0,
             oom_alarm_variables_info: OOMAlarmVariablesInfo::default(),
             kill,
@@ -974,7 +974,7 @@ impl ProcessRegistry {
         cur_txn_start_ts: u64,
         resource_group_name: String,
         session_alias: String,
-        redact_sql: tidb_parser::RedactMode,
+        redact_sql: tidb_parser::RedactionMode,
         oom_alarm_variables_info: OOMAlarmVariablesInfo,
     ) {
         self.with_entry(id, |entry| {
@@ -1691,7 +1691,7 @@ impl ProcessGuard {
         cur_txn_start_ts: u64,
         resource_group_name: &str,
         session_alias: &str,
-        redact_sql: tidb_parser::RedactMode,
+        redact_sql: tidb_parser::RedactionMode,
         oom_alarm_variables_info: OOMAlarmVariablesInfo,
     ) {
         let mut entry = self

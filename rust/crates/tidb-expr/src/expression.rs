@@ -636,6 +636,20 @@ pub fn eval_expr<T>(
 }
 
 impl Expression {
+    /// A string literal's bytes, `Some(None)` for a NULL literal; `None` for
+    /// everything whose value has to be evaluated.
+    pub(crate) fn literal_string(&self) -> Option<Option<&[u8]>> {
+        let Self::Constant(constant) = self else {
+            return None;
+        };
+        match constant.literal_value()? {
+            Datum::String(value) => Some(Some(value.bytes())),
+            Datum::Bytes(value) => Some(Some(value)),
+            Datum::Null => Some(None),
+            _ => None,
+        }
+    }
+
     /// The expression's own result type, for the places where Go changes it
     /// in place (`expr.GetType(ctx).AddFlag(...)`).
     pub fn ret_type_mut(&mut self) -> Option<&mut FieldType> {

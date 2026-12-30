@@ -3,7 +3,7 @@
 //! Go `builtin_json_vec.go`: typed document, path, and value columns.
 
 use super::{vec_eval, ScalarFunction};
-use crate::builtin_ext::json::{binary_json_error, contains_path_mode, json_unquote_quoted_content, literal_root_path, literal_string, parse_json_path};
+use crate::builtin_ext::json::{binary_json_error, contains_path_mode, json_unquote_quoted_content, literal_root_path, parse_json_path};
 use crate::{Columns, EvalError, JsonError};
 use std::collections::{hash_map::Entry, HashMap};
 use tidb_chunk::{
@@ -419,45 +419,6 @@ fn append_key_array(
     output.append_sized(size, |cell| array.write_cell(cell));
 }
 
-enum PredicateString<'a> {
-    Literal(Option<&'a [u8]>),
-    Column(vec_eval::ReadArgument<'a>),
-}
-
-impl<'a> PredicateString<'a> {
-    fn read(
-        arg: &'a crate::expression::Expression,
-        ctx: &dyn Columns,
-        input: &'a Chunk,
-    ) -> Result<Self, EvalError> {
-        if let Some(literal) = literal_string(arg) {
-            return Ok(Self::Literal(literal));
-        }
-        vec_eval::read_argument(arg, EvalType::String, ctx, input).map(Self::Column)
-    }
-
-    fn cells(&self) -> PredicateStringCells<'_> {
-        match self {
-            Self::Literal(value) => PredicateStringCells::Literal(*value),
-            Self::Column(column) => PredicateStringCells::Column(column.cells()),
-        }
-    }
-}
-
-enum PredicateStringCells<'a> {
-    Literal(Option<&'a [u8]>),
-    Column(vec_eval::ReadArgumentCells<'a>),
-}
-
-impl PredicateStringCells<'_> {
-    fn bytes(&self, row: usize) -> Option<&[u8]> {
-        match self {
-            Self::Literal(value) => *value,
-            Self::Column(column) => column.bytes(row),
-        }
-    }
-}
-
 fn contains_path(
     function: &ScalarFunction,
     ctx: &dyn Columns,
@@ -465,12 +426,12 @@ fn contains_path(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     let source = vec_eval::read_argument(&function.args[0], EvalType::Json, ctx, input)?;
-    let mode = PredicateString::read(&function.args[1], ctx, input)?;
+    let mode = vec_eval::StringArgument::read(&function.args[1], ctx, input)?;
     let args = function.args[2..]
         .iter()
-        .map(|arg| PredicateString::read(arg, ctx, input))
+        .map(|arg| vec_eval::StringArgument::read(arg, ctx, input))
         .collect::<Result<Vec<_>, _>>()?;
-    let paths = args.iter().map(PredicateString::cells).collect::<Vec<_>>();
+    let paths = args.iter().map(vec_eval::StringArgument::cells).collect::<Vec<_>>();
     let mut constant_paths = vec![None; paths.len()];
     let (column, selection) = source.source();
     let document = column.raw_cells();
@@ -482,12 +443,12 @@ fn contains_path(
     result.resize_int64(rows, false);
     merge_selected_nulls(column, selection, result);
     let literal_mode = match &mode {
-        PredicateString::Literal(None) => {
+        vec_eval::StringArgument::Literal(None) => {
             result.resize_int64(rows, true);
             return Ok(());
         }
-        PredicateString::Literal(Some(mode)) => Some(contains_path_mode(mode)),
-        PredicateString::Column(mode) => {
+        vec_eval::StringArgument::Literal(Some(mode)) => Some(contains_path_mode(mode)),
+        vec_eval::StringArgument::Rows(mode) => {
             let (column, selection) = mode.source();
             merge_selected_nulls(column, selection, result);
             None
@@ -513,13 +474,13 @@ fn contains_path(
                     break;
                 };
                 let path = match arg {
-                    PredicateStringCells::Literal(_) => {
+                    vec_eval::StringCells::Literal(_) => {
                         if constant_path.is_none() {
                             *constant_path = Some(parse_json_path(bytes)?);
                         }
                         constant_path.as_ref().expect("parsed literal path")
                     }
-                    PredicateStringCells::Column(_) => {
+                    vec_eval::StringCells::Rows(_) => {
                         cached_previous_path(&mut parsed, &mut previous, bytes, false)?
                     }
                 };

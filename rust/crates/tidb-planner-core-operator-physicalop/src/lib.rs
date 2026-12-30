@@ -1127,19 +1127,6 @@ pub struct PhysicalLimit {
     pub prefix_len: usize,
 }
 
-/// Redaction modes used by Go physical Limit and TopN explain rendering.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RedactMode {
-    /// `errors.RedactLogDisable`: render actual values.
-    Disable,
-    /// `errors.RedactLogMarker`: wrap values in redaction markers.
-    Marker,
-    /// `errors.RedactLogEnable`: replace values with `?`.
-    Enable,
-    /// An unrecognized mode; Go emits no value portion.
-    Other,
-}
-
 impl PhysicalLimit {
     fn explained_column(&self, unique_id: i64) -> &str {
         self.base
@@ -1159,7 +1146,7 @@ impl PhysicalLimit {
     /// Go `PhysicalLimit.ExplainInfo`, rendered from this wired operator's
     /// typed partition and prefix-column identities.
     #[must_use]
-    pub fn explain_info(&self, redact: RedactMode) -> String {
+    pub fn explain_info(&self, redact: tidb_expr::explain::RedactionMode) -> String {
         let mut result = String::new();
         if !self.partition_by.is_empty() {
             result.push_str("partition by ");
@@ -1172,7 +1159,7 @@ impl PhysicalLimit {
             result.push_str(", ");
         }
         match redact {
-            RedactMode::Disable => {
+            tidb_expr::explain::RedactionMode::Disabled => {
                 result.push_str(&format!("offset:{}, count:{}", self.offset, self.count));
                 if let Some(prefix_col) = self.prefix_col {
                     result.push_str(&format!(
@@ -1182,7 +1169,7 @@ impl PhysicalLimit {
                     ));
                 }
             }
-            RedactMode::Marker => {
+            tidb_expr::explain::RedactionMode::Marker => {
                 result.push_str(&format!("offset:‹{}›, count:‹{}›", self.offset, self.count));
                 if let Some(prefix_col) = self.prefix_col {
                     result.push_str(&format!(
@@ -1192,13 +1179,12 @@ impl PhysicalLimit {
                     ));
                 }
             }
-            RedactMode::Enable => {
+            tidb_expr::explain::RedactionMode::Enabled => {
                 result.push_str("offset:?, count:?");
                 if self.prefix_col.is_some() {
                     result.push_str(", prefix_col:?, prefix_len:?");
                 }
             }
-            RedactMode::Other => {}
         }
         result
     }

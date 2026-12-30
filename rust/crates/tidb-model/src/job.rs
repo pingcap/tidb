@@ -17,6 +17,7 @@
 //! payloads use the shared `tidb-error` compatible envelope, while tracing
 //! metadata retains its typed string/base64/uint64 source contract.
 
+use tidb_datatype::SessionTimeZone;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 use tidb_goruntime::sync::Mutex;
@@ -267,43 +268,6 @@ pub struct JobMeta {
     pub priority: i64,
 }
 
-/// A resolved Go `time.Location` shape. Named IANA zones and explicit fixed
-/// offsets remain distinct because the latter retains the caller's name.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResolvedTimeZone {
-    /// Go's mutable process-local location.
-    Local,
-    /// A named IANA time zone loaded from the time-zone database.
-    Named(tidb_go_zoneinfo::Location),
-    /// A fixed offset retaining the source-provided zone name.
-    Fixed {
-        /// Caller-provided fixed-zone name.
-        name: GoString,
-        /// Offset in seconds east of UTC.
-        offset_seconds: i64,
-    },
-}
-
-impl ResolvedTimeZone {
-    /// Returns the stable source-visible location name.
-    pub fn name(&self) -> String {
-        match self {
-            Self::Local => "Local".to_owned(),
-            Self::Named(zone) => zone.name().to_owned(),
-            Self::Fixed { name, .. } => name.to_utf8_lossy_go(),
-        }
-    }
-
-    /// Returns the exact source-visible location-name bytes.
-    pub fn name_bytes(&self) -> &[u8] {
-        match self {
-            Self::Local => b"Local",
-            Self::Named(zone) => zone.name().as_bytes(),
-            Self::Fixed { name, .. } => name.as_bytes(),
-        }
-    }
-}
-
 /// Go `TimeZoneLocation`. The lazily initialized location cache is not
 /// serialized and, like Go's mutex-protected pointer, remains stable even if
 /// the public name/offset fields are modified after the first lookup.
@@ -316,7 +280,7 @@ pub struct TimeZoneLocation {
     #[serde(rename = "offset", default)]
     pub offset: i64,
     #[serde(skip)]
-    pub(crate) location: OnceLock<GoShared<ResolvedTimeZone>>,
+    pub(crate) location: OnceLock<GoShared<SessionTimeZone>>,
 }
 
 /// Go `tracing.TraceInfo`: persisted SQL tracing identity carried by a DDL job.
@@ -581,14 +545,14 @@ impl TimeZoneLocation {
     }
 
     /// Go `GetLocation`.
-    pub fn get_location(&self) -> Result<GoShared<ResolvedTimeZone>, String> {
+    pub fn get_location(&self) -> Result<GoShared<SessionTimeZone>, String> {
         if let Some(location) = self.location.get() {
             return Ok(location.clone());
         }
         let resolved = if self.offset != 0 {
-            Ok(ResolvedTimeZone::Fixed {
-                name: self.name.clone(),
-                offset_seconds: self.offset,
+            Ok(SessionTimeZone::Fixed {
+                name: self.name.to_utf8_lossy_go().into(),
+                offset_secs: self.offset as i32,
             })
         } else {
             let canonical = self
@@ -596,7 +560,7 @@ impl TimeZoneLocation {
                 .as_utf8()
                 .map_err(|_| format!("unknown time zone {}", self.name))?;
             if canonical == "Local" {
-                Ok(ResolvedTimeZone::Local)
+                Ok(SessionTimeZone::Local)
             } else {
                 let canonical = if canonical.is_empty() {
                     "UTC"
@@ -605,7 +569,7 @@ impl TimeZoneLocation {
                 };
                 canonical
                     .parse::<tidb_go_zoneinfo::Location>()
-                    .map(ResolvedTimeZone::Named)
+                    .map(SessionTimeZone::Named)
                     .map_err(|_| format!("unknown time zone {canonical}"))
             }
         }?;

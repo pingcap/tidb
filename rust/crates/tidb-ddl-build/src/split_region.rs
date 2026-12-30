@@ -94,8 +94,7 @@ pub fn normalize_split_policy(
                 ]),
         ));
     }
-    let loc = tidb_timeutil::TimeZone::from(location.clone());
-    let expr_ctx = split_policy_expr_ctx(&loc);
+    let expr_ctx = split_policy_expr_ctx(location);
     let policy = RegionSplitPolicy {
         lower: tidb_goruntime::go_runtime::GoSharedSlice::from_vec(normalize_split_policy_bounds(
             &expr_ctx, location, lower, &bound_cols, table_level,
@@ -104,7 +103,7 @@ pub fn normalize_split_policy(
             &expr_ctx, location, upper, &bound_cols, table_level,
         )?),
         regions,
-        time_zone: tidb_timeutil::zone_name(&loc),
+        time_zone: tidb_timeutil::zone_name(location),
     };
     Ok((index_name, policy))
 }
@@ -172,7 +171,7 @@ pub fn parse_values_to_datums(
     values: &[String],
     cols: &[tidb_model::GoShared<tidb_model::ColumnInfo>],
 ) -> Result<Vec<tidb_datatype::Datum>, MysqlError> {
-    let expr_ctx = split_policy_expr_ctx(&tidb_timeutil::TimeZone::from(location.clone()));
+    let expr_ctx = split_policy_expr_ctx(location);
     let convert = cols.len() == values.len();
     values
         .iter()
@@ -221,7 +220,7 @@ pub fn check_split_policy_bounds_not_null(
 /// Go `splitPolicyExprCtx`: deterministic defaults in the policy's zone,
 /// independent of the applying session, under Go's strict flags with
 /// one-shot SPLIT's negative-to-unsigned conversion.
-fn split_policy_expr_ctx(loc: &tidb_timeutil::TimeZone) -> tidb_exprstatic::EvalContext {
+fn split_policy_expr_ctx(loc: &tidb_timeutil::SessionTimeZone) -> tidb_exprstatic::EvalContext {
     tidb_exprstatic::EvalContext::new([
         tidb_exprstatic::evalctx::with_location(loc.clone()),
         tidb_exprstatic::evalctx::with_type_flags(

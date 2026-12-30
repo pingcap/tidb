@@ -14,7 +14,8 @@
 
 //! Behavioral tests retained from the Go source inventory.
 
-use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalLimit, RedactMode};
+use tidb_planner_core_operator_physicalop::{BasePhysicalPlan, PhysicalLimit};
+use tidb_expr::explain::RedactionMode;
 
 fn limit(offset: u64, count: u64) -> PhysicalLimit {
     PhysicalLimit {
@@ -48,25 +49,25 @@ fn redact_explain_limit_rows_track_marker_and_on_modes() {
     // MARKER arm — redact_test.go:53-58 (tidb_redact_log=MARKER set at :42).
     let root = limit(10, 10);
     assert_eq!(
-        root.explain_info(RedactMode::Marker),
+        root.explain_info(RedactionMode::Marker),
         "offset:‹10›, count:‹10›",
         "root Limit row under MARKER (redact_test.go:55)"
     );
     let cop = limit(0, 20);
     assert_eq!(
-        cop.explain_info(RedactMode::Marker),
+        cop.explain_info(RedactionMode::Marker),
         "offset:‹0›, count:‹20›",
         "cop Limit row under MARKER (redact_test.go:57)"
     );
 
     // ON arm — redact_test.go:126-131 (tidb_redact_log=ON set at :115).
     assert_eq!(
-        root.explain_info(RedactMode::Enable),
+        root.explain_info(RedactionMode::Enabled),
         "offset:?, count:?",
         "root Limit row under ON (redact_test.go:128)"
     );
     assert_eq!(
-        cop.explain_info(RedactMode::Enable),
+        cop.explain_info(RedactionMode::Enabled),
         "offset:?, count:?",
         "cop Limit row under ON (redact_test.go:130)"
     );

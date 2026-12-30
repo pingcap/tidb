@@ -542,23 +542,12 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
 
     /// Go `SessionVars.EnableRedactLog`, one of `OFF`, `ON` and `MARKER`.
     fn redact_log_mode(&self) -> &'static str {
-        let mode = self.session_vars().enable_redact_log();
-        if mode.eq_ignore_ascii_case("ON") {
-            "ON"
-        } else if mode.eq_ignore_ascii_case("MARKER") {
-            "MARKER"
-        } else {
-            "OFF"
-        }
+        self.redact_mode().as_str()
     }
 
-    /// Go `SessionVars.EnableRedactLog` as the parser's redact mode.
-    fn redact_mode(&self) -> tidb_parser::RedactMode {
-        match self.redact_log_mode() {
-            "ON" => tidb_parser::RedactMode::Enabled,
-            "MARKER" => tidb_parser::RedactMode::Marker,
-            _ => tidb_parser::RedactMode::Disabled,
-        }
+    /// Go `SessionVars.EnableRedactLog` as a mode.
+    fn redact_mode(&self) -> tidb_parser::RedactionMode {
+        tidb_parser::RedactionMode::parse(self.session_vars().enable_redact_log())
     }
 
     /// Go `PlanCacheParamList.String`: the prepared execution's arguments,

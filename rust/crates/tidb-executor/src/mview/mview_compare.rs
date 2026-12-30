@@ -606,6 +606,9 @@ pub trait MviewCompareExec: MvSession {
         mview: &tidb_model::table::MaterializedViewInfo,
         visible: &[ColumnInfo],
     ) -> Result<CompareOutputWriter<Self>, DriverError> {
+        let location = mview.definition_time_zone.get_location().map_err(|error| {
+            annotate(&DriverError::Mysql(tidb_terror::MysqlError::unknown(error)), "compare materialized view: invalid definition timezone")
+        })?;
         let diff_type_column = choose_compare_materialized_view_differ_type_column_name(visible);
         let mut ddl = self.open_system_session_writing(output_schema)?;
         let create = build_compare_materialized_view_output_create_table_sql(&ddl, output_schema, output_table, info, visible, &diff_type_column)?;
@@ -619,10 +622,7 @@ pub trait MviewCompareExec: MvSession {
         };
         // The query rows use the view's definition time zone, TIMESTAMP
         // values included.
-        let zone = [(
-            "time_zone".to_owned(),
-            tidb_ddl::cluster_ddl::materialized_view::definition_time_zone_value(&mview.definition_time_zone),
-        )];
+        let zone = [("time_zone".to_owned(), tidb_timeutil::zone_name(&location.read()))];
         if let Err(error) = set_session_vars(&mut session, &zone) {
             drop_compare_materialized_view_output_table(&mut ddl, output_schema, output_table);
             return Err(annotate(&error, "compare materialized view: invalid definition timezone"));

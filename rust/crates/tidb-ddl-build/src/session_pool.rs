@@ -26,21 +26,6 @@ pub struct ReorgSessionVars {
     pub time_zone: tidb_datatype::SessionTimeZone,
 }
 
-/// Go `TimeZoneLocation.GetLocation` as a session's time zone; `None` when
-/// the zone is unknown.
-#[must_use]
-pub fn session_time_zone(location: &tidb_model::TimeZoneLocation) -> Option<tidb_datatype::SessionTimeZone> {
-    let name = location.name.to_string();
-    if location.offset == 0 {
-        tidb_timeutil::load_location(&name).ok().map(Into::into)
-    } else {
-        Some(tidb_datatype::SessionTimeZone::Fixed {
-            name: name.into(),
-            offset_secs: location.offset as i32,
-        })
-    }
-}
-
 impl ReorgSessionVars {
     /// The job's reorganization variables.
     #[must_use]
@@ -49,8 +34,8 @@ impl ReorgSessionVars {
             .reorg_meta
             .as_ref()
             .and_then(|meta| meta.read().location.clone())
-            .and_then(|location| session_time_zone(&location.read()))
-            .unwrap_or_else(tidb_datatype::SessionTimeZone::utc);
+            .and_then(|location| location.read().get_location().ok())
+            .map_or_else(tidb_datatype::SessionTimeZone::utc, |zone| zone.read().clone());
         let sql_mode = job
             .reorg_meta
             .as_ref()

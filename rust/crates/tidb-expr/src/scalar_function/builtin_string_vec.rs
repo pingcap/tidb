@@ -584,13 +584,13 @@ fn make_set(
     let bits = vec_eval::read_argument(&function.args[0], EvalType::Int, ctx, input)?;
     let mut arguments = Vec::with_capacity((function.args.len() - 1).min(64));
     for (index, arg) in function.args[1..].iter().enumerate() {
-        let argument = StringArgument::read(arg, ctx, input)?;
+        let argument = vec_eval::StringArgument::read(arg, ctx, input)?;
         if index < 64 {
             arguments.push(argument);
         }
     }
     let rows = input.num_rows();
-    if let [StringArgument::Rows(value)] = arguments.as_slice() {
+    if let [vec_eval::StringArgument::Rows(value)] = arguments.as_slice() {
         let (value, value_sel) = value.source();
         let (masks, masks_sel) = bits.source();
         if rows != 0
@@ -610,7 +610,7 @@ fn make_set(
             return Ok(());
         }
     }
-    let cells: Vec<_> = arguments.iter().map(StringArgument::cells).collect();
+    let cells: Vec<_> = arguments.iter().map(vec_eval::StringArgument::cells).collect();
     let bits = bits.cells();
     let bits = bits.fixed::<8>();
     let mask = u64::MAX.checked_shr((64 - cells.len()) as u32).unwrap_or(0);
@@ -663,12 +663,12 @@ fn export_set(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     let bits = vec_eval::read_argument(&function.args[0], EvalType::Int, ctx, input)?;
-    let on = StringArgument::read(&function.args[1], ctx, input)?;
-    let off = StringArgument::read(&function.args[2], ctx, input)?;
+    let on = vec_eval::StringArgument::read(&function.args[1], ctx, input)?;
+    let off = vec_eval::StringArgument::read(&function.args[2], ctx, input)?;
     let separator = function
         .args
         .get(3)
-        .map(|arg| StringArgument::read(arg, ctx, input))
+        .map(|arg| vec_eval::StringArgument::read(arg, ctx, input))
         .transpose()?;
     let count = function
         .args
@@ -678,7 +678,7 @@ fn export_set(
     let bits = bits.cells();
     let bits = bits.fixed::<8>();
     let (on, off) = (on.cells(), off.cells());
-    let separator = separator.as_ref().map(StringArgument::cells);
+    let separator = separator.as_ref().map(vec_eval::StringArgument::cells);
     let count = count.as_ref().map(vec_eval::ReadArgument::cells);
     let count = count.as_ref().map(|cells| cells.fixed::<8>());
     let rows = input.num_rows();
@@ -735,8 +735,8 @@ fn translate<const BINARY: bool>(
     result: &mut Column,
 ) -> Result<(), EvalError> {
     let source = vec_eval::read_argument(&function.args[0], EvalType::String, ctx, input)?;
-    let from = StringArgument::read(&function.args[1], ctx, input)?;
-    let to = StringArgument::read(&function.args[2], ctx, input)?;
+    let from = vec_eval::StringArgument::read(&function.args[1], ctx, input)?;
+    let to = vec_eval::StringArgument::read(&function.args[2], ctx, input)?;
     let rows = input.num_rows();
     let source = source.cells();
     result.reserve_string(rows);
@@ -745,8 +745,8 @@ fn translate<const BINARY: bool>(
         rune_keys: std::collections::HashMap::new(),
     };
     let mut output = Vec::new();
-    if let (StringArgument::Literal(from), StringArgument::Literal(to)) = (&from, &to) {
-        let (Some(from), Some(to)) = (from.as_raw_bytes(), to.as_raw_bytes()) else {
+    if let (vec_eval::StringArgument::Literal(from), vec_eval::StringArgument::Literal(to)) = (&from, &to) {
+        let (Some(from), Some(to)) = (from.as_deref(), to.as_deref()) else {
             result.append_n_nulls(rows);
             return Ok(());
         };
@@ -933,9 +933,9 @@ fn field_string_with(
     result: &mut Column,
     equal: impl Fn(&[u8], &[u8]) -> bool,
 ) -> Result<(), EvalError> {
-    let needle = StringArgument::read(&function.args[0], ctx, input)?;
+    let needle = vec_eval::StringArgument::read(&function.args[0], ctx, input)?;
     let needle_column = match &needle {
-        StringArgument::Rows(arg) if arg.source().1.is_none() => Some(arg.source().0),
+        vec_eval::StringArgument::Rows(arg) if arg.source().1.is_none() => Some(arg.source().0),
         _ => None,
     };
     let needle_has_nulls = needle_column.is_some_and(|column| column.null_count() != 0);
@@ -944,9 +944,9 @@ fn field_string_with(
     result.resize_int64(input.num_rows(), false);
     result.with_fixed_cells_mut(|values, _| values.fill([0; 8]));
     for (index, arg) in function.args.iter().enumerate().skip(1) {
-        let candidate = StringArgument::read(arg, ctx, input)?;
+        let candidate = vec_eval::StringArgument::read(arg, ctx, input)?;
         let index = (index as i64).to_ne_bytes();
-        if let (Some(a), StringArgument::Rows(b)) = (&needle_raw, &candidate) {
+        if let (Some(a), vec_eval::StringArgument::Rows(b)) = (&needle_raw, &candidate) {
             let (b, selection) = b.source();
             if selection.is_none() {
                 let b_has_nulls = b.null_count() != 0;
@@ -1011,8 +1011,8 @@ fn string_search<const BINARY: bool, const CI: bool, const START: bool>(
     input: &Chunk,
     result: &mut Column,
 ) -> Result<(), EvalError> {
-    let first = StringArgument::read(&function.args[0], ctx, input)?;
-    let second = StringArgument::read(&function.args[1], ctx, input)?;
+    let first = vec_eval::StringArgument::read(&function.args[0], ctx, input)?;
+    let second = vec_eval::StringArgument::read(&function.args[1], ctx, input)?;
     let (needle, hay) = if matches!(
         function.pb_code(),
         ScalarFuncSig::Instr | ScalarFuncSig::InstrUtf8
@@ -1041,7 +1041,7 @@ fn string_search<const BINARY: bool, const CI: bool, const START: bool>(
 
     let mut hay_lower = Vec::new();
     if !CI {
-        if let (StringArgument::Rows(needle), StringArgument::Rows(hay)) = (needle, hay) {
+        if let (vec_eval::StringArgument::Rows(needle), vec_eval::StringArgument::Rows(hay)) = (needle, hay) {
             let (needle, needle_sel) = needle.source();
             let (hay, hay_sel) = hay.source();
             if needle_sel.is_none() && hay_sel.is_none() {
@@ -1078,7 +1078,7 @@ fn string_search<const BINARY: bool, const CI: bool, const START: bool>(
 
     let (needle, hay) = (needle.cells(), hay.cells());
     let mut literal_lower = Vec::new();
-    let literal = if let StringCells::Literal(Some(bytes)) = needle {
+    let literal = if let vec_eval::StringCells::Literal(Some(bytes)) = needle {
         let lowered = if CI {
             lowercase_search_bytes(bytes, &mut literal_lower)
         } else {
@@ -1311,7 +1311,7 @@ fn format_number(
     let locale = function
         .args
         .get(2)
-        .map(|arg| StringArgument::read(arg, ctx, input))
+        .map(|arg| vec_eval::StringArgument::read(arg, ctx, input))
         .transpose()?;
     let domain = if crate::wrap_cast::type_of(&function.args[0]).eval_type() == EvalType::Decimal {
         EvalType::Decimal
@@ -1321,7 +1321,7 @@ fn format_number(
     let number = vec_eval::read_argument(&function.args[0], domain, ctx, input)?;
     let (number, precision) = (number.cells(), precision.cells());
     let precision = precision.fixed::<8>();
-    let locale = locale.as_ref().map(StringArgument::cells);
+    let locale = locale.as_ref().map(vec_eval::StringArgument::cells);
     let default_style = tidb_mysql::locale::locale_format_style("en_US").0;
 
     let rows = input.num_rows();
@@ -1362,52 +1362,6 @@ fn format_number(
         output.append(&formatted);
         Ok(true)
     })
-}
-
-enum StringArgument<'a> {
-    Literal(Datum),
-    Rows(vec_eval::ReadArgument<'a>),
-}
-
-impl<'a> StringArgument<'a> {
-    fn read(arg: &Expression, ctx: &dyn Columns, input: &'a Chunk) -> Result<Self, EvalError> {
-        if let Expression::Constant(literal) = arg {
-            if literal.deferred_expr.is_none() && input.num_rows() != 0 {
-                return literal
-                    .eval_typed_as_on_row(ctx, tidb_chunk::row::Row::empty(), EvalType::String)
-                    .map(Self::Literal);
-            }
-        }
-        vec_eval::read_argument(arg, EvalType::String, ctx, input).map(Self::Rows)
-    }
-
-    fn cells(&self) -> StringCells<'_> {
-        match self {
-            Self::Literal(value) => StringCells::Literal(value.as_raw_bytes()),
-            Self::Rows(value) => StringCells::Rows(value.cells()),
-        }
-    }
-}
-
-enum StringCells<'a> {
-    Literal(Option<&'a [u8]>),
-    Rows(vec_eval::ReadArgumentCells<'a>),
-}
-
-impl StringCells<'_> {
-    fn is_null(&self, row: usize) -> bool {
-        match self {
-            Self::Literal(bytes) => bytes.is_none(),
-            Self::Rows(cells) => cells.is_null(row),
-        }
-    }
-
-    fn bytes(&self, row: usize) -> Option<&[u8]> {
-        match self {
-            Self::Literal(bytes) => *bytes,
-            Self::Rows(cells) => cells.bytes(row),
-        }
-    }
 }
 
 struct TranslateTable {

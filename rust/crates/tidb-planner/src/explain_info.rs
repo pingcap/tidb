@@ -26,7 +26,7 @@ use std::fmt::Write as _;
 
 use tidb_expr::column::Column;
 use tidb_expr::explain::{
-    append_physical_column_text, append_physical_expression_text, redaction_mode, ExpressionTextStyle, RedactionMode,
+    append_physical_column_text, append_physical_expression_text, ExpressionTextStyle, RedactionMode,
 };
 use tidb_expr::expr_util::{
     explain_normalized_info, sorted_explain_expression_list_ignore_inlist, sorted_explain_normalized_expression_list,
@@ -43,7 +43,7 @@ use tidb_planner_core_operator_logicalop::window::{BoundType, FrameBound, FrameT
 use tidb_planner_core_operator_physicalop::runtime_filter::RuntimeFilter;
 use tidb_planner_core_operator_physicalop::{
     expand::PhysicalExpand, BasePhysicalPlan, BatchPointGetPlan, PhysicalHashJoin, PhysicalIndexJoin, PhysicalIndexScan,
-    PhysicalMergeJoin, PhysicalPlan, PointGetPlan, PhysicalTableScan, PhysicalTopN, PhysicalWindow, RedactMode,
+    PhysicalMergeJoin, PhysicalPlan, PointGetPlan, PhysicalTableScan, PhysicalTopN, PhysicalWindow,
 };
 use tidb_proto::tipb::{self, columnar_index_info::Index as ColumnarIndex};
 use tidb_ranger::types::Ranges;
@@ -98,12 +98,7 @@ impl OperatorExplainer<'_> {
             }
             PhysicalPlan::TopN(topn) => self.topn_explain_info(topn, &mut out),
             PhysicalPlan::Limit(limit) => {
-                return limit.explain_info(match self.eval_ctx.tidb_redact_log().as_str() {
-                    "OFF" => RedactMode::Disable,
-                    "MARKER" => RedactMode::Marker,
-                    "ON" => RedactMode::Enable,
-                    _ => RedactMode::Other,
-                });
+                return limit.explain_info(self.redaction_mode());
             }
             PhysicalPlan::Window(window) => self.window_explain_info(window, &mut out),
             PhysicalPlan::Expand(expand) => self.expand_explain_info(expand, &mut out),
@@ -252,7 +247,7 @@ impl OperatorExplainer<'_> {
     }
 
     fn redaction_mode(&self) -> RedactionMode {
-        redaction_mode(&self.eval_ctx.tidb_redact_log_ref())
+        RedactionMode::parse(&self.eval_ctx.tidb_redact_log_ref())
     }
 
     /// Go `Expression.ExplainInfo(ctx)`.

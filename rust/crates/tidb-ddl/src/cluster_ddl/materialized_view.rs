@@ -653,11 +653,10 @@ fn init_mview_definition_session(
     info: &tidb_model::table::MaterializedViewInfo,
     db_name: &str,
 ) -> Result<tidb_sessionctx::StmtContext, tidb_terror::MysqlError> {
-    info.definition_time_zone.get_location().map_err(|error| {
+    let location = info.definition_time_zone.get_location().map_err(|error| {
         tidb_terror::MysqlError::unknown(error).annotate("modify column: invalid materialized view definition timezone")
     })?;
-    let time_zone = tidb_ddl_build::session_pool::session_time_zone(&info.definition_time_zone)
-        .unwrap_or_else(tidb_datatype::SessionTimeZone::utc);
+    let time_zone = location.read().clone();
     let div_precision_increment = u32::try_from(info.definition_div_precision_increment).unwrap_or_default();
     Ok(tidb_ddl_build::table_info_build::default_ddl_statement_context()
         .with_ddl_sql_mode(info.definition_sql_mode)
@@ -2078,7 +2077,7 @@ pub fn init_m_view_session(
     if !u64::try_from(mview_info.definition_div_precision_increment).is_ok_and(|value| value <= max_increment) {
         return Err(tidb_terror::MysqlError::unknown("materialized view: invalid maintenance numeric metadata"));
     }
-    mview_info
+    let location = mview_info
         .definition_time_zone
         .get_location()
         .map_err(|error| tidb_terror::MysqlError::unknown(error).annotate("materialized view: invalid definition timezone"))?;
@@ -2093,7 +2092,7 @@ pub fn init_m_view_session(
         .map_err(|error| error.annotate("materialized view: failed to enable materialized view support"))?;
     for (name, value) in [
         ("sql_mode", format_sql_mode(mview_info.definition_sql_mode)),
-        ("time_zone", definition_time_zone_value(&mview_info.definition_time_zone)),
+        ("time_zone", tidb_timeutil::zone_name(&location.read())),
         ("div_precision_increment", mview_info.definition_div_precision_increment.to_string()),
     ] {
         match vars.set_system_var_with_old_state_as_ret(name, value) {
@@ -2251,23 +2250,6 @@ pub fn init_create_materialized_view_build_session(
         &mut (applied.import_threads, applied.import_disk_quota.clone()),
     );
     Ok(CreateMViewBuildSessionRestore { execution, mview, schema_read_only_bypass })
-}
-
-/// Go `TimeZoneLocation.GetLocation` as a `time_zone` value: a fixed offset,
-/// else the zone's name, where an empty name loads as UTC
-/// (`time.LoadLocation("")`).
-pub fn definition_time_zone_value(zone: &tidb_model::TimeZoneLocation) -> String {
-    let name = zone.name.to_string();
-    // Go `GetLocation`: `time.LoadLocation(Name)` without an offset (whose
-    // `String()` is the name, `UTC` for the empty one), else
-    // `time.FixedZone(Name, Offset)`; then `timeutil.ZoneName`.
-    if zone.offset == 0 {
-        return if name.is_empty() { "UTC".to_owned() } else { name };
-    }
-    tidb_timeutil::zone_name(&tidb_timeutil::TimeZone::Fixed {
-        name,
-        offset_secs: i32::try_from(zone.offset).unwrap_or_default(),
-    })
 }
 
 /// Go master `buildCreateMaterializedViewData` by INSERT (Go's non-TiKV

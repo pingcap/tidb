@@ -612,7 +612,7 @@ pub struct Session {
     /// The outer routed statement's kind, for Go `ResetContextOfStmt`'s
     /// `ROW_COUNT()` promotion that a routed statement does not reach
     /// through the executor's own boundary.
-    routed_statement_kind: Option<crate::classify::StatementKind>,
+    routed_statement_class: Option<crate::classify::StatementClass>,
     /// The `PlanCacheStmt.UncacheableReason` of the prepared statement a
     /// routed EXECUTE runs, while it runs.
     routed_uncacheable_reason: Option<String>,
@@ -744,9 +744,9 @@ pub struct Session {
     /// `InInsertStmt` / `InUpdateStmt` / `InDeleteStmt` bits, read by
     /// `ResetContextOfStmt`). It is recorded even for a statement that ends
     /// in an error, because Go's bits survive the failure too.
-    statement_kind: StatementKind,
+    statement_class: StatementClass,
     /// Go `StmtCtx.IsReadOnly` (`core.IsReadOnly`), set beside
-    /// [`Self::statement_kind`] by `ResetContextOfStmt`.
+    /// [`Self::statement_class`] by `ResetContextOfStmt`.
     statement_read_only: bool,
     /// Go `StmtCtx.InSelectStmt` for the running statement, which
     /// `GetMaxKeysRead` reads: a SELECT or set operation, EXPLAIN unwrapped.
@@ -1245,7 +1245,7 @@ impl Session {
             txn_statement_count: Default::default(),
             ctx_exec_details: None,
             routed_statement_observation_depth: 0,
-            routed_statement_kind: None,
+            routed_statement_class: None,
             routed_uncacheable_reason: None,
             previous_summary_statement: None,
             statement_stats: tidb_topsql_stmtstats::create_statement_stats(),
@@ -1285,7 +1285,7 @@ impl Session {
             plan_replayer_load_info: None,
             local_infile_accepted: false,
             set_var_hint_restore: Vec::new(),
-            statement_kind: StatementKind::Other,
+            statement_class: StatementClass::Other,
             statement_read_only: false,
             statement_in_select: false,
             statement_keys_read: Arc::default(),
@@ -1596,7 +1596,7 @@ mod user_table;
 mod variables;
 mod warnings;
 pub(crate) use classify::{
-    statement_kind_of, StatementKind,
+    statement_class_of, StatementClass,
 };
 pub use classify::StmtKind;
 pub use prepared_ast::PreparedAst;
@@ -3323,7 +3323,7 @@ impl Session {
         self.stmt_hints = tidb_hint::StmtHints::default();
         self.hints_from_cached_plan = false;
         self.statement_handles.binding_hints = None;
-        self.statement_kind = StatementKind::Other;
+        self.statement_class = StatementClass::Other;
         self.vars.in_set_session_states_stmt = false;
         *self
             .published_last_insert_id
@@ -4328,7 +4328,7 @@ impl PipelinedDmlDecision {
             bulk_dml_enabled: this.vars.bulk_dml_enabled(),
             config: this.vars.pipelined_dml_config(),
             read_only: this.statement_read_only,
-            in_dml_stmt: this.statement_kind == StatementKind::Dml,
+            in_dml_stmt: this.statement_class.is_dml(),
             batch_dml: (batch_commit || this.vars.batch_insert() || batch_delete)
                 && dml_batch_size > 0
                 && tidb_vardef::ENABLE_BATCH_DML.load(std::sync::atomic::Ordering::SeqCst),

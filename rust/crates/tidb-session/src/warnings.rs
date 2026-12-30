@@ -616,7 +616,7 @@ impl Session {
         self.promote_plan_origin();
         // Go's next `PrevAffectedRows`, from the bits set for `stmt`, which
         // affected nothing.
-        let is_select = crate::classify::statement_kind_of(&stmt) == crate::classify::StatementKind::Select;
+        let is_select = crate::classify::statement_class_of(&stmt) == crate::classify::StatementClass::Select;
         self.vars.prev_row_count = if is_select { -1 } else { 0 };
         Ok(stmt)
     }

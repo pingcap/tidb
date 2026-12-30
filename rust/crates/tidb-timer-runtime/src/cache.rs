@@ -21,7 +21,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
-use tidb_timeutil::{zone, TimeZone};
+use tidb_timeutil::SessionTimeZone;
 
 use tidb_timer::go_time::GoTime;
 use tidb_timer::timer::{SchedEventStatus, TimerRecord};
@@ -43,7 +43,7 @@ pub enum RuntimeProcStatus {
 /// The sentinel Go writes as `time.Date(2999, 1, 1, 0, 0, 0, 0, time.UTC)`:
 /// "far enough in the future that this timer is never up".
 pub fn never_try_trigger_time() -> GoTime {
-    GoTime::date(2999, 1, 1, 0, 0, 0, 0, &TimeZone::Named(tidb_go_zoneinfo::Location::UTC))
+    GoTime::date(2999, 1, 1, 0, 0, 0, 0, &SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC))
 }
 
 /// Go `timerCacheItem`.
@@ -582,15 +582,15 @@ impl Default for TimersCache {
 /// Go `locationChanged`.
 ///
 /// Go short-circuits on `a == b` pointer identity before comparing offsets;
-/// `tidb_timeutil::TimeZone` is a value, so only the offset comparison
+/// `tidb_timeutil::SessionTimeZone` is a value, so only the offset comparison
 /// remains. The upstream test asserts exactly that behavior: two separately
 /// loaded `America/New_York` locations, and two differently named fixed zones
 /// with the same offset, both count as unchanged.
-pub fn location_changed(a: Option<&TimeZone>, b: Option<&TimeZone>) -> bool {
+pub fn location_changed(a: Option<&SessionTimeZone>, b: Option<&SessionTimeZone>) -> bool {
     match (a, b) {
         (None, None) => false,
         (None, Some(_)) | (Some(_), None) => true,
-        (Some(a), Some(b)) => zone(a).1 != zone(b).1,
+        (Some(a), Some(b)) => a.zone().1 != b.zone().1,
     }
 }
 

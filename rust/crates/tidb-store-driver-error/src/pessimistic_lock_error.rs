@@ -443,7 +443,8 @@ mod tests {
     /// for the session's table-name rewrite, and its message is `GetMsg()`.
     #[test]
     fn a_commit_write_conflict_carries_its_arguments_without_the_kv_prefix() {
-        use tidb_kv::driver::transaction_error::{Redaction, WriteConflict};
+        use tidb_kv::driver::transaction_error::{WriteConflict};
+use tidb_mysql::errors::RedactionMode;
 
         // Table 28, handle 20.
         let key = b"t\x80\x00\x00\x00\x00\x00\x00\x1c_r\x80\x00\x00\x00\x00\x00\x00\x14".to_vec();
@@ -456,7 +457,7 @@ mod tests {
                 primary: key,
                 reason: "Optimistic".to_owned(),
             },
-            Redaction::Disabled,
+            RedactionMode::Disabled,
         );
         let error = write_conflict_sql_error(args.clone());
         assert_eq!(error.code, ErrWriteConflict);

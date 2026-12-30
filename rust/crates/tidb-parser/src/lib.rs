@@ -70,10 +70,11 @@ use tidb_ast::{
     PlanReplayerStmt, PlanReplayerTarget, StatsLockStmt, StatsLockTable, Stmt, Visitable, Visitor,
 };
 
+pub use tidb_mysql::errors::RedactionMode;
 #[allow(deprecated)]
 pub use digest::{
     digest_hash, digest_normalized, normalize, normalize_digest, normalize_digest_for_binding,
-    normalize_for_binding, normalize_keep_hint, Digest, RedactMode,
+    normalize_for_binding, normalize_keep_hint, Digest,
 };
 pub use duration::{parse_config_duration, ConfigDurationError};
 pub use select::{parse_hint, HintDiagnostic, HintParseResult};

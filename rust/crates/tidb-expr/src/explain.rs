@@ -45,20 +45,6 @@ pub enum ExpressionTextStyle {
 /// Go's `errors.RedactLog*` value as the expression renderers take it.
 pub use tidb_mysql::errors::RedactionMode;
 
-/// The statement's snapshot of Go `SessionVars.EnableRedactLog` (`OFF`, `ON` or `MARKER`) as the
-/// `redact` argument of `StringWithCtx`: `ON` replaces values with `?`,
-/// `MARKER` wraps them in `‹›`, and anything else renders them.
-#[must_use]
-pub fn redaction_mode(enable_redact_log: &str) -> RedactionMode {
-    if enable_redact_log.eq_ignore_ascii_case("ON") {
-        RedactionMode::Enabled
-    } else if enable_redact_log.eq_ignore_ascii_case("MARKER") {
-        RedactionMode::Marker
-    } else {
-        RedactionMode::Disabled
-    }
-}
-
 /// Renders the physical-expression subset used by physical-plan EXPLAIN.
 pub fn physical_expression_text_with_columns(
     ctx: &dyn crate::Columns,
@@ -220,7 +206,7 @@ fn append_explain_constant(
     constant: &crate::constant::Constant,
     output: &mut String,
 ) -> Option<()> {
-    let redact = redaction_mode(&ctx.tidb_redact_log_ref());
+    let redact = RedactionMode::parse(&ctx.tidb_redact_log_ref());
     let evaluated;
     let datum = if redact != RedactionMode::Enabled
         && (constant.param_marker.is_some() || constant.deferred_expr.is_some())

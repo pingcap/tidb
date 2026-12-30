@@ -54,9 +54,8 @@ pub enum StmtKind {
     Write,
 }
 
-pub(crate) use tidb_executor::sessionctx::{
-    statement_kind_of, StatementKind,
-};
+pub(crate) use tidb_executor::sessionctx::statement_class_of;
+pub(crate) use tidb_sessionctx::StatementClass;
 
 /// Whether the plan Go builds for this statement has a non-empty schema, so
 /// that the connection answers with a result set rather than an OK packet

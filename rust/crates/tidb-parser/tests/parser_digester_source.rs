@@ -7,7 +7,7 @@
 
 use tidb_parser::{
     digest_hash, digest_normalized, normalize, normalize_digest, normalize_digest_for_binding,
-    normalize_for_binding, normalize_keep_hint, RedactMode,
+    normalize_for_binding, normalize_keep_hint, RedactionMode,
 };
 
 /// Go `Scanner.scan` gives `->`, `->>`, a nameless `@@` and an unclosed comment
@@ -78,7 +78,7 @@ fn test_normalize() {
         ("insert into t values (1)", "insert into `t` values ( ? )"),
     ];
     for (sql, expected) in rows {
-        let normalized = normalize(sql, RedactMode::Enabled);
+        let normalized = normalize(sql, RedactionMode::Enabled);
         assert_eq!(normalized, expected, "{sql}");
         let (combined, digest) = normalize_digest(sql);
         assert_eq!(combined, normalized, "{sql}");
@@ -131,10 +131,10 @@ fn test_normalize_redact() {
         ("select *, first_value(v) over (partition by p order by o range between 3 preceding and 0 following) as a from test.first_range", "select * , `first_value` ( `v` ) `over` ( partition by `p` order by `o` range between ‹3› preceding and ‹0› following ) as `a` from `test` . `first_range`"),
     ];
     for (sql, expected) in rows {
-        assert_eq!(normalize(sql, RedactMode::Marker), expected, "{sql}");
+        assert_eq!(normalize(sql, RedactionMode::Marker), expected, "{sql}");
     }
-    assert_eq!(normalize("select ‹1›", RedactMode::Marker), "select `‹1›`");
-    assert_eq!(normalize("SELECT 1", RedactMode::Disabled), "SELECT 1");
+    assert_eq!(normalize("select ‹1›", RedactionMode::Marker), "select `‹1›`");
+    assert_eq!(normalize("SELECT 1", RedactionMode::Disabled), "SELECT 1");
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn normalization_uses_go_scanner_literals() {
         ),
     ];
     for (sql, expected) in marker_rows {
-        assert_eq!(normalize(sql, RedactMode::Marker), expected, "{sql}");
+        assert_eq!(normalize(sql, RedactionMode::Marker), expected, "{sql}");
     }
     let enabled_rows = [
         (
@@ -175,7 +175,7 @@ fn normalization_uses_go_scanner_literals() {
         ),
     ];
     for (sql, expected) in enabled_rows {
-        assert_eq!(normalize(sql, RedactMode::Enabled), expected, "{sql}");
+        assert_eq!(normalize(sql, RedactionMode::Enabled), expected, "{sql}");
     }
 }
 
@@ -283,7 +283,7 @@ fn identifier_lowercasing_uses_the_go_simple_case_mapping() {
     // (U+03A3) would become final sigma (U+03C2), changing the digest bytes
     // for non-ASCII identifiers. The digester must use the simple mapping
     // (`tidb_mysql::to_lowercase`, the `strings.ToLower` port).
-    let normalized = normalize("select * from \u{39F}\u{394}\u{39F}\u{3A3}", RedactMode::Enabled);
+    let normalized = normalize("select * from \u{39F}\u{394}\u{39F}\u{3A3}", RedactionMode::Enabled);
     // Simple-mapped: capital sigma U+03A3 -> sigma U+03C3.
     let expected = "select * from `\u{3BF}\u{3B4}\u{3BF}\u{3C3}`";
     assert_eq!(normalized, expected, "simple-mapped identifier expected");
@@ -294,7 +294,7 @@ fn identifier_lowercasing_uses_the_go_simple_case_mapping() {
     // Case-insensitive: the ALL-CAPS and all-lower spellings digest the same.
     let lower = normalize(
         "select * from \u{3BF}\u{3B4}\u{3BF}\u{3C3}",
-        RedactMode::Enabled,
+        RedactionMode::Enabled,
     );
     assert_eq!(normalized, lower, "case-insensitive identifier digests");
 }

@@ -88,11 +88,7 @@ fn test_slow_txn_event_redaction_budget() {
             // Eager and deferred events both use the statement's mode, and
             // MARKER output is not normalized twice.
             session.vars.set_enable_redact_log("OFF".to_owned());
-            let mode_parser = match mode {
-                "OFF" => tidb_parser::RedactMode::Disabled,
-                "MARKER" => tidb_parser::RedactMode::Marker,
-                _ => tidb_parser::RedactMode::Enabled,
-            };
+            let mode_parser = tidb_parser::RedactionMode::parse(mode);
             assert!(event.logged_event() == tidb_parser::normalize(&sql, mode_parser), "{mode} statement {i}");
             session.vars.set_enable_redact_log(mode.to_owned());
         }
@@ -166,7 +162,7 @@ fn slow_transaction_log_redacts_its_statements() {
     // transaction is the one that ends last.
     let line = text.lines().filter(|line| line.contains("slow transaction")).last().expect("a slow transaction line");
     assert!(line.contains("select ?"), "{line}");
-    let marked = tidb_parser::normalize("select 'marked'", tidb_parser::RedactMode::Marker);
+    let marked = tidb_parser::normalize("select 'marked'", tidb_parser::RedactionMode::Marker);
     assert!(line.contains(&marked), "{marked}: {line}");
     assert!(!line.contains("secret"), "{line}");
     assert!(line.contains("enter txn") && line.contains("txn end"), "{line}");

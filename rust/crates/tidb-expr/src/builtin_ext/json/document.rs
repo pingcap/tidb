@@ -81,20 +81,7 @@ fn exact_document_path(value: &Datum) -> Result<Option<JSONPathExpression>, Eval
 }
 
 pub(crate) fn literal_root_path(path: &crate::expression::Expression) -> bool {
-    literal_string(path) == Some(Some(b"$"))
-}
-
-/// A strict byte-string literal, with SQL NULL distinguished from a dynamic argument.
-pub(crate) fn literal_string(arg: &crate::expression::Expression) -> Option<Option<&[u8]>> {
-    let crate::expression::Expression::Constant(constant) = arg else {
-        return None;
-    };
-    match constant.literal_value()? {
-        Datum::String(value) => Some(Some(value.bytes())),
-        Datum::Bytes(value) => Some(Some(value)),
-        Datum::Null => Some(None),
-        _ => None,
-    }
+    path.literal_string() == Some(Some(b"$"))
 }
 
 /// `JSON_EXTRACT(json_doc, path [, path] ...)`, port of
@@ -289,10 +276,10 @@ pub(crate) fn json_contains_path_row(
         };
         DocumentSource::Document(document)
     };
-    let string = |arg| {
-        literal_string(arg).or_else(|| borrow_string_argument(arg, row).map(|(bytes, _)| Some(bytes)))
-    };
-    let one = match string(mode) {
+    fn string<'a>(arg: &'a crate::expression::Expression, row: tidb_chunk::row::Row<'a>) -> Option<Option<&'a [u8]>> {
+        arg.literal_string().or_else(|| borrow_string_argument(arg, row).map(|(bytes, _)| Some(bytes)))
+    }
+    let one = match string(mode, row) {
         Some(Some(mode)) => Some(contains_path_mode(mode)?),
         Some(None) => None,
         None => contains_path_mode_value(&mode.eval_arg(ctx, row)?)?,
@@ -302,7 +289,7 @@ pub(crate) fn json_contains_path_row(
     };
     let mut contains = true;
     for path in paths {
-        let path = match string(path) {
+        let path = match string(path, row) {
             Some(Some(b"$")) => {
                 contains = true;
                 if one {

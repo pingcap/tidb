@@ -174,7 +174,7 @@ pub fn broadcast(
         }),
         ..Default::default()
     };
-    let (time_zone_name, time_zone_offset) = ctx.location().dag_zone();
+    let (time_zone_name, time_zone_offset) = ctx.location().zone();
     let dag_req = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),

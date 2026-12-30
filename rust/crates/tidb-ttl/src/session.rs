@@ -66,7 +66,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_sqlexec::SqlExecutor;
 use tidb_ttl_metrics::{PhaseTracer, PhaseTracerExt, PHASE_BEGIN_TXN, PHASE_COMMIT_TXN, PHASE_OTHER};
 use tidb_sqlkiller::{KillSignal, SqlKiller};
-use tidb_timeutil::{parse_time_zone, TimeZone};
+use tidb_timeutil::{parse_time_zone, SessionTimeZone};
 use tidb_vardef::sysvar::TIME_ZONE;
 
 
@@ -144,10 +144,10 @@ pub trait SessionContext {
     fn get_session_or_global_system_var(&self, name: &str) -> Result<String>;
 
     /// Go `SessionVars.TimeZone`, which is `nil` until the session sets one.
-    fn time_zone(&self) -> Option<TimeZone>;
+    fn time_zone(&self) -> Option<SessionTimeZone>;
 
     /// Go `SessionVars.Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
 
     /// Go `SessionVars.SQLKiller`.
     fn sql_killer(&self) -> &SqlKiller;
@@ -162,7 +162,7 @@ pub struct SessionNow {
     /// Nanoseconds since the Unix epoch.
     pub unix_nanos: i128,
     /// Go's `time.Time.Location()` for the returned value.
-    pub location: TimeZone,
+    pub location: SessionTimeZone,
 }
 
 /// Go `Session`: the interface TTL executes queries through.
@@ -199,7 +199,7 @@ pub trait Session {
         tracer: Option<&PhaseTracer>,
     ) -> Result<()>;
     /// Go `Session.GlobalTimeZone`.
-    fn global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<TimeZone>;
+    fn global_time_zone(&self, ctx: &tidb_gocontext::Context) -> Result<SessionTimeZone>;
     /// Go `Session.KillStmt`.
     fn kill_stmt(&self);
     /// Go `Session.Now`.
@@ -207,7 +207,7 @@ pub trait Session {
     /// Go `Session.AvoidReuse`.
     fn avoid_reuse(&self);
     /// Go's embedded `variable.SessionVarsProvider.GetSessionVars().Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
 }
 
 fn sql_exec_error(error: tidb_sqlexec::SqlExecError) -> SessionError {
@@ -320,7 +320,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
         result
     }
 
-    fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<TimeZone> {
+    fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> Result<SessionTimeZone> {
         let name = self.sctx.get_global_system_var(TIME_ZONE)?;
         parse_time_zone(&name).map_err(|err| error(err.to_string()))
     }
@@ -346,7 +346,7 @@ impl<C: SessionContext> Session for TtlSession<C> {
         (self.avoid_reuse)();
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         self.sctx.location()
     }
 }

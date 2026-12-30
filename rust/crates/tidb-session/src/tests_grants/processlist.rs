@@ -242,7 +242,7 @@ fn process_admin_batch_processlist_reads_target_statement_state() {
         ts,
         "target_group".into(),
         "target_alias".into(),
-        tidb_parser::RedactMode::Disabled,
+        tidb_parser::RedactionMode::Disabled,
         Default::default(),
     );
     registry.statement_affected_rows(4, 17);

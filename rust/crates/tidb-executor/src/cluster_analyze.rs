@@ -180,7 +180,7 @@ where
             statement.options.histogram.num_buckets as i64,
             num_topn,
             statement.eval_context.push_down_flags(),
-            statement.eval_context.session_zone().dag_zone().1,
+            statement.eval_context.session_zone().zone().1,
         ),
         num_buckets: statement.options.histogram.num_buckets as usize,
         num_topn,
@@ -563,7 +563,7 @@ mod tests {
         for (hours, expected) in [(0, 10), (5, 15), (-8, 2)] {
             let context = crate::StmtContext::for_query().with_time_zone(
                 tidb_datatype::SessionTimeZone::Fixed {
-                    name: String::new().into(),
+                    name: "".into(),
                     offset_secs: hours * 3600,
                 },
             );

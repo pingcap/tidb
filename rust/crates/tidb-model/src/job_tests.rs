@@ -139,11 +139,11 @@ fn original_state_reason_and_reorg_branches_remain_complete() {
 fn timezone_cache_has_pointer_identity_and_receiver_decode_keeps_it() {
     let mut location = TimeZoneLocation::default();
     let first = location.get_location().unwrap();
-    assert_eq!(first.read().name(), "UTC");
+    assert_eq!(first.read().zone().0, "UTC");
     location.name = GoString::from("Asia/Shanghai");
     let second = location.get_location().unwrap();
     assert!(first.ptr_eq(&second));
-    assert_eq!(second.read().name(), "UTC");
+    assert_eq!(second.read().zone().0, "UTC");
 
     location
         .go_json_merge(&mut serde_json::Deserializer::from_str(
@@ -156,13 +156,13 @@ fn timezone_cache_has_pointer_identity_and_receiver_decode_keeps_it() {
     let local: TimeZoneLocation = serde_json::from_str(r#"{"name":"Local","offset":0}"#).unwrap();
     assert!(matches!(
         *local.get_location().unwrap().read(),
-        ResolvedTimeZone::Local
+        tidb_datatype::SessionTimeZone::Local
     ));
 
     let fixed: TimeZoneLocation =
         serde_json::from_str(r#"{"name":"fixed-zone","offset":18000}"#).unwrap();
     let fixed = fixed.get_location().unwrap();
-    assert_eq!(fixed.read().name(), "fixed-zone");
+    assert_eq!(fixed.read().zone().0, "fixed-zone");
 }
 
 #[test]

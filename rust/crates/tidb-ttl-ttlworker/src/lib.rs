@@ -62,7 +62,7 @@ use tidb_ast::CiString;
 use tidb_datatype::{CoreTime, Time, TimeType};
 use tidb_model::{GoShared, TableInfo};
 use tidb_timer::go_time::GoTime;
-use tidb_timeutil::TimeZone;
+use tidb_timeutil::SessionTimeZone;
 use tidb_ttl::cache::infoschema::TtlInfoSchema;
 
 pub use job_manager::JobManager;
@@ -79,7 +79,7 @@ pub trait SessionVars: Send + Sync {
     /// Go `StatementContext.AffectedRows()` of the last statement.
     fn affected_rows(&self) -> u64;
     /// Go `Location()`.
-    fn location(&self) -> TimeZone;
+    fn location(&self) -> SessionTimeZone;
     /// Go `RetryLimit`.
     fn retry_limit(&self) -> i64;
     /// Go `Enable1PC`.
@@ -195,11 +195,11 @@ impl tidb_ttl::session::SessionContext for SctxRef {
         self.0.get_session_or_global_system_var(name)
     }
 
-    fn time_zone(&self) -> Option<TimeZone> {
+    fn time_zone(&self) -> Option<SessionTimeZone> {
         self.0.time_zone()
     }
 
-    fn location(&self) -> TimeZone {
+    fn location(&self) -> SessionTimeZone {
         self.0.location()
     }
 

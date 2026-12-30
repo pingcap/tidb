@@ -28,7 +28,8 @@ use tidb_tablecodec::table_key::{decode_key_head, KeyHead};
 use tidb_tablecodec::{decode_handle_to_datum_map, decode_table_row_to_map, render_index_values_from_columns, INDEX_ID_MASK};
 
 use tidb_tablecodec::table_key::{decode_index_key, decode_meta_key, decode_record_key, hex};
-use tidb_kv::driver::transaction_error::{RedactArg, Redaction, WriteConflict, WriteConflictArgs};
+use tidb_kv::driver::transaction_error::{RedactArg, WriteConflict, WriteConflictArgs};
+use tidb_mysql::errors::RedactionMode;
 use tidb_kv::TXN_RETRYABLE_MARK;
 use tidb_store_driver_error::driver_error::ConvertedDriverError;
 
@@ -43,7 +44,7 @@ pub enum TransactionError {
         /// TiKV's conflict fields.
         conflict: WriteConflict,
         /// Redaction policy used when rendering key diagnostics.
-        redaction: Redaction,
+        redaction: RedactionMode,
         /// The `ErrWriteConflict` it is.
         error: tidb_terror::TerrorError,
     },
@@ -52,7 +53,7 @@ pub enum TransactionError {
 impl TransactionError {
     /// Go `newWriteConflictError(conflict)` under `redaction`.
     #[must_use]
-    pub fn write_conflict(conflict: WriteConflict, redaction: Redaction) -> Self {
+    pub fn write_conflict(conflict: WriteConflict, redaction: RedactionMode) -> Self {
         let error = tidb_kv::ERR_WRITE_CONFLICT.gen_with_stack(format!(
             "Write conflict, {} {TXN_RETRYABLE_MARK}",
             write_conflict_detail(&conflict, redaction)
@@ -168,13 +169,13 @@ fn diagnostic_bytes(bytes: &[u8]) -> String {
 /// timestamps, `prettyWriteKey` of the conflicting and primary keys with
 /// their hex forms (the redacted argument positions), and the reason.
 #[must_use]
-pub fn write_conflict_detail(conflict: &WriteConflict, redaction: Redaction) -> String {
+pub fn write_conflict_detail(conflict: &WriteConflict, redaction: RedactionMode) -> String {
     new_write_conflict_args(conflict, redaction).detail()
 }
 
 /// Go `newWriteConflictError(conflict)`'s arguments under `redaction`.
 #[must_use]
-pub fn new_write_conflict_args(conflict: &WriteConflict, redaction: Redaction) -> WriteConflictArgs {
+pub fn new_write_conflict_args(conflict: &WriteConflict, redaction: RedactionMode) -> WriteConflictArgs {
     let (key_table_id, key_rest) = pretty_write_conflict_key(&conflict.key);
     let (primary_table_id, primary_rest) = pretty_write_conflict_key(&conflict.primary);
     let key_rest = format!("{key_rest}, originalKey={}, primary=", hex(&conflict.key));
@@ -213,7 +214,7 @@ pub fn write_conflict_from_proto(conflict: &tikv_client::proto::kvrpcpb::WriteCo
 /// Go `extractKeyErr`, keys redacted as the process's redaction mode says.
 #[must_use]
 pub fn extract_key_err(error: Box<dyn std::error::Error + Send + Sync>) -> Box<dyn std::error::Error + Send + Sync> {
-    extract_key_err_with_redaction(error, Redaction::current())
+    extract_key_err_with_redaction(error, tidb_mysql::errors::redaction_mode())
 }
 
 /// The duplicated key `error` reports. An undetermined commit reports none:
@@ -231,7 +232,7 @@ pub(crate) fn key_exists_error<'a>(
 #[must_use]
 pub fn extract_key_err_with_redaction(
     error: Box<dyn std::error::Error + Send + Sync>,
-    redaction: Redaction,
+    redaction: RedactionMode,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     let source: &(dyn std::error::Error + 'static) = error.as_ref();
     // client-go answers the bare `ErrResultUndetermined`; the client's error

@@ -582,7 +582,7 @@ mod tests {
     use super::*;
     use crate::evalctx::with_location;
     use tidb_context::{gen_context_id, StaticWarnHandler};
-    use tidb_timeutil::TimeZone;
+    use tidb_timeutil::SessionTimeZone;
 
     // Go `checkDefaultStaticExprCtx`.
     fn check_default_static_expr_ctx(ctx: &ExprContext) {
@@ -620,8 +620,8 @@ mod tests {
     // Go `getExprCtxOptionsForTest`.
     fn expr_ctx_options_for_test() -> (Vec<ExprCtxOption>, ExprCtxOptionsTestState) {
         let state = ExprCtxOptionsTestState {
-            eval_ctx: Arc::new(EvalContext::new([with_location(TimeZone::Fixed {
-                name: "UTC+11".to_owned(),
+            eval_ctx: Arc::new(EvalContext::new([with_location(SessionTimeZone::Fixed {
+                name: "UTC+11".into(),
                 offset_secs: 11 * 3600,
             })])),
             col_id_alloc: Arc::new(SimplePlanColumnIdAllocator::new(1024)),

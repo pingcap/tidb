@@ -229,7 +229,7 @@ pub fn build_dag_pb(
     enable_chunk_rpc: bool,
     select_expr: Option<&Expression>,
 ) -> Result<(tipb::DagRequest, bool), MysqlError> {
-    let (time_zone_name, time_zone_offset) = base.expr_context.eval_ctx().session_zone().dag_zone();
+    let (time_zone_name, time_zone_offset) = base.expr_context.eval_ctx().session_zone().zone();
     let mut dag = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),

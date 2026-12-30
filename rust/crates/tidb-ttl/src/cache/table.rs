@@ -1433,7 +1433,7 @@ fn truncate_to_second<Tz: chrono::TimeZone>(value: DateTime<Tz>) -> DateTime<Tz>
 /// freezes its offset across the arithmetic below and answers `01:31` where Go
 /// answers `00:31` for `2024-03-10 03:01:00 America/Los_Angeles` less ninety
 /// minutes. [`PhysicalTable::eval_expire_time`] therefore splits the session's
-/// [`tidb_timeutil::TimeZone`] into a concrete `Tz` before calling here
+/// [`tidb_timeutil::SessionTimeZone`] into a concrete `Tz` before calling here
 /// rather than passing that union through.
 ///
 /// `// boundary:` Go passes the one `exprstatic.ExprContext` as both the build
@@ -1574,13 +1574,13 @@ impl PhysicalTable {
         let instant = now.naive_utc().and_utc();
         let eval_error = |err: SimpleExprError| error(err.to_string());
         let expire = match &global_tz {
-            tidb_timeutil::TimeZone::Named(zone) => {
+            tidb_timeutil::SessionTimeZone::Named(zone) => {
                 eval_expire_time(&instant.with_timezone(zone), &interval, unit).map_err(eval_error)?.naive_utc()
             }
-            tidb_timeutil::TimeZone::Local => {
+            tidb_timeutil::SessionTimeZone::Local => {
                 eval_expire_time(&instant.with_timezone(&Local), &interval, unit).map_err(eval_error)?.naive_utc()
             }
-            tidb_timeutil::TimeZone::Fixed { offset_secs, .. } => {
+            tidb_timeutil::SessionTimeZone::Fixed { offset_secs, .. } => {
                 let offset = FixedOffset::east_opt(*offset_secs)
                     .ok_or_else(|| error("the global time zone offset is out of range"))?;
                 eval_expire_time(&instant.with_timezone(&offset), &interval, unit).map_err(eval_error)?.naive_utc()

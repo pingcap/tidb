@@ -2615,7 +2615,7 @@ fn test_materialized_view_refresh_complete_uses_definition_session_semantics() {
     assert_eq!(answer(&mut tk, "select a, s, cnt from mv"), rows(&["1 10 1"]));
     let info = latest_table(&stack, "mv").materialized_view.as_ref().unwrap().read().clone();
     let expected_sql_mode = tidb_ddl::cluster_ddl::materialized_view::format_sql_mode(info.definition_sql_mode);
-    let expected_time_zone = tidb_ddl::cluster_ddl::materialized_view::definition_time_zone_value(&info.definition_time_zone);
+    let expected_time_zone = tidb_timeutil::zone_name(&info.definition_time_zone.get_location().unwrap().read());
     let worker = Arc::new(tidb_goruntime::sync::Mutex::new(super::create::new_mview_test_kit(&stack, 3801)));
     let seen = Arc::new(tidb_goruntime::sync::Mutex::new(Vec::<String>::new()));
     let _hook = tidb_failpoint::enable_call_for_test("github.com/pingcap/tidb/pkg/executor/refreshMaterializedViewAfterInitSession", {

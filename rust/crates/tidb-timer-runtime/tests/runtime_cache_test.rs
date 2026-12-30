@@ -28,18 +28,18 @@ use tidb_timer_runtime::cache::{
     location_changed, never_try_trigger_time, RuntimeProcStatus, TimersCache,
 };
 use tidb_timer::timer::{ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord};
-use tidb_timeutil::{load_location, TimeZone};
+use tidb_timeutil::{load_location, SessionTimeZone};
 
 use common::new_test_timer;
 
-fn utc() -> TimeZone {
-    TimeZone::Named(tidb_go_zoneinfo::Location::UTC)
+fn utc() -> SessionTimeZone {
+    SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)
 }
 
 /// Go `time.FixedZone(name, offset)`.
-fn fixed_zone(name: &str, offset_secs: i32) -> TimeZone {
-    TimeZone::Fixed {
-        name: name.to_string(),
+fn fixed_zone(name: &str, offset_secs: i32) -> SessionTimeZone {
+    SessionTimeZone::Fixed {
+        name: name.to_owned().into(),
         offset_secs,
     }
 }
@@ -519,7 +519,7 @@ fn test_location_changed() {
     let loc5 = fixed_zone("name2", 2 * 60 * 60);
     let loc6 = fixed_zone("name1", 60 * 60);
 
-    let cases: Vec<(Option<&TimeZone>, Option<&TimeZone>, bool)> = vec![
+    let cases: Vec<(Option<&SessionTimeZone>, Option<&SessionTimeZone>, bool)> = vec![
         (None, None, false),
         (Some(&loc1), None, true),
         (None, Some(&loc1), true),

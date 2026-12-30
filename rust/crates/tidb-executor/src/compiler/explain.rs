@@ -228,10 +228,7 @@ pub trait ExplainCompile: super::CompilerSession {
         };
         let ctx = self
             .statement_context_ignoring(
-                matches!(
-                    crate::sessionctx::statement_kind_of(target),
-                    crate::sessionctx::StatementKind::Dml
-                ),
+                crate::sessionctx::statement_class_of(target).is_dml(),
                 ignore_err,
             )
             .with_in_explain_stmt(true)
@@ -260,13 +257,7 @@ pub trait ExplainCompile: super::CompilerSession {
             ctx = ctx.with_tiflash_engine_removed_due_to_strict_sql_mode();
         }
         let ctx = match target {
-            Stmt::Dml(dml) => ctx.with_statement_class(match &**dml {
-                tidb_ast::DmlStmt::Insert(_) => crate::StatementClass::Insert,
-                tidb_ast::DmlStmt::Update(_) => crate::StatementClass::Update,
-                tidb_ast::DmlStmt::Delete(_) => crate::StatementClass::Delete,
-                tidb_ast::DmlStmt::LoadData(_) => crate::StatementClass::LoadData,
-                _ => crate::StatementClass::Other,
-            }),
+            Stmt::Dml(_) => ctx.with_statement_class(crate::sessionctx::statement_class_of(target)),
             _ => ctx,
         };
         // Go `buildExplain`'s fresh `RuntimeStatsColl` for an analyzed

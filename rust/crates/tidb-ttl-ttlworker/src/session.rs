@@ -467,7 +467,7 @@ mod tests {
     use super::*;
     use crate::SessionVars;
     use tidb_goruntime::sync::Mutex;
-    use tidb_timeutil::TimeZone;
+    use tidb_timeutil::SessionTimeZone;
 
     /// Go `prepareSessionMock` with `failAfterExecuteSession` folded in: the
     /// session variables the TTL session setup reads and writes, and an
@@ -555,8 +555,8 @@ mod tests {
         fn affected_rows(&self) -> u64 {
             0
         }
-        fn location(&self) -> TimeZone {
-            TimeZone::Local
+        fn location(&self) -> SessionTimeZone {
+            SessionTimeZone::Local
         }
         fn retry_limit(&self) -> i64 {
             self.state().retry_limit
@@ -627,7 +627,7 @@ mod tests {
         ) -> tidb_ttl::session::Result<()> {
             unimplemented!()
         }
-        fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> tidb_ttl::session::Result<TimeZone> {
+        fn global_time_zone(&self, _ctx: &tidb_gocontext::Context) -> tidb_ttl::session::Result<SessionTimeZone> {
             unimplemented!()
         }
         fn kill_stmt(&self) {}
@@ -637,8 +637,8 @@ mod tests {
         fn avoid_reuse(&self) {
             self.state().avoided = true;
         }
-        fn location(&self) -> TimeZone {
-            TimeZone::Local
+        fn location(&self) -> SessionTimeZone {
+            SessionTimeZone::Local
         }
     }
 

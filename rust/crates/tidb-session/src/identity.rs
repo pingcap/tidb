@@ -760,7 +760,7 @@ impl Session {
         if self.vars.in_set_session_states_stmt {
             return;
         }
-        self.vars.prev_row_count = if self.statement_kind == crate::classify::StatementKind::Select { -1 } else { 0 };
+        self.vars.prev_row_count = if self.statement_class == crate::classify::StatementClass::Select { -1 } else { 0 };
     }
 
     /// Go `Compile` for a statement that is not a query or DML: the

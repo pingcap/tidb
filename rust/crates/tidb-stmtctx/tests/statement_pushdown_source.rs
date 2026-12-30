@@ -21,7 +21,7 @@ use tidb_datatype::{ConversionFlags, STRICT_FLAGS};
 use tidb_errctx::{ErrGroup, Level, LevelMap};
 use tidb_stmtctx::statement_pushdown::{
     init_from_pb_flags, push_down_flags, push_down_flags_with_type_flags_and_err_levels,
-    PushDownFlagsInput, StatementKind,
+    PushDownFlagsInput, StatementClass,
 };
 use tidb_model::flags::{
     FLAG_DIVIDED_BY_ZERO_AS_WARNING, FLAG_IGNORE_TRUNCATE,
@@ -37,21 +37,28 @@ fn statement_context_pushdown_cases_match_source_table() {
     let source_cases = [
         (
             PushDownFlagsInput {
-                statement_kind: StatementKind::Insert,
+                statement_class: StatementClass::Insert,
                 ..PushDownFlagsInput::default()
             },
             FLAG_IN_INSERT_STMT,
         ),
         (
             PushDownFlagsInput {
-                statement_kind: StatementKind::UpdateOrDelete,
+                statement_class: StatementClass::Update,
                 ..PushDownFlagsInput::default()
             },
             FLAG_IN_UPDATE_OR_DELETE_STMT,
         ),
         (
             PushDownFlagsInput {
-                statement_kind: StatementKind::Select,
+                statement_class: StatementClass::Delete,
+                ..PushDownFlagsInput::default()
+            },
+            FLAG_IN_UPDATE_OR_DELETE_STMT,
+        ),
+        (
+            PushDownFlagsInput {
+                statement_class: StatementClass::Select,
                 ..PushDownFlagsInput::default()
             },
             FLAG_IN_SELECT_STMT,
@@ -93,7 +100,7 @@ fn statement_context_pushdown_cases_match_source_table() {
         ),
         (
             PushDownFlagsInput {
-                statement_kind: StatementKind::Select,
+                statement_class: StatementClass::Select,
                 type_flags: STRICT_FLAGS.with_truncate_as_warning(true),
                 ..PushDownFlagsInput::default()
             },
@@ -109,7 +116,7 @@ fn statement_context_pushdown_cases_match_source_table() {
         ),
         (
             PushDownFlagsInput {
-                statement_kind: StatementKind::UpdateOrDelete,
+                statement_class: StatementClass::Update,
                 type_flags: STRICT_FLAGS.with_ignore_zero_in_date_err(true),
                 in_load_data_stmt: true,
                 ..PushDownFlagsInput::default()
@@ -133,7 +140,7 @@ fn statement_context_pushdown_cases_match_source_table() {
     // UPDATE and DELETE share the same source bit.
     assert_eq!(
         push_down_flags(PushDownFlagsInput {
-            statement_kind: StatementKind::UpdateOrDelete,
+            statement_class: StatementClass::Update,
             ..PushDownFlagsInput::default()
         }),
         FLAG_IN_UPDATE_OR_DELETE_STMT
@@ -163,7 +170,7 @@ fn pushdown_preserves_source_precedence_and_execution_mode_bits() {
     }
 
     let all_modes = PushDownFlagsInput {
-        statement_kind: StatementKind::Insert,
+        statement_class: StatementClass::Insert,
         in_load_data_stmt: true,
         in_restricted_sql: true,
         ..PushDownFlagsInput::default()
@@ -177,7 +184,7 @@ fn pushdown_preserves_source_precedence_and_execution_mode_bits() {
     // chain when several StatementContext booleans are true.
     assert_eq!(
         push_down_flags(PushDownFlagsInput {
-            statement_kind: StatementKind::Insert,
+            statement_class: StatementClass::Insert,
             ..PushDownFlagsInput::default()
         }),
         FLAG_IN_INSERT_STMT
@@ -213,7 +220,7 @@ fn init_from_pb_round_trips_the_source_pushdown_table() {
         let recomputed = push_down_flags(PushDownFlagsInput {
             type_flags: statement.type_flags,
             err_levels: statement.err_levels,
-            statement_kind: statement.statement_kind(),
+            statement_class: statement.statement_class(),
             in_load_data_stmt: false,
             in_restricted_sql: false,
             enable_tikv_short_circuit_expression: statement.enable_tikv_short_circuit_expression,
@@ -231,17 +238,17 @@ fn init_from_pb_decodes_statement_state_like_the_source() {
     assert!(!insert.in_delete_stmt);
     // WithAllowNegativeToUnsigned(!sc.InInsertStmt).
     assert!(!insert.type_flags.allow_negative_to_unsigned());
-    assert_eq!(insert.statement_kind(), StatementKind::Insert);
+    assert_eq!(insert.statement_class(), StatementClass::Insert);
 
     // The shared UPDATE-or-DELETE bit lands on InDeleteStmt only.
     let delete = init_from_pb_flags(FLAG_IN_UPDATE_OR_DELETE_STMT, LevelMap::strict());
     assert!(delete.in_delete_stmt);
     assert!(delete.type_flags.allow_negative_to_unsigned());
-    assert_eq!(delete.statement_kind(), StatementKind::UpdateOrDelete);
+    assert_eq!(delete.statement_class(), StatementClass::Delete);
 
     let select = init_from_pb_flags(FLAG_IN_SELECT_STMT, LevelMap::strict());
     assert!(select.in_select_stmt);
-    assert_eq!(select.statement_kind(), StatementKind::Select);
+    assert_eq!(select.statement_class(), StatementClass::Select);
 
     // errctx.ResolveErrLevel(false, bit): warning bit -> LevelWarn, no bit
     // -> LevelError, and other groups pass through the caller's levels.

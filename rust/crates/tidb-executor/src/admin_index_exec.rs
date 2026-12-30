@@ -165,7 +165,7 @@ pub(crate) fn admin_dag(
     width: usize,
     executors: Vec<tipb::Executor>,
 ) -> tipb::DagRequest {
-    let (time_zone_name, time_zone_offset) = statement.location.dag_zone();
+    let (time_zone_name, time_zone_offset) = statement.location.zone();
     let mut dag = tipb::DagRequest {
         time_zone_name: Some(time_zone_name),
         time_zone_offset: Some(time_zone_offset),

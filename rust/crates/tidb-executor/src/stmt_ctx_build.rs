@@ -24,7 +24,7 @@
 use tidb_planner::stmt_ctx::PlannerStmtCtxData as _;
 use std::sync::Arc;
 
-use crate::sessionctx::StatementKind;
+use tidb_sessionctx::StatementClass;
 use std::collections::HashMap;
 use tidb_goruntime::sync::Mutex;
 
@@ -91,7 +91,7 @@ pub struct StatementVarSnapshot {
     /// at every statement start (`EnableRedactLog`, `AnalyzeVersion`);
     /// parsed once per variable-table generation
     /// like every other field here.
-    pub redact_sql: tidb_parser::RedactMode,
+    pub redact_sql: tidb_parser::RedactionMode,
     /// Go `SessionVars.AnalyzeVersion` (`tidb_analyze_version`).
     pub analyze_version: i64,
     /// Go `SessionVars.LockWaitTimeout` (`innodb_lock_wait_timeout`, in
@@ -1293,11 +1293,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
             },
             index_merge: vars.enable_index_merge(),
             primary_key_required: vars.primary_key_required(),
-            redact_sql: match vars.enable_redact_log() {
-                "ON" => tidb_parser::RedactMode::Enabled,
-                "MARKER" => tidb_parser::RedactMode::Marker,
-                _ => tidb_parser::RedactMode::Disabled,
-            },
+            redact_sql: tidb_parser::RedactionMode::parse(vars.enable_redact_log()),
             analyze_version: vars.analyze_version(),
             lock_wait_timeout_secs: vars.lock_wait_timeout() / 1000,
             replica_read: vars.replica_read(),
@@ -1906,12 +1902,12 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
         if self.session_vars().in_set_session_states_stmt {
             return;
         }
-        self.session_vars_mut().prev_row_count = match self.statement_kind_ref() {
-            StatementKind::Select => -1,
+        self.session_vars_mut().prev_row_count = match self.statement_class() {
+            StatementClass::Select => -1,
             // Go reads `StmtCtx.AffectedRows()`, which a failed statement
             // leaves at whatever it managed to apply -- 0 for a statement
             // that never reached a row.
-            StatementKind::Dml => match result {
+            StatementClass::Insert | StatementClass::Update | StatementClass::Delete => match result {
                 Ok(StatementCompletion::Affected(rows)) => {
                     i64::try_from(*rows).unwrap_or(i64::MAX)
                 }
@@ -1922,7 +1918,7 @@ pub trait ResetContextOfStmt: crate::stmt_ctx_build::StmtCtxSession {
                 }
                 _ => 0,
             },
-            StatementKind::Other => 0,
+            StatementClass::LoadData | StatementClass::Other => 0,
         };
     }
 }
@@ -2206,8 +2202,8 @@ pub trait StmtCtxSession: crate::sessionctx::SessionContext + Sized {
     fn statement_in_select_ref(&self) -> &bool;
     /// Go `SessionVars` / `StmtCtx` state `statement_keys_read`, read.
     fn statement_keys_read_ref(&self) -> &Arc<std::sync::atomic::AtomicU64>;
-    /// Go `SessionVars` / `StmtCtx` state `statement_kind`, read.
-    fn statement_kind_ref(&self) -> &StatementKind;
+    /// Go `StmtCtx`'s statement-kind flags, read.
+    fn statement_class(&self) -> StatementClass;
     /// Go `SessionVars` / `StmtCtx` state `statement_result_authority`, read.
     fn statement_result_authority_ref(&self) -> &std::cell::RefCell<Option<ResultMaterializationAuthority>>;
     /// Go `ProcessInfo.StmtCtx`: publishes a new statement's memory tracker

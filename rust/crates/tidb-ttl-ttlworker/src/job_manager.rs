@@ -32,7 +32,6 @@ use tidb_pd_client::EtcdClient;
 use tidb_timer::client::new_default_timer_client;
 use tidb_timer::go_time::GoTime;
 use tidb_timer::store::TimerStore;
-use tidb_timeutil::TimeZone;
 use tidb_ttl::cache::infoschema::InfoSchemaCache;
 use tidb_ttl::cache::table::{KeyLocation, PhysicalTable, RegionCache};
 use tidb_ttl::cache::task::{self as cache_task, TaskStatus};
@@ -221,7 +220,7 @@ pub struct SubmitTtlManagerJobRequest {
 
 /// A table status datetime, resolved as Go's `RowToTableStatus(loc, row)`
 /// resolves it; Go's zero time for NULL.
-fn status_time(time: &Option<Time>, location: &TimeZone) -> GoTime {
+fn status_time(time: &Option<Time>, location: &SessionTimeZone) -> GoTime {
     time.map_or_else(GoTime::zero, |time| mysql_time_to_go(time, location))
 }
 

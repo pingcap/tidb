@@ -260,7 +260,7 @@ impl MockCluster {
                         primary: staged[0].0.as_bytes().to_vec(),
                         reason: "Optimistic".to_owned(),
                     },
-                    tidb_kv::driver::transaction_error::Redaction::Disabled,
+                    tidb_mysql::errors::RedactionMode::Disabled,
                 )));
             }
         }

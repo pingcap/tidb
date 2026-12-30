@@ -25,7 +25,7 @@ use tidb_timer::store::{and, not, or, Cond, OptionalVal, TimerCond, TimerUpdate}
 use tidb_timer::timer::{
     EventExtra, ManualRequest, SchedEventStatus, SchedPolicyType, TimerRecord, TimerSpec,
 };
-use tidb_timeutil::{set_system_tz, TimeZone};
+use tidb_timeutil::{set_system_tz, SessionTimeZone};
 
 /// Go `TestFieldOptional`.
 #[test]
@@ -329,7 +329,7 @@ fn test_timer_update() {
     let record = update.apply(&tm).unwrap();
     assert!(record.spec.enable);
     assert_eq!(record.spec.time_zone, "UTC");
-    assert_eq!(record.location, Some(TimeZone::Named(tidb_go_zoneinfo::Location::UTC)));
+    assert_eq!(record.location, Some(SessionTimeZone::Named(tidb_go_zoneinfo::Location::UTC)));
     assert_eq!(record.spec.sched_policy_type, SchedPolicyType::interval());
     assert_eq!(record.spec.sched_policy_expr, "5h");
     assert_eq!(record.spec.watermark, now);

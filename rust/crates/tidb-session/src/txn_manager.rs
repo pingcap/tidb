@@ -1755,17 +1755,9 @@ fn since(instant: Option<tidb_goruntime::time::Instant>) -> std::time::Duration 
     instant.map_or(std::time::Duration::from_nanos(i64::MAX as u64), |instant| instant.elapsed())
 }
 
-/// Go `parser.Normalize(sql, redact)`: `""` and `OFF` leave the SQL as is,
-/// `MARKER` marks literals, anything else replaces them.
+/// Go `parser.Normalize(sql, redact)`.
 fn normalize_for_redact(sql: &str, redact: &str) -> String {
-    let mode = if redact.is_empty() || redact == tidb_vardef::tidb_vars::OFF {
-        tidb_parser::RedactMode::Disabled
-    } else if redact == tidb_vardef::tidb_vars::MARKER {
-        tidb_parser::RedactMode::Marker
-    } else {
-        tidb_parser::RedactMode::Enabled
-    };
-    tidb_parser::normalize(sql, mode)
+    tidb_parser::normalize(sql, tidb_parser::RedactionMode::parse(redact))
 }
 
 impl TxnEvent {
