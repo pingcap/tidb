@@ -43,13 +43,13 @@ use std::sync::Arc;
 
 use tidb_datatype::{Datum, FieldType, SessionTimeZone};
 use tidb_proto::coprocessor;
-use tidb_proto::kvrpcpb::ScanDetailV2;
+use tidb_proto::kvrpcpb::{KeyError, KvPair, ScanDetailV2};
 use tidb_proto::metapb;
 use tidb_proto::tipb;
 use tidb_tablecodec::table_key::TableHandle;
 use tidb_kv::{CommonHandle, Handle, IntHandle, Key};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, LocateExtraRegionResult,
 };
 
 use crate::eval_context::RequestEvalContext;
@@ -265,17 +265,14 @@ impl<'a> MppExec<'a> for BaseMppExec<'a> {
 /// error; a descending scan lists the pairs from the top, so its first lock
 /// in key order is the last one listed.
 fn check_range_lock(pairs: &[KvPair], desc: bool) -> Result<(), MppExecError> {
-    let lock = |pair: &KvPair| match pair.error.as_deref() {
-        Some(tidb_unistore_kverrors::KvError::Locked(lock)) => Some(lock.clone()),
-        _ => None,
-    };
+    let lock = |pair: &KvPair| pair.error.as_ref()?.locked.clone();
     let first = if desc {
         pairs.iter().rev().find_map(lock)
     } else {
         pairs.iter().find_map(lock)
     };
     match first {
-        Some(lock) => Err(MppExecError::Locked(lock)),
+        Some(lock) => Err(MppExecError::Locked(Box::new(lock))),
         None => Ok(()),
     }
 }
@@ -308,11 +305,9 @@ fn scan_range(
 /// A pair's non-lock store error, as `DBReader.Scan` returns it.
 pub(crate) fn pair_error(pair: &KvPair) -> Option<MppExecError> {
     pair.error.as_deref().map(|error| match error {
-        tidb_unistore_kverrors::KvError::Locked(lock) => MppExecError::Locked(lock.clone()),
-        conflict @ tidb_unistore_kverrors::KvError::Conflict { .. } => {
-            MppExecError::Conflict(conflict.to_string())
-        }
-        other => MppExecError::Other(other.to_string()),
+        KeyError { locked: Some(lock), .. } => MppExecError::Locked(Box::new(lock.clone())),
+        KeyError { conflict: Some(_), .. } => MppExecError::Conflict("write conflict".to_owned()),
+        other => MppExecError::Other(other.abort.clone()),
     })
 }
 

@@ -58,8 +58,7 @@
 //! detail with no observable content.
 
 use tidb_proto::deadlock::{DeadlockResponse, WaitForEntry};
-use tidb_proto::kvrpcpb::{MvccInfo, MvccLock, MvccValue, MvccWrite};
-use tidb_unistore_dbreader::KvPair;
+use tidb_proto::kvrpcpb::{KvPair, MvccInfo, MvccLock, MvccValue, MvccWrite};
 use tidb_unistore_kverrors::KvError;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -70,6 +69,7 @@ use tidb_proto::{KvrpcLockInfo, KvrpcCheckTxnStatusRequest, KvrpcPessimisticLock
 
 use tidb_unistore_lockstore::MemStore;
 use tidb_unistore_mvcc::db_writer::WriteBatch as _;
+use crate::kv_handler::convert_to_key_error;
 use crate::write::{DbWriter, WriteBatch};
 use tidb_unistore_mvcc::{decode_lock, encode_extra_txn_status_key, DbUserMeta, Lock, LockHdr};
 use crate::tikv_util::{exceed_end_key, keys_to_hash_vals, mutations_to_hash_vals};
@@ -1290,8 +1290,7 @@ impl MvccStore {
             pairs.push(KvPair {
                 key: key.clone(),
                 value,
-                error: None,
-                commit_ts: 0,
+                ..KvPair::default()
             });
         }
         pairs
@@ -1581,19 +1580,17 @@ impl MvccStore {
                 };
                 match checked {
                     Err(err) => pairs.push(KvPair {
-                        commit_ts: 0,
                         key: key.clone(),
-                        value: Vec::new(),
-                        error: Some(Box::new(err)),
+                        error: Some(Box::new(convert_to_key_error(&err))),
+                        ..KvPair::default()
                     }),
                     Ok(Some(lock)) => {
                         // Go appends only when `getValueFromLock` is non-nil.
                         if let Some(value) = get_value_from_lock(&lock) {
                             pairs.push(KvPair {
-                                commit_ts: 0,
                                 key: key.clone(),
                                 value: value.to_vec(),
-                                error: None,
+                                ..KvPair::default()
                             });
                         }
                     }
@@ -1608,10 +1605,9 @@ impl MvccStore {
                 };
                 match checked {
                     Err(err) => pairs.push(KvPair {
-                        commit_ts: 0,
                         key: key.clone(),
-                        value: Vec::new(),
-                        error: Some(Box::new(err)),
+                        error: Some(Box::new(convert_to_key_error(&err))),
+                        ..KvPair::default()
                     }),
                     Ok(()) => remain.push(key),
                 }
@@ -1633,7 +1629,7 @@ impl MvccStore {
                     let error = if ctx.is_rc_check_ts_isolation_level() {
                         check_write_item_for_rc_check_ts_read(version, &meta)
                             .err()
-                            .map(Box::new)
+                            .map(|err| Box::new(convert_to_key_error(&err)))
                     } else {
                         None
                     };
@@ -1642,6 +1638,7 @@ impl MvccStore {
                         key: key.clone(),
                         value,
                         error,
+                        ..KvPair::default()
                     });
                 }
             }
@@ -1710,7 +1707,7 @@ impl MvccStore {
                 commit_ts,
                 key: key.to_vec(),
                 value: value.to_vec(),
-                error: None,
+                ..KvPair::default()
             });
             true
         };
@@ -1732,10 +1729,8 @@ impl MvccStore {
                 if ctx.is_rc_check_ts_isolation_level() {
                     if let Err(err) = check_write_item_for_rc_check_ts_read(req.version, &meta) {
                         return Err(KvPair {
-                            commit_ts: 0,
-                            key: Vec::new(),
-                            value: Vec::new(),
-                            error: Some(Box::new(err)),
+                            error: Some(Box::new(convert_to_key_error(&err))),
+                            ..KvPair::default()
                         });
                     }
                 }
@@ -1830,20 +1825,18 @@ impl MvccStore {
                     &ctx.committed_locks,
                 ) {
                     Ok(Some(lock)) => pairs.push(KvPair {
-                        commit_ts: 0,
                         key: it.key().to_vec(),
                         // A deleted key's value is nil (Go's comment, kept).
                         value: get_value_from_lock(&lock)
                             .map(<[u8]>::to_vec)
                             .unwrap_or_default(),
-                        error: None,
+                        ..KvPair::default()
                     }),
                     Ok(None) => {}
                     Err(err) => pairs.push(KvPair {
-                        commit_ts: 0,
                         key: it.key().to_vec(),
-                        value: Vec::new(),
-                        error: Some(Box::new(err)),
+                        error: Some(Box::new(convert_to_key_error(&err))),
+                        ..KvPair::default()
                     }),
                 }
             } else if ctx.is_rc_check_ts_isolation_level() {
@@ -1851,10 +1844,9 @@ impl MvccStore {
                     check_lock_for_rc_check_ts(&lock, it.key(), start_ts, &ctx.resolved_locks)
                 {
                     pairs.push(KvPair {
-                        commit_ts: 0,
                         key: it.key().to_vec(),
-                        value: Vec::new(),
-                        error: Some(Box::new(err)),
+                        error: Some(Box::new(convert_to_key_error(&err))),
+                        ..KvPair::default()
                     });
                 }
             }
@@ -4801,11 +4793,10 @@ mod tests {
 
     // Go `getConflictErr` (`mvcc_test.go:1690`): the first conflict error
     // among the scan pairs.
-    fn get_conflict_err(pairs: &[KvPair]) -> Option<&KvError> {
+    fn get_conflict_err(pairs: &[KvPair]) -> Option<&tidb_proto::kvrpcpb::WriteConflict> {
         pairs
             .iter()
-            .filter_map(|pair| pair.error.as_deref())
-            .find(|error| matches!(error, KvError::Conflict { .. }))
+            .find_map(|pair| pair.error.as_ref()?.conflict.as_ref())
     }
 
     /// Go `TestRcReadCheckTS` (`mvcc_test.go:1614`): under `RCCheckTS` a
@@ -4871,7 +4862,7 @@ mod tests {
         };
         // The error is reported from the more recent version.
         let pairs = scan(&store, 3, false);
-        let Some(KvError::Conflict {
+        let Some(tidb_proto::kvrpcpb::WriteConflict {
             start_ts: 3,
             conflict_ts: 5,
             conflict_commit_ts: 6,
@@ -4882,7 +4873,7 @@ mod tests {
         };
         // The error is reported from the lock.
         let pairs = scan(&store, 15, false);
-        let Some(KvError::Conflict {
+        let Some(tidb_proto::kvrpcpb::WriteConflict {
             start_ts: 15,
             conflict_ts: 10,
             ..

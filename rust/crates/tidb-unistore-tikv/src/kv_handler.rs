@@ -229,7 +229,7 @@ struct RequestDbReader<'a> {
 }
 
 impl tidb_unistore_dbreader::DbReader for RequestDbReader<'_> {
-    fn scan(&self, req: &kvrpcpb::ScanRequest) -> Vec<tidb_unistore_dbreader::KvPair> {
+    fn scan(&self, req: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
         self.store.scan_with(&self.ctx, req)
     }
 
@@ -322,7 +322,7 @@ impl SharedDbReader {
 }
 
 impl tidb_unistore_dbreader::DbReader for SharedDbReader {
-    fn scan(&self, req: &kvrpcpb::ScanRequest) -> Vec<tidb_unistore_dbreader::KvPair> {
+    fn scan(&self, req: &kvrpcpb::ScanRequest) -> Vec<kvrpcpb::KvPair> {
         self.handler.store.db_reader_scan(&self.ctx, req)
     }
 
@@ -506,7 +506,7 @@ impl KvHandler {
         kvrpcpb::ScanResponse {
             pairs: pairs
                 .into_iter()
-                .map(|pair| pair_to_proto(tidb_unistore_dbreader::KvPair { commit_ts: 0, ..pair }))
+                .map(|pair| kvrpcpb::KvPair { commit_ts: 0, ..pair })
                 .collect(),
             ..kvrpcpb::ScanResponse::default()
         }
@@ -518,10 +518,7 @@ impl KvHandler {
         let ctx = req_ctx.read_context();
         let pairs = self
             .store
-            .batch_get_with_commit_ts(&ctx, &req.keys, req.version, req.need_commit_ts)
-            .into_iter()
-            .map(pair_to_proto)
-            .collect();
+            .batch_get_with_commit_ts(&ctx, &req.keys, req.version, req.need_commit_ts);
         kvrpcpb::BatchGetResponse {
             pairs,
             ..kvrpcpb::BatchGetResponse::default()
@@ -1000,10 +997,7 @@ impl KvHandler {
         kvrpcpb::BufferBatchGetResponse {
             pairs: self
                 .store
-                .read_buffer_from_lock(req.version, &req.keys)
-                .into_iter()
-                .map(pair_to_proto)
-                .collect(),
+                .read_buffer_from_lock(req.version, &req.keys),
             ..kvrpcpb::BufferBatchGetResponse::default()
         }
     }
@@ -1368,17 +1362,6 @@ impl KvHandler {
     }
 }
 
-/// A store pair into the proto pair, error arm included.
-fn pair_to_proto(pair: tidb_unistore_dbreader::KvPair) -> kvrpcpb::KvPair {
-    kvrpcpb::KvPair {
-        key: pair.key,
-        value: pair.value,
-        error: pair.error.map(|err| Box::new(convert_to_key_error(&err))),
-        commit_ts: pair.commit_ts,
-        ..kvrpcpb::KvPair::default()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1713,7 +1696,7 @@ mod tests {
         let cop = scan(req_ctx.cop_read_context());
         let secondary = cop.iter().find(|pair| pair.key == b"b").expect("the secondary is reported");
         assert!(
-            matches!(secondary.error.as_deref(), Some(tidb_unistore_kverrors::KvError::Locked(_))),
+            secondary.error.as_ref().is_some_and(|error| error.locked.is_some()),
             "{secondary:?}"
         );
         let kv = scan(req_ctx.read_context());

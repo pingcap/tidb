@@ -440,7 +440,8 @@ mod tests {
 
     fn check_full_sampling_group_slots(text: tidb_charset::Collation, collation_id: i32, value: &str) {
         use std::cell::RefCell;
-        use tidb_unistore_dbreader::{DbReader, KvPair};
+        use tidb_proto::kvrpcpb::KvPair;
+        use tidb_unistore_dbreader::DbReader;
 
         struct Rows(RefCell<Vec<KvPair>>);
         impl DbReader for Rows {
@@ -458,8 +459,7 @@ mod tests {
         let reader = Rows(RefCell::new(vec![KvPair {
             key: key(7),
             value: tidb_tablecodec::encode_table_row(None, &row, &[2, 3], true, None).unwrap(),
-            error: None,
-            commit_ts: 0,
+            ..KvPair::default()
         }]));
         let columns_info = [(1, 8, -63, true), (2, 252, collation_id, false), (3, 252, -63, false)]
             .into_iter()

@@ -21,10 +21,10 @@ use std::cell::RefCell;
 
 use super::*;
 use tidb_datatype::{Datum, FieldType};
-use tidb_proto::{errorpb, metapb, KvrpcMutation, KvrpcOp};
+use tidb_proto::{errorpb, kvrpcpb::KvPair, metapb, KvrpcMutation, KvrpcOp};
 use tidb_tablecodec::table_key::{encode_row_key, encode_row_key_with_handle, TableHandle};
 use tidb_unistore_dbreader::{
-    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, KvPair, LocateExtraRegionResult,
+    DbReader, ExtraDbReaderProvider, GetExtraDbReaderContext, LocateExtraRegionResult,
 };
 use tidb_unistore_tikv::mvcc_store::MvccStore;
 

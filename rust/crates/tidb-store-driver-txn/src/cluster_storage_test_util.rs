@@ -184,7 +184,7 @@ impl std::fmt::Debug for UnistoreCoprocessor {
 struct OneRegionStore<'s>(&'s tidb_unistore_tikv::mvcc_store::MvccStore);
 
 impl tidb_unistore_dbreader::DbReader for OneRegionStore<'_> {
-    fn scan(&self, req: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<tidb_unistore_dbreader::KvPair> {
+    fn scan(&self, req: &tidb_proto::kvrpcpb::ScanRequest) -> Vec<tidb_proto::kvrpcpb::KvPair> {
         tidb_unistore_dbreader::DbReader::scan(self.0, req)
     }
 
