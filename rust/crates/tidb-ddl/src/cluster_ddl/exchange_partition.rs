@@ -916,7 +916,7 @@ fn build_check_sql_condition_for_list_columns_partition(
 }
 
 fn exchange_refusal(proto: &'static TerrorError, message: impl Into<String>) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_terror(
+    DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
         &proto.gen_with_stack(message.into()),
     ))
 }

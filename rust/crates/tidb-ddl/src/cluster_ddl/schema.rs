@@ -440,13 +440,13 @@ pub fn schema_tiflash_replica_tables<'catalog>(
     name: &str,
 ) -> Result<(GoShared<DBInfo>, Vec<GoShared<TableInfo>>), DdlPlanError> {
     let Some(database) = catalog.schema_by_name(name) else {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_DATABASE_NOT_EXISTS
                 .gen_with_stack_by_args(&[name.into()]),
         )));
     };
     if tidb_metadef::is_mem_or_sys_db(database.read().name.lowercase()) {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_TI_FLASH_OPERATION_FOR_SYS_OR_MEM_TABLE
                 .gen_with_stack_by_args(&[]),
         )));
@@ -456,7 +456,7 @@ pub fn schema_tiflash_replica_tables<'catalog>(
         .schema_table_infos(database.read().name.original())
         .map_err(DdlPlanError::Meta)?;
     if tables.is_empty() {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_EMPTY_DATABASE
                 .gen_with_stack(format!("Empty database '{name}'")),
         )));
@@ -989,7 +989,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
 pub fn database_charset_collation(
     options: &[DatabaseOption],
     context: &dyn DdlSessionContext,
-) -> Result<(String, String), DdlAdmissionError> {
+) -> Result<(String, String), tidb_terror::MysqlError> {
     let vars = context.ddl_reorg_vars();
     let default_utf8mb4 = context.default_collation_for_utf8mb4();
     let mut charset = vars.server_charset.as_str();
@@ -1021,7 +1021,7 @@ pub fn database_charset_collation(
     }
     if !collate.is_empty() {
         let owner = tidb_datatype::get_collation_by_name(collate)
-            .map_err(|error| DdlAdmissionError::from_terror(&error))?
+            .map_err(|error| tidb_terror::MysqlError::from_terror(&error))?
             .charset_name;
         if owner != charset {
             if explicit_collation && !explicit_charset {
@@ -1040,7 +1040,6 @@ pub fn database_charset_collation(
         }
     }
     resolve_charset_collation(&[(charset, collate)], default_utf8mb4)
-        .map_err(DdlAdmissionError::from_mysql_error)
 }
 
 #[cfg(test)]

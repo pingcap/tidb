@@ -470,7 +470,7 @@ pub fn build_session_temporary_table_info(
     )
     .map_err(DdlPlanError::Admission)?;
     tidb_ddl_build::storage_class::check_storage_class_admission(&info.engine_attribute, Some(&info))
-        .map_err(|error| DdlPlanError::Admission(tidb_ddl_build::table_info_build::DdlAdmissionError::from_mysql_error(error)))?;
+        .map_err(|error| DdlPlanError::Admission(error))?;
     // Go hands `e.store` over; `isTableTiFlashSupported` refuses a temporary
     // table before the store is read.
     check_table_info_valid_extra(context, &|| Ok(0), database.name.original(), &mut info)?;
@@ -546,7 +546,7 @@ pub(super) fn create_table(
         || info.partition.as_ref().is_some_and(|partition| partition_has_placement(&partition.read()))
     {
         tidb_placement::new_full_table_bundles(&load_policies(txn)?, info).map_err(|error| {
-            cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
+            cancel_ddl_job(active, DdlPlanError::Admission(MysqlError::unknown(error.to_string())))
         })?
     } else {
         Vec::new()

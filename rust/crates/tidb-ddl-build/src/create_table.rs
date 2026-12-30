@@ -35,7 +35,7 @@ use tidb_terror::MysqlError;
 
 use crate::table_info_build::{
     build_column_and_constraint, check_index_grammar, err_check_constraint_is_off,
-    should_build_clustered_index, warn_deprecated_integer_display_width, DdlAdmissionError, Refusal,
+    should_build_clustered_index, warn_deprecated_integer_display_width,
 };
 
 /// Go `autoid.AutoRandomIncBitsMin`.
@@ -108,7 +108,7 @@ impl<'a> Constraint<'a> {
         }
     }
 
-    fn table(constraint: &'a TableConstraint) -> Refusal<Self> {
+    fn table(constraint: &'a TableConstraint) -> Result<Self, MysqlError> {
         Ok(match constraint {
             TableConstraint::Index(definition) => {
                 let kind = match definition.kind {
@@ -183,20 +183,20 @@ pub fn build_table_info_with_stmt(
     db_collate: &str,
     placement_policy_ref: Option<&GoShared<PolicyRefInfo>>,
     enable_check_constraint: bool,
-) -> Refusal<TableInfo> {
+) -> Result<TableInfo, MysqlError> {
     if create.like_table.is_some() {
-        return Err(DdlAdmissionError::plain("CREATE TABLE ... LIKE is not supported by this node"));
+        return Err(MysqlError::unknown("CREATE TABLE ... LIKE is not supported by this node"));
     }
     if create.ctas.is_some() {
-        return Err(DdlAdmissionError::plain("CREATE TABLE ... AS <query> is not supported by this node"));
+        return Err(MysqlError::unknown("CREATE TABLE ... AS <query> is not supported by this node"));
     }
     if create.columns.is_empty() {
-        return Err(DdlAdmissionError::plain("CREATE TABLE declares no columns"));
+        return Err(MysqlError::unknown("CREATE TABLE declares no columns"));
     }
     let table_name = create
         .name
         .last()
-        .ok_or_else(|| DdlAdmissionError::plain("CREATE TABLE names no table"))?;
+        .ok_or_else(|| MysqlError::unknown("CREATE TABLE names no table"))?;
     let table_name = CiString::from(table_name.as_str());
 
     let default_utf8mb4_coll = ctx.get_default_collation_for_utf8mb4();
@@ -267,11 +267,11 @@ fn build_columns_and_constraints<'a>(
     tbl_charset: &str,
     tbl_collate: &str,
     enable_check_constraint: bool,
-) -> Refusal<(Vec<ColumnInfo>, Vec<Constraint<'a>>)> {
+) -> Result<(Vec<ColumnInfo>, Vec<Constraint<'a>>), MysqlError> {
     if let Some(field_types) = field_types {
         assert_eq!(field_types.len(), create.columns.len(), "one field type per column");
     }
-    let mut constraints = create.table_constraints.iter().map(Constraint::table).collect::<Refusal<Vec<_>>>()?;
+    let mut constraints = create.table_constraints.iter().map(Constraint::table).collect::<Result<Vec<_>, MysqlError>>()?;
     let out_pri_key_constraint =
         constraints.iter().find(|constraint| constraint.tp == ConstraintType::PrimaryKey).cloned();
     let mut cols = Vec::with_capacity(create.columns.len());
@@ -341,7 +341,7 @@ fn column_of_key<'c>(cols: &'c mut [ColumnInfo], key: &IndexPart) -> Option<&'c 
 
 /// Go `checkConstraintNames`: refuses a name written twice and names the
 /// constraints that have none. Foreign keys have names of their own.
-fn check_constraint_names(table_name: &CiString, constraints: &mut [Constraint<'_>]) -> Refusal<()> {
+fn check_constraint_names(table_name: &CiString, constraints: &mut [Constraint<'_>]) -> Result<(), MysqlError> {
     let mut constr_names = HashSet::new();
     let mut fk_names = HashSet::new();
     for constraint in constraints.iter() {
@@ -359,7 +359,7 @@ fn check_constraint_names(table_name: &CiString, constraints: &mut [Constraint<'
 }
 
 /// Go `checkDuplicateConstraint`.
-fn check_duplicate_constraint(names: &mut HashSet<String>, name: &str, tp: ConstraintType) -> Refusal<()> {
+fn check_duplicate_constraint(names: &mut HashSet<String>, name: &str, tp: ConstraintType) -> Result<(), MysqlError> {
     if name.is_empty() || names.insert(name.go_to_lower()) {
         return Ok(());
     }
@@ -368,7 +368,7 @@ fn check_duplicate_constraint(names: &mut HashSet<String>, name: &str, tp: Const
         ConstraintType::Check => &tidb_dbterror::ERR_CHECK_CONSTRAINT_DUP_NAME,
         _ => &tidb_dbterror::ERR_DUP_KEY_NAME,
     };
-    Err(DdlAdmissionError::from_terror(&error.gen_with_stack_by_args(&[name.into()])))
+    Err(MysqlError::from_terror(&error.gen_with_stack_by_args(&[name.into()])))
 }
 
 /// Go `setEmptyConstraintName`: an unnamed index takes its first column's
@@ -441,7 +441,7 @@ fn build_table_info(
     charset: String,
     collate: String,
     enable_check_constraint: bool,
-) -> Refusal<TableInfo> {
+) -> Result<TableInfo, MysqlError> {
     let mut tb_info = TableInfo {
         name: table_name.clone(),
         version: TABLE_INFO_VERSION5,
@@ -496,7 +496,7 @@ fn build_table_info(
         let option = constraint.option.as_ref();
         // Check clustered on non-primary key.
         if constraint.tp != ConstraintType::PrimaryKey && option.is_some_and(|option| option.primary_key_tp != 0) {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_UNSUPPORTED_CLUSTERED_SECONDARY_KEY.gen_with_stack_by_args(&[]),
             ));
         }
@@ -529,7 +529,7 @@ fn build_table_info(
             ConstraintType::PrimaryKey => {
                 crate::index::check_pk_on_generated_column(&tb_info, &constraint.keys)?;
                 if constraint.condition.is_some() {
-                    return Err(DdlAdmissionError::from_terror(
+                    return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_UNSUPPORTED_ADD_PARTIAL_INDEX.gen_with_stack_by_args(&[
                             "create an primary key with partial index is not supported".into(),
                         ]),
@@ -538,13 +538,13 @@ fn build_table_info(
                 if let Some(option) = option.filter(|_| tb_info.has_clustered_index()) {
                     // Primary key cannot be invisible.
                     if option.visibility == IndexOption::INVISIBLE {
-                        return Err(DdlAdmissionError::from_terror(
+                        return Err(MysqlError::from_terror(
                             &tidb_dbterror::ERR_PK_INDEX_CANT_BE_INVISIBLE.gen_with_stack_by_args(&[]),
                         ));
                     }
                     // A clustered index cannot be a global index.
                     if option.global {
-                        return Err(DdlAdmissionError::unsupported(
+                        return Err(crate::ddl_executor::general_unsupported_ddl(
                             "create an index that is both a global index and a clustered index",
                         ));
                     }
@@ -606,7 +606,7 @@ fn build_check_constraint(
     constraints: &[Constraint<'_>],
     constraint: &Constraint<'_>,
     declared: &GoSharedPointerSlice<ColumnInfo>,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     use crate::check_constraint as check;
     let name = &*constraint.name;
     let expr = constraint.expr.expect("a CHECK constraint has an expression");
@@ -618,13 +618,13 @@ fn build_check_constraint(
         depended_cols.iter().find(|dep| !declared.iter_deref().any(|col| col.read().name.lowercase() == dep.as_str()))
     {
         // The table constraint depended on a non-existed column.
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_TABLE_CHECK_CONSTRAINT_REFER_UNKNOWN
                 .gen_with_stack_by_args(&[name.into(), unknown.as_str().into()]),
         ));
     }
     if check::contains_auto_increment_col(&depended_cols, tb_info) {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_CHECK_CONSTRAINT_REFERS_AUTO_INCREMENT_COLUMN.gen_with_stack_by_args(&[name.into()]),
         ));
     }
@@ -651,9 +651,9 @@ fn set_table_auto_random_bits(
     ctx: &tidb_metabuild::Context,
     tb_info: &mut TableInfo,
     col_defs: &[ColumnDef],
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     let invalid = |message: String| {
-        DdlAdmissionError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[message.into()]))
+        MysqlError::from_terror(&tidb_dbterror::ERR_INVALID_AUTO_RANDOM.gen_with_stack_by_args(&[message.into()]))
     };
     for (offset, col) in col_defs.iter().enumerate() {
         let has_option = |wanted: fn(&ColumnOption) -> bool| col.options.iter().any(wanted);
@@ -715,9 +715,9 @@ fn set_table_auto_random_bits(
 
 /// Go `handleTableOptions`: the options, in the order they are written, set
 /// on the table.
-fn handle_table_options(options: &[TableOption], tb_info: &mut TableInfo) -> Refusal<()> {
+fn handle_table_options(options: &[TableOption], tb_info: &mut TableInfo) -> Result<(), MysqlError> {
     let number = |value: &str, message: &dyn Fn() -> String| {
-        value.parse::<u64>().map_err(|_| DdlAdmissionError::plain(message()))
+        value.parse::<u64>().map_err(|_| MysqlError::unknown(message()))
     };
     let engine_attribute = crate::storage_class::get_engine_attribute_from_storage_class_table_options(options)?;
     let mut ttl_options_handled = false;
@@ -733,7 +733,7 @@ fn handle_table_options(options: &[TableOption], tb_info: &mut TableInfo) -> Ref
             TableOption::AutoIdCache(value) => {
                 let cache = number(value, &|| "AUTO_ID_CACHE needs an integer value".to_owned())?;
                 tb_info.auto_id_cache = i64::try_from(cache)
-                    .map_err(|_| DdlAdmissionError::plain("table option auto_id_cache overflows int64"))?;
+                    .map_err(|_| MysqlError::unknown("table option auto_id_cache overflows int64"))?;
             }
             TableOption::AutoRandomBase(value) | TableOption::ForceAutoRandomBase(value) => {
                 tb_info.auto_rand_id = number(value, &|| {
@@ -745,7 +745,7 @@ fn handle_table_options(options: &[TableOption], tb_info: &mut TableInfo) -> Ref
             TableOption::ShardRowIdBits(value) => {
                 let bits = number(value, &|| "SHARD_ROW_ID_BITS needs an integer value".to_owned())?;
                 if bits > 0 && tb_info.has_clustered_index() {
-                    return Err(DdlAdmissionError::from_terror(
+                    return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_UNSUPPORTED_SHARD_ROW_ID_BITS.gen_with_stack_by_args(&[]),
                     ));
                 }
@@ -754,7 +754,7 @@ fn handle_table_options(options: &[TableOption], tb_info: &mut TableInfo) -> Ref
             }
             TableOption::PreSplitRegions(value) => {
                 if tb_info.temp_table_type != TempTableType::NONE {
-                    return Err(DdlAdmissionError::from_terror(
+                    return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_OPT_ON_TEMPORARY_TABLE
                             .gen_with_stack_by_args(&["pre split regions".into()]),
                     ));

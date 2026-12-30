@@ -219,7 +219,7 @@ fn sort_kvs(kvs: &mut [KVPair], threads: usize) {
 
 /// Whether `error` is Go's `errors.Cause(err) == membuf.ErrCannotAcquireMemory`.
 fn is_cannot_acquire_memory(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |e| e.source()).any(|e| e.is::<ErrCannotAcquireMemory>())
+    tidb_terror::root_cause(error).is::<ErrCannotAcquireMemory>()
 }
 
 /// Go `Engine` (the external engine).

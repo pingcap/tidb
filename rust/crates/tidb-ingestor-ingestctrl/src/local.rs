@@ -1398,10 +1398,7 @@ pub fn check_multi_ingest_support(
                     break;
                 }
                 Err(error) => {
-                    let mut cause: &(dyn std::error::Error + 'static) = &error;
-                    while let Some(source) = cause.source() {
-                        cause = source;
-                    }
+                    let cause = tidb_terror::root_cause(&error);
                     if cause
                         .downcast_ref::<tonic::Status>()
                         .is_some_and(|status| status.code() == tonic::Code::Unimplemented)

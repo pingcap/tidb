@@ -34,8 +34,8 @@ impl From<DdlPlanError> for ExecutorError {
     }
 }
 
-impl From<DdlAdmissionError> for ExecutorError {
-    fn from(error: DdlAdmissionError) -> Self {
+impl From<MysqlError> for ExecutorError {
+    fn from(error: MysqlError) -> Self {
         Self::Refused(error.into())
     }
 }
@@ -43,12 +43,6 @@ impl From<DdlAdmissionError> for ExecutorError {
 impl From<TerrorError> for ExecutorError {
     fn from(error: TerrorError) -> Self {
         Self::Refused(error.into())
-    }
-}
-
-impl From<MysqlError> for ExecutorError {
-    fn from(error: MysqlError) -> Self {
-        Self::Refused(DdlPlanError::from_mysql_error(error))
     }
 }
 
@@ -353,7 +347,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 }
                 AlterTableAction::AlterColumnDefault(action) => {
                     let Some(column) = action.name.last() else {
-                        return Err(DdlAdmissionError::plain("ALTER COLUMN needs a column name").into());
+                        return Err(MysqlError::unknown("ALTER COLUMN needs a column name").into());
                     };
                     self.alter_column(ident, column.as_str(), action.default_value.as_ref())?;
                 }
@@ -542,7 +536,7 @@ impl<'a, E: ExecutorStore> Executor<'a, E> {
                 )?,
                 TableOption::AutoIdCache(value) => {
                     let new_cache = i64::try_from(uint_value(value, "AUTO_ID_CACHE")?)
-                        .map_err(|_| DdlAdmissionError::plain("table option auto_id_cache overflows int64"))?;
+                        .map_err(|_| MysqlError::unknown("table option auto_id_cache overflows int64"))?;
                     self.alter_table_auto_id_cache(ident, new_cache)?;
                 }
                 TableOption::AutoRandomBase(value) | TableOption::ForceAutoRandomBase(value) => self.rebase_auto_id(
@@ -684,10 +678,10 @@ fn index_statement(ident: &Ident, index: &IndexConstraintDefinition, kind: tidb_
 }
 
 /// A table option's `UintValue`.
-fn uint_value(value: &str, option: &str) -> Result<u64, DdlAdmissionError> {
+fn uint_value(value: &str, option: &str) -> Result<u64, MysqlError> {
     value
         .parse()
-        .map_err(|_| DdlAdmissionError::plain(format!("{option} needs an integer value")))
+        .map_err(|_| MysqlError::unknown(format!("{option} needs an integer value")))
 }
 
 fn unsupported_alter_table_option() -> ExecutorError {
@@ -710,7 +704,7 @@ fn unsupported_alter_table_spec() -> ExecutorError {
 pub fn resolve_alter_table_spec(
     alter: &AlterTableStmt,
     context: &dyn DdlSessionContext,
-) -> Result<AlterTableStmt, DdlAdmissionError> {
+) -> Result<AlterTableStmt, MysqlError> {
     use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
     let mut algorithm = AlterTableAlgorithm::Default;
     let mut valid_specs = Vec::with_capacity(alter.actions.len());

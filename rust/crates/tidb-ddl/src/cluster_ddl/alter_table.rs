@@ -495,7 +495,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         for option in options {
             match option {
                 tidb_ast::TableOption::PlacementPolicy(name) => policy = Some(name),
-                _ => return Err(DdlAdmissionError::plain("unknown partition option").into()),
+                _ => return Err(tidb_terror::MysqlError::unknown("unknown partition option").into()),
             }
         }
         match policy {
@@ -883,7 +883,7 @@ pub(super) fn check_alter_table_charset(
                 column.name.original(),
                 to_charset,
             )
-            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::from_terror(&error)))?;
+            .map_err(|error| DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(&error)))?;
         }
         let charset = column.field_type.charset_name();
         if charset == "binary" || charset.is_empty() {

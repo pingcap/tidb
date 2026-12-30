@@ -411,7 +411,7 @@ fn verify_remain_records_for_check_constraint(
         .session()
         .pool
         .exec_restricted_sql(&sql)
-        .map_err(|error| DdlPlanError::from(tidb_ddl_build::foreign_key::refusal(error)))?;
+        ?;
     if !rows.is_empty() {
         return Err(tidb_dbterror::ERR_CHECK_CONSTRAINT_IS_VIOLATED
             .gen_with_stack_by_args(&[constraint.read().name.lowercase().into()])

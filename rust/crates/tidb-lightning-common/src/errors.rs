@@ -39,7 +39,7 @@ pub static ERR_FOUND_DUPLICATE_KEYS: LazyLock<TerrorError> = LazyLock::new(|| {
 /// raised from, is one.
 #[must_use]
 pub fn is_found_duplicate_keys(error: &(dyn std::error::Error + 'static)) -> bool {
-    std::iter::successors(Some(error), |error| error.source()).any(|error| {
+    tidb_terror::error_chain(error).any(|error| {
         error.downcast_ref::<TerrorError>().is_some_and(|error| error.equal(Some(&*ERR_FOUND_DUPLICATE_KEYS)))
     })
 }

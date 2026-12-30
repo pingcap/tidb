@@ -73,7 +73,7 @@ fn extract_tbl_infos(
                 format!("{}.{}", new.schema.original(), new.name.original()).into(),
             ]),
         ),
-        _ => DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error)),
+        _ => DdlPlanError::Admission(error),
     })?;
     if !admitted {
         return Ok(None);

@@ -621,8 +621,7 @@ fn update_dependent_materialized_view_columns(
             &mview.charset,
             &mview.collate,
             false,
-        )
-        .map_err(|error| error.to_mysql_error())?;
+        )?;
         let mut new_type = column.field_type;
         new_type.add_flags(old.field_type.flags() & MVIEW_COLUMN_KEY_FLAGS);
         if old.field_type == new_type {
@@ -3731,7 +3730,7 @@ pub(super) fn on_refresh_materialized_view_complete_out_of_place_cutover(
         if replacement.placement_policy_ref.is_some() {
             let policies = load_policies(txn).map_err(|error| cancel_ddl_job(active, error))?;
             placement_bundles = tidb_placement::new_full_table_bundles(&policies, replacement).map_err(|error| {
-                cancel_ddl_job(active, DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))
+                cancel_ddl_job(active, DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error.to_string())))
             })?;
         }
     }

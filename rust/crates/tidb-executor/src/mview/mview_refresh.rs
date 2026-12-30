@@ -2270,7 +2270,7 @@ pub trait MviewRefreshExec: MvSession {
                 tidb_ast::CreateTableTemporary::None,
                 false,
             )
-            .map_err(|error| DriverError::Mysql(error.to_mysql_error()))?;
+            .map_err(|error| DriverError::Mysql(error))?;
             shadow.materialized_view_shadow = Some(tidb_model::GoShared::new(tidb_model::table::MaterializedViewShadowInfo {
                 source_mview_id: info.id,
                 ..Default::default()

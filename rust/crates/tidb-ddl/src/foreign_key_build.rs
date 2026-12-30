@@ -33,7 +33,7 @@ pub(crate) fn check_table_foreign_key_valid(
     fk: &FKInfo,
     fk_check: bool,
     in_owner: bool,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     if fk.version < FK_VERSION1 {
         return Ok(());
     }
@@ -69,12 +69,12 @@ pub(crate) fn check_table_foreign_key_valid(
                 ))
             }
             None => {
-                return Err(refusal(tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_infoschema::infoschema_errors::ERR_FOREIGN_KEY_CANNOT_OPEN_PARENT
                         .gen_with_stack_by_args(&[(fk.ref_table.original())
                             .to_string()
                             .into()]),
-                )))
+                ))
             }
         };
         looked_up_info = looked_up.read();
@@ -100,7 +100,7 @@ fn check_valid(
     table: &TableInfo,
     fk_check: bool,
     in_owner: bool,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     if !tidb_vardef::ENABLE_FOREIGN_KEY.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(());
     }
@@ -142,7 +142,7 @@ pub fn check_table_foreign_keys_valid(
     schema: &str,
     table: &TableInfo,
     fk_check: bool,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     check_valid(catalog, schema, table, fk_check, false)
 }
 
@@ -153,7 +153,7 @@ pub fn check_table_foreign_key_valid_in_owner(
     schema: &str,
     table: &mut TableInfo,
     fk_check: bool,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     check_valid(catalog, schema, table, fk_check, true)?;
     for fk in table.foreign_keys.iter_deref() {
         table.max_foreign_key_id += 1;
@@ -276,12 +276,12 @@ pub(crate) fn check_index_needed_in_foreign_key(
     tb_info: &TableInfo,
     idx_info: &IndexInfo,
     planner: Option<&MultiSchemaPlanner>,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     let referred_fks = catalog.get_table_referred_foreign_keys(db_name, tb_info.name.original());
     if tb_info.foreign_keys.is_empty() && referred_fks.is_empty() {
         return Ok(());
     }
-    let check_fn = |cols: &[CiString]| -> Refusal<()> {
+    let check_fn = |cols: &[CiString]| -> Result<(), tidb_terror::MysqlError> {
         if !is_index_prefix_covered_for_foreign_key(tb_info, idx_info, cols) {
             return Ok(());
         }
@@ -329,7 +329,7 @@ pub(crate) fn check_drop_column_with_foreign_key_constraint(
     db_name: &str,
     tb_info: &TableInfo,
     col_name: &str,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     for fk in tb_info.foreign_keys.iter_deref() {
         let fk = fk.read();
         if fk
@@ -377,7 +377,7 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
     tb_info: &TableInfo,
     original_col: &tidb_model::ColumnInfo,
     new_col: &tidb_model::ColumnInfo,
-) -> Refusal<()> {
+) -> Result<(), tidb_terror::MysqlError> {
     let (new, original) = (&new_col.field_type, &original_col.field_type);
     if new.code() == original.code()
         && new.flen() == original.flen()
@@ -420,7 +420,7 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
             };
             let refer_col = refer_col.read();
             if new.code() != refer_col.field_type.code() {
-                return Err(refusal(tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_FK_INCOMPATIBLE_COLUMNS.gen_with_stack_by_args(
                         &[
                             (new_col.name.original()).to_string().into(),
@@ -428,16 +428,16 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
                             (fk.name.original()).to_string().into(),
                         ],
                     ),
-                )));
+                ));
             }
             if !is_acceptable_foreign_key_column_change(new_col, original_col, &refer_col) {
-                return Err(refusal(tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_FOREIGN_KEY_COLUMN_CANNOT_CHANGE
                         .gen_with_stack_by_args(&[
                             (original_col.name.original()).to_string().into(),
                             (fk.name.original()).to_string().into(),
                         ]),
-                )));
+                ));
             }
         }
     }
@@ -468,7 +468,7 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
             };
             let child_col = child_col.read();
             if new.code() != child_col.field_type.code() {
-                return Err(refusal(tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_FK_INCOMPATIBLE_COLUMNS.gen_with_stack_by_args(
                         &[
                             (child_col.name.original()).to_string().into(),
@@ -476,10 +476,10 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
                             (referred_fk.child_fk_name.original()).to_string().into(),
                         ],
                     ),
-                )));
+                ));
             }
             if !is_acceptable_foreign_key_column_change(new_col, original_col, &child_col) {
-                return Err(refusal(tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                     &tidb_dbterror::ERR_FOREIGN_KEY_COLUMN_CANNOT_CHANGE_CHILD
                         .gen_with_stack_by_args(&[
                             (original_col.name.original()).to_string().into(),
@@ -492,7 +492,7 @@ pub(crate) fn check_modify_column_with_foreign_key_constraint(
                             .to_string()
                             .into(),
                         ]),
-                )));
+                ));
             }
         }
     }

@@ -38,7 +38,7 @@ use tidb_model::Ident;
 
 /// A refusal the shared partition implementation raised.
 fn admission(error: tidb_terror::MysqlError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
+    DdlPlanError::Admission(error)
 }
 
 impl<E: ExecutorStore> Executor<'_, E> {
@@ -266,7 +266,7 @@ fn rewrite_query_string(
     (missing, field): (&str, &str),
     sugar: &[u8],
     replacement: String,
-) -> Result<(), DdlAdmissionError> {
+) -> Result<(), tidb_terror::MysqlError> {
     let query = context.ddl_query();
     if query.is_empty() {
         return Ok(());
@@ -280,7 +280,7 @@ fn rewrite_query_string(
                 tidb_log::Field::string("prepare stmt", query),
             ],
         );
-        return Err(DdlAdmissionError::plain(missing.replace("prepare stmt", "PREPARE STMT")));
+        return Err(tidb_terror::MysqlError::unknown(missing.replace("prepare stmt", "PREPARE STMT")));
     }
     context.rewrite_ddl_job_query(sugar, replacement);
     Ok(())
@@ -292,7 +292,7 @@ pub(super) fn rewrite_partition_query_string(
     context: &dyn DdlSessionContext,
     partitioning: Option<&tidb_ast::TablePartitioning>,
     info: &TableInfo,
-) -> Result<(), DdlAdmissionError> {
+) -> Result<(), tidb_terror::MysqlError> {
     let (Some(interval), Some(partition)) =
         (partitioning.and_then(|partitioning| partitioning.method.interval.as_ref()), info.partition.as_ref())
     else {
@@ -370,7 +370,7 @@ fn invalid_partition_state(state: SchemaState) -> DdlPlanError {
 
 /// The placement policies a bundle reads.
 fn bundle_error(error: tidb_placement::PlacementError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string()))
+    DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error.to_string()))
 }
 
 /// Go `alterTablePartitionBundles`: the table's bundle over its partitions

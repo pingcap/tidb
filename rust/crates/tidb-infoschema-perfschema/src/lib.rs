@@ -294,7 +294,7 @@ pub fn run_create_system_table_in(
         &tidb_metabuild::Context::new_non_strict_context(),
         false,
     )
-    .map_err(|error| tidb_driver_error::DriverError::Mysql(error.to_mysql_error()))?;
+    .map_err(|error| tidb_driver_error::DriverError::Mysql(error))?;
     info.id = table_id;
     for (offset, column) in info.columns.iter_deref().enumerate() {
         column.write().id = i64::try_from(offset).unwrap_or(0) + 1;

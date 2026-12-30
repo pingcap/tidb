@@ -174,7 +174,7 @@ pub(super) fn check_modify_generated_column(
 
     if new.is_generated() {
         fn admission(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
-            DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into()))
+            DdlPlanError::Admission(error.into())
         }
         // Rule 3: Go `checkIllegalFn4Generated(newCol.Name.L, typeColumn, ...)`.
         if let Some(tidb_ast::ColumnOption::Generated { expression, .. }) = new_def

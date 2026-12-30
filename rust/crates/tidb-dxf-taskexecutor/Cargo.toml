@@ -15,6 +15,7 @@ workspace = true
 failpoints = ["tidb-failpoint/failpoints"]
 
 [dependencies]
+tidb-terror = { path = "../tidb-terror" }
 tidb-util = { path = "../tidb-util" }
 tidb-traceevent = { path = "../tidb-traceevent" }
 tikv-client.workspace = true

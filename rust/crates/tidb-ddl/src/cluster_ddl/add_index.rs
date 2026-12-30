@@ -930,7 +930,7 @@ pub(super) fn check_dist_reorg_is_fast_reorg(job: &Job) -> Result<(), DdlPlanErr
         meta.is_dist_reorg && !meta.is_fast_reorg
     }) {
         return Err(DdlPlanError::Admission(
-            tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
+            tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_UNSUPPORTED_DIST_TASK.gen_with_stack_by_args(&[]),
             ),
         ));
@@ -1053,7 +1053,7 @@ fn check_and_build_index_info(
         if existing.read().state == SchemaState::PUBLIC {
             if is_pk {
                 return Err(DdlPlanError::Admission(
-                    tidb_ddl_build::table_info_build::DdlAdmissionError::from_terror(
+                    tidb_terror::MysqlError::from_terror(
                         &tidb_infoschema::infoschema_errors::ERR_MULTIPLE_PRI_KEY
                             .gen_with_stack_by_args(&[]),
                     ),

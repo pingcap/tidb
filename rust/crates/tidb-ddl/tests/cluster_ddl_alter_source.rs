@@ -289,7 +289,7 @@ fn set_and_drop_column_default_rewrite_the_stored_column() {
         DdlPlanError::Admission(ref admission) => {
             assert_eq!(admission.code, 1067, "{admission:?}");
             assert!(
-                admission.reason.contains("Invalid default value for 'a'"),
+                admission.message.contains("Invalid default value for 'a'"),
                 "{admission:?}"
             );
         }
@@ -586,7 +586,7 @@ fn convert_to_character_set_rewrites_columns_and_refuses_a_narrowing() {
             assert_eq!(admission.code, 8200, "{admission:?}");
             assert!(
                 admission
-                    .reason
+                    .message
                     .contains("Unsupported modify charset from utf8mb4 to latin1"),
                 "{admission:?}"
             );
@@ -882,7 +882,7 @@ fn add_virtual_generated_column_and_refuse_stored_like_go() {
     };
     assert_eq!(admission.code, 3106);
     assert_eq!(
-        admission.reason,
+        admission.message,
         "'Adding generated stored column through ALTER TABLE' is not supported for generated columns."
     );
 }

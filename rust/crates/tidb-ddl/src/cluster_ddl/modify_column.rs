@@ -65,7 +65,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         position: &tidb_ast::ColumnPosition,
     ) -> ExecutorResult {
         let Some((old, old_qualifier)) = old_name.split_last() else {
-            return Err(DdlAdmissionError::plain("CHANGE COLUMN names no column").into());
+            return Err(tidb_terror::MysqlError::unknown("CHANGE COLUMN names no column").into());
         };
         tidb_ddl_build::column_changes::check_change_column_qualifiers(
             &column.qualifier,
@@ -194,7 +194,7 @@ struct ModifiableColumn {
 
 /// A refusal raised as one of the driver's Go errors.
 fn driver_refusal(error: impl Into<tidb_terror::MysqlError>) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error.into()))
+    DdlPlanError::Admission(error.into())
 }
 
 /// Go `GetModifiableColumnJob` (`pkg/ddl/modify_column.go:1838`), in Go's
@@ -1622,7 +1622,7 @@ fn plan_modify_column_step_with_args(
 
 /// A `validateModifyColumn` refusal, as the job's error.
 fn modify_column_analysis_error(error: tidb_terror::MysqlError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
+    DdlPlanError::Admission(error)
 }
 
 /// Go `onModifyColumn`'s first-visit check: `getReplacedColumns`, then

@@ -520,21 +520,15 @@ impl Error for SmithyOperationError {
 
 /// Reports whether an error is caused by context cancellation.
 pub fn is_context_canceled_error(error: Option<&(dyn Error + 'static)>) -> bool {
-    let mut current = error;
-    while let Some(error) = current {
-        if error.downcast_ref::<ContextCanceled>().is_some()
+    error.into_iter().flat_map(tidb_terror::error_chain).any(|error| {
+        error.downcast_ref::<ContextCanceled>().is_some()
             // Go's `context.Canceled` as the Go context port returns it.
             || error.downcast_ref::<tidb_gocontext::CtxError>() == Some(&tidb_gocontext::CtxError::Canceled)
             || error.downcast_ref::<SmithyCanceledError>().is_some()
             || error
                 .downcast_ref::<tonic::Status>()
                 .is_some_and(|status| status.code() == tonic::Code::Cancelled)
-        {
-            return true;
-        }
-        current = error.source();
-    }
-    false
+    })
 }
 
 /// A caller-qualified entry accepted by [`FilterCore`].

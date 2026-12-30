@@ -2455,10 +2455,7 @@ fn wait_dist_task<S: StoreClient>(
                     let cloud = job.reorg_meta.as_ref().is_some_and(|m| m.read().use_cloud_storage);
                     if !cloud && !reorg.merging {
                         if let Err(error) = check_duplicate_for_unique_index(opener, reorg, job) {
-                            let mut cause = error.as_ref() as &(dyn std::error::Error + 'static);
-                            while let Some(source) = cause.source() {
-                                cause = source;
-                            }
+                            let cause = tidb_terror::root_cause(error.as_ref());
                             if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                                 let error = tidb_terror::MysqlError::from_terror(error);
                                 return Ok(sql_failure(&error, rows));
@@ -2469,10 +2466,7 @@ fn wait_dist_task<S: StoreClient>(
                     return Ok(ReorgResult::Done(rows));
                 }
                 Err(tidb_dxf_handle::HandleError::Task(error)) => {
-                    let mut cause = error.as_ref() as &(dyn std::error::Error + 'static);
-                    while let Some(source) = cause.source() {
-                        cause = source;
-                    }
+                    let cause = tidb_terror::root_cause(error.as_ref());
                     if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
                         let error = tidb_terror::MysqlError::from_terror(error);
                         return Ok(sql_failure(&error, rows));

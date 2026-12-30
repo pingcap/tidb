@@ -8133,6 +8133,7 @@ dependencies = [
  "tidb-sqlkiller",
  "tidb-syssession",
  "tidb-table",
+ "tidb-terror",
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-util",
@@ -11022,6 +11023,7 @@ dependencies = [
  "tidb-jemalloc",
  "tidb-log",
  "tidb-logutil",
+ "tidb-terror",
  "tidb-tracing",
  "tonic",
 ]

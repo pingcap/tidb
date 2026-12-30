@@ -32,7 +32,7 @@ use tidb_metadef::BootstrapTable;
 use tidb_model::table_info::TableInfo;
 
 use tidb_infoschema::cluster_catalog::ClusterCatalogError;
-use tidb_ddl_build::table_info_build::{build_table_info_from_ast, DdlAdmissionError};
+use tidb_ddl_build::table_info_build::{build_table_info_from_ast};
 use tidb_mysql::consts::{SysDB, SystemDB};
 
 /// Go `mysql.DefaultCharset` / the collation TiDB's own `mysql` schema carries.
@@ -68,7 +68,7 @@ pub enum BootstrapError {
         /// The table whose statement was refused.
         table: &'static str,
         /// The refusal.
-        error: DdlAdmissionError,
+        error: tidb_terror::MysqlError,
     },
     /// A stored value could not be decoded.
     Encode(String),
@@ -629,17 +629,17 @@ fn build_bootstrap_table(
         error,
     };
     let parsed = tidb_parser::parse(table.create_sql).map_err(|error| {
-        admission(DdlAdmissionError::plain(
+        admission(tidb_terror::MysqlError::unknown(
             format!("its CREATE TABLE does not parse: {error:?}"),
         ))
     })?;
     let Stmt::Ddl(ddl) = &parsed else {
-        return Err(admission(DdlAdmissionError::plain(
+        return Err(admission(tidb_terror::MysqlError::unknown(
             "its statement is not a DDL",
         )));
     };
     let DdlStmt::CreateTable(create) = ddl.as_ref() else {
-        return Err(admission(DdlAdmissionError::plain(
+        return Err(admission(tidb_terror::MysqlError::unknown(
             "its statement is not a CREATE TABLE",
         )));
     };
@@ -659,7 +659,7 @@ fn build_bootstrap_table(
     .map_err(admission)?;
     info.id = table.id;
     info.update_ts = start_ts;
-    check_system_table_constraint(&info).map_err(|detail| admission(DdlAdmissionError::plain(detail)))?;
+    check_system_table_constraint(&info).map_err(|detail| admission(tidb_terror::MysqlError::unknown(detail)))?;
     Ok(info)
 }
 

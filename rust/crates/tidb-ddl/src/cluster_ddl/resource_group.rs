@@ -219,7 +219,7 @@ fn resource_group_proto(
         group.settings.as_deref(),
     )
     .map_err(|error| {
-        DdlPlanError::Admission(DdlAdmissionError::plain(
+        DdlPlanError::Admission(tidb_terror::MysqlError::unknown(
             error.to_string(),
         ))
     })

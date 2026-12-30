@@ -71,8 +71,6 @@ use tidb_context::WarningLevel;
 use tidb_hack::GoToLower;
 use tidb_ddl_build::column_types::resolve_charset_collation;
 
-use tidb_ddl_build::table_info_build::DdlAdmissionError;
-
 
 
 /// One column sub-action of a multi-action `ALTER TABLE`.
@@ -139,7 +137,7 @@ fn checked_refusal(code: u16, message: impl Into<String>) -> DdlPlanError {
 }
 
 fn coded_refusal(proto: &'static TerrorError, message: impl Into<String>) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_terror(
+    DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
         &proto.gen_with_stack(message.into()),
     ))
 }
@@ -150,7 +148,7 @@ pub fn split_name(
     path: &[tidb_ast::Name],
     default_schema: &str,
     what: &str,
-) -> Result<(String, String), DdlAdmissionError> {
+) -> Result<(String, String), tidb_terror::MysqlError> {
     match path {
         // Go `preprocess.go handleTableName`, the ONE pass every statement's
         // table names go through:
@@ -167,12 +165,12 @@ pub fn split_name(
         // answered `1049 Unknown database ''` where TiDB answers 1046 -- and
         // on a node that defaulted its sessions into `test`, the same
         // statement had silently created the table in the wrong schema.
-        [object] if default_schema.is_empty() => Err(DdlAdmissionError::from_terror(
+        [object] if default_schema.is_empty() => Err(tidb_terror::MysqlError::from_terror(
             &tidb_plannererrors::ERR_NO_DB.gen_with_stack_by_args(&[]),
         )),
         [object] => Ok((default_schema.to_owned(), object.to_string())),
         [schema, object] => Ok((schema.to_string(), object.to_string())),
-        _ => Err(DdlAdmissionError::plain(format!(
+        _ => Err(tidb_terror::MysqlError::unknown(format!(
             "{what} name `{}` is not a `[schema.]name` path",
             path.join(".")
         ))),
@@ -389,7 +387,7 @@ fn pd_step_error(context: Option<&str>, error: String) -> DdlPlanError {
     if let Some(coded) = tidb_domain_infosync::pd_http::http_service_error(&error) {
         return DdlPlanError::Source(coded);
     }
-    DdlPlanError::Admission(DdlAdmissionError::plain(match context {
+    DdlPlanError::Admission(tidb_terror::MysqlError::unknown(match context {
             Some(context) => format!("{context}: {error}"),
             None => error,
         },
@@ -755,7 +753,7 @@ fn read_auto_id<S: MetaSnapshot>(snapshot: &mut S, key: &[u8]) -> Result<i64, Dd
 
 /// A lock job's refusal as the planner reports it.
 fn lock_plan_error(error: tidb_terror::MysqlError) -> DdlPlanError {
-    DdlPlanError::Admission(DdlAdmissionError::from_mysql_error(error))
+    DdlPlanError::Admission(error)
 }
 
 fn refuse_non_base_table(

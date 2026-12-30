@@ -216,7 +216,7 @@ fn table_lock_job(
         &args.unlock_tables
     };
     let first = tables.first().ok_or_else(|| {
-        DdlPlanError::Admission(DdlAdmissionError::plain(
+        DdlPlanError::Admission(tidb_terror::MysqlError::unknown(
             if lock {
                 "LOCK TABLES names no table"
             } else {

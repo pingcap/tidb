@@ -524,10 +524,7 @@ pub(crate) fn is_retryable_error(
     if tidb_lightning_common::is_retryable_error(error) {
         return true;
     }
-    let mut cause = error;
-    while let Some(source) = cause.source() {
-        cause = source;
-    }
+    let cause = tidb_terror::root_cause(error);
     // Transient PD TSO stream errors.
     if let Some(error) = cause.downcast_ref::<tikv_client::pd_errs::PdError>() {
         if error.definition() == tikv_client::pd_errs::ERR_CLIENT_CREATE_TSO_STREAM
@@ -536,15 +533,7 @@ pub(crate) fn is_retryable_error(
             return true;
         }
     }
-    let sql_error = if let Some(error) = cause.downcast_ref::<tidb_terror::TerrorError>() {
-        tidb_terror::MysqlError::from_terror(error)
-    } else if let Some(error) = cause.downcast_ref::<tidb_ddl_build::table_info_build::DdlAdmissionError>() {
-        error.to_mysql_error()
-    } else if let Some(error) = cause.downcast_ref::<tidb_terror::MysqlError>() {
-        error.clone()
-    } else {
-        return retry_unknown;
-    };
+    let sql_error = tidb_terror::MysqlError::of_cause(error);
     // Go reads the code of a `*terror.Error` only: 1105 without a class is a
     // plain error.
     if sql_error.identity.is_none() && sql_error.code == tidb_errno::errcode::ErrUnknown {

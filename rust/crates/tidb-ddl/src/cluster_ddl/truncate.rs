@@ -265,7 +265,7 @@ pub(super) fn on_truncate_table(
         placement_bundles = tidb_placement::new_full_table_bundles(&policies, &info).map_err(|error| {
             cancel_ddl_job(
                 active,
-                DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())),
+                DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error.to_string())),
             )
         })?;
     }

@@ -445,17 +445,10 @@ impl DupeDetector<'_> {
 pub fn retrieve_key_and_value_from_err_found_duplicate_keys(
     error: &(dyn std::error::Error + 'static),
 ) -> Option<(Vec<u8>, Vec<u8>)> {
-    let mut cause = Some(error);
-    while let Some(error) = cause {
-        if let Some(Error::Duplicate { key, value }) = error.downcast_ref::<Error>() {
-            return Some((key.clone(), value.clone()));
-        }
-        if let Some((key, value)) = tidb_ingestor_simplesst::duplicate_key_and_value(error) {
-            return Some((key.to_vec(), value.to_vec()));
-        }
-        cause = error.source();
-    }
-    None
+    tidb_terror::error_chain(error).find_map(|error| match error.downcast_ref::<Error>() {
+        Some(Error::Duplicate { key, value }) => Some((key.clone(), value.clone())),
+        _ => tidb_ingestor_simplesst::duplicate_key_and_value(error).map(|(key, value)| (key.to_vec(), value.to_vec())),
+    })
 }
 
 /// Go `ConvertToErrFoundConflictRecords`: an `ErrFoundDuplicateKeys` becomes

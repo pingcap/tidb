@@ -24,7 +24,7 @@ pub(super) fn resolve_alter_algorithm(
     spec: &tidb_ast::AlterTableAction,
     specify: tidb_ast::AlterTableAlgorithm,
     context: &dyn DdlSessionContext,
-) -> Result<(), DdlAdmissionError> {
+) -> Result<(), tidb_terror::MysqlError> {
     use tidb_ast::{AlterTableAction, AlterTableAlgorithm};
     fn name(algorithm: AlterTableAlgorithm) -> &'static str {
         match algorithm {
@@ -57,7 +57,7 @@ pub(super) fn resolve_alter_algorithm(
         supported = name(supported),
     );
     if rank(specify) > rank(supported) {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(tidb_terror::MysqlError::from_terror(
             &tidb_dbterror::ERR_ALTER_OPERATION_NOT_SUPPORTED.gen_with_stack(message),
         ));
     }

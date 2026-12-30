@@ -61,7 +61,7 @@ fn check_placement_policy_not_in_use_from_range(policy: &tidb_model::PolicyInfo)
         tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META,
     ] {
         let policy_name = get_range_placement_policy_name(range_bundle_id)
-            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::plain(error)))?;
+            .map_err(|error| DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error)))?;
         if policy_name == policy.name.lowercase() {
             return Err(policy_in_use(policy));
         }
@@ -118,7 +118,7 @@ fn check_placement_policy_not_used_by_table(
 fn build_policy_info(
     name: CiString,
     options: &[tidb_ast::PlacementOption],
-) -> Result<tidb_model::PolicyInfo, DdlAdmissionError> {
+) -> Result<tidb_model::PolicyInfo, tidb_terror::MysqlError> {
     Ok(tidb_model::PolicyInfo {
         placement_settings: Some(GoShared::new(placement_settings_from_options(options)?)),
         id: 0,
@@ -387,13 +387,13 @@ fn update_exist_placement_policy(
     // Go `updateExistPlacementPolicy`'s `resetRangeFn`: a special range on
     // this policy is rebuilt from the new settings too.
     let bundle = tidb_placement::new_bundle_from_options(Some(&settings))
-        .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::plain(error.to_string())))?;
+        .map_err(|error| DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error.to_string())))?;
     for (range_name, range_bundle_id) in [
         (tidb_placement::KEY_RANGE_GLOBAL, tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_GLOBAL),
         (tidb_placement::KEY_RANGE_META, tidb_placement::TIDB_BUNDLE_RANGE_PREFIX_FOR_META),
     ] {
         let policy_name = get_range_placement_policy_name(range_bundle_id)
-            .map_err(|error| DdlPlanError::Admission(DdlAdmissionError::plain(error)))?;
+            .map_err(|error| DdlPlanError::Admission(tidb_terror::MysqlError::unknown(error)))?;
         if policy_name == policy.name.lowercase() {
             let mut copy = bundle.clone_bundle();
             copy.rebuild_for_range(range_name, &policy_name);
@@ -591,7 +591,7 @@ fn rebuilt_bundles_for_policy(
     settings: &tidb_model::PlacementSettings,
 ) -> Result<Vec<tidb_placement::Bundle>, DdlPlanError> {
     let bundle = tidb_placement::new_bundle_from_options(Some(settings)).map_err(|error| {
-        DdlPlanError::Admission(DdlAdmissionError::plain(
+        DdlPlanError::Admission(tidb_terror::MysqlError::unknown(
             error.to_string(),
         ))
     })?;
@@ -691,7 +691,7 @@ pub(super) fn check_and_normalize_placement_policy<S: MetaSnapshot>(
         return Ok(None);
     }
     let Some(policy) = find_policy(snapshot, name.original())? else {
-        return Err(DdlPlanError::Admission(DdlAdmissionError::from_terror(
+        return Err(DdlPlanError::Admission(tidb_terror::MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_PLACEMENT_POLICY_NOT_EXISTS
                 .gen_with_stack_by_args(&[name.original().into()]),
         )));
@@ -765,7 +765,7 @@ pub(super) fn partition_has_placement(partition: &PartitionInfo) -> bool {
 
 pub(crate) fn placement_settings_from_options(
     options: &[tidb_ast::PlacementOption],
-) -> Result<tidb_model::PlacementSettings, DdlAdmissionError> {
+) -> Result<tidb_model::PlacementSettings, tidb_terror::MysqlError> {
     let mut settings = tidb_model::PlacementSettings::default();
     for option in options {
         match option {
@@ -795,7 +795,7 @@ pub(crate) fn placement_settings_from_options(
             // name`: that spelling is a table option or `ALTER RANGE`, not a
             // setting of a policy itself, and its `default` refuses it.
             tidb_ast::PlacementOption::Policy(_) => {
-                return Err(DdlAdmissionError::unsupported(
+                return Err(tidb_ddl_build::ddl_executor::general_unsupported_ddl(
                     "PLACEMENT POLICY = <name> is not a setting of a policy itself",
                 ));
             }

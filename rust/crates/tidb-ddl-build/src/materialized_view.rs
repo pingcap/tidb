@@ -29,7 +29,6 @@ use tidb_model::{ColumnInfo, GoShared, TableInfo};
 use tidb_terror::MysqlError;
 
 use crate::create_table::build_table_info_with_stmt;
-use crate::table_info_build::{DdlAdmissionError, Refusal};
 
 /// Go `blobMaxLength`.
 const BLOB_MAX_LENGTH: i64 = 65535;
@@ -112,7 +111,7 @@ pub fn set_mlog_added_column_origin_default(col: &mut ColumnInfo) -> Result<(), 
     if !col.get_origin_default_value().is_nil() {
         return Ok(());
     }
-    crate::table_info_build::stamp_origin_default_without_session(col).map_err(|error| error.to_mysql_error())
+    crate::table_info_build::stamp_origin_default_without_session(col)
 }
 
 /// Go `useSingleSpaceDefaultForMLogStringColumn`.
@@ -400,9 +399,9 @@ pub fn build_materialized_view_log_table_info(
     base: &TableInfo,
     stmt: &CreateMaterializedViewLogStmt,
     enable_check_constraint: bool,
-) -> Refusal<TableInfo> {
+) -> Result<TableInfo, MysqlError> {
     let mlog_name = materialized_view_log_table_name(&base.name);
-    crate::check_too_long_identifier(mlog_name.original()).map_err(DdlAdmissionError::from_mysql_error)?;
+    crate::check_too_long_identifier(mlog_name.original())?;
 
     let base_name = stmt.table.last().map_or("", |part| part.as_str());
     let mut seen = std::collections::HashSet::new();
@@ -412,7 +411,7 @@ pub fn build_materialized_view_log_table_info(
     for col in &stmt.cols {
         let lower = tidb_hack::go_to_lower(col);
         let column_exists = || {
-            DdlAdmissionError::from_terror(
+            MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS.gen_with_stack_by_args(&[col.clone().into()]),
             )
         };
@@ -425,13 +424,13 @@ pub fn build_materialized_view_log_table_info(
             return Err(column_exists());
         }
         let Some(base_col) = tidb_model::find_column_info(&base.columns, &lower) else {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                     .gen_with_stack_by_args(&[col.clone().into(), base_name.to_owned().into()]),
             ));
         };
         let base_col = base_col.read();
-        check_materialized_view_log_column_supported(&base_col).map_err(DdlAdmissionError::from_mysql_error)?;
+        check_materialized_view_log_column_supported(&base_col)?;
         field_types.push(field_type_for_materialized_view_log_column(&base_col));
         columns.push(column_def(col));
     }
@@ -470,27 +469,24 @@ pub fn build_materialized_view_log_table_info(
         enable_check_constraint,
     )?;
 
-    let log_accumulation_alert_rows = build_mlog_accumulation_alert_rows(stmt.accumulation_alert.as_ref())
-        .map_err(DdlAdmissionError::from_mysql_error)?;
+    let log_accumulation_alert_rows = build_mlog_accumulation_alert_rows(stmt.accumulation_alert.as_ref())?;
     let (mut purge_method, mut purge_start_with, mut purge_next) = Default::default();
     if let Some(purge) = &stmt.purge {
         if purge.immediate {
-            return Err(DdlAdmissionError::from_mysql_error(unsupported(
+            return Err(unsupported(
                 "PURGE IMMEDIATE is not supported for CREATE MATERIALIZED VIEW LOG".to_owned(),
-            )));
+            ));
         }
         purge_method = "DEFERRED".to_owned();
         if let Some(start_with) = &purge.start_with {
-            purge_start_with = build_and_validate_mview_schedule_expr(expr_ctx, start_with, "PURGE START WITH")
-                .map_err(DdlAdmissionError::from_mysql_error)?;
+            purge_start_with = build_and_validate_mview_schedule_expr(expr_ctx, start_with, "PURGE START WITH")?;
         }
         let Some(next) = &purge.next else {
-            return Err(DdlAdmissionError::from_mysql_error(unsupported(
+            return Err(unsupported(
                 "PURGE NEXT is required for CREATE MATERIALIZED VIEW LOG".to_owned(),
-            )));
+            ));
         };
-        purge_next = build_and_validate_mview_schedule_expr(expr_ctx, next, "PURGE NEXT")
-            .map_err(DdlAdmissionError::from_mysql_error)?;
+        purge_next = build_and_validate_mview_schedule_expr(expr_ctx, next, "PURGE NEXT")?;
     }
     info.materialized_view_log = Some(GoShared::new(MaterializedViewLogInfo {
         base_table_id: base.id,

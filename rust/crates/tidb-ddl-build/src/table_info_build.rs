@@ -24,7 +24,6 @@
 //! statement context through [`build_table_info_from_ast`].
 
 use std::borrow::Cow;
-use std::fmt;
 
 use tidb_datatype::UNSPECIFIED_LENGTH;
 use tidb_terror::MysqlError;
@@ -68,101 +67,7 @@ pub(crate) fn err_check_constraint_is_off() -> WarnErr {
     ))
 }
 
-/// Why a statement cannot be built as written.
-///
-/// Every value is produced before any caller reads a snapshot or spends a PD
-/// timestamp, so a refusal never leaves a partial change behind.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DdlAdmissionError {
-    /// Exact, self-contained explanation naming the offending clause.
-    pub reason: String,
-    /// The MySQL error number the client is told.
-    pub code: u16,
-    /// The Go `*terror.Error` identity (class and code) the refusal is raised
-    /// as, `None` for a plain `errors.Errorf` (1105) with no Go counterpart.
-    /// Go's `Error()` prints it as `[class:code]`, and the persisted job
-    /// error carries it.
-    pub identity: Option<tidb_terror::TerrorIdentity>,
-}
-
-impl DdlAdmissionError {
-    /// Go `dbterror.ErrUnsupportedDDLOperation` (8200, `Unsupported %s`): a
-    /// table shape this node will not create because it could not then serve
-    /// it. Refusing under Go's own errno is what lets a client tell "this
-    /// server does not do that" from an internal failure.
-    pub fn unsupported(what: impl Into<String>) -> Self {
-        Self::from_terror(
-            &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
-                .gen_with_stack_by_args(&[what.into().into()]),
-        )
-    }
-
-    /// The refusal for a Go error raised as Go raises it
-    /// (`ErrX.GenWithStackByArgs(...)`).
-    #[must_use]
-    pub fn from_terror(error: &tidb_terror::TerrorError) -> Self {
-        Self {
-            reason: error.message().to_owned(),
-            code: error.to_sql_error().code,
-            identity: Some(error.identity()),
-        }
-    }
-
-    /// A refusal Go raises as a plain `errors.Errorf` (1105, no class).
-    pub fn plain(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-            code: GENERIC_ERROR_CODE,
-            identity: None,
-        }
-    }
-
-    /// A refusal carrying an already classified driver-tier failure.
-    #[must_use]
-    pub fn from_mysql_error(error: MysqlError) -> Self {
-        Self {
-            reason: error.message,
-            code: error.code,
-            identity: error.identity,
-        }
-    }
-
-    /// The refusal as the client's MySQL error, the inverse of
-    /// [`Self::from_mysql_error`].
-    #[must_use]
-    pub fn to_mysql_error(&self) -> MysqlError {
-        MysqlError::new(self.code, self.sql_state(), self.reason.clone())
-            .with_identity(self.identity)
-    }
-
-    /// The SQLSTATE paired with [`Self::code`] by Go's MySQL error catalog.
-    ///
-    /// Keeping this derivation on the admission error prevents transport
-    /// callers from preserving the errno while silently flattening every DDL
-    /// refusal back to `HY000`.
-    #[must_use]
-    pub fn sql_state(&self) -> [u8; 5] {
-        tidb_mysql::errors::mysql_state(self.code)
-            .as_bytes()
-            .try_into()
-            .expect("the MySQL error catalog stores five-byte SQLSTATEs")
-    }
-}
-
-/// The MySQL error number for a refusal that has no Go code of its own.
-pub const GENERIC_ERROR_CODE: u16 = 1105;
 /// Go `mysql.MaxConstraintIdentifierLen`.
-impl fmt::Display for DdlAdmissionError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.reason)
-    }
-}
-
-impl std::error::Error for DdlAdmissionError {}
-
-/// A DDL admission result.
-pub type Refusal<T> = Result<T, DdlAdmissionError>;
-
 /// Go `BuildTableInfoFromAST` -> `buildTableInfoWithCheck` under `context`:
 /// [`crate::create_table::build_table_info_with_stmt`] (`BuildTableInfoWithStmt`), then
 /// [`check_table_info_valid_with_stmt`] and [`check_table_info_valid_extra`]
@@ -176,7 +81,7 @@ pub fn build_table_info_from_ast(
     db_collate: &str,
     context: &tidb_metabuild::Context,
     enable_check_constraint: bool,
-) -> Refusal<TableInfo> {
+) -> Result<TableInfo, MysqlError> {
     let schema = match create.name.as_slice() {
         [schema, _] => schema.to_string(),
         _ => String::new(),
@@ -215,20 +120,19 @@ pub fn build_table_info_with_like(
     refer: &TableInfo,
     temporary: tidb_ast::CreateTableTemporary,
     on_commit_delete: bool,
-) -> Refusal<TableInfo> {
+) -> Result<TableInfo, MysqlError> {
     // Go names the TARGET schema with the source's name here
     // (`ErrWrongObject.GenWithStackByArgs(ident.Schema, referTblInfo.Name,
     // "BASE TABLE")`).
     if refer.is_sequence() || refer.is_view() {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_WRONG_OBJECT.gen_with_stack(format!(
                 "'{schema}.{}' is not BASE TABLE",
                 refer.name.original()
             )),
         ));
     }
-    let temp_table_type = crate::set_temporary_type(temporary, on_commit_delete)
-        .map_err(DdlAdmissionError::from_mysql_error)?;
+    let temp_table_type = crate::set_temporary_type(temporary, on_commit_delete)?;
     let mut info = refer.clone_like_go();
     info.temp_table_type = temp_table_type;
     // Go `referTblInfo.Cols()` and the PUBLIC indices: a column or index
@@ -333,7 +237,7 @@ pub fn set_create_table_split_policies(
     create: &CreateTableStmt,
     tb_info: &mut TableInfo,
     location: &tidb_datatype::SessionTimeZone,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     for split in &create.splits {
         let target = match &split.target {
             tidb_ast::SplitTarget::Table => crate::split_region::SplitPolicyTarget::Table,
@@ -345,8 +249,7 @@ pub fn set_create_table_split_policies(
             }
         };
         let (index_name, policy) =
-            crate::split_region::normalize_split_policy(target, &split.option, tb_info, location)
-                .map_err(default_admission_error)?;
+            crate::split_region::normalize_split_policy(target, &split.option, tb_info, location)?;
         set_region_split_policy(tb_info, &index_name, policy);
     }
     Ok(())
@@ -370,11 +273,11 @@ pub fn check_table_info_valid_with_stmt(
     schema: &str,
     create: &CreateTableStmt,
     referred_by_foreign_key: bool,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     check_generated_columns(&create.columns, schema, tb_info, ctx)?;
     // Check if table has a primary key if required.
     if ctx.primary_key_required() && tb_info.get_pk_name().original().is_empty() {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_TABLE_WITHOUT_PRIMARY_KEY
                 .gen_with_stack_by_args(&[]),
         ));
@@ -397,7 +300,7 @@ pub fn check_table_info_valid_with_stmt(
         }
     }
     if tb_info.ttl_info.is_some() {
-        check_ttl_info_valid(tb_info, referred_by_foreign_key).map_err(default_admission_error)?;
+        check_ttl_info_valid(tb_info, referred_by_foreign_key)?;
     }
     Ok(())
 }
@@ -419,16 +322,15 @@ pub fn check_table_info_valid_extra(
     tiflash_stores: Option<&dyn Fn() -> Result<u64, String>>,
     db_name: &str,
     tb_info: &mut TableInfo,
-) -> Refusal<()> {
-    crate::check_too_long_identifier(tb_info.name.original()).map_err(default_admission_error)?;
+) -> Result<(), MysqlError> {
+    crate::check_too_long_identifier(tb_info.name.original())?;
     let columns = tb_info.columns.iter_deref().collect::<Vec<_>>();
     check_duplicate_column(&columns)?;
     for column in &columns {
-        crate::check_too_long_identifier(column.read().name.original())
-            .map_err(default_admission_error)?;
+        crate::check_too_long_identifier(column.read().name.original())?;
     }
     check_too_many_columns(columns.len())?;
-    check_too_many_indexes(tb_info.indices.len()).map_err(default_admission_error)?;
+    check_too_many_indexes(tb_info.indices.len())?;
     for column in &columns {
         let column = column.read();
         check_column_attributes(column.name.original(), &column.field_type)?;
@@ -444,9 +346,9 @@ pub fn check_table_info_valid_extra(
 }
 
 /// The SRID option of a column of type `code`; the last one wins, as in MySQL.
-fn set_column_srid(info: &mut ColumnInfo, code: FieldTypeCode, srid: u32) -> Refusal<()> {
+fn set_column_srid(info: &mut ColumnInfo, code: FieldTypeCode, srid: u32) -> Result<(), MysqlError> {
     if code != FieldTypeCode::Geometry {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_WRONG_USAGE.gen_with_stack_by_args(&["SRID".into(), "non-geometry column".into()]),
         ));
     }
@@ -462,14 +364,14 @@ fn set_column_srid(info: &mut ColumnInfo, code: FieldTypeCode, srid: u32) -> Ref
 /// # Errors
 ///
 /// 3548 for the SRID, 3106 for a generated column.
-pub fn check_geometry_column(col: &ColumnInfo) -> Refusal<()> {
+pub fn check_geometry_column(col: &ColumnInfo) -> Result<(), MysqlError> {
     if col.has_srid && !tidb_geosrs::supported(col.srid) {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_datatype::types_errors::ERR_SRS_NOT_FOUND.gen_with_stack_by_args(&[col.srid.into()]),
         ));
     }
     if col.field_type.code() == FieldTypeCode::Geometry && col.is_generated() {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN.gen_with_stack_by_args(&["Geometry type".into()]),
         ));
     }
@@ -478,12 +380,12 @@ pub fn check_geometry_column(col: &ColumnInfo) -> Refusal<()> {
 
 /// Go `checkDuplicateColumn`: `ErrColumnExists` (1060) naming the second
 /// column whose lowercase name was already seen.
-fn check_duplicate_column(cols: &[GoShared<ColumnInfo>]) -> Refusal<()> {
+fn check_duplicate_column(cols: &[GoShared<ColumnInfo>]) -> Result<(), MysqlError> {
     let mut col_names = std::collections::HashSet::with_capacity(cols.len());
     for col in cols {
         let col = col.read();
         if !col_names.insert(col.name.lowercase().to_owned()) {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_EXISTS
                     .gen_with_stack_by_args(&[col.name.original().into()]),
             ));
@@ -494,10 +396,10 @@ fn check_duplicate_column(cols: &[GoShared<ColumnInfo>]) -> Refusal<()> {
 
 /// Go `checkTooManyColumns`: `ErrTooManyFields` (1117) above
 /// `config.TableColumnCountLimit`.
-pub(crate) fn check_too_many_columns(column_count: usize) -> Refusal<()> {
+pub(crate) fn check_too_many_columns(column_count: usize) -> Result<(), MysqlError> {
     let limit = tidb_config::config_tree::config::get_global_config().table_column_count_limit;
     if u64::try_from(column_count).unwrap_or(u64::MAX) > u64::from(limit) {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_TOO_MANY_FIELDS.gen_with_stack_by_args(&[]),
         ));
     }
@@ -527,7 +429,7 @@ pub fn check_too_many_indexes(index_count: usize) -> Result<(), MysqlError> {
 fn check_global_indexes(
     append_warning: &mut dyn FnMut(WarnErr),
     tb_info: &TableInfo,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     let is_partitioned = tb_info
         .get_partition_info()
         .is_some_and(|partition| partition.read().partition_type != tidb_ast::PartitionType::NONE);
@@ -537,7 +439,7 @@ fn check_global_indexes(
             continue;
         }
         if !is_partitioned {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
                     .gen_with_stack_by_args(&["Global Index on non-partitioned table".into()]),
             ));
@@ -579,16 +481,16 @@ pub(crate) fn validate_global_index_with_generated_columns(
 }
 
 /// Go `checkCharsetAndCollation` (`executor.go:1546`).
-pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
+pub fn check_charset_and_collation(cs: &str, co: &str) -> Result<(), MysqlError> {
     if !tidb_charset::valid_charset_and_collation(cs, co) {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNKNOWN_CHARACTER_SET
                 .gen_with_stack_by_args(&[cs.into()]),
         ));
     }
     if !co.is_empty() {
         tidb_datatype::get_collation_by_name(co)
-            .map_err(|error| DdlAdmissionError::from_terror(&error))?;
+            .map_err(|error| MysqlError::from_terror(&error))?;
     }
     Ok(())
 }
@@ -602,14 +504,13 @@ pub fn check_charset_and_collation(cs: &str, co: &str) -> Refusal<()> {
 /// # Errors
 ///
 /// What building the table raises, or 3522 for an invisible primary key.
-pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Refusal<()> {
+pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Result<(), MysqlError> {
     tidb_table::table_from_meta::remove_invalid_check_constraints_info(tbl_info);
     if !tbl_info.is_view() && !tbl_info.is_sequence() {
         tidb_table::table_from_meta::table_from_meta(
             tbl_info,
             &tidb_table::table_from_meta::AutoIdSource::Unavailable,
-        )
-        .map_err(DdlAdmissionError::from_mysql_error)?;
+        )?;
     }
     check_invisible_index_on_pk(tbl_info)
 }
@@ -620,7 +521,7 @@ pub fn check_table_info_valid(tbl_info: &mut TableInfo) -> Refusal<()> {
 /// # Errors
 ///
 /// 3522 for an invisible primary key.
-pub fn check_invisible_index_on_pk(tbl_info: &TableInfo) -> Refusal<()> {
+pub fn check_invisible_index_on_pk(tbl_info: &TableInfo) -> Result<(), MysqlError> {
     if tbl_info.pk_is_handle {
         return Ok(());
     }
@@ -628,7 +529,7 @@ pub fn check_invisible_index_on_pk(tbl_info: &TableInfo) -> Refusal<()> {
         .get_primary_key()
         .is_some_and(|primary| primary.read().invisible)
     {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_PK_INDEX_CANT_BE_INVISIBLE.gen_with_stack_by_args(&[]),
         ));
     }
@@ -730,7 +631,7 @@ fn check_generated_columns(
     schema: &str,
     tb_info: &TableInfo,
     context: &tidb_metabuild::Context,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     let table = tb_info.name.original();
     if !definitions.iter().any(|column| {
         column
@@ -753,16 +654,14 @@ fn check_generated_columns(
                         name.as_ref(),
                         crate::expression_index::GenType::Column,
                         expression,
-                    )
-                    .map_err(default_admission_error)?;
+                    )?;
                 }
                 ColumnOption::AutoIncrement => auto_increment = Some(name.clone()),
                 _ => {}
             }
         }
         let (generated, dependencies) =
-            crate::generated_column::find_depended_column_names(schema, table, def)
-                .map_err(default_admission_error)?;
+            crate::generated_column::find_depended_column_names(schema, table, def)?;
         columns.insert(name, (position, generated, dependencies));
     }
     // Go checks auto-increment dependencies before checking declaration order.
@@ -772,7 +671,7 @@ fn check_generated_columns(
                 .iter()
                 .any(|dependency| dependency == auto.as_ref())
             {
-                return Err(DdlAdmissionError::from_terror(
+                return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC
                         .gen_with_stack_by_args(&[name.as_ref().into()]),
                 ));
@@ -826,10 +725,10 @@ pub fn check_index_grammar(
     kind: tidb_ast::IndexKind,
     options: &IndexOptions,
     parts: &[IndexPart],
-) -> Refusal<(bool, IndexType)> {
+) -> Result<(bool, IndexType), MysqlError> {
     let declared = options.index_type.unwrap_or(IndexType::INVALID);
     let refusal = |format: &str| {
-        Err(DdlAdmissionError::from_terror(
+        Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.fast_gen(format, &[declared.sql().into()]),
         ))
     };
@@ -859,9 +758,9 @@ pub fn check_index_grammar(
 
 /// Go `checkIndexOptions`, `tp` being `indexOptions.Tp` after the rewrite of
 /// `checkConstraintGrammar`.
-fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions) -> Refusal<()> {
+fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions) -> Result<(), MysqlError> {
     let refusal = |format: &str, arg: &str| {
-        Err(DdlAdmissionError::from_terror(
+        Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE.fast_gen(format, &[arg.into()]),
         ))
     };
@@ -872,7 +771,7 @@ fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions)
                 check_full_text_parser_names(options.full_text_parser.as_ref())?;
             }
             IndexType::INVALID => {
-                return Err(DdlAdmissionError::from_terror(
+                return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
                         .fast_gen("COLUMNAR INDEX must specify 'USING <index_type>'", &[]),
                 ));
@@ -885,7 +784,7 @@ fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions)
         return Ok(());
     }
     match tp {
-        IndexType::HNSW => Err(DdlAdmissionError::from_terror(
+        IndexType::HNSW => Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
                 .fast_gen("'USING HNSW' can be only used for VECTOR INDEX", &[]),
         )),
@@ -900,13 +799,13 @@ fn check_index_options(is_columnar: bool, tp: IndexType, options: &IndexOptions)
 /// parser.
 fn check_full_text_parser_names<'a>(
     parsers: impl IntoIterator<Item = &'a tidb_ast::FullTextParserSpec>,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     match parsers
         .into_iter()
         .find(|parser| parser.parser_type == tidb_model::index::full_text_parser_type::INVALID)
     {
         None => Ok(()),
-        Some(parser) => Err(DdlAdmissionError::from_terror(
+        Some(parser) => Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_INDEX_TYPE
                 .fast_gen("Unsupported parser '%s'", &[parser.parser_name.original().into()]),
         )),
@@ -922,9 +821,9 @@ fn column_parsers(part: &IndexPart) -> &[tidb_ast::FullTextParserSpec] {
 }
 
 /// Go `checkIndexSpecs`.
-fn check_index_specs(tp: IndexType, parts: &[IndexPart]) -> Refusal<()> {
+fn check_index_specs(tp: IndexType, parts: &[IndexPart]) -> Result<(), MysqlError> {
     let refusal = |message: &str| {
-        Err(DdlAdmissionError::from_terror(
+        Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen(message, &[]),
         ))
     };
@@ -957,10 +856,10 @@ fn build_full_text_info_with_check(
     parts: &[IndexPart],
     shared_parser: Option<&tidb_ast::FullTextParserSpec>,
     table: &TableInfo,
-) -> Refusal<tidb_model::index::FullTextIndexInfo> {
+) -> Result<tidb_model::index::FullTextIndexInfo, MysqlError> {
     use tidb_model::index::{sql_name, full_text_parser_type};
     let refusal = |message: String| {
-        Err(DdlAdmissionError::from_terror(
+        Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
         ))
     };
@@ -997,8 +896,7 @@ fn build_full_text_info_with_check(
     };
     if !has_column_parsers {
         // A bad index-level parser is refused before the columns are read.
-        crate::index::build_full_text_index_field_option(&shared_parser)
-            .map_err(DdlAdmissionError::from_mysql_error)?;
+        crate::index::build_full_text_index_field_option(&shared_parser)?;
     }
 
     let mut seen_columns = std::collections::HashSet::with_capacity(columns.len());
@@ -1009,7 +907,7 @@ fn build_full_text_info_with_check(
             return refusal(format!("duplicate fulltext index column {name}"));
         }
         let Some(column) = crate::partition::find_column_by_name(&name_l, table) else {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                     .gen_with_stack_by_args(&[name_l.into(), table.name.original().into()]),
             ));
@@ -1027,8 +925,7 @@ fn build_full_text_info_with_check(
             if parser.parser_type == full_text_parser_type::INVALID {
                 return refusal("fulltext index must specify a valid parser".to_owned());
             }
-            crate::index::check_full_text_parser_column_type(&column, &parser.parser_type)
-                .map_err(DdlAdmissionError::from_mysql_error)?;
+            crate::index::check_full_text_parser_column_type(&column, &parser.parser_type)?;
             if parsers[..index].iter().any(|seen| seen.parser_type == parser.parser_type) {
                 return refusal(format!(
                     "duplicate fulltext parser {} for column {}",
@@ -1038,8 +935,7 @@ fn build_full_text_info_with_check(
             }
             index_fields.push(tidb_model::index::FullTextIndexFieldInfo {
                 column_id: column.id,
-                index_field_option: crate::index::build_full_text_index_field_option(parser)
-                    .map_err(DdlAdmissionError::from_mysql_error)?,
+                index_field_option: crate::index::build_full_text_index_field_option(parser)?,
             });
         }
     }
@@ -1074,9 +970,9 @@ pub struct ColumnarInfo {
 }
 
 /// Go `buildVectorInfoWithCheck`.
-fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refusal<ColumnarInfo> {
+fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Result<ColumnarInfo, MysqlError> {
     let refusal = |message: String| {
-        Err(DdlAdmissionError::from_terror(
+        Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_VECTOR_INDEX.fast_gen_by_args(&[message.into()]),
         ))
     };
@@ -1108,7 +1004,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
         None => return refusal("unsupported function args: <nil>".to_owned()),
     };
     let Some(column) = crate::partition::find_column_by_name(&tidb_hack::go_to_lower(&column_name), table) else {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                 .gen_with_stack_by_args(&[column_name.into(), table.name.original().into()]),
         ));
@@ -1124,7 +1020,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
             continue;
         }
         if vector_info.read().distance_metric == distance_metric {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack(format!(
                     "vector index {} function {} already exist on column {}",
                     index.name.original(),
@@ -1135,7 +1031,7 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
         }
     }
     if column.field_type.flen() <= 0 {
-        return Err(DdlAdmissionError::plain(
+        return Err(MysqlError::unknown(
             "add vector index can only be defined on fixed-dimension vector columns",
         ));
     }
@@ -1167,9 +1063,9 @@ fn build_vector_info_with_check(parts: &[IndexPart], table: &TableInfo) -> Refus
 fn build_inverted_info_with_check(
     parts: &[IndexPart],
     table: &TableInfo,
-) -> Refusal<ColumnarInfo> {
+) -> Result<ColumnarInfo, MysqlError> {
     let refusal = |message: &str| {
-        Err(DdlAdmissionError::from_terror(
+        Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX.fast_gen_by_args(&[message.into()]),
         ))
     };
@@ -1180,7 +1076,7 @@ fn build_inverted_info_with_check(
         return refusal("unsupported no column");
     };
     let Some(column) = crate::partition::find_column_by_name(&tidb_hack::go_to_lower(name), table) else {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                 .gen_with_stack_by_args(&[name.clone().into(), table.name.original().into()]),
         ));
@@ -1195,7 +1091,7 @@ fn build_inverted_info_with_check(
             continue;
         }
         if index.tp == IndexType::INVERTED {
-            return Err(DdlAdmissionError::from_terror(
+            return Err(MysqlError::from_terror(
                 &tidb_dbterror::ERR_DUP_KEY_NAME.gen_with_stack(format!(
                     "inverted columnar index {} already exist on column {}",
                     index.name.original(),
@@ -1226,7 +1122,7 @@ pub fn build_columnar_info_with_check(
     parts: &[IndexPart],
     full_text_parser: Option<&tidb_ast::FullTextParserSpec>,
     table: &TableInfo,
-) -> Refusal<ColumnarInfo> {
+) -> Result<ColumnarInfo, MysqlError> {
     match columnar_index_type {
         ColumnarIndexType::VECTOR => build_vector_info_with_check(parts, table),
         ColumnarIndexType::INVERTED => build_inverted_info_with_check(parts, table),
@@ -1247,8 +1143,8 @@ pub fn build_columnar_info_with_check(
 }
 
 /// Go `checkTableTypeForColumnarIndex`.
-pub fn check_table_type_for_columnar_index(tbl_info: &TableInfo) -> Refusal<()> {
-    let refusal = |terror: tidb_terror::TerrorError| Err(DdlAdmissionError::from_terror(&terror));
+pub fn check_table_type_for_columnar_index(tbl_info: &TableInfo) -> Result<(), MysqlError> {
+    let refusal = |terror: tidb_terror::TerrorError| Err(MysqlError::from_terror(&terror));
     if tbl_info.table_cache_status_type != tidb_model::TableCacheStatusType::DISABLE {
         return refusal(
             tidb_dbterror::ERR_OPT_ON_CACHE_TABLE
@@ -1285,7 +1181,7 @@ fn check_columnar_index_if_need_tiflash_replica(
     tiflash_stores: Option<&dyn Fn() -> Result<u64, String>>,
     db_name: &str,
     tbl_info: &mut TableInfo,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     if !tbl_info
         .indices
         .iter_deref()
@@ -1294,10 +1190,9 @@ fn check_columnar_index_if_need_tiflash_replica(
         return Ok(());
     }
     let Some(tiflash_stores) = tiflash_stores else {
-        return Err(DdlAdmissionError::plain("the store is nil"));
+        return Err(MysqlError::unknown("the store is nil"));
     };
-    crate::ddl_executor::is_table_tiflash_supported(db_name, tbl_info)
-        .map_err(default_admission_error)?;
+    crate::ddl_executor::is_table_tiflash_supported(db_name, tbl_info)?;
     if tbl_info
         .tiflash_replica
         .as_ref()
@@ -1307,9 +1202,9 @@ fn check_columnar_index_if_need_tiflash_replica(
             .cse
             .is_tiflash_enabled()
         {
-            let replicas = tiflash_stores().map_err(DdlAdmissionError::plain)?;
+            let replicas = tiflash_stores().map_err(MysqlError::unknown)?;
             if replicas == 0 {
-                return Err(DdlAdmissionError::from_terror(
+                return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNSUPPORTED_ADD_COLUMNAR_INDEX
                         .fast_gen_by_args(&["unsupported TiFlash store count is 0".into()]),
                 ));
@@ -1337,7 +1232,7 @@ pub fn check_new_column_attributes(
     tb_info: &TableInfo,
     column: &ColumnDef,
     built_type: Option<&FieldType>,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     match built_type {
         Some(built) => check_column_attributes(&column.name, built),
         None => check_column_attributes(
@@ -1360,7 +1255,7 @@ pub fn create_new_column(
     built_type: Option<&FieldType>,
     position: &tidb_ast::ColumnPosition,
     enable_check_constraint: bool,
-) -> Refusal<ColumnInfo> {
+) -> Result<ColumnInfo, MysqlError> {
     for option in &column.options {
         // A default that calls one of these would give the existing rows a
         // value no replica can reproduce.
@@ -1382,22 +1277,18 @@ pub fn create_new_column(
         };
         match name.to_ascii_lowercase().as_str() {
             "nextval" => {
-                return Err(default_admission_error(
-                    tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                         &tidb_dbterror::ERR_ADD_COLUMN_WITH_SEQUENCE_AS_DEFAULT
                             .gen_with_stack_by_args(&[(column.name.clone())
                                 .to_string()
                                 .into()]),
-                    ),
-                ));
+                    ));
             }
             "rand" | "uuid" | "uuid_to_bin" | "replace" | "upper" => {
-                return Err(default_admission_error(
-                    tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                         &tidb_dbterror::ERR_BINLOG_UNSAFE_SYSTEM_FUNCTION
                             .gen_with_stack_by_args(&[]),
-                    ),
-                ));
+                    ));
             }
             _ => {}
         }
@@ -1430,7 +1321,7 @@ pub fn new_modified_column(
     table_charset: &str,
     table_collate: &str,
     context: &tidb_metabuild::Context,
-) -> Refusal<ColumnInfo> {
+) -> Result<ColumnInfo, MysqlError> {
     let field_type = build_column_field_type(column, table_charset, table_collate, context)?;
     check_column_attributes(&column.name, &field_type)?;
     Ok(ColumnInfo {
@@ -1476,11 +1367,11 @@ pub fn process_modify_column_options(
     column: &ColumnDef,
     context: &tidb_metabuild::Context,
     original_expr: &str,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     let name = info.name.original().to_owned();
     // Go `ErrUnsupportedModifyColumn.GenWithStackByArgs(reason)`.
     let unsupported = |reason: &str| {
-        DdlAdmissionError::from_terror(
+        MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN
                 .gen_with_stack_by_args(&[reason.into()]),
         )
@@ -1508,7 +1399,7 @@ pub fn process_modify_column_options(
                     InlineKeyKind::Primary { .. } => "PRIMARY KEY",
                     InlineKeyKind::Unique => "UNIQUE KEY",
                 };
-                return Err(DdlAdmissionError::from_terror(
+                return Err(MysqlError::from_terror(
                     &tidb_dbterror::ERR_UNSUPPORTED_MODIFY_COLUMN.gen_with_stack(
                         format!("can't change column constraint ({constraint})"),
                     ),
@@ -1522,7 +1413,7 @@ pub fn process_modify_column_options(
                     FieldTypeCode::Timestamp | FieldTypeCode::Datetime
                 ) || !tidb_expr::is_valid_current_timestamp_expr(expr, Some(&field_type))
                 {
-                    return Err(DdlAdmissionError::from_terror(
+                    return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_INVALID_ON_UPDATE
                             .gen_with_stack_by_args(&[name.into()]),
                     ));
@@ -1553,8 +1444,7 @@ pub fn process_modify_column_options(
                 // Go `FindColumnNamesInExpr`, keyed by `Name.L`: no qualifier
                 // check here (`checkModifyGeneratedColumn`'s rule 4 makes it).
                 let (_, dependences) =
-                    crate::generated_column::find_depended_column_names("", "", column)
-                        .map_err(default_admission_error)?;
+                    crate::generated_column::find_depended_column_names("", "", column)?;
                 info.dependences = GoStringSet::default();
                 for dependency in dependences {
                     info.dependences.insert(dependency);
@@ -1601,14 +1491,14 @@ pub fn process_modify_column_options(
 pub fn stamp_modified_origin_default(
     info: &mut ColumnInfo,
     context: &tidb_metabuild::Context,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     generate_origin_default_value(info, context, false)
 }
 
 /// Go `checkDropColumnForStatePublic`: a NOT NULL column without an origin
 /// default gets one -- `generateOriginDefaultValue(col, nil, true)` -- so a
 /// row written while the column is write-only still reads a value.
-pub fn check_drop_column_for_state_public(info: &mut ColumnInfo) -> Refusal<()> {
+pub fn check_drop_column_for_state_public(info: &mut ColumnInfo) -> Result<(), MysqlError> {
     if !info.get_origin_default_value().is_nil()
         || !info.field_type.has_flag(FieldTypeFlags::NOT_NULL)
     {
@@ -1620,7 +1510,7 @@ pub fn check_drop_column_for_state_public(info: &mut ColumnInfo) -> Refusal<()> 
 /// Go `col.SetOriginDefaultValue(generateOriginDefaultValue(col, nil, true))`:
 /// with no session an expression default (other than CURRENT_TIMESTAMP)
 /// gives the type's zero value instead of being evaluated.
-pub fn stamp_origin_default_without_session(info: &mut ColumnInfo) -> Refusal<()> {
+pub fn stamp_origin_default_without_session(info: &mut ColumnInfo) -> Result<(), MysqlError> {
     let declared = info.get_default_value();
     let is_now = matches!(
         declared.view(),
@@ -1632,7 +1522,7 @@ pub fn stamp_origin_default_without_session(info: &mut ColumnInfo) -> Refusal<()
         let mut probe = info.clone_like_go();
         probe
             .set_default_value(tidb_model::GoAny::nil())
-            .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         probe.default_is_expr = false;
         generate_origin_default_value(&mut probe, &tidb_metabuild::Context::new_non_strict_context(), true)?;
         info.origin_default_value = probe.origin_default_value.clone();
@@ -1652,20 +1542,18 @@ fn expression_default_origin(
     text: &str,
     context: &tidb_metabuild::Context,
     check_unsafe_func: bool,
-) -> Refusal<String> {
+) -> Result<String, MysqlError> {
     let lower = text.to_lowercase();
     if check_unsafe_func && !lower.contains("date_format(now(),") && !lower.contains("str_to_date")
     {
-        return Err(default_admission_error(
-            tidb_terror::MysqlError::from_terror(
+        return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_BINLOG_UNSAFE_SYSTEM_FUNCTION
                     .gen_with_stack_by_args(&[]),
-            ),
-        ));
+            ));
     }
     let name = info.name.original();
     let failed = |reason: String| {
-        DdlAdmissionError::plain(format!(
+        MysqlError::unknown(format!(
             "the default of column {name} cannot be evaluated: {reason}"
         ))
     };
@@ -1674,7 +1562,7 @@ fn expression_default_origin(
     let rewritten = tidb_expr::column_resolver::rewrite_expr(&expression)
         .map_err(|error| failed(format!("{error:?}")))?;
     let value = tidb_expr::eval_expression_once(&rewritten, context.get_expr_ctx().get_eval_ctx())
-        .map_err(|error| DdlAdmissionError::from_mysql_error(error.to_mysql_error()))?;
+        .map_err(|error| error.to_mysql_error())?;
     if value.is_null() {
         return Ok(String::new());
     }
@@ -1696,7 +1584,7 @@ fn expression_default_origin(
         eval_ctx.type_ctx_flags(),
         false,
     )
-    .map_err(|error| DdlAdmissionError::from_mysql_error(error.to_mysql_error()))?;
+    .map_err(|error| error.to_mysql_error())?;
     let bytes = value
         .to_bytes()
         .map_err(|error| failed(error.to_string()))?;
@@ -1730,7 +1618,7 @@ fn generate_origin_default_value(
     info: &mut ColumnInfo,
     context: &tidb_metabuild::Context,
     check_unsafe_func: bool,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     // Go `generateOriginDefaultValue`: the value a row written BEFORE this
     // column reports. The declared default when there is one; the type's
     // zero value for NOT NULL without one; nothing for a nullable
@@ -1745,7 +1633,7 @@ fn generate_origin_default_value(
             Some(tidb_model::GoAnyView::Uint(value)) => value.to_string(),
             Some(tidb_model::GoAnyView::Float(value)) => value.to_string(),
             _ => {
-                return Err(DdlAdmissionError::unsupported(
+                return Err(crate::ddl_executor::general_unsupported_ddl(
                     "ADD COLUMN with a non-literal default waits on its DDL course",
                 ))
             }
@@ -1787,7 +1675,7 @@ fn generate_origin_default_value(
                 info.set_origin_default_value(ColumnDefaultValue::string_bytes(
                     bytes.as_bytes().to_vec(),
                 ))
-                .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+                .map_err(|error| MysqlError::unknown(error.to_string()))?;
                 return Ok(());
             }
             Some(text)
@@ -1831,7 +1719,7 @@ fn generate_origin_default_value(
                 .first()
                 .map(|element| element.to_utf8_lossy_go())
                 .ok_or_else(|| {
-                    DdlAdmissionError::plain("an ENUM column with no element has no first value")
+                    MysqlError::unknown("an ENUM column with no element has no first value")
                 })?,
             FieldTypeCode::Json => "null".to_owned(),
             FieldTypeCode::VectorFloat32 => "[]".to_owned(),
@@ -1844,7 +1732,7 @@ fn generate_origin_default_value(
     match origin {
         Some(origin) => info
             .set_origin_default_value(ColumnDefaultValue::str(&origin))
-            .map_err(|error| DdlAdmissionError::plain(error.to_string()))?,
+            .map_err(|error| MysqlError::unknown(error.to_string()))?,
         // Go `SetOriginDefaultValue(nil)`: a MODIFY that copied the old
         // column's origin default clears it.
         None => info.origin_default_value = GoAny::nil(),
@@ -1864,21 +1752,19 @@ fn built_column_field_type(
     table_charset: &str,
     table_collate: &str,
     context: &tidb_metabuild::Context,
-) -> Refusal<FieldType> {
+) -> Result<FieldType, MysqlError> {
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
     let declared_charset = field_type.charset_name();
     let declared_collate = field_type.collation_name();
     let collation = if !declared_charset.is_empty() && declared_collate.is_empty() {
-        crate::column_types::get_default_collation_ref(declared_charset, default_utf8mb4_coll)
-            .map_err(default_admission_error)?
+        crate::column_types::get_default_collation_ref(declared_charset, default_utf8mb4_coll)?
     } else {
         Cow::Borrowed(declared_collate)
     };
     let (charset, mut collate) = crate::column_types::resolve_charset_collation_ref(
         &[(declared_charset, &collation), (table_charset, table_collate)],
         default_utf8mb4_coll,
-    )
-    .map_err(default_admission_error)?;
+    )?;
     // Go ignores the binary flag when both names are declared on the type.
     let ignore_binary_flag = !declared_charset.is_empty() && !declared_collate.is_empty();
     if !ignore_binary_flag && field_type.code().is_string() && field_type.has_flag(FieldTypeFlags::BINARY) {
@@ -1887,7 +1773,7 @@ fn built_column_field_type(
         }
     }
     crate::column_field_type::set_charset_collation_flen_decimal(&mut field_type, &charset, &collate)
-        .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+        .map_err(|error| MysqlError::unknown(error.to_string()))?;
     if let Some(warning) =
         check_too_big_field_length_and_try_auto_convert(&mut field_type, name, context.get_sql_mode().has_strict_mode())?
     {
@@ -1907,20 +1793,18 @@ fn build_column_field_type(
     table_charset: &str,
     table_collate: &str,
     context: &tidb_metabuild::Context,
-) -> Refusal<FieldType> {
+) -> Result<FieldType, MysqlError> {
     let name = &column.name;
     // Go `buildColumnAndConstraint`: `getCharsetAndCollateInColumnDef`, then
     // `ResolveCharsetCollation` over the column's pair and the table's, then
     // `OverwriteCollationWithBinaryFlag`.
     let default_utf8mb4_coll = context.get_default_collation_for_utf8mb4();
     let (chs, coll) =
-        crate::column_types::get_charset_and_collate_in_column_def(column, default_utf8mb4_coll)
-            .map_err(default_admission_error)?;
+        crate::column_types::get_charset_and_collate_in_column_def(column, default_utf8mb4_coll)?;
     let (charset, collate) = crate::column_types::resolve_charset_collation_ref(
         &[(&chs, &coll), (table_charset, table_collate)],
         default_utf8mb4_coll,
-    )
-    .map_err(default_admission_error)?;
+    )?;
     let collate = crate::column_types::binary_flag_collation(column, &charset, default_utf8mb4_coll)
         .unwrap_or(collate);
 
@@ -1977,9 +1861,9 @@ pub(crate) fn warn_deprecated_integer_display_width(
 /// Go `checkColumnAttributes`, which ADD COLUMN and MODIFY COLUMN run on the
 /// declared type and CREATE TABLE on the whole table
 /// ([`check_table_info_valid_extra`]).
-fn check_column_attributes(name: &str, field_type: &FieldType) -> Refusal<()> {
+fn check_column_attributes(name: &str, field_type: &FieldType) -> Result<(), MysqlError> {
     crate::column_field_type::check_column_attributes(field_type)
-        .map_err(|error| DdlAdmissionError::from_mysql_error(error.refusal(name)))
+        .map_err(|error| error.refusal(name))
 }
 
 /// Go `buildColumnAndConstraint`: the column, and the constraints its options
@@ -1994,12 +1878,12 @@ pub fn build_column_and_constraint<'a>(
     table_charset: &str,
     table_collate: &str,
     enable_check_constraint: bool,
-) -> Refusal<(ColumnInfo, Vec<Constraint<'a>>)> {
+) -> Result<(ColumnInfo, Vec<Constraint<'a>>), MysqlError> {
     let name = &column.name;
     // Go `buildColumnAndConstraint`: the hidden handle's name is reserved.
     let column_name = CiString::from(name.as_str());
     if column_name.lowercase() == "_tidb_rowid" {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_WRONG_COLUMN_NAME
                 .gen_with_stack_by_args(&[column_name.lowercase().into()]),
         ));
@@ -2030,7 +1914,7 @@ fn column_def_to_col<'a>(
     mut field_type: FieldType,
     out_pri_key_constraint: Option<&Constraint<'_>>,
     enable_check_constraint: bool,
-) -> Refusal<(ColumnInfo, Vec<Constraint<'a>>)> {
+) -> Result<(ColumnInfo, Vec<Constraint<'a>>), MysqlError> {
     let name = &column.name;
     // Without the gate, refuse geometry columns before their options, so that
     // every option, a default value included, gets the same error.
@@ -2102,13 +1986,13 @@ fn column_def_to_col<'a>(
                     FieldTypeCode::Timestamp | FieldTypeCode::Datetime
                 ) {
                     // Go `ErrInvalidOnUpdate` (1294).
-                    return Err(DdlAdmissionError::from_terror(
+                    return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_INVALID_ON_UPDATE
                             .gen_with_stack_by_args(&[name.into()]),
                     ));
                 }
                 if !tidb_expr::is_valid_current_timestamp_expr(expr, Some(&field_type)) {
-                    return Err(DdlAdmissionError::from_terror(
+                    return Err(MysqlError::from_terror(
                         &tidb_dbterror::ERR_INVALID_ON_UPDATE
                             .gen_with_stack_by_args(&[name.into()]),
                     ));
@@ -2143,7 +2027,7 @@ fn column_def_to_col<'a>(
                 ) {
                     // Go raises a plain `errors.Errorf` here, not a coded
                     // error, which is why TiDB answers 1105 and not 1063.
-                    return Err(DdlAdmissionError::plain(format!(
+                    return Err(MysqlError::unknown(format!(
                         "Incorrect column specifier for column '{name}'"
                     )));
                 }
@@ -2221,7 +2105,7 @@ fn column_def_to_col<'a>(
 }
 
 /// Go `setColumnComment`.
-fn set_column_comment(context: &tidb_metabuild::Context, info: &mut ColumnInfo, comment: &str) -> Refusal<()> {
+fn set_column_comment(context: &tidb_metabuild::Context, info: &mut ColumnInfo, comment: &str) -> Result<(), MysqlError> {
     info.comment =
         crate::validate_comment_length(comment, info.name.lowercase(), crate::CommentOwner::Field, context)?;
     Ok(())
@@ -2236,7 +2120,7 @@ fn process_and_check_default_value_and_column(
     out_pri_key_constraint: Option<&Constraint<'_>>,
     set_on_update_now: bool,
     has_null_flag: bool,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     let name = info.name.original().to_owned();
     let has_default_value = staged_default
         .as_ref()
@@ -2247,7 +2131,7 @@ fn process_and_check_default_value_and_column(
     let has_null_default = staged_default.as_ref().is_some_and(StagedColumnDefault::has_null_default);
     check_pri_key_constraint(&name, &mut field_type, has_null_default, has_null_flag, out_pri_key_constraint)?;
     crate::column_field_type::check_column_value_constraint(&field_type)
-        .map_err(|error| DdlAdmissionError::from_mysql_error(error.refusal(&name)))?;
+        .map_err(|error| error.refusal(&name))?;
     // Go `checkDefaultValue` sees every final flag. The staged spelling is
     // persisted only after that check succeeds.
     info.field_type = field_type;
@@ -2255,7 +2139,7 @@ fn process_and_check_default_value_and_column(
         persist_column_default(&name, info, staged_default, context)?;
     }
     crate::column_field_type::check_column_field_length(&info.field_type, &name)
-        .map_err(|error| DdlAdmissionError::from_terror(&error))
+        .map_err(|error| MysqlError::from_terror(&error))
 }
 
 /// Go `checkPriKeyConstraint`.
@@ -2265,10 +2149,10 @@ fn check_pri_key_constraint(
     has_null_default: bool,
     has_null_flag: bool,
     out_pri_key_constraint: Option<&Constraint<'_>>,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     // Primary key should not be null.
     if field_type.has_flag(FieldTypeFlags::PRI_KEY) && has_null_default {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE.gen_with_stack_by_args(&[name.into()]),
         ));
     }
@@ -2285,7 +2169,7 @@ fn check_pri_key_constraint(
     }
     // Primary key should not be null.
     if field_type.has_flag(FieldTypeFlags::PRI_KEY) && has_null_flag {
-        return Err(DdlAdmissionError::from_terror(
+        return Err(MysqlError::from_terror(
             &tidb_dbterror::ERR_PRIMARY_CANT_HAVE_NULL.gen_with_stack_by_args(&[]),
         ));
     }
@@ -2295,33 +2179,33 @@ fn check_pri_key_constraint(
 /// A generated-column DDL failure as the admission error Go reports.
 pub fn generated_column_admission_error(
     error: tidb_table::generated_column::GeneratedDdlError,
-) -> DdlAdmissionError {
+) -> MysqlError {
     use tidb_table::generated_column::GeneratedDdlError;
     match error {
         // Go `checkDependedColExist` reports a key of `findDependedColumnNames`'s
         // map, which is the name's lowercase form.
-        GeneratedDdlError::UnknownDependency(name) => DdlAdmissionError::from_terror(
+        GeneratedDdlError::UnknownDependency(name) => MysqlError::from_terror(
             &tidb_dbterror::ERR_BAD_FIELD.gen_with_stack(format!(
                 "Unknown column '{}' in 'generated column function'",
                 tidb_hack::go_to_lower(&name)
             )),
         ),
-        GeneratedDdlError::NonPrior => DdlAdmissionError::from_terror(
+        GeneratedDdlError::NonPrior => MysqlError::from_terror(
             &tidb_dbterror::ERR_GENERATED_COLUMN_NON_PRIOR.gen_with_stack_by_args(&[]),
         ),
-        GeneratedDdlError::IllegalFunction(error) => DdlAdmissionError::from_mysql_error(error),
-        GeneratedDdlError::RefAutoInc(column) => DdlAdmissionError::from_terror(
+        GeneratedDdlError::IllegalFunction(error) => error,
+        GeneratedDdlError::RefAutoInc(column) => MysqlError::from_terror(
             &tidb_dbterror::ERR_GENERATED_COLUMN_REF_AUTO_INC
                 .gen_with_stack_by_args(&[column.into()]),
         ),
-        GeneratedDdlError::Unsupported(reason) => DdlAdmissionError::from_terror(
+        GeneratedDdlError::Unsupported(reason) => MysqlError::from_terror(
             &tidb_dbterror::ERR_UNSUPPORTED_ON_GENERATED_COLUMN
                 .gen_with_stack_by_args(&[reason.into()]),
         ),
-        GeneratedDdlError::Unbuildable(reason) => DdlAdmissionError::unsupported(reason),
+        GeneratedDdlError::Unbuildable(reason) => crate::ddl_executor::general_unsupported_ddl(reason),
         GeneratedDdlError::Eval(error) => {
             let error = error.to_mysql_error();
-            DdlAdmissionError::from_mysql_error(error)
+            error
         }
     }
 }
@@ -2338,14 +2222,14 @@ pub fn alter_column(
     info: &mut ColumnInfo,
     default_value: Option<&Expr>,
     context: &tidb_metabuild::Context,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     // Go clears both marks first, then either re-sets them for the DROP form
     // or lets the staging path decide.
     info.field_type.del_flag(FieldTypeFlags::NO_DEFAULT_VALUE);
     info.default_is_expr = false;
     let Some(expr) = default_value else {
         info.set_default_value(GoAny::nil())
-            .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+            .map_err(|error| MysqlError::unknown(error.to_string()))?;
         info.field_type.add_flags(FieldTypeFlags::NO_DEFAULT_VALUE);
         return Ok(());
     };
@@ -2356,12 +2240,10 @@ pub fn alter_column(
     // `sql_mode=''` plus `SET DEFAULT ''` on TEXT is 1067 here even though
     // the same spelling is accepted when the column is first defined.
     if !staged.has_default() {
-        return Err(default_admission_error(
-            tidb_terror::MysqlError::from_terror(
+        return Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
                     .gen_with_stack_by_args(&[name.to_owned().into()]),
-            ),
-        ));
+            ));
     }
     persist_column_default(name, info, staged, context)
 }
@@ -2387,7 +2269,7 @@ fn default_datum(default_value: &GoAny, field_type: &FieldType) -> Option<tidb_d
 /// # Errors
 ///
 /// The refusal of the default.
-pub fn check_column_default_value_in_reorg_context(column: &ColumnInfo, default_value: &GoAny) -> Refusal<bool> {
+pub fn check_column_default_value_in_reorg_context(column: &ColumnInfo, default_value: &GoAny) -> Result<bool, MysqlError> {
     let Some(value) = default_datum(default_value, &column.field_type) else { return Ok(true) };
     crate::column_defaults::check_column_default_value(
         value,
@@ -2397,7 +2279,6 @@ pub fn check_column_default_value_in_reorg_context(column: &ColumnInfo, default_
         &tidb_datatype::SessionTimeZone::utc(),
     )
     .map(|(has_default_value, _)| has_default_value)
-    .map_err(default_admission_error)
 }
 
 /// Go `checkDefaultValue(newReorgExprCtx(), column, true)`. That is why `SET
@@ -2407,7 +2288,7 @@ pub fn check_column_default_value_in_reorg_context(column: &ColumnInfo, default_
 /// # Errors
 ///
 /// The refusal of the column's default.
-pub fn check_default_value_in_reorg_context(column: &ColumnInfo) -> Refusal<()> {
+pub fn check_default_value_in_reorg_context(column: &ColumnInfo) -> Result<(), MysqlError> {
     let default_value = column.get_default_value();
     if !default_value.is_nil() {
         // An expression is not evaluated. A clock marker has no literal to
@@ -2433,7 +2314,6 @@ pub fn check_default_value_in_reorg_context(column: &ColumnInfo) -> Refusal<()> 
         None,
     )
     .map(|_| ())
-    .map_err(default_admission_error)
 }
 
 /// Go `removeOnUpdateNowFlag`.
@@ -2501,15 +2381,9 @@ pub(crate) fn should_build_clustered_index(
     }
 }
 
-impl From<MysqlError> for DdlAdmissionError {
-    fn from(error: MysqlError) -> Self {
-        Self::from_mysql_error(error)
-    }
-}
-
-impl From<ColumnTypeError> for DdlAdmissionError {
+impl From<ColumnTypeError> for MysqlError {
     fn from(error: ColumnTypeError) -> Self {
-        Self::plain(error.reason)
+        Self::unknown(error.reason)
     }
 }
 
@@ -2519,7 +2393,7 @@ fn build_field_type(
     declared: &ColumnType,
     charset: &str,
     collate: &str,
-) -> Refusal<FieldType> {
+) -> Result<FieldType, MysqlError> {
     Ok(build_shared_field_type(name, declared, charset, collate)?)
 }
 
@@ -2554,10 +2428,6 @@ impl StagedColumnDefault {
     }
 }
 
-fn default_admission_error(error: MysqlError) -> DdlAdmissionError {
-    DdlAdmissionError::from_mysql_error(error)
-}
-
 /// Go `SetDefaultValue` -> `getDefaultValue` -> `checkColumnDefaultValue`,
 /// bounded to the literal and `CURRENT_TIMESTAMP` defaults a `CREATE TABLE`
 /// actually writes. Literal defaults are deliberately not persisted here:
@@ -2571,7 +2441,7 @@ fn stage_column_default(
     field_type: &FieldType,
     expr: &Expr,
     context: &tidb_metabuild::Context,
-) -> Refusal<StagedColumnDefault> {
+) -> Result<StagedColumnDefault, MysqlError> {
     let built = tidb_table::column_default::build_with_current_database(
         expr,
         name,
@@ -2617,8 +2487,7 @@ fn stage_column_default(
                 )),
             }
         },
-    )
-    .map_err(default_admission_error)?;
+    )?;
 
     match built {
         tidb_table::column_default::ColumnDefault::Computed(computed) => {
@@ -2641,8 +2510,7 @@ fn stage_column_default(
                     name,
                     eval_ctx.type_ctx_flags(),
                     &eval_ctx.time_zone(),
-                )
-                .map_err(default_admission_error)?;
+                )?;
             }
             Ok(StagedColumnDefault::TemporalMarker(go_json_text(
                 &computed.text,
@@ -2651,8 +2519,7 @@ fn stage_column_default(
         tidb_table::column_default::ColumnDefault::Value(value) => {
             let zone = context.get_expr_ctx().get_eval_ctx().time_zone();
             let settled =
-                crate::column_defaults::settle_column_default(value, field_type, name, context, &zone)
-                    .map_err(default_admission_error)?;
+                crate::column_defaults::settle_column_default(value, field_type, name, context, &zone)?;
             Ok(StagedColumnDefault::Settled(settled))
         }
     }
@@ -2674,29 +2541,27 @@ fn persist_column_default(
     info: &mut ColumnInfo,
     staged: StagedColumnDefault,
     context: &tidb_metabuild::Context,
-) -> Refusal<()> {
+) -> Result<(), MysqlError> {
     match staged {
         StagedColumnDefault::TemporalMarker(text) => {
             info.default_is_expr = false;
             info.set_default_value(ColumnDefaultValue::str(&text))
-                .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+                .map_err(|error| MysqlError::unknown(error.to_string()))?;
         }
         StagedColumnDefault::Computed(text) => {
             // Go `checkDefaultValue`: an AUTO_INCREMENT column takes no
             // expression default.
             if info.field_type.has_flag(FieldTypeFlags::AUTO_INCREMENT) {
-                return Err(default_admission_error(
-                    tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                         &tidb_dbterror::ERR_INVALID_DEFAULT_VALUE
                             .gen_with_stack_by_args(&[name.to_owned().into()]),
-                    ),
-                ));
+                    ));
             }
             // Go stores the expression spelling with `default_is_expr`; the
             // per-row evaluation re-runs it for every omitted column.
             info.default_is_expr = true;
             info.set_default_value(ColumnDefaultValue::str(&text))
-                .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+                .map_err(|error| MysqlError::unknown(error.to_string()))?;
         }
         StagedColumnDefault::Settled(settled) => {
             // Any inline-key NULL default returned at the earlier precheck,
@@ -2707,12 +2572,10 @@ fn persist_column_default(
                 && settled.stored.is_null()
                 && info.field_type.has_flag(FieldTypeFlags::PRI_KEY)
             {
-                return Err(default_admission_error(
-                    tidb_terror::MysqlError::from_terror(
+                return Err(tidb_terror::MysqlError::from_terror(
                         &tidb_dbterror::ERR_PRIMARY_CANT_HAVE_NULL
                             .gen_with_stack_by_args(&[]),
-                    ),
-                ));
+                    ));
             }
             let zone = context.get_expr_ctx().get_eval_ctx().time_zone();
             crate::column_defaults::check_default_value(
@@ -2723,20 +2586,19 @@ fn persist_column_default(
                 context.get_expr_ctx().get_eval_ctx().type_ctx_flags(),
                 &zone,
                 Some(context),
-            )
-            .map_err(default_admission_error)?;
+            )?;
             let stored = if settled.stored.is_null() {
                 GoAny::nil()
             } else {
                 ColumnDefaultValue::string_bytes(settled.stored.sql_bytes().map_err(|_| {
-                    DdlAdmissionError::plain(format!(
+                    MysqlError::unknown(format!(
                         "column `{name}` has an invalid default value"
                     ))
                 })?)
                 .into()
             };
             info.set_default_value(stored)
-                .map_err(|error| DdlAdmissionError::plain(error.to_string()))?;
+                .map_err(|error| MysqlError::unknown(error.to_string()))?;
         }
     }
     Ok(())
@@ -2887,7 +2749,7 @@ mod tests {
         let error = build_table_info_from_ast(create, "utf8mb4", "utf8mb4_bin", &context, false)
             .unwrap_err();
         assert_eq!(error.code, 1060);
-        assert_eq!(error.reason, "Duplicate column name 'Aa'");
+        assert_eq!(error.message, "Duplicate column name 'Aa'");
     }
 }
 
@@ -3058,12 +2920,12 @@ mod full_text_tests {
             FieldType::new(FieldTypeCode::Blob),
         )]);
         build_full_text_info_with_check(&parts[..1], Some(&spec("STANDARD")), &binary_table).unwrap();
-        let error = build_full_text_info_with_check(&parts[..1], Some(&spec("NGRAM")), &binary_table).unwrap_err().reason;
+        let error = build_full_text_info_with_check(&parts[..1], Some(&spec("NGRAM")), &binary_table).unwrap_err().message;
         assert!(error.contains("non-binary string-like column"), "{error}");
 
         let refusal = |parts: &[IndexPart], parser: &str| {
             let parser = (!parser.is_empty()).then(|| spec(parser));
-            build_full_text_info_with_check(parts, parser.as_ref(), &table).unwrap_err().reason
+            build_full_text_info_with_check(parts, parser.as_ref(), &table).unwrap_err().message
         };
         assert!(refusal(&[key_part("col1"), key_part("COL1")], "").contains("duplicate fulltext index column COL1"));
         assert!(refusal(&[], "").contains("fulltext index must specify at least one column"));
@@ -3165,7 +3027,7 @@ mod full_text_tests {
                 "fulltext parser EXACT does not support parameters",
             ),
         ] {
-            let error = build_full_text_info_with_check(&parts, shared.as_ref(), &two_columns()).unwrap_err().reason;
+            let error = build_full_text_info_with_check(&parts, shared.as_ref(), &two_columns()).unwrap_err().message;
             assert!(error.contains(message), "{error}");
         }
     }
