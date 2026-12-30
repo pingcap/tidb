@@ -2530,11 +2530,17 @@ func TestIndexScanSeekCost(t *testing.T) {
 	tk.MustExec("set @@cte_max_recursion_depth = 100000")
 	tk.MustExec(`insert into t with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 50000)
 		select n % 2000, n % 7 + 1, n % 11 + 1, n from cte`)
-	// Flush the insert deltas before analyze. Otherwise a late flush raises the modify count
-	// and the table falls back to pseudo stats, which disables pruning.
 	dom := domain.GetDomain(tk.Session())
 	h := dom.StatsHandle()
-	require.NoError(t, h.DumpStatsDeltaToKV(true))
+	prepareForAnalyze := func() {
+		t.Helper()
+		// Large inserts commit secondary keys in the background. UniStore's
+		// ANALYZE can miss rows until those commits finish. Also flush the
+		// deltas first so a late flush cannot make the stats look outdated.
+		tk.Session().GetCommitWaitGroup().Wait()
+		require.NoError(t, h.DumpStatsDeltaToKV(true))
+	}
+	prepareForAnalyze()
 	tk.MustExec("analyze table t")
 	tk.MustExec("set @@tidb_cost_model_version = 2")
 
@@ -2581,7 +2587,7 @@ func TestIndexScanSeekCost(t *testing.T) {
 	tk.MustExec("create table t3 (a int, b int, c int, d int, e int, f int, key idx(a, b, c, d, e, f))")
 	tk.MustExec(`insert into t3 with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 100000)
 		select n % 2, n % 10, n % 1000, n, n, n from cte`)
-	require.NoError(t, h.DumpStatsDeltaToKV(true))
+	prepareForAnalyze()
 	tk.MustExec("analyze table t2")
 	tk.MustExec("analyze table t3")
 	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
@@ -2615,7 +2621,7 @@ func TestIndexScanSeekCost(t *testing.T) {
 	tk.MustExec("create table t4 (a int, b int, c int, d int, e int, primary key(c, d) clustered, key idx(a, b))")
 	tk.MustExec(`insert into t4 with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 20000)
 		select n % 1000, n % 7, n % 13, n, n from cte`)
-	require.NoError(t, h.DumpStatsDeltaToKV(true))
+	prepareForAnalyze()
 	tk.MustExec("analyze table t4")
 	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
 	const where4 = "a = 1 and b in (1,2,3,4,5,6) and c in (1,2,3,4,5,6,7,8,9,10) and d in (1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20)"
@@ -2659,7 +2665,7 @@ func TestIndexScanSeekCost(t *testing.T) {
 	tk.MustExec("create table t5 (a int, b int, c int, d int, unique key uk(a, b, c))")
 	tk.MustExec(`insert into t5 with recursive cte(n) as (select 1 union all select n + 1 from cte where n < 50000)
 		select n % 2000, n % 7, n, n from cte`)
-	require.NoError(t, h.DumpStatsDeltaToKV(true))
+	prepareForAnalyze()
 	tk.MustExec("analyze table t5")
 	require.NoError(t, h.Update(context.Background(), dom.InfoSchema()))
 	const where5 = "a in (1,3) and b in (0,1,2,3,4,5) and c > 100"
