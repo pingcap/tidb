@@ -119,6 +119,13 @@ func TestPredicateSimplification(t *testing.T) {
   KEY idx_4_3_2 (column_4, column_3, column_2),
   KEY idx_3_2 (column_3, column_2)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;`)
+	// A range propagated across the join must prune the IN list on both sides.
+	plan := tk.MustQuery(`explain format='brief' select * from t7c899916 l join t7c899916 r
+		on l.col_47 = r.col_47
+		where l.col_47 < '2000-01-01' and r.col_47 in ('2001-01-01', '2002-01-01', '1999-01-01')`)
+	plan.CheckContain("eq(test.t7c899916.col_47, 1999-01-01")
+	plan.CheckNotContain("or(")
+
 	tk.MustExec(`SET global tidb_opt_fix_control = "44830:ON";`)
 	tk.MustExec(`SET tidb_opt_fix_control = "44830:ON";`)
 	tk.MustExec(`SET GLOBAL tidb_enable_non_prepared_plan_cache=ON;`)

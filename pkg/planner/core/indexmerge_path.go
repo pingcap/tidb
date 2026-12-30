@@ -969,7 +969,7 @@ func buildPartialPath4MVIndex(
 	if err := detachCondAndBuildRangeForPath(sctx, partialPath, accessFilters, histColl); err != nil {
 		return nil, false, err
 	}
-	if len(partialPath.AccessConds) != len(accessFilters) || len(partialPath.TableFilters) > 0 {
+	if len(partialPath.TableFilters) > 0 {
 		// not all filters are used in this case.
 		return nil, false, nil
 	}

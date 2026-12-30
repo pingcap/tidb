@@ -6,6 +6,7 @@ go_library(
         "azblob.go",
         "batch.go",
         "compress.go",
+        "endpoint.go",
         "flags.go",
         "gcs.go",
         "gcs_extra.go",
@@ -29,6 +30,7 @@ go_library(
     deps = [
         "//br/pkg/errors",
         "//br/pkg/logutil",
+        "//br/pkg/storage/endpoint",
         "//br/pkg/utils",
         "//br/pkg/utils/iter",
         "//pkg/lightning/log",

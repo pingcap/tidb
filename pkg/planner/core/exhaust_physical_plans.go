@@ -2615,13 +2615,29 @@ func getPhysLimits(lt *logicalop.LogicalTopN, prop *property.PhysicalProperty) [
 }
 
 // MatchItems checks if this prop's columns can match by items totally.
+// The items are converted the same way as GetPropByOrderByItems, so an
+// `ISNULL(col), col` pair matches a single NullsHigh (or plain) sort item on col.
+// Only the prefix that p requires is converted, so later items that are not
+// columns do not prevent a match.
 func MatchItems(p *property.PhysicalProperty, items []*util.ByItems) bool {
-	if len(items) < len(p.SortItems) {
-		return false
-	}
-	for i, col := range p.SortItems {
-		sortItem := items[i]
-		if sortItem.Desc != col.Desc || !col.Col.EqualColumn(sortItem.Expr) {
+	i := 0
+	for _, propItem := range p.SortItems {
+		if i >= len(items) {
+			return false
+		}
+		var item property.SortItem
+		if col, nullsHigh, ok := matchIsNullPair(items, i); ok {
+			item = property.SortItem{Col: col, Desc: items[i+1].Desc, NullsHigh: nullsHigh}
+			i += 2
+		} else {
+			col, ok := items[i].Expr.(*expression.Column)
+			if !ok {
+				return false
+			}
+			item = property.SortItem{Col: col, Desc: items[i].Desc}
+			i++
+		}
+		if item.Desc != propItem.Desc || item.NullsHigh != propItem.NullsHigh || !item.Col.EqualColumn(propItem.Col) {
 			return false
 		}
 	}

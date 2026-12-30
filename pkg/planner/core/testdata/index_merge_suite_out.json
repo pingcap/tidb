@@ -497,23 +497,23 @@
       {
         "SQL": "select * from t where a=1 or a=2 or b=3 order by c; -- 7. duplicate column a's conditions",
         "Plan": [
-          "Projection 259.75 root  test.t.a, test.t.b, test.t.c, test.t.d, test.t.e",
-          "└─IndexMerge 259.75 root  type: union",
+          "Projection 30.00 root  test.t.a, test.t.b, test.t.c, test.t.d, test.t.e",
+          "└─IndexMerge 30.00 root  type: union",
           "  ├─IndexRangeScan(Build) 10.00 cop[tikv] table:t, index:ac(a, c) range:[1,1], keep order:true, stats:pseudo",
           "  ├─IndexRangeScan(Build) 10.00 cop[tikv] table:t, index:ac(a, c) range:[2,2], keep order:true, stats:pseudo",
           "  ├─IndexRangeScan(Build) 10.00 cop[tikv] table:t, index:bc(b, c) range:[3,3], keep order:true, stats:pseudo",
-          "  └─TableRowIDScan(Probe) 259.75 cop[tikv] table:t keep order:false, stats:pseudo"
+          "  └─TableRowIDScan(Probe) 30.00 cop[tikv] table:t keep order:false, stats:pseudo"
         ]
       },
       {
         "SQL": "select /*+ use_index_merge(t, ac, bc) */ * from t where a=1 or a=2 or b=3 order by c; -- 8. duplicate column a's conditions",
         "Plan": [
-          "Projection 259.75 root  test.t.a, test.t.b, test.t.c, test.t.d, test.t.e",
-          "└─IndexMerge 259.75 root  type: union",
+          "Projection 30.00 root  test.t.a, test.t.b, test.t.c, test.t.d, test.t.e",
+          "└─IndexMerge 30.00 root  type: union",
           "  ├─IndexRangeScan(Build) 10.00 cop[tikv] table:t, index:ac(a, c) range:[1,1], keep order:true, stats:pseudo",
           "  ├─IndexRangeScan(Build) 10.00 cop[tikv] table:t, index:ac(a, c) range:[2,2], keep order:true, stats:pseudo",
           "  ├─IndexRangeScan(Build) 10.00 cop[tikv] table:t, index:bc(b, c) range:[3,3], keep order:true, stats:pseudo",
-          "  └─TableRowIDScan(Probe) 259.75 cop[tikv] table:t keep order:false, stats:pseudo"
+          "  └─TableRowIDScan(Probe) 30.00 cop[tikv] table:t keep order:false, stats:pseudo"
         ]
       },
       {

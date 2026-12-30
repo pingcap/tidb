@@ -21,6 +21,7 @@ go_library(
     importpath = "github.com/pingcap/tidb/pkg/sessionctx/variable",
     visibility = ["//visibility:public"],
     deps = [
+        "//br/pkg/storage/endpoint",
         "//pkg/config",
         "//pkg/errno",
         "//pkg/executor/join/joinversion",

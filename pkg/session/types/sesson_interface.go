@@ -69,8 +69,11 @@ type Session interface {
 	SetCollation(coID int) error
 	SetSessionManager(util.SessionManager)
 	Close()
+	// CloseForReset releases the session after COM_RESET_CONNECTION or COM_CHANGE_USER.
+	CloseForReset()
 	Auth(user *auth.UserIdentity, auth, salt []byte, authConn conn.AuthConn) error
 	AuthWithoutVerification(user *auth.UserIdentity) bool
+	ResetConnection(ctx context.Context, old sessionctx.Context, dbName string) error
 	AuthPluginForUser(user *auth.UserIdentity) (string, error)
 	MatchIdentity(username, remoteHost string) (*auth.UserIdentity, error)
 	// Return the information of the txn current running

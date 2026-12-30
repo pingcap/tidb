@@ -138,6 +138,7 @@ func IsInvisibleSysVar(varNameInLower string) bool {
 	case variable.TiDBDDLSlowOprThreshold, // ddl_slow_threshold
 		variable.TiDBCheckMb4ValueInUTF8,
 		variable.TiDBConfig,
+		variable.TiDBCloudStorageAllowedEndpoints,
 		variable.TiDBEnableSlowLog,
 		variable.TiDBEnableTelemetry,
 		variable.TiDBExpensiveQueryTimeThreshold,

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -497,4 +498,93 @@ func TestAnalyzeVectorIndex(t *testing.T) {
 		"Warning 1105 analyzing vector index is not supported, skip idx",
 		"Warning 1105 analyzing vector index is not supported, skip idx2",
 		"Warning 1681 ANALYZE with tidb_analyze_version=1 is deprecated and will be removed in a future release."))
+}
+
+// TestIndexMergeRowCountBoundedByPartialPaths checks that the row estimate of a union IndexMerge is
+// never larger than the sum of its partial paths.
+//
+// For `a = 0 AND (b = 1 OR c = 2)` with indexes (a, b) and (a, c), both partial paths are point
+// lookups, but their access conditions form the DNF `(a = 0 AND b = 1) OR (a = 0 AND c = 2)`.
+// Selectivity() estimates such a DNF from the point of view of a single index: on index (a, b), the
+// second item can only use the prefix `a = 0`, so the union of the DNF ranges is almost the whole
+// prefix, and the rest of the item is discounted by a default factor. The estimate is then far more
+// than the two rows the IndexMerge really reads, and IndexMerge loses to a table full scan.
+func TestIndexMergeRowCountBoundedByPartialPaths(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table t (id int primary key, a int, b int, c int, pad varchar(255), key ab(a, b), key ac(a, c))")
+	values := make([]string, 0, 2000)
+	for i := range 2000 {
+		a := 0
+		if i%10 == 0 {
+			a = 1
+		}
+		values = append(values, fmt.Sprintf("(%d,%d,%d,%d,'%s')", i, a, i, i, strings.Repeat("x", 200)))
+	}
+	tk.MustExec("insert into t values " + strings.Join(values, ","))
+	tk.MustExec("analyze table t")
+
+	// Each branch matches a single row out of the 1800 rows with a = 0, so the rows to look up
+	// can't be more than what the two partial paths read in total. The hint keeps IndexMerge in
+	// the plan even when its row count is overestimated.
+	where := " from t where a = 0 and (b = 1 or c = 2)"
+	hinted := "explain format = 'brief' select /*+ use_index_merge(t, ab, ac) */ *" + where
+	var partialRows, tableRows float64
+	for _, row := range tk.MustQuery(hinted).Rows() {
+		n, err := strconv.ParseFloat(row[1].(string), 64)
+		require.NoError(t, err)
+		switch {
+		case strings.Contains(row[0].(string), "IndexRangeScan"):
+			partialRows += n
+		case strings.Contains(row[0].(string), "TableRowIDScan"):
+			tableRows = n
+		}
+	}
+	require.Positive(t, tableRows)
+	require.LessOrEqual(t, tableRows, partialRows+0.01)
+
+	// With the right row count, IndexMerge is chosen without the hint.
+	tk.MustHavePlan("select *"+where, "IndexMerge")
+}
+
+// TestIndexMergeRowCountWithLargeTableStats is the case of #75052 at its original scale: 200000
+// rows, 90% of them with is_deleted = 0, and each partial path of the query is a point lookup.
+//
+// The table is empty. testdata/issue75052.json holds the statistics ANALYZE collected on a table
+// filled with the data of the issue, so the optimizer estimates as it did for the issue: before the
+// fix, the union IndexMerge was estimated to read 144000 rows, 0.8 of the 180000 rows with
+// is_deleted = 0, and lost to a table full scan of the 200000 rows.
+func TestIndexMergeRowCountWithLargeTableStats(t *testing.T) {
+	store, dom := testkit.CreateMockStoreAndDomain(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+	tk.MustExec("create table orders (" +
+		"id bigint primary key, is_deleted tinyint not null, buyer_id bigint not null, seller_id bigint not null," +
+		"pad varchar(256) not null, index idx_del_buyer(is_deleted, buyer_id)," +
+		"index idx_del_seller(is_deleted, seller_id))")
+	require.NoError(t, testkit.LoadTableStats("issue75052.json", dom))
+
+	// Chosen without the hint: a table full scan of the 200000 rows before the fix.
+	query := "explain format = 'brief' select * from orders" +
+		" where is_deleted = 0 and (buyer_id = 1001 or seller_id = 1001002)"
+	rows := tk.MustQuery(query).Rows()
+	require.Contains(t, rows[0][0], "IndexMerge")
+	require.Contains(t, rows[0][4], "type: union")
+
+	var partialRows, tableRows float64
+	for _, row := range rows {
+		n, err := strconv.ParseFloat(row[1].(string), 64)
+		require.NoError(t, err)
+		switch {
+		case strings.Contains(row[0].(string), "IndexRangeScan"):
+			partialRows += n
+		case strings.Contains(row[0].(string), "TableRowIDScan"):
+			tableRows = n
+		}
+	}
+	// Each partial path reads a single row.
+	require.InDelta(t, 2.02, partialRows, 0.01)
+	// 144000 before the fix.
+	require.InDelta(t, partialRows, tableRows, 0.01)
 }
