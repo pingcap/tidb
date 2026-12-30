@@ -163,6 +163,12 @@ HAND = [(helper, home, crates, re.compile(code)) for helper, home, crates, code 
      r'Datum::(?:String|Bytes)\((\w+)\)\)?\s*=>\s*(?:Some\()?String::from_utf8_lossy\(\1(?:\.bytes\(\))?\)'),
     ("Datum::to_bytes_ref", "tidb-datatype/src/", "",
      r'Datum::Int\((\w+)\)\s*=>\s*(?:\w+\()*\1\.to_string\(\)(?:\.into_bytes\(\))?\)*,\s*(?:\w+::)*Datum::UInt\((\w+)\)\s*=>\s*(?:\w+\()*\2\.to_string\(\)'),
+    ("Datum::int_bits", "tidb-datatype/src/", "",
+     r'Datum::(?P<one>U?Int)\((\w+)\)\)?\s*=>\s*(?:Some\()?(?:[iu]64::try_from\()?\*?\2\b(?: as [iu]64|\)[^,=]*)?\)?,\s*'
+     r'(?:Some\()?(?:\w+::)*Datum::(?!(?P=one)\()U?Int\((\w+)\)\)?\s*=>\s*(?:Some\()?(?:[iu]64::try_from\()?\*?\3\b(?: as [iu]64|\)[^,=]*)?\)?,'
+     r'\s*(?:_|(?:\w+::)*Datum::Null)\s*=>\s*(?:0|None|Some\(0\)|return\b)'),
+    ("SqlArg", "tidb-sqlescape/src/", "",
+     r'Self::\w+\(\w+\)\s*=>\s*(?:\w+::)*SqlArg::\w+\('),
     ("with_truncate_level", "tidb-exprctx/src/", "",
      r'\.with_ignore_truncate_err\([^;]{0,60}?Level::Ignore\)\s*\.with_truncate_as_warning\([^;]{0,60}?Level::Warn\)'),
 )]

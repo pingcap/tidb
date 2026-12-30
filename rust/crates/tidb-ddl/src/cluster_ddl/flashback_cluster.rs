@@ -458,8 +458,8 @@ fn check_flashback_materialized_views(pool: &dyn DdlSessionPool, snapshot_ts: u6
                 &opts,
                 "SELECT %n FROM mysql.%n LIMIT 1",
                 &[
-                    tidb_sqlescape::SqlArg::String(id_column.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(table_name.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(id_column.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(table_name.as_bytes()),
                 ],
             )
             .map(|(rows, _)| rows)

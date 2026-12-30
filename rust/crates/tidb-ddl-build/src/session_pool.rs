@@ -228,7 +228,7 @@ pub trait DdlSessionPool: Send + Sync {
         let mut sql = "SELECT HIGH_PRIORITY variable_name, variable_value from mysql.global_variables where variable_name in (".to_owned();
         sql.push_str(&vec!["%?"; names.len()].join(", "));
         sql.push(')');
-        let args = names.iter().map(|name| tidb_sqlescape::SqlArg::String(name.as_bytes())).collect::<Vec<_>>();
+        let args = names.iter().map(|name| tidb_sqlescape::SqlArg::string(name.as_bytes())).collect::<Vec<_>>();
         Ok(self
             .exec_restricted_sql_with(&[], &sql, &args)?
             .into_iter()

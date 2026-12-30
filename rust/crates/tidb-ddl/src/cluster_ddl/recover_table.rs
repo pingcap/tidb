@@ -144,7 +144,7 @@ impl tidb_gcutil::Context for WorkerGcContext<'_> {
             .exec_restricted_sql_with(
                 &[],
                 &format!("SET @@global.{name} = %?"),
-                &[tidb_sqlescape::SqlArg::String(value.as_bytes())],
+                &[tidb_sqlescape::SqlArg::string(value.as_bytes())],
             )
             .map(drop)
     }
@@ -698,10 +698,10 @@ fn recover_schema_materialized_view_infos(
     ] {
         for batch in ids.chunks(MATERIALIZED_VIEW_INFO_DELETE_BATCH_SIZE) {
             let mut read_args = Vec::with_capacity(batch.len() + 3);
-            read_args.push(tidb_sqlescape::SqlArg::String(table_name.as_bytes()));
-            read_args.push(tidb_sqlescape::SqlArg::String(id_column.as_bytes()));
+            read_args.push(tidb_sqlescape::SqlArg::string(table_name.as_bytes()));
+            read_args.push(tidb_sqlescape::SqlArg::string(id_column.as_bytes()));
             read_args.extend(batch.iter().map(|id| tidb_sqlescape::SqlArg::Signed(*id)));
-            read_args.push(tidb_sqlescape::SqlArg::String(id_column.as_bytes()));
+            read_args.push(tidb_sqlescape::SqlArg::string(id_column.as_bytes()));
             let query = format!(
                 "SELECT {} FROM mysql.%n WHERE %n IN ({}%?) ORDER BY %n",
                 columns.join(", "),
@@ -716,7 +716,7 @@ fn recover_schema_materialized_view_infos(
                 })?;
             let mut seen = std::collections::HashSet::with_capacity(batch.len());
             let mut write_args = Vec::with_capacity(rows.len() * columns.len() + 1);
-            write_args.push(tidb_sqlescape::SqlArg::String(table_name.as_bytes()));
+            write_args.push(tidb_sqlescape::SqlArg::string(table_name.as_bytes()));
             for row in &rows {
                 seen.insert(row.first().map_or(0, tidb_datatype::Datum::get_int64));
                 for datum in row {

@@ -131,7 +131,7 @@ fn test_starter_bootstrap_file_initial_bootstrap() {
         assert_eq!(tidb_var(se, STARTER_BOOTSTRAP_VERSION_VAR).as_deref(), Some("3"));
         assert_eq!(tidb_var(se, "starter_file_initial_bootstrap").as_deref(), Some("test_keyspace.boot"));
         assert_eq!(
-            count(se, "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND User = %?", &[SqlArg::String(b"test_keyspace.root")]),
+            count(se, "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND User = %?", &[SqlArg::string(b"test_keyspace.root")]),
             1
         );
         assert_eq!(tidb_var(se, "starter_file_initial_upgrade"), None);
@@ -364,7 +364,7 @@ fn test_starter_bootstrap_store_version_gate() {
 
 /// Go `seedStarterPrivilegeRows`.
 fn seed_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str) {
-    let user = SqlArg::String(user.as_bytes());
+    let user = SqlArg::string(user.as_bytes());
     for sql in [
         "INSERT INTO mysql.columns_priv (Host, DB, User, Table_name, Column_name, Column_priv) VALUES ('%', 'test', %?, 't', 'c', 'Select')",
         "INSERT INTO mysql.db (Host, DB, User) VALUES ('%', 'test', %?)",
@@ -385,7 +385,7 @@ fn require_starter_privilege_rows(se: &mut dyn UpgradeSession, user: &str, expec
     for table in ["columns_priv", "db", "default_roles", "global_grants", "global_priv", "role_edges", "tables_priv", "user"] {
         let user_column = if table == "role_edges" { "TO_USER" } else { "User" };
         let sql = format!("SELECT COUNT(*) FROM mysql.{table} WHERE {user_column} = %?");
-        assert_eq!(count(se, &sql, &[SqlArg::String(user.as_bytes())]), expected, "{table}");
+        assert_eq!(count(se, &sql, &[SqlArg::string(user.as_bytes())]), expected, "{table}");
     }
 }
 
@@ -395,7 +395,7 @@ fn require_starter_root_user(se: &mut dyn UpgradeSession) {
         count(
             se,
             "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND User = %? AND authentication_string = ''",
-            &[SqlArg::String(b"restored_keyspace.root")]
+            &[SqlArg::string(b"restored_keyspace.root")]
         ),
         1
     );
@@ -524,7 +524,7 @@ fn test_starter_privilege_reset() {
         assert!(error.contains("must create 'restored_keyspace.root'@'%'"), "{error}");
         require_starter_privilege_rows(se, "source_keyspace.user", 0);
         assert_eq!(
-            count(se, "SELECT COUNT(*) FROM mysql.user WHERE User = %?", &[SqlArg::String(b"restored_keyspace.not_root")]),
+            count(se, "SELECT COUNT(*) FROM mysql.user WHERE User = %?", &[SqlArg::string(b"restored_keyspace.not_root")]),
             0
         );
         reset_privileges_locked(se, &valid_starter_privilege_bootstrap_file()).unwrap();
@@ -546,7 +546,7 @@ fn test_starter_privilege_reset() {
             count(
                 se,
                 "SELECT COUNT(*) FROM mysql.user WHERE Host = '%' AND User = %?",
-                &[SqlArg::String(b"restored_keyspace.failed")]
+                &[SqlArg::string(b"restored_keyspace.failed")]
             ),
             0
         );
@@ -568,7 +568,7 @@ fn test_starter_privilege_reset() {
             count(
                 se,
                 "SELECT COUNT(*) FROM mysql.password_history WHERE User = %?",
-                &[SqlArg::String(b"source_keyspace.user")]
+                &[SqlArg::string(b"source_keyspace.user")]
             ),
             1
         );

@@ -89,8 +89,8 @@ pub fn get_from_history(
         ctx,
         TASK_QUERY,
         &[
-            SqlArg::String(task_key.as_bytes()),
-            SqlArg::String(tp.as_bytes()),
+            SqlArg::string(task_key.as_bytes()),
+            SqlArg::string(tp.as_bytes()),
         ],
     )?;
     let row = rows.first().ok_or_else(|| {

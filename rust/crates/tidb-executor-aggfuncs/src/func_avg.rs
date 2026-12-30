@@ -76,9 +76,10 @@ pub struct PartialResult4AvgDistinctFloat64 {
 fn eval_count(base: &BaseAggFunc, sctx: &AggFuncUpdateContext, row: Row<'_>) -> Result<Option<i64>, ExecError> {
     Ok(match base.args[0].eval(sctx, row).map_err(ExecError::Eval)? {
         Datum::Null => None,
-        Datum::Int(value) => Some(value),
-        Datum::UInt(value) => Some(value as i64),
-        _ => return Err(ExecError::internal("a partial AVG's count is not an integer")),
+        count => match count.int_bits() {
+            None => return Err(ExecError::internal("a partial AVG's count is not an integer")),
+            count => count,
+        },
     })
 }
 

@@ -1291,27 +1291,15 @@ pub fn schema_read_only_checker(stmt: &tidb_ast::Stmt, ctx: &dyn PreprocessConte
 /// on its type and on the session.
 #[must_use]
 pub fn stmt_may_have_schema_read_only_target(stmt: &tidb_ast::Stmt) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn Any) -> bool {
-            self.0 |= match node.downcast_ref::<tidb_ast::SelectStmt>() {
-                Some(select) => select.lock.is_some(),
-                None => {
-                    node.is::<tidb_ast::DmlStmt>()
-                        || node.is::<tidb_ast::DdlStmt>()
-                        || node.is::<tidb_ast::AdminStmt>()
-                        || node.is::<tidb_ast::ImportIntoStmt>()
-                }
-            };
-            self.0
+    tidb_ast::any_node(stmt, |node| match node.downcast_ref::<tidb_ast::SelectStmt>() {
+        Some(select) => select.lock.is_some(),
+        None => {
+            node.is::<tidb_ast::DmlStmt>()
+                || node.is::<tidb_ast::DdlStmt>()
+                || node.is::<tidb_ast::AdminStmt>()
+                || node.is::<tidb_ast::ImportIntoStmt>()
         }
-        fn leave(&mut self, _node: &dyn Any) -> bool {
-            !self.0
-        }
-    }
-    let mut finder = Finder(false);
-    stmt.accept_ref(&mut finder);
-    finder.0
+    })
 }
 
 /// The base tables of a FROM, outer join sources only (Go

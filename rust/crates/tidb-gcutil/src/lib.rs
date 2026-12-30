@@ -240,7 +240,7 @@ mod snapshot_validation_tests {
             if self.fail_reads {
                 return Err("read refused".into());
             }
-            let tidb_sqlescape::SqlArg::String(key) = arguments[0] else {
+            let tidb_sqlescape::SqlArg::String(key) = &arguments[0] else {
                 panic!("the safe point lookup binds the variable name");
             };
             let rows = match self.tidb_table.get(std::str::from_utf8(key).unwrap()) {

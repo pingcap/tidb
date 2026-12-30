@@ -15,16 +15,17 @@
 //! Go `flusher.go`: a buffer of records written in one statement when it
 //! reaches its threshold or its ticker fires.
 
+use tidb_sqlescape::SqlArg;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::record::{exec_rc_restricted_sql, Param};
+use crate::record::exec_rc_restricted_sql;
 use crate::SessionPool;
 
 type MergeFn<K, V> = Box<dyn Fn(&mut HashMap<K, V>, K, V) + Send>;
-type GenSqlFn<K, V> = Box<dyn Fn(&HashMap<K, V>) -> (String, Vec<Param>) + Send>;
+type GenSqlFn<K, V> = Box<dyn Fn(&HashMap<K, V>) -> (String, Vec<SqlArg<'static>>) + Send>;
 
 /// Go `batchFlusher`.
 pub(crate) struct BatchFlusher<K, V> {
@@ -47,7 +48,7 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
         interval: Duration,
         threshold: usize,
         merge_fn: impl Fn(&mut HashMap<K, V>, K, V) + Send + 'static,
-        gen_sql: impl Fn(&HashMap<K, V>) -> (String, Vec<Param>) + Send + 'static,
+        gen_sql: impl Fn(&HashMap<K, V>) -> (String, Vec<SqlArg<'static>>) + Send + 'static,
         pool: Arc<dyn SessionPool>,
     ) -> Self {
         Self {

@@ -443,8 +443,8 @@ pub fn insert_col_stats_2_kv<C: StatsSessionContext + ?Sized>(
                 SqlArg::Signed(col_info.id),
                 SqlArg::Signed(count),
                 SqlArg::Signed(count),
-                SqlArg::Bytes(Some(bound)),
-                SqlArg::Bytes(Some(bound)),
+                SqlArg::bytes(Some(bound)),
+                SqlArg::bytes(Some(bound)),
             ],
         )?;
     }

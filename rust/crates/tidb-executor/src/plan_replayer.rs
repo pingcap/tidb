@@ -354,8 +354,8 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
             &tidb_sqlescape::must_escape_sql_text(
                 "insert into mysql.plan_replayer_task (sql_digest, plan_digest) values (%?,%?)",
                 &[
-                    tidb_sqlescape::SqlArg::String(sql_digest.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(sql_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(plan_digest.as_bytes()),
                 ],
             ),
         )
@@ -374,8 +374,8 @@ pub trait PlanReplayerExec: PlanReplayerSession + crate::sessionctx::SessionCont
             &tidb_sqlescape::must_escape_sql_text(
                 "delete from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?",
                 &[
-                    tidb_sqlescape::SqlArg::String(sql_digest.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(sql_digest.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(plan_digest.as_bytes()),
                 ],
             ),
         )

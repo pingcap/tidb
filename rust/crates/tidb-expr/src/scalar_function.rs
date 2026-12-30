@@ -91,33 +91,6 @@ fn advisory_lock_name(value: Datum) -> Result<String, EvalError> {
     Ok(normalized)
 }
 
-fn binary_op_for_name(name: &str) -> Option<BinaryOp> {
-    Some(match name {
-        "plus" => BinaryOp::Plus,
-        "minus" => BinaryOp::Minus,
-        "mul" => BinaryOp::Mul,
-        "div" => BinaryOp::Div,
-        "intdiv" => BinaryOp::IntDiv,
-        "mod" => BinaryOp::Mod,
-        "bitand" => BinaryOp::BitAnd,
-        "bitor" => BinaryOp::BitOr,
-        "bitxor" => BinaryOp::BitXor,
-        "leftshift" => BinaryOp::LeftShift,
-        "rightshift" => BinaryOp::RightShift,
-        "eq" => BinaryOp::Eq,
-        "nulleq" => BinaryOp::NullEq,
-        "ne" => BinaryOp::Ne,
-        "lt" => BinaryOp::Lt,
-        "le" => BinaryOp::Le,
-        "gt" => BinaryOp::Gt,
-        "ge" => BinaryOp::Ge,
-        "and" => BinaryOp::LogicAnd,
-        "or" => BinaryOp::LogicOr,
-        "xor" => BinaryOp::LogicXor,
-        _ => return None,
-    })
-}
-
 /// The eval-type family a [`Datum`] belongs to -- the inverse of the switch
 /// Go's `ScalarFunction.Eval` performs on `RetType.EvalType()`. `None` is a
 /// kind no eval type names (NULL, the range sentinels, an undecoded `Raw`).
@@ -424,18 +397,6 @@ pub struct ScalarFunction {
     pub(super) extra: LazyScalarFunctionExtra,
 }
 
-fn arithmetic_symbol(op: tidb_ast::BinaryOp) -> Option<&'static str> {
-    Some(match op {
-        tidb_ast::BinaryOp::Plus => "+",
-        tidb_ast::BinaryOp::Minus => "-",
-        tidb_ast::BinaryOp::Mul => "*",
-        tidb_ast::BinaryOp::Div => "/",
-        tidb_ast::BinaryOp::IntDiv => "DIV",
-        tidb_ast::BinaryOp::Mod => "%",
-        _ => return None,
-    })
-}
-
 /// Go `Expression.StringWithCtx(ctx, errors.RedactLogDisable)`: the text a
 /// signature's error names its arguments with.
 pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
@@ -445,87 +406,6 @@ pub fn string_with_ctx(expression: &Expression, ctx: &dyn Columns) -> Option<Str
         &[],
         crate::explain::ExpressionTextStyle::StringWithCtx(crate::explain::RedactionMode::Disabled),
     )
-}
-
-/// Renders the argument expression used by Go's math overflow signatures.
-/// These signatures report their function name and source-shaped arguments,
-/// rather than the datum-only `FloatOverflow` carrier returned by the shared
-/// math implementation.
-fn math_overflow_expression(function: &ScalarFunction, ctx: &dyn Columns) -> Option<String> {
-    fn render(expression: &Expression, ctx: &dyn Columns) -> Option<String> {
-        match expression {
-            Expression::Constant(constant) => match constant.eval_in(ctx).ok()? {
-                Datum::Int(value) => Some(value.to_string()),
-                Datum::UInt(value) => Some(value.to_string()),
-                Datum::Float32(value) => Some(tidb_datatype::format_float_g_shortest(value)),
-                Datum::Real(value) => Some(tidb_datatype::format_float_g_shortest(value)),
-                Datum::Decimal(value) => Some(value.to_string()),
-                Datum::Null => Some("NULL".to_owned()),
-                _ => None,
-            },
-            Expression::Column(column) if !column.orig_name.is_empty() => {
-                Some(column.orig_name.to_string())
-            }
-            Expression::CorrelatedColumn(column) if !column.column.orig_name.is_empty() => {
-                Some(column.column.orig_name.to_string())
-            }
-            Expression::ScalarFunction(function) => {
-                if let Some(op) = binary_op_for_name(function.func_name.lowercase()) {
-                    let symbol = arithmetic_symbol(op)?;
-                    let [left, right] = function.args.as_slice() else {
-                        return None;
-                    };
-                    return Some(format!(
-                        "({} {symbol} {})",
-                        render(left, ctx)?,
-                        render(right, ctx)?
-                    ));
-                }
-                let args = function
-                    .args
-                    .iter()
-                    .map(|expression| render(expression, ctx))
-                    .collect::<Option<Vec<_>>>()?;
-                Some(format!(
-                    "{}({})",
-                    function.func_name.lowercase(),
-                    args.join(", ")
-                ))
-            }
-            _ => None,
-        }
-    }
-
-    let args = function
-        .args
-        .iter()
-        .map(|expression| render(expression, ctx))
-        .collect::<Option<Vec<_>>>()?;
-    Some(format!(
-        "{}({})",
-        function.func_name.lowercase(),
-        args.join(", ")
-    ))
-}
-
-/// Converts the datum-only overflow carriers from math builtins into Go's
-/// function-specific 1690 diagnostics while the argument expressions remain
-/// available on the scalar-function node.
-fn math_overflow_error(
-    function: &ScalarFunction,
-    error: EvalError,
-    ctx: &dyn Columns,
-) -> EvalError {
-    let name = function.func_name.lowercase();
-    let value = match (name, &error) {
-        ("abs", EvalError::IntOverflow) => "BIGINT",
-        ("exp", EvalError::FloatOverflow) => "DOUBLE",
-        _ => return error,
-    };
-    let Some(expression) = math_overflow_expression(function, ctx) else {
-        return error;
-    };
-    EvalError::DataOutOfRange { value, expression }
 }
 
 impl ScalarFunction {

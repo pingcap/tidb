@@ -173,24 +173,6 @@ fn exec_rc_restricted_sql_with_session(sctx: &dyn MVServiceSessionContext, sql: 
     })
 }
 
-fn datum_i64(datum: &Datum) -> Option<i64> {
-    match datum {
-        Datum::Int(v) => Some(*v),
-        Datum::UInt(v) => i64::try_from(*v).ok(),
-        Datum::Null => None,
-        _ => None,
-    }
-}
-
-fn datum_u64(datum: &Datum) -> Option<u64> {
-    match datum {
-        Datum::UInt(v) => Some(*v),
-        Datum::Int(v) => Some(*v as u64),
-        Datum::Null => None,
-        _ => None,
-    }
-}
-
 /// Go `latestServerInfosByInstance`: one server per `IP:Port`, the latest
 /// start winning (a fast restart leaves the old ID visible for a while).
 #[must_use]
@@ -272,9 +254,9 @@ UPDATE_TIME
             "(%?, %?, %?, %?, %?, %?)",
             &[
                 SqlArg::Signed(state.mview_id),
-                SqlArg::String(state.schema_name.as_bytes()),
-                SqlArg::String(state.mview_name.as_bytes()),
-                SqlArg::String(state.alert_level.as_bytes()),
+                SqlArg::string(state.schema_name.as_bytes()),
+                SqlArg::string(state.mview_name.as_bytes()),
+                SqlArg::string(state.alert_level.as_bytes()),
                 last_success_time,
                 time_arg(updated_at),
             ],
@@ -615,7 +597,7 @@ impl ServerDiscovery for ServiceHelper {
 
 /// The rows' first column as a next schedule time: `None` for no row or NULL.
 fn next_time_of(rows: &[Vec<Datum>]) -> GoTime {
-    rows.first().and_then(|row| row.first()).and_then(datum_i64).map_or_else(GoTime::zero, |sec| mvs_unix(sec, 0))
+    rows.first().and_then(|row| row.first()).and_then(Datum::int_bits).map_or_else(GoTime::zero, |sec| mvs_unix(sec, 0))
 }
 
 /// Go `deriveMaterializedScheduleNextTimeForManualCancel`.
@@ -798,13 +780,13 @@ fn purge_mv_history_by_count_limit_in_batches(
     let Some(row) = rows.first() else {
         return Ok(());
     };
-    let Some(total_count) = row.first().and_then(datum_i64) else {
+    let Some(total_count) = row.first().and_then(Datum::int_bits) else {
         return Ok(());
     };
     if total_count <= 0 {
         return Ok(());
     }
-    let Some(min_job_id) = row.get(1).and_then(datum_u64) else {
+    let Some(min_job_id) = row.get(1).and_then(Datum::uint_bits) else {
         return Ok(());
     };
     let total_count = total_count as u64;
@@ -842,7 +824,7 @@ impl MVTaskHandler for ServiceHelper {
                 if let Err(err) = exec_rc_restricted_sql_with_session(
                     sctx,
                     REFRESH_MV_SQL,
-                    &[SqlArg::String(schema_name.as_bytes()), SqlArg::String(mview_name.as_bytes())],
+                    &[SqlArg::string(schema_name.as_bytes()), SqlArg::string(mview_name.as_bytes())],
                 ) {
                     if is_mv_task_canceled_manually(&err) {
                         return Err(err_mv_task_canceled_manually());
@@ -904,7 +886,7 @@ impl MVTaskHandler for ServiceHelper {
                 if let Err(err) = exec_rc_restricted_sql_with_session(
                     sctx,
                     PURGE_MV_LOG_SQL,
-                    &[SqlArg::String(base_schema.as_bytes()), SqlArg::String(base_table.as_bytes())],
+                    &[SqlArg::string(base_schema.as_bytes()), SqlArg::string(base_table.as_bytes())],
                 ) {
                     if is_mv_task_canceled_manually(&err) {
                         return Err(err_mv_task_canceled_manually());
@@ -1010,7 +992,7 @@ impl MVTaskHandler for ServiceHelper {
         let rows = with_session(pool, |sctx| exec_rc_restricted_sql_with_session(sctx, SQL, &[]))?;
         let mut new_pending = HashMap::with_capacity(rows.len());
         for row in rows {
-            let (Some(next), Some(mlog_id)) = (row.first().and_then(datum_i64), row.get(1).and_then(datum_i64)) else {
+            let (Some(next), Some(mlog_id)) = (row.first().and_then(Datum::int_bits), row.get(1).and_then(Datum::int_bits)) else {
                 continue;
             };
             if mlog_id <= 0 {
@@ -1033,7 +1015,7 @@ impl MVTaskHandler for ServiceHelper {
             let rows = exec_rc_restricted_sql_with_session(sctx, FETCH_SQL, &[])?;
             let mut tasks = HashMap::new();
             for row in rows {
-                let Some(mlog_id) = row.first().and_then(datum_i64) else {
+                let Some(mlog_id) = row.first().and_then(Datum::int_bits) else {
                     continue;
                 };
                 if mlog_id <= 0 {
@@ -1079,7 +1061,7 @@ impl MVTaskHandler for ServiceHelper {
                     let count_rows = match exec_rc_restricted_sql_with_session(
                         sctx,
                         COUNT_SQL,
-                        &[SqlArg::String(schema), SqlArg::String(name), SqlArg::String(schema), SqlArg::String(name)],
+                        &[SqlArg::string(schema), SqlArg::string(name), SqlArg::string(schema), SqlArg::string(name)],
                     ) {
                         Ok(rows) => rows,
                         Err(MvsError::Sql { code, .. }) if code == ErrNoSuchTable => continue,
@@ -1091,7 +1073,7 @@ impl MVTaskHandler for ServiceHelper {
                             count_rows.len()
                         )));
                     }
-                    let Some(row_count) = count_rows[0].first().and_then(datum_i64) else {
+                    let Some(row_count) = count_rows[0].first().and_then(Datum::int_bits) else {
                         return Err(MvsError::Other("unexpected NULL COUNT(*) result for mvlog accumulation".to_owned()));
                     };
                     if row_count < 0 {
@@ -1124,7 +1106,7 @@ impl MVTaskHandler for ServiceHelper {
             let ratio = read_mlog_auto_analyze_ratio(sctx);
             let min_count = tidb_stats::AUTO_ANALYZE_MIN_CNT.load(std::sync::atomic::Ordering::SeqCst);
             for row in rows {
-                let Some(mlog_id) = row.first().and_then(datum_i64) else {
+                let Some(mlog_id) = row.first().and_then(Datum::int_bits) else {
                     continue;
                 };
                 if mlog_id <= 0 || locked_tables.contains(&mlog_id) {
@@ -1195,7 +1177,7 @@ impl MVTaskHandler for ServiceHelper {
                 i32::try_from(table_stats_ver).unwrap_or(i32::MAX),
                 need_version_rewrite_warn,
                 ANALYZE_MLOG_SQL,
-                &[SqlArg::String(schema_name.as_bytes()), SqlArg::String(mlog_name.as_bytes())],
+                &[SqlArg::string(schema_name.as_bytes()), SqlArg::string(mlog_name.as_bytes())],
             )
             .map(|_| ())
             .map_err(sql_exec_error)
@@ -1211,14 +1193,14 @@ WHERE i.NEXT_REFRESH_UNIX_SECONDS IS NOT NULL";
             let rows = exec_rc_restricted_sql_with_session(sctx, SQL, &[])?;
             let mut new_pending = HashMap::with_capacity(rows.len());
             for row in rows {
-                let (Some(next), Some(mview_id)) = (row.first().and_then(datum_i64), row.get(1).and_then(datum_i64)) else {
+                let (Some(next), Some(mview_id)) = (row.first().and_then(Datum::int_bits), row.get(1).and_then(Datum::int_bits)) else {
                     continue;
                 };
                 if mview_id <= 0 {
                     continue;
                 }
                 let mut state = MViewTaskState { next_refresh: mvs_unix(next, 0), ..MViewTaskState::default() };
-                if let Some(tso) = row.get(2).and_then(datum_u64).filter(|tso| *tso > 0) {
+                if let Some(tso) = row.get(2).and_then(Datum::uint_bits).filter(|tso| *tso > 0) {
                     state.last_success_read_tso = tso;
                     state.last_success_time = mvs_unix_milli(tikv_client::oracle::extract_physical(tso));
                 }

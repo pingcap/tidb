@@ -1312,9 +1312,9 @@ fn query_output_types_on(
     run(
         "SET @@SESSION.sql_mode = %?, @@SESSION.time_zone = %?, @@SESSION.div_precision_increment = %?",
         &[
-            tidb_sqlescape::SqlArg::String(vars.sql_mode_var.as_bytes()),
-            tidb_sqlescape::SqlArg::String(vars.time_zone_var.as_bytes()),
-            tidb_sqlescape::SqlArg::String(div_precision_increment.as_bytes()),
+            tidb_sqlescape::SqlArg::string(vars.sql_mode_var.as_bytes()),
+            tidb_sqlescape::SqlArg::string(vars.time_zone_var.as_bytes()),
+            tidb_sqlescape::SqlArg::string(div_precision_increment.as_bytes()),
         ],
     )?;
     let query = format!("SELECT * FROM ({select_sql}) AS `tidb_mv_query` LIMIT 0");
@@ -1339,9 +1339,9 @@ fn query_output_types_on(
         let _ = run(
             "SET @@SESSION.sql_mode = %?, @@SESSION.time_zone = %?, @@SESSION.div_precision_increment = %?",
             &[
-                tidb_sqlescape::SqlArg::String(sql_mode.as_bytes()),
-                tidb_sqlescape::SqlArg::String(time_zone.as_bytes()),
-                tidb_sqlescape::SqlArg::String(div.as_bytes()),
+                tidb_sqlescape::SqlArg::string(sql_mode.as_bytes()),
+                tidb_sqlescape::SqlArg::string(time_zone.as_bytes()),
+                tidb_sqlescape::SqlArg::string(div.as_bytes()),
             ],
         );
     }
@@ -1594,8 +1594,8 @@ pub(crate) fn create_materialized_view_shadow_table_job(
     job.query = tidb_sqlescape::escape_sql_text(
         "REFRESH MATERIALIZED VIEW %n.%n COMPLETE OUT OF PLACE",
         &[
-            tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
-            tidb_sqlescape::SqlArg::String(refresh_target.as_bytes()),
+            tidb_sqlescape::SqlArg::string(schema_name.as_bytes()),
+            tidb_sqlescape::SqlArg::string(refresh_target.as_bytes()),
         ],
     )
     .map_err(|error| MysqlError::unknown(error.to_string()))?

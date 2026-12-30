@@ -76,20 +76,21 @@ impl BaseFuncDesc {
 }
 
 impl AggFuncDesc {
-    /// Go `AggFuncDesc.StringWithCtx`.
+    /// Go `AggFuncDesc.StringWithCtx`; `expr_string` is an argument's own
+    /// `StringWithCtx`.
     #[must_use]
-    pub fn string_with_ctx(&self, ctx: &dyn PushDownContext) -> String {
+    pub fn string_with_ctx(&self, expr_string: &dyn Fn(&tidb_expr::expression::Expression) -> String) -> String {
         let mut buffer = self.base.name.to_string();
         buffer.push('(');
         if self.has_distinct {
             buffer.push_str("distinct ");
         }
-        let args: Vec<String> = self.base.args.iter().map(|arg| ctx.expr_string(arg)).collect();
+        let args: Vec<String> = self.base.args.iter().map(expr_string).collect();
         buffer.push_str(&args.join(", "));
         if !self.order_by_items.is_empty() {
             buffer.push_str(" order by ");
         }
-        let order_by: Vec<String> = self.order_by_items.iter().map(|item| by_items_string(ctx, item)).collect();
+        let order_by: Vec<String> = self.order_by_items.iter().map(|item| by_items_string(expr_string, item)).collect();
         buffer.push_str(&order_by.join(", "));
         buffer.push(')');
         buffer
@@ -97,11 +98,11 @@ impl AggFuncDesc {
 }
 
 /// Go `ByItems.StringWithCtx`.
-fn by_items_string(ctx: &dyn PushDownContext, item: &ByItems) -> String {
+fn by_items_string(expr_string: &dyn Fn(&tidb_expr::expression::Expression) -> String, item: &ByItems) -> String {
     if item.desc {
-        format!("{} true", ctx.expr_string(&item.expr))
+        format!("{} true", expr_string(&item.expr))
     } else {
-        ctx.expr_string(&item.expr)
+        expr_string(&item.expr)
     }
 }
 
@@ -123,7 +124,7 @@ pub fn agg_func_to_pb_expr(
     for arg in &agg_func.base.args {
         let pb_arg = ctx
             .expr_to_pb(arg)
-            .ok_or_else(|| agg_func.string_with_ctx(ctx) + " can't be converted to PB.")?;
+            .ok_or_else(|| agg_func.string_with_ctx(&|arg| ctx.expr_string(arg)) + " can't be converted to PB.")?;
         children.push(pb_arg);
     }
     let ret_type = to_pb_field_type_with_check(&agg_func.base.ret_type, store_type)?;
@@ -143,7 +144,7 @@ pub fn agg_func_to_pb_expr(
         for arg in &agg_func.order_by_items {
             let pb_arg = ctx
                 .expr_to_pb(&arg.expr)
-                .ok_or_else(|| agg_func.string_with_ctx(ctx) + " can't be converted to PB.")?;
+                .ok_or_else(|| agg_func.string_with_ctx(&|arg| ctx.expr_string(arg)) + " can't be converted to PB.")?;
             order_by.push(tipb::ByItem { expr: Some(pb_arg), desc: Some(arg.desc), ..tipb::ByItem::default() });
         }
         // encode GroupConcatMaxLen

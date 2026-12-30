@@ -98,7 +98,7 @@ fn exec(sctx: &mut impl AdvisorSession, template: &str, args: &[&str]) -> Result
 fn escape(sql: &str, args: &[&str]) -> Result<String> {
     let args: Vec<tidb_sqlescape::SqlArg<'_>> = args
         .iter()
-        .map(|arg| tidb_sqlescape::SqlArg::String(arg.as_bytes()))
+        .map(|arg| tidb_sqlescape::SqlArg::string(arg.as_bytes()))
         .collect();
     tidb_sqlexec::sql_with_params(sql, &args)
         .map(std::borrow::Cow::into_owned)

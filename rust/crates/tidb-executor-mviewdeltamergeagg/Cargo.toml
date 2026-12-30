@@ -21,6 +21,7 @@ tidb-execdetails = { path = "../tidb-execdetails" }
 tidb-executor-internal-exec = { path = "../tidb-executor-internal-exec" }
 tidb-executor-internal-util = { path = "../tidb-executor-internal-util" }
 tidb-expr = { path = "../tidb-expr" }
+tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-expression-aggregation = { path = "../tidb-expression-aggregation" }
 tidb-planner-util = { path = "../tidb-planner-util" }
 tidb-kv = { path = "../tidb-kv" }

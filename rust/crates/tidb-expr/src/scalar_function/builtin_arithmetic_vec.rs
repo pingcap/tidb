@@ -258,8 +258,7 @@ fn abs(
             continue;
         }
         let value = vec_eval::value(result, i, domain, function.args[0].static_type());
-        let value = crate::math_fn::abs(&[value], ctx)
-            .map_err(|error| super::math_overflow_error(function, error, ctx))?;
+        let value = crate::math_fn::abs(&[value], ctx)?;
         vec_eval::put(result, i, domain, &value)?;
     }
     Ok(())

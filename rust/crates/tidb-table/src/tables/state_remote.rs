@@ -271,7 +271,7 @@ impl StateRemoteHandle {
         self.exec_sql(
             "update mysql.table_cache_meta set lock_type = %?, lease = %? where tid = %?",
             &[
-                SqlArg::String(lock_type.as_bytes()),
+                SqlArg::string(lock_type.as_bytes()),
                 SqlArg::Unsigned(lease),
                 SqlArg::Signed(tid),
             ],

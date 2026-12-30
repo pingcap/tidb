@@ -114,7 +114,7 @@ pub fn save_topn_sql(table_id: i64, item: &ClusterStatsItem) -> Result<Vec<Strin
                     SqlArg::Signed(table_id),
                     SqlArg::Signed(i64::from(item.is_index)),
                     SqlArg::Signed(item.id),
-                    SqlArg::Bytes(Some(&entries[index].encoded)),
+                    SqlArg::bytes(Some(&entries[index].encoded)),
                     SqlArg::Unsigned(entries[index].count),
                 ],
             ))
@@ -152,8 +152,8 @@ pub fn save_buckets_sql(
                     SqlArg::Signed(index as i64),
                     SqlArg::Signed(bucket.count - previous_count),
                     SqlArg::Signed(bucket.repeat),
-                    SqlArg::Bytes(lower.as_deref()),
-                    SqlArg::Bytes(upper.as_deref()),
+                    SqlArg::bytes(lower.as_deref()),
+                    SqlArg::bytes(upper.as_deref()),
                     SqlArg::Signed(bucket.ndv),
                 ],
             ))
@@ -212,7 +212,7 @@ pub fn save_stats_item_sql(
                     SqlArg::Signed(table_id),
                     SqlArg::Signed(i64::from(item.is_index)),
                     SqlArg::Signed(item.id),
-                    SqlArg::Bytes(Some(&fm_sketch)),
+                    SqlArg::bytes(Some(&fm_sketch)),
                 ],
             ));
         }
@@ -233,7 +233,7 @@ pub fn save_stats_item_sql(
             SqlArg::Signed(item.histogram.ndv),
             SqlArg::Unsigned(version),
             SqlArg::Signed(item.histogram.null_count),
-            SqlArg::Bytes(cm_sketch.as_deref()),
+            SqlArg::bytes(cm_sketch.as_deref()),
             SqlArg::Signed(item.histogram.tot_col_size),
             SqlArg::Signed(stats_ver),
             SqlArg::Float64(item.histogram.correlation),

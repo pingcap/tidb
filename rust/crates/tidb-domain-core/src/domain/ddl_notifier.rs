@@ -251,7 +251,7 @@ impl Store for ClusterNotifierTableStore {
         cluster_session(session)?
             .write(
                 TABLE_STORE_INSERT,
-                &[SqlArg::Signed(change.ddl_job_id), SqlArg::Signed(change.sub_job_id), SqlArg::Bytes(Some(&event))],
+                &[SqlArg::Signed(change.ddl_job_id), SqlArg::Signed(change.sub_job_id), SqlArg::bytes(Some(&event))],
             )
             .map(|_| ())
     }

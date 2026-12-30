@@ -3548,10 +3548,10 @@ pub fn has_null_value(
     let schema = schema.go_to_lower();
     let table = table.go_to_lower();
     let mut sql = String::from("select 1 from %n.%n where ");
-    let mut params = vec![SqlArg::String(schema.as_bytes()), SqlArg::String(table.as_bytes())];
+    let mut params = vec![SqlArg::string(schema.as_bytes()), SqlArg::string(table.as_bytes())];
     for (i, column) in columns.iter().enumerate() {
         sql.push_str(if i == 0 { "%n is null" } else { " or %n is null" });
-        params.push(SqlArg::String(column.as_bytes()));
+        params.push(SqlArg::string(column.as_bytes()));
     }
     sql.push_str(" limit 1");
     Ok(!pool.exec_restricted_sql_with(&[], &sql, &params)?.is_empty())
@@ -3621,11 +3621,11 @@ fn build_check_sql_from_modify_column(
     let mut conditions = Vec::new();
     let check_col_name = tidb_sqlescape::must_escape_sql_text(
         "%n",
-        &[tidb_sqlescape::SqlArg::String(old_col.name.original().as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(old_col.name.original().as_bytes())],
     );
     let table_name = tidb_sqlescape::must_escape_sql_text(
         "%n.%n",
-        &[tidb_sqlescape::SqlArg::String(db_name.as_bytes()), tidb_sqlescape::SqlArg::String(tbl_name.as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(db_name.as_bytes()), tidb_sqlescape::SqlArg::string(tbl_name.as_bytes())],
     );
     if check_value_range {
         if old_tp.is_integer_type() && changing_tp.is_integer_type() {
@@ -3669,7 +3669,7 @@ fn build_check_range_for_integer_types(
     let changing_tp = changing_col.field_type.code();
     let column_name = tidb_sqlescape::must_escape_sql_text(
         "%n",
-        &[tidb_sqlescape::SqlArg::String(old_col.name.original().as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(old_col.name.original().as_bytes())],
     );
     if changing_col.field_type.has_flag(FieldTypeFlags::UNSIGNED) {
         let upper_bound = tidb_datatype::integer_unsigned_upper_bound(changing_tp);

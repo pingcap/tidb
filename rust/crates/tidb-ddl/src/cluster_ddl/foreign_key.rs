@@ -274,27 +274,27 @@ pub fn check_foreign_key_constrain(
     let ref_cols = fk.ref_cols.snapshot();
     let mut sql = String::from("select 1 from %n.%n as c where ");
     let mut params = vec![
-        SqlArg::String(check.schema.as_bytes()),
-        SqlArg::String(check.table.as_bytes()),
+        SqlArg::string(check.schema.as_bytes()),
+        SqlArg::string(check.table.as_bytes()),
     ];
     for (i, col) in cols.iter().enumerate() {
         sql.push_str(if i == 0 { "c.%n is not null" } else { " and c.%n is not null" });
-        params.push(SqlArg::String(col.lowercase().as_bytes()));
+        params.push(SqlArg::string(col.lowercase().as_bytes()));
     }
     // Use a correlated NOT EXISTS anti-join instead of NOT IN. If the
     // referenced key contains NULL, NOT IN can evaluate to UNKNOWN for an
     // orphan child row, so the child row would not be reported as a
     // constraint violation.
     sql.push_str(" and not exists (select 1 from %n.%n as r where ");
-    params.push(SqlArg::String(fk.ref_schema.lowercase().as_bytes()));
-    params.push(SqlArg::String(fk.ref_table.lowercase().as_bytes()));
+    params.push(SqlArg::string(fk.ref_schema.lowercase().as_bytes()));
+    params.push(SqlArg::string(fk.ref_table.lowercase().as_bytes()));
     for (i, ref_col) in ref_cols.iter().enumerate() {
         if i > 0 {
             sql.push_str(" and ");
         }
         sql.push_str("r.%n = c.%n");
-        params.push(SqlArg::String(ref_col.lowercase().as_bytes()));
-        params.push(SqlArg::String(cols[i].lowercase().as_bytes()));
+        params.push(SqlArg::string(ref_col.lowercase().as_bytes()));
+        params.push(SqlArg::string(cols[i].lowercase().as_bytes()));
     }
     sql.push_str(") limit 1");
     let rows = pool.exec_restricted_sql_with(&[], &sql, &params)?;

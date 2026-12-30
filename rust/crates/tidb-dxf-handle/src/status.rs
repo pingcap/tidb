@@ -196,7 +196,7 @@ fn get_pause_scale_in_flag(ctx: &tidb_gocontext::Context, manager: &TaskManager)
     let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let rs = manager.execute_sql_with_new_session(&ctx,
         "SELECT VARIABLE_VALUE from mysql.tidb WHERE VARIABLE_NAME = %?",
-        &[tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes())],
+        &[tidb_sqlescape::SqlArg::string(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes())],
     )?;
     let mut flag = match rs.first().and_then(|row| row.first()) {
         // not set before, use default

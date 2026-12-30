@@ -205,8 +205,8 @@ fn delete_privilege_batch(s: &mut dyn UpgradeSession, table: &str) -> Result<u64
             s,
             "DELETE FROM %n.%n LIMIT %?",
             &[
-                SqlArg::String(b"mysql"),
-                SqlArg::String(table.as_bytes()),
+                SqlArg::string(b"mysql"),
+                SqlArg::string(table.as_bytes()),
                 SqlArg::Unsigned(PRIVILEGE_RESET_BATCH_SIZE),
             ],
         )
@@ -623,11 +623,11 @@ pub fn update_starter_bootstrap_version(s: &mut dyn UpgradeSession, version: i64
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(STARTER_BOOTSTRAP_VERSION_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(STARTER_BOOTSTRAP_VERSION_VAR.as_bytes()),
             SqlArg::Signed(version),
-            SqlArg::String(STARTER_BOOTSTRAP_VERSION_COMMENT.as_bytes()),
+            SqlArg::string(STARTER_BOOTSTRAP_VERSION_COMMENT.as_bytes()),
             SqlArg::Signed(version),
         ],
     )
@@ -730,7 +730,7 @@ fn verify_root_user(s: &mut dyn UpgradeSession) -> Result<(), String> {
     let rows = execute_internal(
         s,
         "SELECT 1 FROM mysql.user WHERE Host = '%' AND User = %? LIMIT 1",
-        &[SqlArg::String(root_user.as_bytes())],
+        &[SqlArg::string(root_user.as_bytes())],
     )
     .map_err(|error| format!("verify starter root user: {}", error.error_string()))?;
     if rows.is_empty() {

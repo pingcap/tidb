@@ -326,10 +326,8 @@ impl UnaryMinusFunctionClass {
     /// `BIGINT`.
     fn handle_int_overflow(arg: &Datum, unsigned: bool) -> bool {
         // Go reads the datum's integer bits by the type's sign.
-        let bits = match *arg {
-            Datum::Int(value) => value,
-            Datum::UInt(value) => value.cast_signed(),
-            _ => return false,
+        let Some(bits) = arg.int_bits() else {
+            return false;
         };
         if unsigned {
             // -math.MinInt64 is 9223372036854775808; a larger value has no

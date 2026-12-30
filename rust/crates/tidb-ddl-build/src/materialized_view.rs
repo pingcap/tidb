@@ -369,7 +369,7 @@ pub fn build_mview_import_into_options(
     }
     if !import_disk_quota.is_empty() {
         options.push(
-            tidb_sqlescape::escape_sql_text("disk_quota=%?", &[tidb_sqlescape::SqlArg::String(import_disk_quota.as_bytes())])
+            tidb_sqlescape::escape_sql_text("disk_quota=%?", &[tidb_sqlescape::SqlArg::string(import_disk_quota.as_bytes())])
                 .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?,
         );
     }

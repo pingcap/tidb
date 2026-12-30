@@ -2307,11 +2307,7 @@ fn year_source_value(v: &Datum, source: Option<&tidb_datatype::FieldType>) -> Op
     if source?.code() != tidb_datatype::FieldTypeCode::Year {
         return None;
     }
-    match v {
-        Datum::Int(value) => Some(*value),
-        Datum::UInt(value) => i64::try_from(*value).ok(),
-        _ => None,
-    }
+    v.int_bits()
 }
 
 /// Parses one cast operand into a `Time`, choosing the parser by SOURCE TYPE

@@ -144,9 +144,9 @@ pub fn load_global_vars_from_system_db(domain: &Arc<Domain>) -> Result<(String, 
         let sql = tidb_sqlexec::sql_with_params(
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?",
             &[
-                tidb_sqlescape::SqlArg::String(b"mysql"),
-                tidb_sqlescape::SqlArg::String(b"tidb"),
-                tidb_sqlescape::SqlArg::String(var_name.as_bytes()),
+                tidb_sqlescape::SqlArg::string(b"mysql"),
+                tidb_sqlescape::SqlArg::string(b"tidb"),
+                tidb_sqlescape::SqlArg::string(var_name.as_bytes()),
             ],
         )
         .map_err(|error| error.to_string())?

@@ -715,8 +715,8 @@ pub(crate) fn not_yet_ported(_: &[Datum], _: &dyn Columns) -> Result<Datum, Eval
 }
 
 /// Go `builtinTanSig`.
-pub(crate) fn tan(function: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
-    crate::math_fn::tan(values, ctx).map_err(|error| super::math_overflow_error(function, error, ctx))
+pub(crate) fn tan(_: &ScalarFunction, values: &[Datum], ctx: &dyn Columns) -> Result<Datum, EvalError> {
+    crate::math_fn::tan(values, ctx)
 }
 
 /// Go `builtinQuoteSig`: a NULL argument is the string `NULL`.

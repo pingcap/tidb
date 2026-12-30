@@ -14,6 +14,8 @@
 
 //! Go `pkg/ttl/ttlworker/task_manager.go`.
 
+use tidb_sqlescape::SqlArg;
+use tidb_datatype::DatumRow as _;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -37,7 +39,7 @@ use crate::scan::{
 };
 use crate::session::SessionPool;
 use crate::worker::Worker;
-use crate::{int_field, str_arg, uint_field, wrap_execute_sql, Result, Session, Store};
+use crate::{int_field, uint_field, wrap_execute_sql, Result, Session, Store};
 
 /// Go `setTTLTaskOwnerTemplate`.
 pub const SET_TTL_TASK_OWNER_TEMPLATE: &str = "UPDATE mysql.tidb_ttl_task
@@ -101,90 +103,77 @@ pub fn marshal_task_state(state: &TTLTaskState) -> String {
 }
 
 /// Go `setTTLTaskOwnerSQL`.
-pub fn set_ttl_task_owner_sql(job_id: &str, scan_id: i64, id: &str, now: &GoTime) -> (&'static str, Vec<Datum>) {
+pub fn set_ttl_task_owner_sql<'a>(job_id: &'a str, scan_id: i64, id: &'a str, now: &GoTime) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         SET_TTL_TASK_OWNER_TEMPLATE,
         vec![
-            str_arg(id),
-            str_arg(&now.format_date_time()),
-            str_arg(&now.format_date_time()),
-            str_arg(job_id),
-            Datum::new_int(scan_id),
+            SqlArg::from(id),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(job_id),
+            SqlArg::Signed(scan_id),
         ],
     )
 }
 
 /// Go `setTTLTaskFinishedSQL`.
-pub fn set_ttl_task_finished_sql(
-    job_id: &str,
+pub fn set_ttl_task_finished_sql<'a>(
+    job_id: &'a str,
     scan_id: i64,
     state: &TTLTaskState,
     now: &GoTime,
-    owner_id: &str,
-) -> (&'static str, Vec<Datum>) {
+    owner_id: &'a str,
+) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         SET_TTL_TASK_FINISHED_TEMPLATE,
         vec![
-            str_arg(&now.format_date_time()),
-            str_arg(&marshal_task_state(state)),
-            str_arg(job_id),
-            Datum::new_int(scan_id),
-            str_arg(owner_id),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(marshal_task_state(state)),
+            SqlArg::from(job_id),
+            SqlArg::Signed(scan_id),
+            SqlArg::from(owner_id),
         ],
     )
 }
 
 /// Go `updateTTLTaskHeartBeatSQL`.
-pub fn update_ttl_task_heart_beat_sql(
-    job_id: &str,
+pub fn update_ttl_task_heart_beat_sql<'a>(
+    job_id: &'a str,
     scan_id: i64,
     now: &GoTime,
     state: &TTLTaskState,
-    owner_id: &str,
-) -> (&'static str, Vec<Datum>) {
+    owner_id: &'a str,
+) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         UPDATE_TTL_TASK_HEART_BEAT_TEMPLATE,
         vec![
-            str_arg(&marshal_task_state(state)),
-            str_arg(&now.format_date_time()),
-            str_arg(job_id),
-            Datum::new_int(scan_id),
-            str_arg(owner_id),
+            SqlArg::from(marshal_task_state(state)),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(job_id),
+            SqlArg::Signed(scan_id),
+            SqlArg::from(owner_id),
         ],
     )
 }
 
 /// Go `resignOwnerSQL`.
-pub fn resign_owner_sql(
-    job_id: &str,
+pub fn resign_owner_sql<'a>(
+    job_id: &'a str,
     scan_id: i64,
     now: &GoTime,
     state: &TTLTaskState,
-    owner_id: &str,
-) -> (&'static str, Vec<Datum>) {
+    owner_id: &'a str,
+) -> (&'static str, Vec<SqlArg<'a>>) {
     (
         RESIGN_OWNER_SQL_TEMPLATE,
         vec![
-            str_arg(&marshal_task_state(state)),
-            str_arg(&now.format_date_time()),
-            str_arg(job_id),
-            Datum::new_int(scan_id),
-            str_arg(owner_id),
+            SqlArg::from(marshal_task_state(state)),
+            SqlArg::from(now.format_date_time()),
+            SqlArg::from(job_id),
+            SqlArg::Signed(scan_id),
+            SqlArg::from(owner_id),
         ],
     )
-}
-
-/// `pkg/ttl/cache`'s statement arguments as `%?` datums.
-pub(crate) fn cache_args(args: Vec<cache_task::SqlArg>) -> Vec<Datum> {
-    args.into_iter()
-        .map(|arg| match arg {
-            cache_task::SqlArg::Str(value) => str_arg(&value),
-            cache_task::SqlArg::Int(value) => Datum::new_int(value),
-            cache_task::SqlArg::Bytes(value) => Datum::new_bytes_datum(value),
-            cache_task::SqlArg::Time(value) => Datum::new_time(value),
-            cache_task::SqlArg::Null => Datum::Null,
-        })
-        .collect()
 }
 
 /// Whether `err` is Go's `storeerr.ErrLockWaitTimeout`.
@@ -362,7 +351,7 @@ pub fn new_task_manager(
 }
 
 impl TaskManager {
-    fn exec(&self, se: &Session, sql: &str, args: &[Datum]) -> Result<Vec<crate::Row>> {
+    fn exec(&self, se: &Session, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>> {
         se.execute_sql(&self.ctx, sql, args).map_err(|err| wrap_execute_sql(err, sql))
     }
 
@@ -607,7 +596,7 @@ impl TaskManager {
         debug_assert_eq!(se.get_session_vars().location(), *now.location());
         let hb_expire = now.add(-2 * get_task_manager_heart_beat_interval().as_nanos() as i64);
         let (sql, args) = cache_task::peek_waiting_ttl_task(&hb_expire.format_date_time());
-        let rows = self.exec(se, &sql, &cache_args(args))?;
+        let rows = self.exec(se, &sql, &args)?;
         let location = se.get_session_vars().location();
         rows.iter().map(|row| Task::from_row(&location, row)).collect()
     }
@@ -633,7 +622,7 @@ impl TaskManager {
 
                 // check the count of running task is smaller or equal than the limit
                 let rows = self.exec(se, COUNT_RUNNING_TASKS, &[]).map_err(SessionError)?;
-                let count = rows.first().map_or(0, |row| tidb_ttl::session::ResultRow::get_int64(row, 0));
+                let count = rows.first().map_or(0, |row| row.get_int64(0));
                 if !self.meet_ttl_running_task(count, &task.task.status) {
                     return Err(SessionError(ERR_TOO_MANY_RUNNING_TASKS.to_owned()));
                 }
@@ -692,7 +681,7 @@ impl TaskManager {
         if wait_lock {
             sql.push_str(" FOR UPDATE");
         }
-        let rows = self.exec(se, &sql, &cache_args(args))?;
+        let rows = self.exec(se, &sql, &args)?;
         let Some(row) = rows.first() else {
             return Err(format!("didn't find task with jobID: {job_id}, scanID: {scan_id}"));
         };
@@ -859,7 +848,7 @@ impl TaskManager {
             let (sql, args) = cache_task::select_from_ttl_task_with_id(task.job_id(), task.scan_id());
             let mut fields = task.scan_task.task_log_fields();
             let (timeout_ctx, cancel) = Context::with_timeout(&self.ctx, TTL_INTERNAL_SQL_TIMEOUT);
-            let rows = se.execute_sql(&timeout_ctx, &sql, &cache_args(args));
+            let rows = se.execute_sql(&timeout_ctx, &sql, &args);
             cancel.cancel();
             let rows = match rows {
                 Ok(rows) => rows,

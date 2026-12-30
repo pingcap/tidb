@@ -399,7 +399,7 @@ pub use user::{
     UserSpec,
 };
 pub use util::{back_quote, push_name_path, redact_url, INVALID_URL_PLACEHOLDER, REDACTED_VALUE};
-pub use visitor::{any_expr, Visitable, Visitor, VisitorRef};
+pub use visitor::{any_expr, any_node, Visitable, Visitor, VisitorRef};
 
 /// Parser payload for an optional `BINARY` modifier.
 ///

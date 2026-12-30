@@ -135,9 +135,9 @@ impl TableCheckpointStorage {
                 ctx,
                 &sql,
                 &[
-                    SqlArg::Bytes(Some(uuid.as_bytes())),
+                    SqlArg::bytes(Some(uuid.as_bytes())),
                     SqlArg::Unsigned(segment_id),
-                    SqlArg::Bytes(Some(chunk)),
+                    SqlArg::bytes(Some(chunk)),
                 ],
             )
         })
@@ -164,7 +164,7 @@ impl CheckpointStorage for TableCheckpointStorage {
 }
 
 fn ident(s: &str) -> SqlArg<'_> {
-    SqlArg::String(s.as_bytes())
+    SqlArg::string(s.as_bytes())
 }
 
 /// Go `mergeSelectCheckpoint`: each UUID's segments joined, a UUID with a
@@ -307,7 +307,7 @@ pub fn insert_checkpoint_meta(
                 ident(db_name),
                 ident(table_name),
                 SqlArg::Unsigned(segment_id),
-                SqlArg::Bytes(Some(chunk)),
+                SqlArg::bytes(Some(chunk)),
             ],
         )
     })

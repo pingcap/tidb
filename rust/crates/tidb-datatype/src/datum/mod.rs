@@ -724,6 +724,11 @@ impl Datum {
         }
     }
 
+    /// [`Self::get_uint64`] of an integer, `None` for every other kind.
+    pub fn uint_bits(&self) -> Option<u64> {
+        self.int_bits().map(|value| value as u64)
+    }
+
     /// Go `Datum.GetUint64`: the same carrier, unsigned.
     pub fn get_uint64(&self) -> u64 {
         self.get_int64() as u64

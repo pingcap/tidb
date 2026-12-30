@@ -1634,8 +1634,8 @@ pub(crate) fn build_create_materialized_view_import_sql(
     let prefix = tidb_sqlescape::escape_sql_text(
         "IMPORT INTO %n.%n FROM ",
         &[
-            tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
-            tidb_sqlescape::SqlArg::String(mview.name.original().as_bytes()),
+            tidb_sqlescape::SqlArg::string(schema_name.as_bytes()),
+            tidb_sqlescape::SqlArg::string(mview.name.original().as_bytes()),
         ],
     )
     .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
@@ -1652,8 +1652,8 @@ pub(crate) fn build_create_materialized_view_insert_sql(
     let prefix = tidb_sqlescape::escape_sql_text(
         "REPLACE INTO %n.%n ",
         &[
-            tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
-            tidb_sqlescape::SqlArg::String(mview.name.original().as_bytes()),
+            tidb_sqlescape::SqlArg::string(schema_name.as_bytes()),
+            tidb_sqlescape::SqlArg::string(mview.name.original().as_bytes()),
         ],
     )
     .map_err(|error| tidb_terror::MysqlError::unknown(error.to_string()))?;
@@ -2370,10 +2370,8 @@ pub fn build_create_materialized_view_data(
                 "SELECT COALESCE(CAST(JSON_UNQUOTE(JSON_EXTRACT(@@tidb_last_query_info, '$.start_ts')) AS UNSIGNED), CAST(0 AS UNSIGNED))",
                 &[],
             )?;
-            let read_ts = match rows.first().and_then(|row| row.first()) {
-                Some(tidb_datatype::Datum::UInt(ts)) => *ts,
-                Some(tidb_datatype::Datum::Int(ts)) => u64::try_from(*ts).unwrap_or_default(),
-                _ => return Err(invalid_ddl_job("create materialized view: cannot fetch build read tso")),
+            let Some(read_ts) = rows.first().and_then(|row| row.first()).and_then(tidb_datatype::Datum::uint_bits) else {
+                return Err(invalid_ddl_job("create materialized view: cannot fetch build read tso"));
             };
             if read_ts == 0 {
                 return Err(invalid_ddl_job("create materialized view: invalid build read tso"));
@@ -2975,8 +2973,8 @@ pub(super) fn on_create_materialized_view(
                 None => {
                 // Go: rows left by a build that did not finish fail the retry.
                 let check_args = [
-                    tidb_sqlescape::SqlArg::String(schema_name.as_bytes()),
-                    tidb_sqlescape::SqlArg::String(mview.name.original().as_bytes()),
+                    tidb_sqlescape::SqlArg::string(schema_name.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(mview.name.original().as_bytes()),
                 ];
                 // Go master `mview_worker.go`: in materialized view maintenance.
                 match txn.execute_in_mview_maintenance(
@@ -3411,12 +3409,7 @@ fn migrate_mview_refresh_info_for_out_of_place_cutover(
     let stale = if args.expected_last_success_read_tso_null {
         !read_tso.is_null()
     } else {
-        let value = match read_tso {
-            tidb_datatype::Datum::UInt(value) => Some(*value),
-            tidb_datatype::Datum::Int(value) => u64::try_from(*value).ok(),
-            _ => None,
-        };
-        value != Some(args.expected_last_success_read_tso)
+        read_tso.uint_bits() != Some(args.expected_last_success_read_tso)
     };
     if stale {
         return Err(invalid("stale LAST_SUCCESS_READ_TSO detected before cutover"));

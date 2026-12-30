@@ -43,14 +43,20 @@ pub trait VisitorRef {
 
 /// Whether `found` holds for an expression anywhere in `node`; the walk ends
 /// at the first one.
-pub fn any_expr(node: &impl Visitable, found: impl FnMut(&crate::Expr) -> bool) -> bool {
+pub fn any_expr(node: &impl Visitable, mut found: impl FnMut(&crate::Expr) -> bool) -> bool {
+    any_node(node, |node| node.downcast_ref().is_some_and(&mut found))
+}
+
+/// Whether `found` holds for `node` or a node anywhere under it; the walk ends
+/// at the first one.
+pub fn any_node(node: &impl Visitable, found: impl FnMut(&dyn Any) -> bool) -> bool {
     struct Finder<F> {
         matches: F,
         found: bool,
     }
-    impl<F: FnMut(&crate::Expr) -> bool> VisitorRef for Finder<F> {
+    impl<F: FnMut(&dyn Any) -> bool> VisitorRef for Finder<F> {
         fn enter(&mut self, node: &dyn Any) -> bool {
-            self.found = self.found || node.downcast_ref().is_some_and(&mut self.matches);
+            self.found = self.found || (self.matches)(node);
             self.found
         }
         fn leave(&mut self, _node: &dyn Any) -> bool {

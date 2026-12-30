@@ -1004,15 +1004,6 @@ pub fn split_ranges_across_int64_boundary<'r>(
     is_common_handle: bool,
 ) -> (std::borrow::Cow<'r, [Range]>, Vec<Range>) {
     let ranges = ranges.into();
-    /// The unsigned reading of a bound, or `None` when it is not an integer
-    /// this split understands.
-    fn unsigned(datum: Option<&Datum>) -> Option<u64> {
-        match datum? {
-            Datum::UInt(value) => Some(*value),
-            Datum::Int(value) => Some(*value as u64),
-            _ => None,
-        }
-    }
     // Go returns the ranges untouched for a common handle, an empty set, or a
     // SIGNED leading bound -- the last being how it detects that the handle is
     // not unsigned at all.
@@ -1025,7 +1016,7 @@ pub fn split_ranges_across_int64_boundary<'r>(
     let boundary = i64::MAX as u64;
     let Some(index) = ranges
         .iter()
-        .position(|range| unsigned(range.high_val.first()).is_some_and(|high| high > boundary))
+        .position(|range| range.high_val.first().and_then(Datum::uint_bits).is_some_and(|high| high > boundary))
     else {
         // Nothing reaches past the boundary.
         return (ranges, Vec::new());
@@ -1044,7 +1035,7 @@ pub fn split_ranges_across_int64_boundary<'r>(
         }
     };
     let mut ranges = ranges.into_owned();
-    let straddles = unsigned(ranges[index].low_val.first()).is_some_and(|low| low <= boundary);
+    let straddles = ranges[index].low_val.first().and_then(Datum::uint_bits).is_some_and(|low| low <= boundary);
     if !straddles {
         // A clean cut: every range from `index` on is wholly above the
         // boundary.
@@ -1057,7 +1048,7 @@ pub fn split_ranges_across_int64_boundary<'r>(
     let (crossing, rest) = tail.split_first().expect("the straddling range");
     // Go skips the signed piece when the cut point is EXCLUDED at exactly
     // `MaxInt64`, because that piece would then be empty.
-    if !(unsigned(crossing.low_val.first()) == Some(boundary) && crossing.low_exclude) {
+    if !(crossing.low_val.first().and_then(Datum::uint_bits) == Some(boundary) && crossing.low_exclude) {
         signed.push(Range {
             low_val: crossing.low_val.clone(),
             high_val: tidb_ranger::types::RangeBound::one(Datum::UInt(boundary)),
@@ -1069,7 +1060,7 @@ pub fn split_ranges_across_int64_boundary<'r>(
     let mut unsigned_half = Vec::with_capacity(rest.len() + 1);
     // ... and the unsigned piece when it is excluded at exactly
     // `MaxInt64 + 1`, for the same reason.
-    if !(unsigned(crossing.high_val.first()) == Some(boundary + 1) && crossing.high_exclude) {
+    if !(crossing.high_val.first().and_then(Datum::uint_bits) == Some(boundary + 1) && crossing.high_exclude) {
         unsigned_half.push(Range {
             low_val: tidb_ranger::types::RangeBound::one(Datum::UInt(boundary + 1)),
             high_val: crossing.high_val.clone(),

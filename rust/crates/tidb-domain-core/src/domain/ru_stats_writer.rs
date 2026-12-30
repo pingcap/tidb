@@ -70,7 +70,7 @@ where
         use tidb_sqlexec::RestrictedSqlExecutor;
         let arguments: Vec<tidb_sqlescape::SqlArg<'_>> = params
             .iter()
-            .map(|param| tidb_sqlescape::SqlArg::String(param.as_bytes()))
+            .map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes()))
             .collect();
         let use_current_session: tidb_sqlexec::OptionFuncAlias =
             Arc::new(tidb_sqlexec::exec_option_use_cur_session);

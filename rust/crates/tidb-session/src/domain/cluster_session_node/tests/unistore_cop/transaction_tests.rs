@@ -5134,7 +5134,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::string(b"two")],
     )
     .unwrap();
     assert!(!buffer.is_empty());
@@ -5149,7 +5149,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::string(b"two")],
     )
     .unwrap();
     commit_mem_buffer(txn, &buffer, Vec::new()).unwrap();
@@ -5177,7 +5177,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::String(b"two")],
+        &[tidb_sqlescape::SqlArg::Signed(2), tidb_sqlescape::SqlArg::string(b"two")],
     )
     .unwrap();
     commit_mem_buffer(txn, &buffer, Vec::new()).unwrap();
@@ -5189,7 +5189,7 @@ fn a_step_session_statement_commits_with_its_step_as_go() {
         start_ts,
         &buffer,
         insert,
-        &[tidb_sqlescape::SqlArg::Signed(1), tidb_sqlescape::SqlArg::String(b"dup")],
+        &[tidb_sqlescape::SqlArg::Signed(1), tidb_sqlescape::SqlArg::string(b"dup")],
     );
     let committed = staged.map(|_| commit_mem_buffer(txn, &buffer, Vec::new()));
     let refused = match committed {

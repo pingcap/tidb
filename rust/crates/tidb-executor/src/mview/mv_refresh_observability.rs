@@ -393,7 +393,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         self.check_refresh_materialized_view_base_table_select(&self.refresh_latest_info_schema(), &mview)?;
         let steps = build_mv_refresh_observe_steps(s.mode);
         let view_name = s.view_name.last().cloned().unwrap_or_default();
-        let view_args = [SqlArg::String(schema.as_bytes()), SqlArg::String(view_name.as_bytes())];
+        let view_args = [SqlArg::string(schema.as_bytes()), SqlArg::string(view_name.as_bytes())];
         let escape = |sql: &str| tidb_sqlescape::escape_sql_text(sql, &view_args).map_err(|error| plain(error.to_string()));
 
         let (mut delete_rows, mut insert_rows, mut delta_rows, mut load_rows, mut fast_rows) =
@@ -501,7 +501,7 @@ pub trait MvRefreshObservabilityExec: MvSession {
         let Some(row) = rows.first() else {
             return Err(plain("refresh materialized view: refresh info row missing in mysql.tidb_mview_refresh_info"));
         };
-        let Some(last) = row.first().and_then(super::mview_refresh::datum_u64) else {
+        let Some(last) = row.first().and_then(Datum::uint_bits) else {
             return Err(plain("refresh materialized view fast: LAST_SUCCESS_READ_TSO is NULL"));
         };
         let mut window = ImplementWindow { last_successful_refresh_read_tso: last, ..ImplementWindow::default() };

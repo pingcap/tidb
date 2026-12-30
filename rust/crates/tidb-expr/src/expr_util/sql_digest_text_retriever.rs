@@ -84,7 +84,7 @@ impl SqlDigestTextRetriever {
         }
         let arguments: Vec<tidb_sqlescape::SqlArg<'_>> = in_values
             .iter()
-            .map(|value| tidb_sqlescape::SqlArg::String(value.as_bytes()))
+            .map(|value| tidb_sqlescape::SqlArg::string(value.as_bytes()))
             .collect();
         let (rows, _) = exec.exec_restricted_sql(&context, &[], &stmt, &arguments)?;
         Ok(rows

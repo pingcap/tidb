@@ -91,15 +91,6 @@ pub fn convert_value_to_column_type(
     )))
 }
 
-/// Go `Datum.GetInt64` / `GetUint64`: an integer datum's 64 bits.
-fn int64_bits(value: &Datum) -> u64 {
-    match value {
-        Datum::Int(value) => *value as u64,
-        Datum::UInt(value) => *value,
-        _ => 0,
-    }
-}
-
 /// The encoding error as it is, when it is one a client reads.
 fn encode_error(error: tidb_table::tables::KvTableError) -> MysqlError {
     match error {
@@ -126,8 +117,8 @@ fn calculate_int_bound_value(
         && tb_info
             .get_pk_col_info()
             .is_some_and(|pk_col| tidb_mysql::has_unsigned_flag(pk_col.read().get_flag() as usize));
-    let lower_bits = lower.first().map_or(0, int64_bits);
-    let upper_bits = upper.first().map_or(0, int64_bits);
+    let lower_bits = lower.first().map_or(0, Datum::get_uint64);
+    let upper_bits = upper.first().map_or(0, Datum::get_uint64);
     let (lower_value, step) = if is_unsigned {
         if upper_bits <= lower_bits {
             return Err(split_range_err(
@@ -179,7 +170,7 @@ impl SplitHandleCols {
         row: &[Datum],
     ) -> Result<RecordHandle, MysqlError> {
         match self {
-            Self::Int => Ok(RecordHandle::Int(row.first().map_or(0, int64_bits) as i64)),
+            Self::Int => Ok(RecordHandle::Int(row.first().map_or(0, Datum::get_uint64) as i64)),
             Self::Common(table) => match table
                 .common_handle_from_values(row, zone)
                 .map_err(encode_error)?

@@ -608,7 +608,7 @@ fn test_get_top_unfinished_tasks() {
         gm.execute_sql_with_new_session(&tidb_gocontext::Context::background(), 
             "
 \t\t\t\tupdate mysql.tidb_global_task set state = %? where task_key = %?",
-            &[tidb_sqlescape::SqlArg::String(state.as_bytes()), tidb_sqlescape::SqlArg::String(task_key.as_bytes())],
+            &[tidb_sqlescape::SqlArg::string(state.as_bytes()), tidb_sqlescape::SqlArg::string(task_key.as_bytes())],
         )
         .unwrap();
     }
@@ -1403,7 +1403,7 @@ fn test_task_history_table() {
 \t\t\t\tupdate mysql.tidb_global_task_history
 \t\t\t\tset error = %?
 \t\t\t\twhere task_key = %?",
-            &[tidb_sqlescape::SqlArg::Bytes(Some(error_data)), tidb_sqlescape::SqlArg::String(key.as_bytes())],
+            &[tidb_sqlescape::SqlArg::bytes(Some(error_data)), tidb_sqlescape::SqlArg::string(key.as_bytes())],
         )
         .unwrap();
     }
@@ -1744,10 +1744,10 @@ fn test_task_manager_entry_size() {
                 ),
                 &[
                     tidb_sqlescape::SqlArg::Signed(1),
-                    tidb_sqlescape::SqlArg::String(b"1"),
-                    tidb_sqlescape::SqlArg::String(b"execID"),
-                    tidb_sqlescape::SqlArg::Bytes(Some(meta)),
-                    tidb_sqlescape::SqlArg::String(state.as_bytes()),
+                    tidb_sqlescape::SqlArg::string(b"1"),
+                    tidb_sqlescape::SqlArg::string(b"execID"),
+                    tidb_sqlescape::SqlArg::bytes(Some(meta)),
+                    tidb_sqlescape::SqlArg::string(state.as_bytes()),
                     tidb_sqlescape::SqlArg::Signed(type_2_int(&TASK_TYPE_EXAMPLE) as i64),
                     tidb_sqlescape::SqlArg::Signed(1),
                 ],
@@ -1837,7 +1837,7 @@ fn set_task_state(gm: &TaskManager, id: i64, state: &TaskState) {
     gm.execute_sql_with_new_session(
         &tidb_gocontext::Context::background(),
         "update mysql.tidb_global_task set state = %? where id = %?",
-        &[tidb_sqlescape::SqlArg::String(state.as_bytes()), tidb_sqlescape::SqlArg::Signed(id)],
+        &[tidb_sqlescape::SqlArg::string(state.as_bytes()), tidb_sqlescape::SqlArg::Signed(id)],
     )
     .unwrap();
 }
@@ -2512,7 +2512,7 @@ fn test_node_info_and_busy_nodes() {
         gm.execute_sql_with_new_session(&ctx, &format!(
             "insert into mysql.tidb_background_subtask({}) values(1, '1', %?, '{{}}', %?, 1, 1, NULL, CURRENT_TIMESTAMP(), '{{}}', '{{}}')",
             tidb_dxf_storage::INSERT_SUBTASK_COLUMNS), &[
-                tidb_sqlescape::SqlArg::String(id.as_bytes()), tidb_sqlescape::SqlArg::String(state.as_bytes())
+                tidb_sqlescape::SqlArg::string(id.as_bytes()), tidb_sqlescape::SqlArg::string(state.as_bytes())
             ]).unwrap();
     }
     let mut nodes = tidb_dxf_handle::get_busy_nodes(&ctx, &gm, &syncer).unwrap();
@@ -2546,8 +2546,8 @@ fn test_get_from_history() {
         let summary = format!(r#"{{"bytes":{bytes}}}"#);
         tm.execute_sql_with_new_session(&ctx,
             "update mysql.tidb_background_subtask set start_time = %?, state_update_time = %?, summary = %?, meta = %? where id = %?",
-            &[SqlArg::Signed(start), SqlArg::Signed(end), SqlArg::String(summary.as_bytes()),
-              SqlArg::Bytes(Some(meta.as_bytes())), SqlArg::Signed(id)]).unwrap();
+            &[SqlArg::Signed(start), SqlArg::Signed(end), SqlArg::string(summary.as_bytes()),
+              SqlArg::bytes(Some(meta.as_bytes())), SqlArg::Signed(id)]).unwrap();
     }
     let task = tm.get_task_by_id(&ctx, task_id).unwrap();
     tm.transfer_tasks2_history(&ctx, &[task]).unwrap();

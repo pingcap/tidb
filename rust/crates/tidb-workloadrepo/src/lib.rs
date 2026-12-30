@@ -20,6 +20,8 @@
 #[cfg(test)]
 use tidb_jemalloc as _;
 
+use tidb_datatype::Datum;
+use tidb_sqlescape::SqlArg;
 pub mod workloadrepo_errors;
 pub mod node;
 
@@ -82,34 +84,6 @@ const SNAP_ID_KEY: &[u8] = b"/tidb/workloadrepo/snap_id";
 const HIST_SNAPSHOTS: &str = "HIST_SNAPSHOTS";
 const SNAPSHOT_RETRIES: usize = 5;
 
-/// One parameter passed to an internal SQL statement.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SqlArg {
-    /// SQL NULL.
-    Null,
-    /// Unsigned integer.
-    UInt(u64),
-    /// String.
-    String(String),
-}
-
-/// The text of `sql` with its `%?` bound, as Go's `ParseWithParams` parses it.
-fn bind_params<'a>(sql: &'a str, args: &[SqlArg]) -> Result<std::borrow::Cow<'a, str>, String> {
-    let args: Vec<_> = args.iter().map(SqlArg::escaped).collect();
-    tidb_sqlexec::sql_with_params(sql, &args).map_err(|error| error.to_string())
-}
-
-impl SqlArg {
-    /// The value as Go's `%?` takes it.
-    fn escaped(&self) -> tidb_sqlescape::SqlArg<'_> {
-        match self {
-            Self::Null => tidb_sqlescape::SqlArg::Null,
-            Self::UInt(value) => tidb_sqlescape::SqlArg::Unsigned(*value),
-            Self::String(value) => tidb_sqlescape::SqlArg::String(value.as_bytes()),
-        }
-    }
-}
-
 /// One source-column definition copied into a repository table.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Column {
@@ -133,7 +107,7 @@ pub struct TableInfo {
 /// One pooled internal SQL session.
 pub trait RepositorySession {
     /// Runs and drains one internal statement.
-    fn execute(&mut self, sql: &str, args: &[SqlArg]) -> Result<Vec<Vec<SqlArg>>, String>;
+    fn execute(&mut self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String>;
     /// Whether a schema exists.
     fn schema_exists(&self, schema: &str) -> bool;
     /// Reads one table's current metadata.
@@ -280,16 +254,16 @@ pub fn workload_tables() -> Vec<RepositoryTable> {
 }
 
 /// A Go string argument of `sqlescape.MustFormatSQL`.
-fn name_arg(value: &str) -> tidb_sqlescape::SqlArg<'_> {
-    tidb_sqlescape::SqlArg::String(value.as_bytes())
+fn name_arg(value: &str) -> SqlArg<'_> {
+    SqlArg::from(value)
 }
 
 /// Go `runQuery`: one internal statement, drained, with its debug line.
 fn run_query(
     session: &mut dyn RepositorySession,
     sql: &str,
-    args: &[SqlArg],
-) -> Result<Vec<Vec<SqlArg>>, String> {
+    args: &[SqlArg<'_>],
+) -> Result<Vec<Vec<Datum>>, String> {
     let result = session.execute(sql, args);
     if tidb_log::get_level() <= tidb_log::Level::Debug {
         let mut fields = vec![tidb_log::Field::string("sql", sql)];
@@ -496,8 +470,8 @@ impl Worker {
     fn execute_retry(
         session: &mut dyn RepositorySession,
         sql: &str,
-        args: &[SqlArg],
-    ) -> Result<Vec<Vec<SqlArg>>, String> {
+        args: &[SqlArg<'_>],
+    ) -> Result<Vec<Vec<Datum>>, String> {
         let mut errors = Vec::with_capacity(5);
         for _ in 0..5 {
             match run_query(session, sql, args) {
@@ -841,7 +815,7 @@ impl Worker {
             if let Err(error) = run_query(
                 session.as_mut(),
                 &format!("INSERT INTO `{WorkloadSchema}`.`{HIST_SNAPSHOTS}` (`BEGIN_TIME`, `SNAP_ID`) VALUES (now(), %?) ON DUPLICATE KEY UPDATE `BEGIN_TIME` = now()"),
-                &[SqlArg::UInt(next)],
+                &[SqlArg::Unsigned(next)],
             ) {
                 last_error = format!("could not insert into hist_snapshots: {error}");
                 continue;
@@ -887,11 +861,7 @@ impl Worker {
         let Some(value) = rows.first().and_then(|row| row.first()) else {
             return Err("no rows returned when querying max snap id".to_owned());
         };
-        match value {
-            SqlArg::Null => Ok(0),
-            SqlArg::UInt(value) => Ok(*value),
-            SqlArg::String(_) => Err("MAX(SNAP_ID) returned a non-integer".to_owned()),
-        }
+        Ok(value.get_uint64())
     }
 
     fn sample_all(&self) {
@@ -944,13 +914,13 @@ impl Worker {
         let error_arg = if joined.is_empty() {
             SqlArg::Null
         } else {
-            SqlArg::String(joined)
+            SqlArg::from(joined)
         };
         let mut session = self.get_session();
         if let Err(error) = run_query(
             session.as_mut(),
             &format!("UPDATE `{WorkloadSchema}`.`{HIST_SNAPSHOTS}` SET `END_TIME` = now(), `ERROR` = COALESCE(CONCAT(ERROR, %?), ERROR, %?) WHERE `SNAP_ID` = %?"),
-            &[error_arg.clone(), error_arg, SqlArg::UInt(snap_id)],
+            &[error_arg.clone(), error_arg, SqlArg::Unsigned(snap_id)],
         ) {
             bg_logger().info(
                 "workload repository snapshot failed: could not update hist_snapshots",
@@ -972,7 +942,7 @@ impl Worker {
                 return;
             }
         };
-        if let Err(error) = run_query(session.as_mut(), &insert, &[SqlArg::String(self.instance_id.clone())]) {
+        if let Err(error) = run_query(session.as_mut(), &insert, &[SqlArg::from(self.instance_id.as_str())]) {
             bg_logger().info(
                 "workload repository sampling failed: could not run insert statement",
                 &[tidb_log::Field::string("tbl", &table.dest_table), err_field(error)],
@@ -989,7 +959,7 @@ impl Worker {
         run_query(
             session.as_mut(),
             &insert,
-            &[SqlArg::UInt(snap_id), SqlArg::String(self.instance_id.clone())],
+            &[SqlArg::Unsigned(snap_id), SqlArg::from(self.instance_id.as_str())],
         )
         .map(|_| ())
         .map_err(|error| format!("could not run insert statement for `{}`: {error}", table.dest_table))

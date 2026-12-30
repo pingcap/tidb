@@ -465,8 +465,8 @@ pub fn update_pause_scale_in_flag(ctx: &tidb_gocontext::Context, flag: &tidb_dxf
             se,
             "REPLACE INTO mysql.tidb(variable_name, variable_value) VALUES(%?, %?)",
             &[
-                tidb_sqlescape::SqlArg::String(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes()),
-                tidb_sqlescape::SqlArg::String(bytes.as_bytes()),
+                tidb_sqlescape::SqlArg::string(tidb_meta_tidbvar::DXF_SCHEDULE_PAUSE_SCALE_IN.as_bytes()),
+                tidb_sqlescape::SqlArg::string(bytes.as_bytes()),
             ],
         )
         .map(drop)

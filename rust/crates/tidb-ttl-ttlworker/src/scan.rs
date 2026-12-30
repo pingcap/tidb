@@ -36,7 +36,7 @@ use tidb_ttl_metrics::{
 use crate::del::TtlDeleteTask;
 use crate::session::{eval_expire_time, new_scan_session, with_session, SessionPool};
 use crate::worker::{BaseWorker, Worker, WorkerStatus};
-use crate::{int_field, session_now, Result, Row, Session};
+use crate::{int_field, session_now, Result, Session};
 
 /// Go `scanTaskExecuteSQLMaxRetry`.
 pub static SCAN_TASK_EXECUTE_SQL_MAX_RETRY: AtomicUsize = AtomicUsize::new(5);
@@ -111,10 +111,10 @@ pub struct Task {
 
 impl Task {
     /// Go `cache.RowToTTLTask(loc, row)`.
-    pub fn from_row(location: &tidb_timeutil::TimeZone, row: &Row) -> Result<Self> {
+    pub fn from_row(location: &tidb_timeutil::TimeZone, row: &[Datum]) -> Result<Self> {
         let task = tidb_ttl::cache::task::row_to_ttl_task(row).map_err(|err| err.to_string())?;
         let resolve = |time: Option<tidb_datatype::Time>| {
-            time.map_or_else(GoTime::zero, |time| crate::mysql_time_to_go(time, location))
+            time.map_or_else(GoTime::zero, |time| tidb_timer_tablestore::store::mysql_time_to_go(time, location))
         };
         Ok(Self {
             expire_time: resolve(task.expire_time),
@@ -213,11 +213,11 @@ impl TtlScanTask {
     }
 
     /// Go `getDatumRows`: each row's scan columns (`column_types`) as datums.
-    fn get_datum_rows(&self, rows: Vec<Row>, column_types: &[tidb_datatype::FieldType]) -> Vec<Vec<Datum>> {
+    fn get_datum_rows(&self, rows: Vec<Vec<Datum>>, column_types: &[tidb_datatype::FieldType]) -> Vec<Vec<Datum>> {
         let width = column_types.len();
         rows.into_iter()
             .map(|row| {
-                let mut datums = row.0;
+                let mut datums = row;
                 datums.truncate(width);
                 datums
             })

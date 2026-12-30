@@ -323,7 +323,7 @@ fn registration_args<'a>(
 }
 
 fn str_arg(s: &str) -> SqlArg<'_> {
-    SqlArg::String(s.as_bytes())
+    SqlArg::string(s.as_bytes())
 }
 
 /// Go `hasRestoreRegistryRouteSchema`: the route columns are public and

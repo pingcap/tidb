@@ -98,11 +98,9 @@ pub fn pushdown_statement_context(ctx: &crate::StmtContext) -> PushdownStatement
 
 /// Go `SessionVars.TiFlashFineGrainedShuffleBatchSize`.
 pub(crate) fn tiflash_fine_grained_shuffle_batch_size(ctx: &crate::StmtContext) -> u64 {
-    match tidb_exprctx::Columns::sysvar(ctx, None, tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE) {
-        Some(tidb_datatype::Datum::UInt(size)) => size,
-        Some(tidb_datatype::Datum::Int(size)) => u64::try_from(size).unwrap_or_default(),
-        _ => tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64,
-    }
+    tidb_exprctx::Columns::sysvar(ctx, None, tidb_vardef::tidb_vars::TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE)
+        .and_then(|size| size.uint_bits())
+        .unwrap_or(tidb_vardef::defaults::DEF_TIFLASH_FINE_GRAINED_SHUFFLE_BATCH_SIZE as u64)
 }
 
 /// Go `RequestBuilder.getKVPriority`: the AST priority enum projected onto

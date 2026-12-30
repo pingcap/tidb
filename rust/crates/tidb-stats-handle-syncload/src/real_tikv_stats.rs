@@ -22,6 +22,7 @@
 //! the next — a combination that never existed and whose row counts would not
 //! add up. Everything below is read at a single `start_ts`.
 
+use tidb_datatype::DatumRow as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -330,21 +331,15 @@ impl StatsRefreshSource for SessionStatsRefreshSource<'_> {
                 &[],
             )
             .map_err(|error| SystemTableError::Snapshot(error.message))?;
-        // Go `row.GetInt64`/`row.GetUint64`: one eight-byte slot either way.
-        let int = |row: &[tidb_datatype::Datum], index: usize| match row.get(index) {
-            Some(tidb_datatype::Datum::Int(value)) => *value,
-            Some(tidb_datatype::Datum::UInt(value)) => *value as i64,
-            _ => 0,
-        };
         Ok(rows
             .iter()
             .map(|row| StatsMetaRow {
-                version: int(row, 0) as u64,
-                physical_id: int(row, 1),
-                modify_count: int(row, 2),
-                count: int(row, 3),
-                snapshot: int(row, 4) as u64,
-                latest_histogram_version: int(row, 5) as u64,
+                version: row.get_uint64(0),
+                physical_id: row.get_int64(1),
+                modify_count: row.get_int64(2),
+                count: row.get_int64(3),
+                snapshot: row.get_uint64(4),
+                latest_histogram_version: row.get_uint64(5),
             })
             .collect())
     }

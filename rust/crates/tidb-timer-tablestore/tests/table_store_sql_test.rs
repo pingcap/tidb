@@ -28,12 +28,14 @@ use tidb_goruntime::sync::Mutex;
 use tidb_sqlexec::SqlExecutor;
 use tidb_timer::go_time::{GoTime, MINUTE, SECOND};
 use tidb_timer::store::{and, not, or, Cond, OptionalVal, TimerCond, TimerUpdate};
+use tidb_datatype::Datum;
+use tidb_sqlescape::SqlArg;
 use tidb_timer_tablestore::sql::{
     build_cond_criteria, build_delete_timer_sql, build_insert_timer_sql, build_select_timer_sql,
-    build_update_criteria, build_update_timer_sql, SqlArg, TimerExt,
+    build_update_criteria, build_update_timer_sql, TimerExt,
 };
 use tidb_timer_tablestore::store::{
-    execute_sql, run_in_txn, Datum, Row, SessionContext, SysSession,
+    execute_sql, run_in_txn, SessionContext, SysSession,
     TableTimerStoreCore,
 };
 use tidb_timer::timer::{
@@ -50,7 +52,7 @@ fn count_placeholders(sql: &str) -> usize {
 
 /// The case tuples below carry a boxed condition; naming the shape keeps
 /// clippy's `type_complexity` lint quiet without splitting the tables up.
-type CondCase<S> = (Option<Arc<dyn Cond>>, S, Vec<SqlArg>);
+type CondCase<S> = (Option<Arc<dyn Cond>>, S, Vec<SqlArg<'static>>);
 
 fn timer_cond(cond: TimerCond) -> Arc<dyn Cond> {
     Arc::new(cond)
@@ -66,7 +68,7 @@ VALUES (%?, %?, %?, %?, %?, %?, %?, FROM_UNIXTIME(%?), %?, JSON_MERGE_PATCH('{}'
 HOOK_CLASS, WATERMARK, ENABLE, TIMER_EXT, EVENT_ID, EVENT_STATUS, EVENT_START, EVENT_DATA, SUMMARY_DATA, VERSION) \
 VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?, JSON_MERGE_PATCH('{}', %?), %?, %?, %?, %?, %?, 1)";
 
-    let cases: Vec<(&str, TimerRecord, Vec<SqlArg>)> = vec![
+    let cases: Vec<(&str, TimerRecord, Vec<SqlArg<'static>>)> = vec![
         (
             sql1,
             TimerRecord {
@@ -101,24 +103,23 @@ VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?, JSON_MERGE_PATCH('{}', %?), %?, %?, 
                 ..Default::default()
             },
             vec![
-                SqlArg::str("n1"),
-                SqlArg::str("k1"),
-                SqlArg::Bytes(b"data1".to_vec()),
-                SqlArg::str("Asia/Shanghai"),
-                SqlArg::str("INTERVAL"),
-                SqlArg::str("1h"),
-                SqlArg::str("h1"),
-                SqlArg::Int64(now.unix()),
+                SqlArg::from("n1"),
+                SqlArg::from("k1"),
+                SqlArg::bytes(Some(b"data1")),
+                SqlArg::from("Asia/Shanghai"),
+                SqlArg::from("INTERVAL"),
+                SqlArg::from("1h"),
+                SqlArg::from("h1"),
+                SqlArg::Signed(now.unix()),
                 SqlArg::Bool(true),
-                SqlArg::Json(
-                    r#"{"tags":["l1","l2"],"manual":{"request_id":"req1","request_time_unix":123,"timeout_sec":60,"processed":true,"event_id":"event1"},"event":{"manual_request_id":"req1","watermark_unix":456}}"#
-                        .to_string(),
+                SqlArg::raw_json(
+                    r#"{"tags":["l1","l2"],"manual":{"request_id":"req1","request_time_unix":123,"timeout_sec":60,"processed":true,"event_id":"event1"},"event":{"manual_request_id":"req1","watermark_unix":456}}"#.as_bytes(),
                 ),
-                SqlArg::str("e1"),
-                SqlArg::str("TRIGGER"),
-                SqlArg::Int64(now.unix() + 1),
-                SqlArg::Bytes(b"event1".to_vec()),
-                SqlArg::Bytes(b"summary1".to_vec()),
+                SqlArg::from("e1"),
+                SqlArg::from("TRIGGER"),
+                SqlArg::Signed(now.unix() + 1),
+                SqlArg::bytes(Some(b"event1")),
+                SqlArg::bytes(Some(b"summary1")),
             ],
         ),
         (
@@ -134,21 +135,21 @@ VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?, JSON_MERGE_PATCH('{}', %?), %?, %?, 
                 ..Default::default()
             },
             vec![
-                SqlArg::str("n1"),
-                SqlArg::str("k1"),
-                SqlArg::Bytes(Vec::new()),
-                SqlArg::str(""),
-                SqlArg::str("INTERVAL"),
-                SqlArg::str("1h"),
-                SqlArg::str(""),
+                SqlArg::from("n1"),
+                SqlArg::from("k1"),
+                SqlArg::Bytes(None),
+                SqlArg::from(""),
+                SqlArg::from("INTERVAL"),
+                SqlArg::from("1h"),
+                SqlArg::from(""),
                 SqlArg::Null,
                 SqlArg::Bool(false),
-                SqlArg::Json("{}".to_string()),
-                SqlArg::str(""),
-                SqlArg::str("IDLE"),
+                SqlArg::raw_json("{}".as_bytes()),
+                SqlArg::from(""),
+                SqlArg::from("IDLE"),
                 SqlArg::Null,
-                SqlArg::Bytes(Vec::new()),
-                SqlArg::Bytes(Vec::new()),
+                SqlArg::Bytes(None),
+                SqlArg::Bytes(None),
             ],
         ),
     ];
@@ -172,7 +173,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "ID = %?",
-            vec![SqlArg::str("1")],
+            vec![SqlArg::from("1")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -180,7 +181,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "NAMESPACE = %?",
-            vec![SqlArg::str("ns1")],
+            vec![SqlArg::from("ns1")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -188,7 +189,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "TIMER_KEY = %?",
-            vec![SqlArg::str("key1")],
+            vec![SqlArg::from("key1")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -197,7 +198,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "TIMER_KEY LIKE %?",
-            vec![SqlArg::str("key1%")],
+            vec![SqlArg::from("key1%")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -206,7 +207,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "NAMESPACE = %? AND TIMER_KEY = %?",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -216,7 +217,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "NAMESPACE = %? AND TIMER_KEY LIKE %?",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1%")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1%")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -232,7 +233,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "JSON_EXTRACT(TIMER_EXT, '$.tags') IS NOT NULL AND JSON_CONTAINS((TIMER_EXT->'$.tags'), %?)",
-            vec![SqlArg::Json(r#"["l1"]"#.to_string())],
+            vec![SqlArg::raw_json(r#"["l1"]"#.as_bytes())],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -240,7 +241,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })),
             "JSON_EXTRACT(TIMER_EXT, '$.tags') IS NOT NULL AND JSON_CONTAINS((TIMER_EXT->'$.tags'), %?)",
-            vec![SqlArg::Json(r#"["l1","l2"]"#.to_string())],
+            vec![SqlArg::raw_json(r#"["l1","l2"]"#.as_bytes())],
         ),
         (
             Some(Arc::new(and(vec![
@@ -255,7 +256,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "(NAMESPACE = %? AND TIMER_KEY = %?) AND (ID = %?)",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1"), SqlArg::str("2")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1"), SqlArg::from("2")],
         ),
         (
             Some(Arc::new(and(vec![
@@ -266,7 +267,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "1 AND (ID = %?)",
-            vec![SqlArg::str("2")],
+            vec![SqlArg::from("2")],
         ),
         (
             Some(Arc::new(and(vec![
@@ -277,7 +278,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "0 AND (ID = %?)",
-            vec![SqlArg::str("2")],
+            vec![SqlArg::from("2")],
         ),
         (
             Some(Arc::new(and(vec![
@@ -292,7 +293,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "(NAMESPACE = %?) AND 1 AND (ID = %?)",
-            vec![SqlArg::str("ns1"), SqlArg::str("2")],
+            vec![SqlArg::from("ns1"), SqlArg::from("2")],
         ),
         (
             Some(Arc::new(not(Arc::new(and(vec![
@@ -307,7 +308,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))))),
             "!((NAMESPACE = %? AND TIMER_KEY = %?) AND (ID = %?))",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1"), SqlArg::str("2")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1"), SqlArg::from("2")],
         ),
         (
             Some(Arc::new(or(vec![
@@ -322,7 +323,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "(NAMESPACE = %? AND TIMER_KEY = %?) OR (ID = %?)",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1"), SqlArg::str("2")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1"), SqlArg::from("2")],
         ),
         (
             Some(Arc::new(not(Arc::new(or(vec![
@@ -337,7 +338,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))))),
             "!((NAMESPACE = %? AND TIMER_KEY = %?) OR (ID = %?))",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1"), SqlArg::str("2")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1"), SqlArg::from("2")],
         ),
         (
             Some(Arc::new(or(vec![
@@ -348,7 +349,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "1 OR (ID = %?)",
-            vec![SqlArg::str("2")],
+            vec![SqlArg::from("2")],
         ),
         (
             Some(Arc::new(or(vec![
@@ -363,7 +364,7 @@ fn test_build_cond_criteria() {
                 }),
             ]))),
             "(NAMESPACE = %?) OR 1 OR (ID = %?)",
-            vec![SqlArg::str("ns1"), SqlArg::str("2")],
+            vec![SqlArg::from("ns1"), SqlArg::from("2")],
         ),
         (
             Some(Arc::new(not(timer_cond(TimerCond {
@@ -371,7 +372,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })))),
             "!(ID = %?)",
-            vec![SqlArg::str("3")],
+            vec![SqlArg::from("3")],
         ),
         (
             Some(Arc::new(not(timer_cond(TimerCond::default())))),
@@ -392,7 +393,7 @@ fn test_build_cond_criteria() {
                 ..Default::default()
             })))),
             "!(NAMESPACE = %? AND TIMER_KEY = %?)",
-            vec![SqlArg::str("ns1"), SqlArg::str("key1")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1")],
         ),
     ];
 
@@ -404,7 +405,7 @@ fn test_build_cond_criteria() {
         assert_eq!(expected_criteria, criteria);
         assert_eq!(expected_args, args);
 
-        let prefix = vec![SqlArg::str("a"), SqlArg::str("b")];
+        let prefix = vec![SqlArg::from("a"), SqlArg::from("b")];
         let (criteria, args) = build_cond_criteria(borrowed, prefix.clone()).unwrap();
         assert_eq!(expected_criteria, criteria);
         let mut want = prefix;
@@ -427,7 +428,7 @@ CREATE_TIME, UPDATE_TIME, VERSION FROM `db1`.`t1`";
                 ..Default::default()
             })),
             format!("{prefix} WHERE ID = %?"),
-            vec![SqlArg::str("2")],
+            vec![SqlArg::from("2")],
         ),
         (
             Some(timer_cond(TimerCond {
@@ -436,7 +437,7 @@ CREATE_TIME, UPDATE_TIME, VERSION FROM `db1`.`t1`";
                 ..Default::default()
             })),
             format!("{prefix} WHERE NAMESPACE = %? AND TIMER_KEY = %?"),
-            vec![SqlArg::str("ns1"), SqlArg::str("key1")],
+            vec![SqlArg::from("ns1"), SqlArg::from("key1")],
         ),
         (
             Some(Arc::new(or(vec![
@@ -450,7 +451,7 @@ CREATE_TIME, UPDATE_TIME, VERSION FROM `db1`.`t1`";
                 }),
             ]))),
             format!("{prefix} WHERE (ID = %?) OR (NAMESPACE = %?)"),
-            vec![SqlArg::str("3"), SqlArg::str("ns1")],
+            vec![SqlArg::from("3"), SqlArg::from("ns1")],
         ),
     ];
 
@@ -468,7 +469,7 @@ fn test_build_update_criteria() {
     let now = GoTime::now();
     let zero_time = GoTime::zero();
 
-    let cases: Vec<(TimerUpdate, String, Vec<SqlArg>)> = vec![
+    let cases: Vec<(TimerUpdate, String, Vec<SqlArg<'static>>)> = vec![
         (
             TimerUpdate::default(),
             "VERSION = VERSION + 1".to_string(),
@@ -517,18 +518,17 @@ VERSION = VERSION + 1"
                 .to_string(),
             vec![
                 SqlArg::Bool(false),
-                SqlArg::str("Asia/Shanghai"),
-                SqlArg::str("INTERVAL"),
-                SqlArg::str("1h"),
-                SqlArg::str("TRIGGER"),
-                SqlArg::str("event1"),
-                SqlArg::Bytes(b"data1".to_vec()),
-                SqlArg::Int64(now.unix()),
-                SqlArg::Int64(now.unix() + 1),
-                SqlArg::Bytes(b"summary".to_vec()),
-                SqlArg::Json(
-                    r#"{"event":{"manual_request_id":"req2","watermark_unix":456},"manual":{"request_id":"req1","request_time_unix":123,"timeout_sec":60,"processed":true,"event_id":"event1"},"tags":["l1","l2"]}"#
-                        .to_string(),
+                SqlArg::from("Asia/Shanghai"),
+                SqlArg::from("INTERVAL"),
+                SqlArg::from("1h"),
+                SqlArg::from("TRIGGER"),
+                SqlArg::from("event1"),
+                SqlArg::bytes(Some(b"data1")),
+                SqlArg::Signed(now.unix()),
+                SqlArg::Signed(now.unix() + 1),
+                SqlArg::bytes(Some(b"summary")),
+                SqlArg::raw_json(
+                    r#"{"event":{"manual_request_id":"req2","watermark_unix":456},"manual":{"request_id":"req1","request_time_unix":123,"timeout_sec":60,"processed":true,"event_id":"event1"},"tags":["l1","l2"]}"#.as_bytes(),
                 ),
             ],
         ),
@@ -545,9 +545,8 @@ VERSION = VERSION + 1"
                 ..Default::default()
             },
             "TIMER_EXT = JSON_MERGE_PATCH(TIMER_EXT, %?), VERSION = VERSION + 1".to_string(),
-            vec![SqlArg::Json(
-                r#"{"event":{"manual_request_id":"req1","watermark_unix":null},"manual":{"request_id":"req2","request_time_unix":null,"timeout_sec":null,"processed":null,"event_id":null}}"#
-                    .to_string(),
+            vec![SqlArg::raw_json(
+                r#"{"event":{"manual_request_id":"req1","watermark_unix":null},"manual":{"request_id":"req2","request_time_unix":null,"timeout_sec":null,"processed":null,"event_id":null}}"#.as_bytes(),
             )],
         ),
         (
@@ -563,9 +562,8 @@ VERSION = VERSION + 1"
                 ..Default::default()
             },
             "TIMER_EXT = JSON_MERGE_PATCH(TIMER_EXT, %?), VERSION = VERSION + 1".to_string(),
-            vec![SqlArg::Json(
-                r#"{"event":{"manual_request_id":null,"watermark_unix":123},"manual":{"request_id":null,"request_time_unix":456,"timeout_sec":null,"processed":null,"event_id":null}}"#
-                    .to_string(),
+            vec![SqlArg::raw_json(
+                r#"{"event":{"manual_request_id":null,"watermark_unix":123},"manual":{"request_id":null,"request_time_unix":456,"timeout_sec":null,"processed":null,"event_id":null}}"#.as_bytes(),
             )],
         ),
         (
@@ -588,12 +586,12 @@ TIMER_EXT = JSON_MERGE_PATCH(TIMER_EXT, %?), \
 VERSION = VERSION + 1"
                 .to_string(),
             vec![
-                SqlArg::str(""),
-                SqlArg::str(""),
-                SqlArg::str(""),
-                SqlArg::Bytes(Vec::new()),
-                SqlArg::Bytes(Vec::new()),
-                SqlArg::Json(r#"{"event":null,"manual":null,"tags":null}"#.to_string()),
+                SqlArg::from(""),
+                SqlArg::from(""),
+                SqlArg::from(""),
+                SqlArg::Bytes(None),
+                SqlArg::Bytes(None),
+                SqlArg::raw_json(r#"{"event":null,"manual":null,"tags":null}"#.as_bytes()),
             ],
         ),
         (
@@ -614,7 +612,7 @@ VERSION = VERSION + 1"
         assert_eq!(expected_criteria, criteria);
         assert_eq!(expected_args, args);
 
-        let prefix = vec![SqlArg::Int64(1), SqlArg::str("2"), SqlArg::str("3")];
+        let prefix = vec![SqlArg::Signed(1), SqlArg::from("2"), SqlArg::from("3")];
         let (criteria, args) = build_update_criteria(&update, prefix.clone()).unwrap();
         assert_eq!(expected_criteria, criteria);
         let mut want = prefix;
@@ -626,11 +624,11 @@ VERSION = VERSION + 1"
 #[test]
 fn test_build_update_timer_sql() {
     let timer_id = "123";
-    let cases: Vec<(TimerUpdate, &str, Vec<SqlArg>)> = vec![
+    let cases: Vec<(TimerUpdate, &str, Vec<SqlArg<'static>>)> = vec![
         (
             TimerUpdate::default(),
             "UPDATE `db1`.`tbl1` SET VERSION = VERSION + 1 WHERE ID = %?",
-            vec![SqlArg::str(timer_id)],
+            vec![SqlArg::from(timer_id)],
         ),
         (
             TimerUpdate {
@@ -640,9 +638,9 @@ fn test_build_update_timer_sql() {
             },
             "UPDATE `db1`.`tbl1` SET SCHED_POLICY_TYPE = %?, SCHED_POLICY_EXPR = %?, VERSION = VERSION + 1 WHERE ID = %?",
             vec![
-                SqlArg::str("INTERVAL"),
-                SqlArg::str("1h"),
-                SqlArg::str(timer_id),
+                SqlArg::from("INTERVAL"),
+                SqlArg::from("1h"),
+                SqlArg::from(timer_id),
             ],
         ),
     ];
@@ -659,7 +657,7 @@ fn test_build_update_timer_sql() {
 fn test_build_delete_timer_sql() {
     let (sql, args) = build_delete_timer_sql("db1", "tbl1", "123");
     assert_eq!("DELETE FROM `db1`.`tbl1` WHERE ID = %?", sql);
-    assert_eq!(vec![SqlArg::str("123")], args);
+    assert_eq!(vec![SqlArg::from("123")], args);
 }
 
 // ---------------------------------------------------------------------------
@@ -689,7 +687,7 @@ impl SqlMatcher {
 }
 
 enum Outcome {
-    Rows(Option<Vec<Row>>),
+    Rows(Option<Vec<Vec<Datum>>>),
     Err(&'static str),
     Panic(&'static str),
 }
@@ -697,7 +695,7 @@ enum Outcome {
 struct Expectation {
     sql: SqlMatcher,
     /// `None` is testify's `mock.Anything` for the argument list.
-    args: Option<Vec<SqlArg>>,
+    args: Option<Vec<SqlArg<'static>>>,
     outcome: Outcome,
 }
 
@@ -718,13 +716,13 @@ impl MockSession {
         self.state.lock().unwrap_or_else(|err| err.into_inner())
     }
 
-    fn expect(&self, sql: SqlMatcher, args: Option<Vec<SqlArg>>, outcome: Outcome) {
+    fn expect(&self, sql: SqlMatcher, args: Option<Vec<SqlArg<'static>>>, outcome: Outcome) {
         self.lock()
             .expectations
             .push_back(Expectation { sql, args, outcome });
     }
 
-    fn expect_exact(&self, sql: &str, args: Vec<SqlArg>, outcome: Outcome) {
+    fn expect_exact(&self, sql: &str, args: Vec<SqlArg<'static>>, outcome: Outcome) {
         self.expect(SqlMatcher::Exact(sql.to_string()), Some(args), outcome);
     }
 
@@ -760,25 +758,6 @@ impl SqlExecutor for MockSession {
         let source = tikv_client::util::request_source_value(ctx).expect("a tagged context");
         assert!(source.internal);
         assert_eq!(source.source_type, "Timer");
-        let args = arguments
-            .iter()
-            .map(|argument| match argument {
-                tidb_sqlescape::SqlArg::Null => SqlArg::Null,
-                tidb_sqlescape::SqlArg::String(value) => {
-                    SqlArg::Str(String::from_utf8_lossy(value).into_owned())
-                }
-                tidb_sqlescape::SqlArg::Bytes(Some(value)) => SqlArg::Bytes(value.to_vec()),
-                tidb_sqlescape::SqlArg::Bytes(None) => SqlArg::Bytes(Vec::new()),
-                tidb_sqlescape::SqlArg::Bool(value) => SqlArg::Bool(*value),
-                tidb_sqlescape::SqlArg::Signed(value) => SqlArg::Int64(*value),
-                tidb_sqlescape::SqlArg::Unsigned(value) => SqlArg::Uint64(*value),
-                tidb_sqlescape::SqlArg::RawJson(value) => {
-                    SqlArg::Json(String::from_utf8_lossy(value).into_owned())
-                }
-                argument => panic!("unexpected timer SQL argument: {argument:?}"),
-            })
-            .collect::<Vec<_>>();
-
         let outcome = {
             let mut state = self.lock();
             let position = state.expectations.iter().position(|expectation| {
@@ -786,11 +765,11 @@ impl SqlExecutor for MockSession {
                     && expectation
                         .args
                         .as_ref()
-                        .is_none_or(|expected| expected.as_slice() == args.as_slice())
+                        .is_none_or(|expected| expected.as_slice() == arguments)
             });
             match position {
                 Some(position) => state.expectations.remove(position).map(|e| e.outcome),
-                None => panic!("unexpected ExecuteInternal call: {sql:?} with {args:?}"),
+                None => panic!("unexpected ExecuteInternal call: {sql:?} with {arguments:?}"),
             }
         };
 
@@ -806,10 +785,6 @@ impl SqlExecutor for MockSession {
                     })),
                     ..tidb_resolve::ResultField::default()
                 })];
-                let rows = rows
-                    .into_iter()
-                    .map(|row| vec![tidb_datatype::Datum::new_string_datum(row.get_string(0))])
-                    .collect();
                 Ok(Some(Box::new(tidb_sqlexec::SimpleRecordSet::new(
                     fields, rows, 32,
                 ))))
@@ -983,8 +958,8 @@ impl tidb_syssession::Pool<dyn SessionContext> for MockSessionPool {
     }
 }
 
-fn tz_row() -> Option<Vec<Row>> {
-    Some(vec![Row::new(vec![Datum::Str("tz1".to_string())])])
+fn tz_row() -> Option<Vec<Vec<Datum>>> {
+    Some(vec![vec![Datum::new_string_datum(b"tz1".to_vec())]])
 }
 
 fn expect_success_init(sctx: &MockSession) {
@@ -997,7 +972,7 @@ fn expect_restore(sctx: &MockSession) {
     sctx.expect_exact("ROLLBACK", Vec::new(), Outcome::Rows(None));
     sctx.expect_exact(
         "SET @@time_zone=%?",
-        vec![SqlArg::str("tz1")],
+        vec![SqlArg::from("tz1")],
         Outcome::Rows(None),
     );
 }
@@ -1200,7 +1175,7 @@ fn test_run_in_txn() {
     );
     se.expect_exact("COMMIT", Vec::new(), Outcome::Rows(None));
     assert!(run_in_txn(se.as_ref(), &mut || {
-        execute_sql(se.as_ref(), "insert into t value(?)", &[SqlArg::Int64(1)])?;
+        execute_sql(se.as_ref(), "insert into t value(?)", &[SqlArg::Signed(1)])?;
         Ok(())
     })
     .is_ok());

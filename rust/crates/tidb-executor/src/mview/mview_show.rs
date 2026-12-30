@@ -29,7 +29,7 @@ use tidb_sqlescape::SqlArg;
 use tidb_terror::MysqlError;
 
 use crate::show::exec::wrong_object;
-use super::mview_refresh::{datum_i64, datum_u64, is_table_not_exists, plain, sys_sql};
+use super::mview_refresh::{is_table_not_exists, plain, sys_sql};
 use super::MvSession;
 
 /// Go master `materializedViewTablePrivs`.
@@ -356,7 +356,7 @@ pub trait MviewShowExec: MvSession {
                     "show materialized view remain logs: refresh info row missing for materialized view {db_name}.{view_name}"
                 )));
             };
-            let Some(last_success_read_tso) = row.first().and_then(datum_u64) else {
+            let Some(last_success_read_tso) = row.first().and_then(Datum::uint_bits) else {
                 return Err(plain(format!(
                     "show materialized view remain logs: last success read tso is null for materialized view {db_name}.{view_name}"
                 )));
@@ -367,12 +367,12 @@ pub trait MviewShowExec: MvSession {
                     sys,
                     "SELECT COUNT(*) FROM %n.%n WHERE _tidb_commit_ts > %?",
                     &[
-                        SqlArg::String(mlog_schema.as_bytes()),
-                        SqlArg::String(mlog.name.original().as_bytes()),
+                        SqlArg::string(mlog_schema.as_bytes()),
+                        SqlArg::string(mlog.name.original().as_bytes()),
                         SqlArg::Unsigned(last_success_read_tso),
                     ],
                 )?;
-                let remain = counted.first().and_then(|row| row.first()).and_then(datum_i64).unwrap_or(0);
+                let remain = counted.first().and_then(|row| row.first()).and_then(Datum::int_bits).unwrap_or(0);
                 out.push(vec![
                     Datum::Int(view.id),
                     string(view_name),
@@ -414,7 +414,7 @@ pub trait MviewShowExec: MvSession {
                     base.name.original()
                 )));
             };
-            let last_purged_tso = row.first().and_then(datum_u64);
+            let last_purged_tso = row.first().and_then(Datum::uint_bits);
             let (public, building) = super::mlog_purge::collect_dependent_mview_ids_for_mlog_purge(sys, &exec_ctx, &base, mlog.id)?;
             let safe_purge_tso = super::mlog_purge::calc_materialized_view_log_safe_purge_tso(
                 sys,
@@ -427,7 +427,7 @@ pub trait MviewShowExec: MvSession {
             )?;
             let mut wait_purge = 0;
             if safe_purge_tso > 0 && last_purged_tso.is_none_or(|last| last < safe_purge_tso) {
-                let names = [SqlArg::String(mlog_schema.as_bytes()), SqlArg::String(mlog.name.original().as_bytes())];
+                let names = [SqlArg::string(mlog_schema.as_bytes()), SqlArg::string(mlog.name.original().as_bytes())];
                 let counted = match last_purged_tso {
                     Some(last) => sys_sql(
                         sys,
@@ -440,7 +440,7 @@ pub trait MviewShowExec: MvSession {
                         &[names[0].clone(), names[1].clone(), SqlArg::Unsigned(safe_purge_tso)],
                     )?,
                 };
-                wait_purge = counted.first().and_then(|row| row.first()).and_then(datum_i64).unwrap_or(0);
+                wait_purge = counted.first().and_then(|row| row.first()).and_then(Datum::int_bits).unwrap_or(0);
             }
             Ok(vec![vec![
                 Datum::Int(mlog.id),
@@ -473,7 +473,7 @@ pub trait MviewShowExec: MvSession {
         });
         let _ = sys_sql(&mut sys, "ROLLBACK", &[]);
         sys.vars_mut().in_mview_maintenance = false;
-        let _ = sys_sql(&mut sys, "SET @@SESSION.tidb_mview_enable = %?", &[SqlArg::String(original.as_bytes())]);
+        let _ = sys_sql(&mut sys, "SET @@SESSION.tidb_mview_enable = %?", &[SqlArg::string(original.as_bytes())]);
         outcome
     }
 }

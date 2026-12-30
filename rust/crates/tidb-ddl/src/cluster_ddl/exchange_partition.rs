@@ -19,6 +19,7 @@
 //! its writes must fit the partition), then, after the optional row
 //! validation, swaps the partition's and the table's physical ids.
 
+use tidb_sqlescape::SqlArg;
 use super::add_index::{reorg_step, action_step, AddIndexReorg, ReorgOutcome};
 use super::add_index::{ReorgResult, ReorgStageRequest};
 use super::executor_alter::{Executor, ExecutorResult};
@@ -528,26 +529,9 @@ pub(super) fn rollingback_exchange_table_partition(
 }
 
 
-/// One `ExecRestrictedSQL` parameter Go appends (`any`).
-enum CheckParam {
-    Text(String),
-    Unsigned(u64),
-    Signed(i64),
-}
-
-impl CheckParam {
-    fn arg(&self) -> tidb_sqlescape::SqlArg<'_> {
-        match self {
-            Self::Text(text) => tidb_sqlescape::SqlArg::String(text.as_bytes()),
-            Self::Unsigned(value) => tidb_sqlescape::SqlArg::Unsigned(*value),
-            Self::Signed(value) => tidb_sqlescape::SqlArg::Signed(*value),
-        }
-    }
-}
-
 /// Go `driver.UnwrapFromSingleQuotes` as a parameter.
-fn unquoted(value: &str) -> CheckParam {
-    CheckParam::Text(tidb_ddl_build::partition::unwrap_from_single_quotes(value))
+fn unquoted(value: &str) -> SqlArg<'static> {
+    SqlArg::from(tidb_ddl_build::partition::unwrap_from_single_quotes(value))
 }
 
 /// Go `TableCommon.WritableConstraint` over `table.LoadCheckConstraint`: the
@@ -602,9 +586,8 @@ pub fn check_exchange_partition_record_validation(
     pool: &dyn tidb_ddl_build::session_pool::DdlSessionPool,
     plan: &ExchangePartitionValidation,
 ) -> Result<(), tidb_terror::MysqlError> {
-    let verify = |sql: &str, params: &[CheckParam]| {
-        let args: Vec<_> = params.iter().map(CheckParam::arg).collect();
-        if pool.exec_restricted_sql_with(&[], sql, &args)?.is_empty() {
+    let verify = |sql: &str, params: &[SqlArg<'_>]| {
+        if pool.exec_restricted_sql_with(&[], sql, params)?.is_empty() {
             Ok(())
         } else {
             Err(tidb_terror::MysqlError::from_terror(
@@ -625,8 +608,8 @@ pub fn check_exchange_partition_record_validation(
 
     let mut buf = String::from("select 1 from %n.%n where ");
     let mut params = vec![
-        CheckParam::Text(plan.standalone_schema.clone()),
-        CheckParam::Text(plan.standalone.name.lowercase().to_owned()),
+        SqlArg::from(plan.standalone_schema.clone()),
+        SqlArg::from(plan.standalone.name.lowercase().to_owned()),
     ];
     let mut check_nt = true;
     match pi.partition_type {
@@ -639,8 +622,8 @@ pub fn check_exchange_partition_record_validation(
                 buf.push_str("ifnull(abs(mod(cast(");
                 buf.push_str(&pi.expr);
                 buf.push_str(" as signed), %?)), 0) != %?");
-                params.push(CheckParam::Unsigned(pi.num));
-                params.push(CheckParam::Signed(index as i64));
+                params.push(SqlArg::Unsigned(pi.num));
+                params.push(SqlArg::Signed(index as i64));
             }
             // Only a bare BIT column goes through the checked conversion to
             // BIGINT, and only BIT(64) holds a value above its maximum.
@@ -654,7 +637,7 @@ pub fn check_exchange_partition_record_validation(
                         buf.push_str(" or ");
                     }
                     buf.push_str("cast(%n as signed) < 0");
-                    params.push(CheckParam::Text(column.name.lowercase().to_owned()));
+                    params.push(SqlArg::from(column.name.lowercase().to_owned()));
                     check_nt = true;
                 }
             }
@@ -718,9 +701,9 @@ pub fn check_exchange_partition_record_validation(
             verify(
                 &sql,
                 &[
-                    CheckParam::Text(plan.partitioned_schema.clone()),
-                    CheckParam::Text(pt.name.lowercase().to_owned()),
-                    CheckParam::Text(plan.partition_name.clone()),
+                    SqlArg::from(plan.partitioned_schema.clone()),
+                    SqlArg::from(pt.name.lowercase().to_owned()),
+                    SqlArg::from(plan.partition_name.clone()),
                 ],
             )?;
         }
@@ -734,7 +717,7 @@ fn build_check_sql_condition_for_range_expr_partition(
     definitions: &[tidb_model::partition::PartitionDefinition],
     index: usize,
     buf: &mut String,
-    params: &mut Vec<CheckParam>,
+    params: &mut Vec<SqlArg<'static>>,
 ) {
     let less_than = |at: usize| {
         definitions[at].less_than.snapshot().first().cloned().unwrap_or_default()
@@ -770,7 +753,7 @@ fn build_check_sql_condition_for_range_columns_partition(
     definitions: &[tidb_model::partition::PartitionDefinition],
     index: usize,
     buf: &mut String,
-    params: &mut Vec<CheckParam>,
+    params: &mut Vec<SqlArg<'static>>,
 ) {
     let has_lower_bound = index > 0;
     let mut need_or = false;
@@ -792,14 +775,14 @@ fn build_check_sql_condition_for_range_columns_partition(
                         buf.push_str(" AND ");
                     }
                     buf.push_str("(%n = %?)");
-                    params.push(CheckParam::Text(columns[j].clone()));
+                    params.push(SqlArg::from(columns[j].clone()));
                     params.push(unquoted(&curr_vals[j]));
                 }
                 buf.push_str(" AND ");
             }
-            params.push(CheckParam::Text(columns[i].clone()));
+            params.push(SqlArg::from(columns[i].clone()));
             params.push(unquoted(&curr_vals[i]));
-            params.push(CheckParam::Text(columns[i].clone()));
+            params.push(SqlArg::from(columns[i].clone()));
             if next_is_max {
                 buf.push_str("(%n <= %? OR %n IS NULL)");
             } else {
@@ -831,7 +814,7 @@ fn build_check_sql_condition_for_range_columns_partition(
                 if j > 0 {
                     buf.push_str(" AND ");
                 }
-                params.push(CheckParam::Text(columns[j].clone()));
+                params.push(SqlArg::from(columns[j].clone()));
                 params.push(unquoted(&curr_vals[j]));
                 buf.push_str("(%n = %?)");
             }
@@ -842,7 +825,7 @@ fn build_check_sql_condition_for_range_columns_partition(
         } else {
             buf.push_str("(%n > %?)");
         }
-        params.push(CheckParam::Text(columns[i].clone()));
+        params.push(SqlArg::from(columns[i].clone()));
         params.push(unquoted(&curr_vals[i]));
         if i > 0 {
             buf.push(')');

@@ -59,12 +59,11 @@ pub mod worker;
 use std::sync::Arc;
 
 use tidb_ast::CiString;
-use tidb_datatype::{CoreTime, Datum, DatumRow as _, Time, TimeType};
+use tidb_datatype::{CoreTime, Time, TimeType};
 use tidb_model::{GoShared, TableInfo};
 use tidb_timer::go_time::GoTime;
 use tidb_timeutil::TimeZone;
 use tidb_ttl::cache::infoschema::TtlInfoSchema;
-use tidb_ttl::session::ResultRow;
 
 pub use job_manager::JobManager;
 
@@ -73,53 +72,6 @@ pub type Error = String;
 
 /// This package's `Result`.
 pub type Result<T> = std::result::Result<T, Error>;
-
-/// One row's datums, as `ExecuteSQL` returns them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Row(pub Vec<Datum>);
-
-impl From<Vec<Datum>> for Row {
-    fn from(datums: Vec<Datum>) -> Self {
-        Self(datums)
-    }
-}
-
-impl ResultRow for Row {
-    fn is_null(&self, col_idx: usize) -> bool {
-        self.0.is_null(col_idx)
-    }
-
-    fn get_int64(&self, col_idx: usize) -> i64 {
-        self.0.get_int64(col_idx)
-    }
-
-    fn get_string(&self, col_idx: usize) -> String {
-        self.0.get_string(col_idx)
-    }
-
-    fn get_bytes(&self, col_idx: usize) -> Vec<u8> {
-        self.0.get_bytes(col_idx).to_vec()
-    }
-
-    fn get_time(&self, col_idx: usize) -> Time {
-        match self.0.get(col_idx) {
-            Some(Datum::Time(value)) => *value,
-            _ => zero_time(),
-        }
-    }
-}
-
-impl Row {
-    /// Go `row.Len()`.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether the row has no columns.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
 
 /// `// boundary:` Go `*variable.SessionVars`, restricted to the fields
 /// `pkg/ttl/ttlworker` reads or writes.
@@ -184,7 +136,6 @@ pub type Store = Option<Arc<dyn tidb_kv::region_map::RegionStore>>;
 /// package's row, store, info-schema and session-variable types.
 pub trait TtlSessionContext:
     tidb_ttl::session::SessionContext<
-        Row = Row,
         Store = Store,
         InfoSchema = InfoSchemaRef,
         SessionVars = dyn SessionVars,
@@ -195,7 +146,6 @@ pub trait TtlSessionContext:
 
 impl<T> TtlSessionContext for T where
     T: tidb_ttl::session::SessionContext<
-            Row = Row,
             Store = Store,
             InfoSchema = InfoSchemaRef,
                 SessionVars = dyn SessionVars,
@@ -209,7 +159,6 @@ impl<T> TtlSessionContext for T where
 pub struct SctxRef(pub Arc<dyn TtlSessionContext>);
 
 impl tidb_ttl::session::SessionContext for SctxRef {
-    type Row = Row;
     type Store = Store;
     type InfoSchema = InfoSchemaRef;
     type SessionVars = dyn SessionVars;
@@ -261,7 +210,6 @@ impl tidb_ttl::session::SessionContext for SctxRef {
 
 /// Go `pkg/ttl/session.Session` with this package's associated types.
 pub type Session = dyn tidb_ttl::session::Session<
-        Row = Row,
         Store = Store,
         InfoSchema = InfoSchemaRef,
         SessionVars = dyn SessionVars,
@@ -282,21 +230,6 @@ pub fn session_now(se: &Session) -> GoTime {
     let seconds = now.unix_nanos.div_euclid(1_000_000_000) as i64;
     let nanos = now.unix_nanos.rem_euclid(1_000_000_000) as i64;
     GoTime::from_unix(seconds, nanos).in_location(&now.location)
-}
-
-/// Go `row.GetTime(i).GoTime(loc)`: a stored wall clock resolved in `loc`.
-pub fn mysql_time_to_go(time: Time, location: &TimeZone) -> GoTime {
-    let core = time.core_time();
-    GoTime::date(
-        core.year(),
-        i32::from(core.month()),
-        i32::from(core.day()),
-        i32::from(core.hour()),
-        i32::from(core.minute()),
-        i32::from(core.second()),
-        i64::from(core.microsecond()) * 1000,
-        location,
-    )
 }
 
 /// The `DATETIME(6)` a Go `time.Time` argument binds as: its wall clock in
@@ -328,11 +261,6 @@ fn zero_time() -> Time {
 /// Go `errors.Wrapf(err, "execute sql: %s", sql)`.
 pub(crate) fn wrap_execute_sql(err: impl std::fmt::Display, sql: &str) -> Error {
     format!("execute sql: {sql}: {err}")
-}
-
-/// A Go `string` argument.
-pub(crate) fn str_arg(value: &str) -> Datum {
-    Datum::new_string_datum(value.as_bytes().to_vec())
 }
 
 /// Shorthand for an integer log field.

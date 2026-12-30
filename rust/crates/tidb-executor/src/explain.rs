@@ -397,11 +397,7 @@ fn process_plan_info_over(
                     rows.iter()
                         .map(|row| {
                             row.iter()
-                                .map(|value| match value {
-                                    Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-                                    Datum::Null => String::new(),
-                                    other => format!("{other:?}"),
-                                })
+                                .map(|value| value.text().unwrap_or_default())
                                 .collect()
                         })
                         .collect(),

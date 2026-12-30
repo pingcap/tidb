@@ -37,39 +37,10 @@ pub fn null_time() -> DateTime<Utc> {
     )
 }
 
-/// One `%?` parameter, owned: what Go passes as `[]any`.
-#[derive(Clone, Debug, PartialEq)]
-pub enum Param {
-    /// Go `nil`.
-    Null,
-    /// Any signed integer, including Go's named `rmpb` enums.
-    Int(i64),
-    /// Any unsigned integer.
-    UInt(u64),
-    /// A string.
-    Str(String),
-    /// A `time.Time`, which is written as its own zone's clock reads;
-    /// [`null_time`] is Go's zero time.
-    Time(NaiveDateTime),
-}
-
-impl Param {
-    /// The escaper's view of this parameter.
-    pub fn as_arg(&self) -> SqlArg<'_> {
-        match self {
-            Self::Null => SqlArg::Null,
-            Self::Int(value) => SqlArg::Signed(*value),
-            Self::UInt(value) => SqlArg::Unsigned(*value),
-            Self::Str(value) => SqlArg::String(value.as_bytes()),
-            Self::Time(value) if *value == null_time().naive_utc() => SqlArg::Time(None),
-            Self::Time(value) => SqlArg::Time(Some(*value)),
-        }
-    }
-}
-
-/// The escaper's view of a parameter list.
-pub fn args(params: &[Param]) -> Vec<SqlArg<'_>> {
-    params.iter().map(Param::as_arg).collect()
+/// A `time.Time` parameter, which is written as its own zone's clock reads;
+/// [`null_time`] is Go's zero time.
+pub(crate) fn time_arg(value: NaiveDateTime) -> SqlArg<'static> {
+    SqlArg::Time((value != null_time().naive_utc()).then_some(value))
 }
 
 /// Go `Record`: one row of `mysql.tidb_runaway_queries`.
@@ -101,7 +72,7 @@ pub struct RecordKey {
 }
 
 /// Go `genRunawayQueriesStmt`.
-pub fn gen_runaway_queries_stmt<'a>(records: impl IntoIterator<Item = &'a Record>) -> (String, Vec<Param>) {
+pub fn gen_runaway_queries_stmt<'a>(records: impl IntoIterator<Item = &'a Record>) -> (String, Vec<SqlArg<'static>>) {
     let mut builder = String::from(
         "INSERT INTO mysql.tidb_runaway_queries (resource_group_name, start_time, match_type, action, sample_sql, sql_digest, plan_digest, tidb_server, rule, repeats) VALUES ",
     );
@@ -112,16 +83,16 @@ pub fn gen_runaway_queries_stmt<'a>(records: impl IntoIterator<Item = &'a Record
         }
         builder.push_str("(%?, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
         params.extend([
-            Param::Str(r.resource_group_name.clone()),
-            Param::Time(r.start_time.naive_local()),
-            Param::Str(r.match_type.clone()),
-            Param::Str(r.action.clone()),
-            Param::Str(r.sample_text.clone()),
-            Param::Str(r.sql_digest.clone()),
-            Param::Str(r.plan_digest.clone()),
-            Param::Str(r.source.clone()),
-            Param::Str(r.exceed_cause.clone()),
-            Param::Int(r.repeats),
+            SqlArg::from(r.resource_group_name.clone()),
+            time_arg(r.start_time.naive_local()),
+            SqlArg::from(r.match_type.clone()),
+            SqlArg::from(r.action.clone()),
+            SqlArg::from(r.sample_text.clone()),
+            SqlArg::from(r.sql_digest.clone()),
+            SqlArg::from(r.plan_digest.clone()),
+            SqlArg::from(r.source.clone()),
+            SqlArg::from(r.exceed_cause.clone()),
+            SqlArg::Signed(r.repeats),
         ]);
     }
     (builder, params)
@@ -189,31 +160,31 @@ impl QuarantineRecord {
         self.action.as_str_name().to_owned()
     }
 
-    fn end_time_param(&self) -> Param {
+    fn end_time_param(&self) -> SqlArg<'static> {
         if self.end_time == null_time() {
-            Param::Null
+            SqlArg::Null
         } else {
-            Param::Time(self.end_time.naive_utc())
+            time_arg(self.end_time.naive_utc())
         }
     }
 
     /// The nine watch columns after `id`, in DDL order.
-    fn watch_params(&self) -> [Param; 9] {
+    fn watch_params(&self) -> [SqlArg<'static>; 9] {
         [
-            Param::Str(self.resource_group_name.clone()),
-            Param::Time(self.start_time.naive_utc()),
+            SqlArg::from(self.resource_group_name.clone()),
+            time_arg(self.start_time.naive_utc()),
             self.end_time_param(),
-            Param::Int(self.watch as i64),
-            Param::Str(self.watch_text.clone()),
-            Param::Str(self.source.clone()),
-            Param::Int(self.action as i64),
-            Param::Str(self.get_switch_group_name().to_owned()),
-            Param::Str(self.exceed_cause.clone()),
+            SqlArg::Signed(self.watch as i64),
+            SqlArg::from(self.watch_text.clone()),
+            SqlArg::from(self.source.clone()),
+            SqlArg::Signed(self.action as i64),
+            SqlArg::from(self.get_switch_group_name().to_owned()),
+            SqlArg::from(self.exceed_cause.clone()),
         ]
     }
 
     /// Go `genInsertionStmt`.
-    pub fn gen_insertion_stmt(&self) -> (String, Vec<Param>) {
+    pub fn gen_insertion_stmt(&self) -> (String, Vec<SqlArg<'static>>) {
         let mut builder = String::new();
         write_insert(&mut builder, RUNAWAY_WATCH_FULL_TABLE_NAME);
         builder.push_str("(null, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
@@ -221,19 +192,19 @@ impl QuarantineRecord {
     }
 
     /// Go `genInsertionDoneStmt`.
-    pub fn gen_insertion_done_stmt(&self) -> (String, Vec<Param>) {
+    pub fn gen_insertion_done_stmt(&self) -> (String, Vec<SqlArg<'static>>) {
         let mut builder = String::new();
         write_insert(&mut builder, RUNAWAY_WATCH_DONE_FULL_TABLE_NAME);
         builder.push_str("(null, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?, %?)");
-        let mut params = vec![Param::Int(self.id)];
+        let mut params = vec![SqlArg::Signed(self.id)];
         params.extend(self.watch_params());
-        params.push(Param::Time(Utc::now().naive_utc()));
+        params.push(time_arg(Utc::now().naive_utc()));
         (builder, params)
     }
 
     /// Go `genDeletionStmt`.
-    pub fn gen_deletion_stmt(&self) -> (String, Vec<Param>) {
-        (format!("delete from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id = %?"), vec![Param::Int(self.id)])
+    pub fn gen_deletion_stmt(&self) -> (String, Vec<SqlArg<'static>>) {
+        (format!("delete from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id = %?"), vec![SqlArg::Signed(self.id)])
     }
 }
 
@@ -246,7 +217,7 @@ fn write_insert(builder: &mut String, table_name: &str) {
 /// Go `genBatchInsertWatchStmt`.
 pub fn gen_batch_insert_watch_stmt<'a>(
     records: impl IntoIterator<Item = &'a QuarantineRecord>,
-) -> (String, Vec<Param>) {
+) -> (String, Vec<SqlArg<'static>>) {
     let mut builder = String::new();
     write_insert(&mut builder, RUNAWAY_WATCH_FULL_TABLE_NAME);
     let mut params = Vec::new();
@@ -261,7 +232,7 @@ pub fn gen_batch_insert_watch_stmt<'a>(
 }
 
 /// Go `genBatchDeleteWatchByIDStmt`.
-pub fn gen_batch_delete_watch_by_id_stmt(ids: impl IntoIterator<Item = i64>) -> (String, Vec<Param>) {
+pub fn gen_batch_delete_watch_by_id_stmt(ids: impl IntoIterator<Item = i64>) -> (String, Vec<SqlArg<'static>>) {
     let mut builder = format!("delete from {RUNAWAY_WATCH_FULL_TABLE_NAME} where id in (");
     let mut params = Vec::new();
     for (index, id) in ids.into_iter().enumerate() {
@@ -269,7 +240,7 @@ pub fn gen_batch_delete_watch_by_id_stmt(ids: impl IntoIterator<Item = i64>) -> 
             builder.push(',');
         }
         builder.push_str("%?");
-        params.push(Param::Int(id));
+        params.push(SqlArg::Signed(id));
     }
     builder.push(')');
     (builder, params)
@@ -410,7 +381,7 @@ impl Manager {
         on_session(self.sys_session_pool.as_ref(), |session| {
             in_transaction(session, |session| {
                 let (sql, params) = record.gen_insertion_stmt();
-                execute_internal(session, &sql, &args(&params))?;
+                execute_internal(session, &sql, &params)?;
                 let mut error = String::new();
                 for retry in 0..MAX_ID_RETRIES {
                     if retry > 0 {
@@ -512,9 +483,9 @@ pub fn handle_runaway_watch_done(pool: &dyn SessionPool, record: &QuarantineReco
     on_session(pool, |session| {
         in_transaction(session, |session| {
             let (sql, params) = record.gen_insertion_done_stmt();
-            execute_internal(session, &sql, &args(&params))?;
+            execute_internal(session, &sql, &params)?;
             let (sql, params) = record.gen_deletion_stmt();
-            execute_internal(session, &sql, &args(&params)).map(drop)
+            execute_internal(session, &sql, &params).map(drop)
         })
     })
 }
@@ -541,7 +512,7 @@ pub(crate) fn on_session<T>(
 ///
 /// # Errors
 /// Whatever the statement reports.
-pub fn exec_rc_restricted_sql(pool: &dyn SessionPool, sql: &str, params: &[Param]) -> Result<Vec<Vec<Datum>>, String> {
+pub fn exec_rc_restricted_sql(pool: &dyn SessionPool, sql: &str, params: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
     on_session(pool, |session| {
         session
             .get_restricted_sql_executor()
@@ -549,7 +520,7 @@ pub fn exec_rc_restricted_sql(pool: &dyn SessionPool, sql: &str, params: &[Param
                 &others_ctx(),
                 &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
                 sql,
-                &args(params),
+                params,
             )
             .map(|(rows, _)| rows)
             .map_err(|error| error.to_string())

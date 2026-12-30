@@ -724,8 +724,8 @@ pub fn check_unhandled_replayer_task_sql(task: &PlanReplayerTaskKey) -> String {
     tidb_sqlescape::must_escape_sql_text(
         "select * from mysql.plan_replayer_status where sql_digest = %? and plan_digest = %? and fail_reason is null",
         &[
-            tidb_sqlescape::SqlArg::String(task.sql_digest.as_bytes()),
-            tidb_sqlescape::SqlArg::String(task.plan_digest.as_bytes()),
+            tidb_sqlescape::SqlArg::string(task.sql_digest.as_bytes()),
+            tidb_sqlescape::SqlArg::string(task.plan_digest.as_bytes()),
         ],
     )
 }
@@ -736,8 +736,8 @@ pub fn check_plan_replayer_task_exists_sql(sql_digest: &str, plan_digest: &str) 
     tidb_sqlescape::must_escape_sql_text(
         "select * from mysql.plan_replayer_task where sql_digest = %? and plan_digest = %?",
         &[
-            tidb_sqlescape::SqlArg::String(sql_digest.as_bytes()),
-            tidb_sqlescape::SqlArg::String(plan_digest.as_bytes()),
+            tidb_sqlescape::SqlArg::string(sql_digest.as_bytes()),
+            tidb_sqlescape::SqlArg::string(plan_digest.as_bytes()),
         ],
     )
 }

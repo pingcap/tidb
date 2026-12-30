@@ -42,7 +42,7 @@ fn local_time(row: &[Datum], idx: usize) -> Result<DateTime<FixedOffset>> {
 pub fn get_one_task(ctx: &tidb_gocontext::Context, mgr: &TaskManager) -> Result<Option<Task>> {
     let rs = mgr.execute_sql_with_new_session(ctx, 
         &format!("select {TASK_COLUMNS} from mysql.tidb_global_task t where state = %? limit 1"),
-        &[SqlArg::String(TASK_STATE_PENDING.to_string().as_bytes())],
+        &[SqlArg::string(TASK_STATE_PENDING.to_string().as_bytes())],
     )?;
     Ok(rs.first().map(|row| row2_task(row)))
 }
@@ -64,7 +64,7 @@ pub fn get_subtasks_from_history_by_task_id(ctx: &tidb_gocontext::Context, mgr: 
     Ok(mgr
         .execute_sql_with_new_session(ctx, 
             &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask_history where task_key = %?"),
-            &[SqlArg::String(key.as_bytes())],
+            &[SqlArg::string(key.as_bytes())],
         )?
         .len())
 }
@@ -77,7 +77,7 @@ pub fn get_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager,
     let key = task_id_to_key(task_id);
     let rs = mgr.execute_sql_with_new_session(ctx, 
         &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask where task_key = %?"),
-        &[SqlArg::String(key.as_bytes())],
+        &[SqlArg::string(key.as_bytes())],
     )?;
     Ok(rs.iter().map(|r| row2_sub_task(r)).collect())
 }
@@ -133,7 +133,7 @@ pub fn get_subtask_nodes(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_
 \t\tselect distinct(exec_id) from mysql.tidb_background_subtask where task_key=%?
 \t\tunion
 \t\tselect distinct(exec_id) from mysql.tidb_background_subtask_history where task_key=%?",
-        &[SqlArg::String(key.as_bytes()), SqlArg::String(key.as_bytes())],
+        &[SqlArg::string(key.as_bytes()), SqlArg::string(key.as_bytes())],
     )?;
     Ok(rs.iter().filter(|r| !matches!(r.first(), None | Some(Datum::Null))).map(|r| r.get_string(0)).collect())
 }
@@ -147,7 +147,7 @@ pub fn update_subtask_exec_id(ctx: &tidb_gocontext::Context, mgr: &TaskManager, 
         "update mysql.tidb_background_subtask
 \t\t set exec_id = %?, state_update_time = unix_timestamp()
 \t\t where id = %?",
-        &[SqlArg::String(tidb_id.as_bytes()), SqlArg::Signed(subtask_id)],
+        &[SqlArg::string(tidb_id.as_bytes()), SqlArg::Signed(subtask_id)],
     )?;
     Ok(())
 }
@@ -169,7 +169,7 @@ pub fn get_tasks_from_history_in_states(ctx: &tidb_gocontext::Context, mgr: &Tas
         return Ok(Vec::new());
     }
     let states: Vec<String> = states.iter().map(ToString::to_string).collect();
-    let args: Vec<SqlArg<'_>> = states.iter().map(|state| SqlArg::String(state.as_bytes())).collect();
+    let args: Vec<SqlArg<'_>> = states.iter().map(|state| SqlArg::string(state.as_bytes())).collect();
     let rs = mgr.execute_sql_with_new_session(ctx, 
         &format!(
             "select {TASK_COLUMNS} from mysql.tidb_global_task_history t where state in ({}%?)",
@@ -189,7 +189,7 @@ pub fn delete_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManag
     mgr.execute_sql_with_new_session(ctx, 
         "delete from mysql.tidb_background_subtask
 \t\twhere task_key = %?",
-        &[SqlArg::String(key.as_bytes())],
+        &[SqlArg::string(key.as_bytes())],
     )?;
     Ok(())
 }
@@ -201,7 +201,7 @@ pub fn delete_subtasks_by_task_id(ctx: &tidb_gocontext::Context, mgr: &TaskManag
 pub fn is_task_cancelling(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) -> Result<bool> {
     let rs = mgr.execute_sql_with_new_session(ctx, 
         "select 1 from mysql.tidb_global_task where id=%? and state = %?",
-        &[SqlArg::Signed(task_id), SqlArg::String(TASK_STATE_CANCELLING.to_string().as_bytes())],
+        &[SqlArg::Signed(task_id), SqlArg::string(TASK_STATE_CANCELLING.to_string().as_bytes())],
     )?;
     Ok(!rs.is_empty())
 }
@@ -209,7 +209,7 @@ pub fn is_task_cancelling(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task
 /// Go `PrintSubtaskInfo`: logs the task's subtasks.
 pub fn print_subtask_info(ctx: &tidb_gocontext::Context, mgr: &TaskManager, task_id: i64) {
     let key = task_id_to_key(task_id);
-    let args = [SqlArg::String(key.as_bytes())];
+    let args = [SqlArg::string(key.as_bytes())];
     let mut rs = mgr
         .execute_sql_with_new_session(ctx, 
             &format!("select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask_history where task_key = %?"),

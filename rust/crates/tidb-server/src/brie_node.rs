@@ -484,7 +484,7 @@ impl tidb_br::glue::Session for BrSession {
     fn get_global_variable(&self, name: &str) -> Result<String> {
         let rows = self.exec(
             "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
-            &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
+            &[tidb_sqlescape::SqlArg::string(name.as_bytes())],
         )?;
         rows.first()
             .map(|row| row.get_string(0))

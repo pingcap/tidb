@@ -47,42 +47,14 @@ use tidb_jemalloc as _;
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
-use tidb_datatype::{CoreTime, Datum, Time, TimeType};
+
 use tidb_sqlkiller::{KillSignal, SqlKiller};
 use tidb_timeutil::TimeZone;
 
 use tidb_ttl::session::{
-    ResultRow, Session, SessionContext, SessionError, TtlSession, TxnMode,
+    Session, SessionContext, SessionError, TtlSession, TxnMode,
 };
 use tidb_ttl_metrics::{new_phase_tracer, PhaseTracer, PhaseTracerExt};
-
-/// A row that is never read: these tests exercise statement flow, not results.
-#[derive(Debug, Clone)]
-struct NoRow;
-
-impl From<Vec<Datum>> for NoRow {
-    fn from(_datums: Vec<Datum>) -> Self {
-        NoRow
-    }
-}
-
-impl ResultRow for NoRow {
-    fn is_null(&self, _col_idx: usize) -> bool {
-        true
-    }
-    fn get_int64(&self, _col_idx: usize) -> i64 {
-        0
-    }
-    fn get_string(&self, _col_idx: usize) -> String {
-        String::new()
-    }
-    fn get_bytes(&self, _col_idx: usize) -> Vec<u8> {
-        Vec::new()
-    }
-    fn get_time(&self, _col_idx: usize) -> Time {
-        Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()
-    }
-}
 
 /// The scripted stand-in for `sessionctx.Context`.
 struct MockContext {
@@ -128,7 +100,6 @@ fn shanghai() -> TimeZone {
 }
 
 impl SessionContext for MockContext {
-    type Row = NoRow;
     type Store = ();
     type InfoSchema = ();
     type SessionVars = SessionHandle;

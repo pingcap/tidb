@@ -119,9 +119,9 @@ impl Handle {
             let sql = tidb_sqlescape::escape_sql_text(
                 WORKLOAD_QUERY_TEMPLATE,
                 &[
-                    SqlArg::String(WorkloadSchema.as_bytes()),
+                    SqlArg::string(WorkloadSchema.as_bytes()),
                     SqlArg::Unsigned(end_snapshot_id),
-                    SqlArg::String(WorkloadSchema.as_bytes()),
+                    SqlArg::string(WorkloadSchema.as_bytes()),
                     SqlArg::Unsigned(start_snapshot_id),
                 ],
             )
@@ -236,10 +236,10 @@ impl Handle {
                     "(%?, %?, %?, %?, %?)",
                     &[
                         SqlArg::Unsigned(version),
-                        SqlArg::String(FEEDBACK_CATEGORY.as_bytes()),
-                        SqlArg::String(TABLE_READ_COST.as_bytes()),
+                        SqlArg::string(FEEDBACK_CATEGORY.as_bytes()),
+                        SqlArg::string(TABLE_READ_COST.as_bytes()),
                         SqlArg::Signed(*table_id),
-                        SqlArg::RawJson(&metric_bytes),
+                        SqlArg::raw_json(&metric_bytes),
                     ],
                 )
                 .unwrap_or_else(|error| panic!("{error}")));
@@ -280,8 +280,8 @@ fn find_closest_snapshot_id_by_time(session: &dyn Session, time: NaiveDateTime) 
     let sql = tidb_sqlescape::escape_sql_text(
         "select SNAPSHOT_ID from %?.%? where BEGIN_TIME > %? and END_TIME != NULL order by (%? - BEGIN_TIME) asc limit 1",
         &[
-            SqlArg::String(WorkloadSchema.as_bytes()),
-            SqlArg::String(HIST_SNAPSHOTS_TABLE.as_bytes()),
+            SqlArg::string(WorkloadSchema.as_bytes()),
+            SqlArg::string(HIST_SNAPSHOTS_TABLE.as_bytes()),
             SqlArg::Time(Some(earliest)),
             SqlArg::Time(Some(time)),
         ],

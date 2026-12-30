@@ -26,7 +26,8 @@ use serde::Deserialize;
 use tidb_datatype::{Datum, SessionTimeZone, Time};
 
 use super::Result;
-use crate::session::ResultRow;
+use tidb_datatype::DatumRow;
+use tidb_sqlescape::SqlArg;
 
 /// Go's unexported `selectFromTTLTask`.
 pub const SELECT_FROM_TTL_TASK: &str = "SELECT LOW_PRIORITY
@@ -56,41 +57,19 @@ pub const INSERT_INTO_TTL_TASK: &str = "INSERT LOW_PRIORITY INTO mysql.tidb_ttl_
 \tcreated_time = %?,
 \tscan_index_id = %?";
 
-/// One element of Go's `[]any` statement-argument slice.
-///
-/// Go passes `any` and lets the executor's `%?` expansion sort out the type.
-/// The variants below are exactly the types these four builders produce.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SqlArg {
-    /// A Go `string` argument.
-    Str(String),
-    /// A Go `int64` argument.
-    Int(i64),
-    /// A Go `[]byte` argument.
-    Bytes(Vec<u8>),
-    /// A Go `time.Time` argument, carried as the datetime it renders to.
-    ///
-    /// `// boundary:` Go's `time.Time`. No Go-instant transcreation is
-    /// reachable from this crate (see the package header), so the caller
-    /// supplies the value the executor would bind.
-    Time(Time),
-    /// A Go `nil` argument.
-    Null,
-}
-
 /// Go `SelectFromTTLTaskWithJobID`.
-pub fn select_from_ttl_task_with_job_id(job_id: &str) -> (String, Vec<SqlArg>) {
+pub fn select_from_ttl_task_with_job_id(job_id: &str) -> (String, Vec<SqlArg<'static>>) {
     (
         format!("{SELECT_FROM_TTL_TASK} WHERE job_id = %?"),
-        vec![SqlArg::Str(job_id.to_owned())],
+        vec![SqlArg::from(job_id.to_owned())],
     )
 }
 
 /// Go `SelectFromTTLTaskWithID`.
-pub fn select_from_ttl_task_with_id(job_id: &str, scan_id: i64) -> (String, Vec<SqlArg>) {
+pub fn select_from_ttl_task_with_id(job_id: &str, scan_id: i64) -> (String, Vec<SqlArg<'static>>) {
     (
         format!("{SELECT_FROM_TTL_TASK} WHERE job_id = %? AND scan_id = %?"),
-        vec![SqlArg::Str(job_id.to_owned()), SqlArg::Int(scan_id)],
+        vec![SqlArg::from(job_id.to_owned()), SqlArg::Signed(scan_id)],
     )
 }
 
@@ -100,13 +79,13 @@ pub fn select_from_ttl_task_with_id(job_id: &str, scan_id: i64) -> (String, Vec<
 /// `hbExpire.Format(time.DateTime)`. With no reachable Go-instant type the
 /// already-rendered `"2006-01-02 15:04:05"` literal is the parameter, which is
 /// exactly the value Go binds.
-pub fn peek_waiting_ttl_task(hb_expire_date_time: &str) -> (String, Vec<SqlArg>) {
+pub fn peek_waiting_ttl_task(hb_expire_date_time: &str) -> (String, Vec<SqlArg<'static>>) {
     (
         format!(
             "{SELECT_FROM_TTL_TASK} WHERE status = 'waiting' \
              OR (owner_hb_time < %? AND status = 'running') ORDER BY created_time ASC"
         ),
-        vec![SqlArg::Str(hb_expire_date_time.to_owned())],
+        vec![SqlArg::from(hb_expire_date_time.to_owned())],
     )
 }
 
@@ -124,7 +103,7 @@ pub fn insert_into_ttl_task(
     scan_range_end: &[Datum],
     expire_time: Time,
     created_time: Time,
-) -> Result<(&'static str, Vec<SqlArg>)> {
+) -> Result<(&'static str, Vec<SqlArg<'static>>)> {
     insert_into_ttl_task_with_scan_index_id(
         time_zone,
         job_id,
@@ -151,7 +130,7 @@ pub fn insert_into_ttl_task_with_scan_index_id(
     expire_time: Time,
     created_time: Time,
     scan_index_id: Option<i64>,
-) -> Result<(&'static str, Vec<SqlArg>)> {
+) -> Result<(&'static str, Vec<SqlArg<'static>>)> {
     let encoded_range_start = tidb_codec::encode_key_in_timezone(time_zone, scan_range_start)
         .map_err(|err| super::error(err.to_string()))?;
     let encoded_range_end = tidb_codec::encode_key_in_timezone(time_zone, scan_range_end)
@@ -159,14 +138,14 @@ pub fn insert_into_ttl_task_with_scan_index_id(
     Ok((
         INSERT_INTO_TTL_TASK,
         vec![
-            SqlArg::Str(job_id.to_owned()),
-            SqlArg::Int(table_id),
-            SqlArg::Int(i64::from(scan_id)),
-            SqlArg::Bytes(encoded_range_start),
-            SqlArg::Bytes(encoded_range_end),
-            SqlArg::Time(expire_time),
-            SqlArg::Time(created_time),
-            scan_index_id.map_or(SqlArg::Null, SqlArg::Int),
+            SqlArg::from(job_id.to_owned()),
+            SqlArg::Signed(table_id),
+            SqlArg::Signed(i64::from(scan_id)),
+            SqlArg::Bytes(Some(encoded_range_start.into())),
+            SqlArg::Bytes(Some(encoded_range_end.into())),
+            SqlArg::Time(expire_time.core_time().naive_datetime().ok()),
+            SqlArg::Time(created_time.core_time().naive_datetime().ok()),
+            scan_index_id.map_or(SqlArg::Null, SqlArg::Signed),
         ],
     ))
 }
@@ -257,7 +236,7 @@ pub struct TTLTask {
 /// parameter, along with the error path `GoTime` can raise, has no counterpart.
 /// Every other branch — the two NULL-guarded range columns, the empty-status
 /// default, and the per-column NULL checks — comes across exactly.
-pub fn row_to_ttl_task<R: ResultRow>(row: &R) -> Result<TTLTask> {
+pub fn row_to_ttl_task(row: &[Datum]) -> Result<TTLTask> {
     let mut task = TTLTask {
         job_id: row.get_string(0),
         table_id: row.get_int64(1),
@@ -270,7 +249,7 @@ pub fn row_to_ttl_task<R: ResultRow>(row: &R) -> Result<TTLTask> {
         // it's still posibble to be empty even this column is not NULL
         if !buf.is_empty() {
             task.scan_range_start = Some(
-                tidb_codec::decode(&buf, buf.len()).map_err(|err| super::error(err.to_string()))?,
+                tidb_codec::decode(buf, buf.len()).map_err(|err| super::error(err.to_string()))?,
             );
         }
     }
@@ -279,7 +258,7 @@ pub fn row_to_ttl_task<R: ResultRow>(row: &R) -> Result<TTLTask> {
         // it's still posibble to be empty even this column is not NULL
         if !buf.is_empty() {
             task.scan_range_end = Some(
-                tidb_codec::decode(&buf, buf.len()).map_err(|err| super::error(err.to_string()))?,
+                tidb_codec::decode(buf, buf.len()).map_err(|err| super::error(err.to_string()))?,
             );
         }
     }

@@ -20,45 +20,17 @@
 //! tests can be ported as integration tests; the doc comment on each names the
 //! Go function it came from.
 
+use tidb_sqlescape::SqlArg;
 use tidb_timer::error::{Result, TimerError};
 use tidb_timer::go_time::{GoTime, SECOND};
 use tidb_timer::store::{Cond, OperatorTp, TimerCond, TimerUpdate};
 use tidb_timer::timer::{EventExtra, ManualRequest, SchedEventStatus, TimerRecord};
 
 
-/// `boundary:` Go's `[]any` SQL argument list, whose elements the upstream
-/// tests compare with `require.Equal` including their dynamic type.
-///
-/// Rust has no `any`, so the closed set of types `sql.go` actually appends is
-/// spelled as an enum. [`SqlArg::Null`] is Go's untyped `nil` (an unset
-/// `WATERMARK`/`EVENT_START`), and [`SqlArg::Json`] is `json.RawMessage`.
-///
-/// Narrowing: Go distinguishes a nil `[]byte` from an empty one, and the tests
-/// assert `[]byte(nil)`. `pkg/timer/api`'s Rust port already stores those
-/// columns as `Vec<u8>`, so both collapse to an empty [`SqlArg::Bytes`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SqlArg {
-    /// Go's untyped `nil`.
-    Null,
-    /// A Go `string`.
-    Str(String),
-    /// A Go `[]byte`.
-    Bytes(Vec<u8>),
-    /// A Go `bool`.
-    Bool(bool),
-    /// A Go `int64`.
-    Int64(i64),
-    /// A Go `uint64`.
-    Uint64(u64),
-    /// A Go `json.RawMessage`.
-    Json(String),
-}
-
-impl SqlArg {
-    /// Convenience for the many `string` arguments.
-    pub fn str(text: impl Into<String>) -> Self {
-        Self::Str(text.into())
-    }
+/// A `[]byte` argument. The records hold Go's nil slice as an empty vector,
+/// and a nil slice is written as NULL.
+fn bytes_arg(value: &[u8]) -> SqlArg<'_> {
+    SqlArg::bytes((!value.is_empty()).then_some(value))
 }
 
 /// Go `indentString`.
@@ -277,16 +249,16 @@ pub fn new_event_ext_obj(extra: &EventExtra) -> Option<EventExtObj> {
 }
 
 /// Go `buildInsertTimerSQL`.
-pub fn build_insert_timer_sql(
+pub fn build_insert_timer_sql<'a>(
     db_name: &str,
     table_name: &str,
-    record: &TimerRecord,
-) -> Result<(String, Vec<SqlArg>)> {
+    record: &'a TimerRecord,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     let (watermark, watermark_format) = if record.spec.watermark.is_zero() {
         (SqlArg::Null, "%?")
     } else {
         (
-            SqlArg::Int64(record.spec.watermark.unix()),
+            SqlArg::Signed(record.spec.watermark.unix()),
             "FROM_UNIXTIME(%?)",
         )
     };
@@ -295,7 +267,7 @@ pub fn build_insert_timer_sql(
         (SqlArg::Null, "%?")
     } else {
         (
-            SqlArg::Int64(record.event_start.unix()),
+            SqlArg::Signed(record.event_start.unix()),
             "FROM_UNIXTIME(%?)",
         )
     };
@@ -337,21 +309,21 @@ VALUES (%?, %?, %?, %?, %?, %?, %?, {watermark_format}, %?, JSON_MERGE_PATCH('{{
     Ok((
         sql,
         vec![
-            SqlArg::str(&record.spec.namespace),
-            SqlArg::str(&record.spec.key),
-            SqlArg::Bytes(record.spec.data.clone()),
-            SqlArg::str(&record.spec.time_zone),
-            SqlArg::str(record.spec.sched_policy_type.as_str()),
-            SqlArg::str(&record.spec.sched_policy_expr),
-            SqlArg::str(&record.spec.hook_class),
+            SqlArg::from(&record.spec.namespace),
+            SqlArg::from(&record.spec.key),
+            bytes_arg(&record.spec.data),
+            SqlArg::from(&record.spec.time_zone),
+            SqlArg::from(record.spec.sched_policy_type.as_str()),
+            SqlArg::from(&record.spec.sched_policy_expr),
+            SqlArg::from(&record.spec.hook_class),
             watermark,
             SqlArg::Bool(record.spec.enable),
-            SqlArg::Json(ext.marshal()),
-            SqlArg::str(&record.event_id),
-            SqlArg::str(event_status.as_str()),
+            SqlArg::RawJson(ext.marshal().into_bytes().into()),
+            SqlArg::from(&record.event_id),
+            SqlArg::from(event_status.as_str().to_owned()),
             event_start,
-            SqlArg::Bytes(record.event_data.clone()),
-            SqlArg::Bytes(record.summary_data.clone()),
+            bytes_arg(&record.event_data),
+            bytes_arg(&record.summary_data),
         ],
     ))
 }
@@ -378,11 +350,11 @@ UPDATE_TIME, \
 VERSION";
 
 /// Go `buildSelectTimerSQL`.
-pub fn build_select_timer_sql(
+pub fn build_select_timer_sql<'a>(
     db_name: &str,
     table_name: &str,
-    cond: Option<&dyn Cond>,
-) -> Result<(String, Vec<SqlArg>)> {
+    cond: Option<&'a dyn Cond>,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     let (criteria, args) = build_cond_criteria(cond, Vec::with_capacity(8))?;
     let sql = format!(
         "SELECT {SELECT_TIMER_COLUMNS} FROM {} WHERE {criteria}",
@@ -397,10 +369,10 @@ pub fn build_select_timer_sql(
 /// `Cond` trait exposes [`Cond::as_timer_cond`]/[`Cond::as_operator`] for the
 /// same purpose, and an implementation answering neither reaches Go's
 /// `unsupported condition type` arm.
-pub fn build_cond_criteria(
-    cond: Option<&dyn Cond>,
-    args: Vec<SqlArg>,
-) -> Result<(String, Vec<SqlArg>)> {
+pub fn build_cond_criteria<'a>(
+    cond: Option<&'a dyn Cond>,
+    args: Vec<SqlArg<'a>>,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     let Some(cond) = cond else {
         return Ok(("1".to_string(), args));
     };
@@ -417,29 +389,29 @@ pub fn build_cond_criteria(
 }
 
 /// Go `buildTimerCondCriteria`.
-pub fn build_timer_cond_criteria(
-    cond: &TimerCond,
-    mut args: Vec<SqlArg>,
-) -> Result<(String, Vec<SqlArg>)> {
+pub fn build_timer_cond_criteria<'a>(
+    cond: &'a TimerCond,
+    mut args: Vec<SqlArg<'a>>,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     let mut items: Vec<&str> = Vec::new();
 
     if let Some(value) = cond.id.get() {
         items.push("ID = %?");
-        args.push(SqlArg::str(value));
+        args.push(SqlArg::from(value));
     }
 
     if let Some(value) = cond.namespace.get() {
         items.push("NAMESPACE = %?");
-        args.push(SqlArg::str(value));
+        args.push(SqlArg::from(value));
     }
 
     if let Some(value) = cond.key.get() {
         if cond.key_prefix {
             items.push("TIMER_KEY LIKE %?");
-            args.push(SqlArg::Str(format!("{value}%")));
+            args.push(SqlArg::from(format!("{value}%")));
         } else {
             items.push("TIMER_KEY = %?");
-            args.push(SqlArg::str(value));
+            args.push(SqlArg::from(value));
         }
     }
 
@@ -449,7 +421,7 @@ pub fn build_timer_cond_criteria(
             write_string_array(&mut encoded, values);
             items.push("JSON_EXTRACT(TIMER_EXT, '$.tags') IS NOT NULL");
             items.push("JSON_CONTAINS((TIMER_EXT->'$.tags'), %?)");
-            args.push(SqlArg::Json(encoded));
+            args.push(SqlArg::RawJson(encoded.into_bytes().into()));
         }
     }
 
@@ -461,10 +433,10 @@ pub fn build_timer_cond_criteria(
 }
 
 /// Go `buildOperatorCriteria`.
-pub fn build_operator_criteria(
-    operator: &tidb_timer::store::Operator,
-    mut args: Vec<SqlArg>,
-) -> Result<(String, Vec<SqlArg>)> {
+pub fn build_operator_criteria<'a>(
+    operator: &'a tidb_timer::store::Operator,
+    mut args: Vec<SqlArg<'a>>,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     if operator.children.is_empty() {
         return Err(TimerError::message("children should not be empty"));
     }
@@ -498,26 +470,26 @@ pub fn build_operator_criteria(
 }
 
 /// Go `buildUpdateTimerSQL`.
-pub fn build_update_timer_sql(
+pub fn build_update_timer_sql<'a>(
     db_name: &str,
     tbl_name: &str,
-    timer_id: &str,
-    update: &TimerUpdate,
-) -> Result<(String, Vec<SqlArg>)> {
+    timer_id: &'a str,
+    update: &'a TimerUpdate,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     let (criteria, mut args) = build_update_criteria(update, Vec::with_capacity(6))?;
     let sql = format!(
         "UPDATE {} SET {criteria} WHERE ID = %?",
         indent_string(db_name, tbl_name),
     );
-    args.push(SqlArg::str(timer_id));
+    args.push(SqlArg::from(timer_id));
     Ok((sql, args))
 }
 
 /// Go `buildUpdateCriteria`.
-pub fn build_update_criteria(
-    update: &TimerUpdate,
-    mut args: Vec<SqlArg>,
-) -> Result<(String, Vec<SqlArg>)> {
+pub fn build_update_criteria<'a>(
+    update: &'a TimerUpdate,
+    mut args: Vec<SqlArg<'a>>,
+) -> Result<(String, Vec<SqlArg<'a>>)> {
     let mut update_fields: Vec<String> = Vec::new();
 
     if let Some(value) = update.enable.get() {
@@ -559,32 +531,32 @@ pub fn build_update_criteria(
 
     if let Some(value) = update.time_zone.get() {
         update_fields.push("TIMEZONE = %?".to_string());
-        args.push(SqlArg::str(value));
+        args.push(SqlArg::from(value));
     }
 
     if let Some(value) = update.sched_policy_type.get() {
         update_fields.push("SCHED_POLICY_TYPE = %?".to_string());
-        args.push(SqlArg::str(value.as_str()));
+        args.push(SqlArg::from(value.as_str()));
     }
 
     if let Some(value) = update.sched_policy_expr.get() {
         update_fields.push("SCHED_POLICY_EXPR = %?".to_string());
-        args.push(SqlArg::str(value));
+        args.push(SqlArg::from(value));
     }
 
     if let Some(value) = update.event_status.get() {
         update_fields.push("EVENT_STATUS = %?".to_string());
-        args.push(SqlArg::str(value.as_str()));
+        args.push(SqlArg::from(value.as_str()));
     }
 
     if let Some(value) = update.event_id.get() {
         update_fields.push("EVENT_ID = %?".to_string());
-        args.push(SqlArg::str(value));
+        args.push(SqlArg::from(value));
     }
 
     if let Some(value) = update.event_data.get() {
         update_fields.push("EVENT_DATA = %?".to_string());
-        args.push(SqlArg::Bytes(value.clone()));
+        args.push(bytes_arg(&value));
     }
 
     if let Some(value) = update.event_start.get() {
@@ -592,7 +564,7 @@ pub fn build_update_criteria(
             update_fields.push("EVENT_START = NULL".to_string());
         } else {
             update_fields.push("EVENT_START = FROM_UNIXTIME(%?)".to_string());
-            args.push(SqlArg::Int64(value.unix()));
+            args.push(SqlArg::Signed(value.unix()));
         }
     }
 
@@ -601,13 +573,13 @@ pub fn build_update_criteria(
             update_fields.push("WATERMARK = NULL".to_string());
         } else {
             update_fields.push("WATERMARK = FROM_UNIXTIME(%?)".to_string());
-            args.push(SqlArg::Int64(value.unix()));
+            args.push(SqlArg::Signed(value.unix()));
         }
     }
 
     if let Some(value) = update.summary_data.get() {
         update_fields.push("SUMMARY_DATA = %?".to_string());
-        args.push(SqlArg::Bytes(value.clone()));
+        args.push(bytes_arg(&value));
     }
 
     if !ext_fields.is_empty() {
@@ -623,7 +595,7 @@ pub fn build_update_criteria(
         }
         encoded.push('}');
         update_fields.push("TIMER_EXT = JSON_MERGE_PATCH(TIMER_EXT, %?)".to_string());
-        args.push(SqlArg::Json(encoded));
+        args.push(SqlArg::RawJson(encoded.into_bytes().into()));
     }
 
     update_fields.push("VERSION = VERSION + 1".to_string());
@@ -631,16 +603,16 @@ pub fn build_update_criteria(
 }
 
 /// Go `buildDeleteTimerSQL`.
-pub fn build_delete_timer_sql(
+pub fn build_delete_timer_sql<'a>(
     db_name: &str,
     tbl_name: &str,
-    timer_id: &str,
-) -> (String, Vec<SqlArg>) {
+    timer_id: &'a str,
+) -> (String, Vec<SqlArg<'a>>) {
     (
         format!(
             "DELETE FROM {} WHERE ID = %?",
             indent_string(db_name, tbl_name)
         ),
-        vec![SqlArg::str(timer_id)],
+        vec![SqlArg::from(timer_id)],
     )
 }

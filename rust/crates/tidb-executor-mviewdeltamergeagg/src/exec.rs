@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use tidb_chunk::chunk::Chunk;
 use tidb_chunk::column::Column;
-use tidb_datatype::{Datum, FieldType};
+use tidb_datatype::FieldType;
 use tidb_driver_error::ExecError;
 use tidb_executor_internal_exec::Executor;
 use tidb_expr::expression::{ConstLevel, Expression};
@@ -289,19 +289,7 @@ fn is_first_agg_count_all_rows(agg_func: &AggFuncDesc) -> bool {
 
 /// Go `aggFuncForErr`: `StringWithCtx(EmptyParamValues, RedactLogDisable)`.
 fn agg_func_for_err(agg_func: &AggFuncDesc) -> String {
-    let arg = |expr: &Expression| match expr {
-        Expression::Column(column) => format!("Column#{}", column.unique_id),
-        Expression::Constant(constant) => match &constant.value {
-            Datum::Null => "<nil>".to_owned(),
-            Datum::Int(v) => v.to_string(),
-            Datum::UInt(v) => v.to_string(),
-            other => format!("{other:?}"),
-        },
-        other => format!("{other:?}"),
-    };
-    let distinct = if agg_func.has_distinct { "distinct " } else { "" };
-    let args: Vec<String> = agg_func.base.args.iter().map(arg).collect();
-    format!("{}({distinct}{})", agg_func.base.name, args.join(", "))
+    agg_func.string_with_ctx(&|arg| tidb_expr::scalar_function::string_with_ctx(arg, &tidb_exprctx::NoColumns).unwrap_or_default())
 }
 
 /// Go `isMinMaxAgg`.

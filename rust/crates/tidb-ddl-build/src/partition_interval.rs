@@ -458,11 +458,7 @@ pub fn get_partition_interval_from_table(
     }
     let steps = (end - start) as i64;
     let eval_int = |text: String| -> Option<i64> {
-        match eval(&parse(&text).ok()?, ctx).ok()? {
-            Datum::Int(value) => Some(value),
-            Datum::UInt(value) => i64::try_from(value).ok(),
-            _ => None,
-        }
+        eval(&parse(&text).ok()?, ctx).ok()?.int_bits()
     };
     let (step, unit, first_expr, last_expr) = if is_int {
         let step = eval_int(format!("(({last}) - ({first})) DIV {steps}"))?;

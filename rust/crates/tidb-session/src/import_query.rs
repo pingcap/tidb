@@ -267,24 +267,7 @@ impl Session {
 /// Whether a table of `node` is read `AS OF` a time (Go
 /// `staleReadProcessor.OnSelectTable`'s stale read).
 fn has_stale_read(node: &tidb_ast::QueryStmt) -> bool {
-    struct Finder {
-        found: bool,
-    }
-    impl tidb_ast::Visitor for Finder {
-        fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            if node.downcast_ref::<tidb_ast::TableRef>().is_some_and(|table| table.as_of.is_some()) {
-                self.found = true;
-            }
-            self.found
-        }
-        fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
-            !self.found
-        }
-    }
-    let mut node = node.clone();
-    let mut finder = Finder { found: false };
-    tidb_ast::Visitable::accept(&mut node, &mut finder);
-    finder.found
+    tidb_ast::any_node(node, |node| node.downcast_ref::<tidb_ast::TableRef>().is_some_and(|table| table.as_of.is_some()))
 }
 
 /// Go `CaptureQuerySource`'s loop body for a related table: memory schema

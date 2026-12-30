@@ -25,7 +25,7 @@ use tidb_dxf::{
 use tidb_dxf_execute::SubtaskSummary;
 
 use crate::converter::{get_json_string, row2_basic_sub_task};
-use crate::task_table::{sql_args, Arg};
+use tidb_sqlescape::SqlArg;
 use crate::{exec_sql, row2_sub_task, task_id_to_key, Result, StorageError, TaskManager, BASIC_SUBTASK_COLUMNS, SUBTASK_COLUMNS};
 
 /// Go's subtask error: an `errors.Normalize` read back from its JSON.
@@ -41,8 +41,8 @@ fn unmarshal_subtask_error(err_bytes: &[u8], null: bool) -> Result<Option<Subtas
     Ok(Some(std::sync::Arc::new(std_err)))
 }
 
-fn subtask_state_args(states: &[SubtaskState]) -> Vec<Arg> {
-    states.iter().map(|state| Arg::Str(state.to_string())).collect()
+fn subtask_state_args(states: &[SubtaskState]) -> Vec<SqlArg<'static>> {
+    states.iter().map(|state| SqlArg::from(state.to_string())).collect()
 }
 
 fn holders(n: usize) -> String {
@@ -61,7 +61,7 @@ impl TaskManager {
         step: Step,
         states: &[SubtaskState],
     ) -> Result<Vec<Subtask>> {
-        let mut args = vec![Arg::Str(exec_id.to_owned()), Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0)];
+        let mut args = vec![SqlArg::from(exec_id), SqlArg::from(task_id_to_key(task_id)), SqlArg::Signed(step.0)];
         args.extend(subtask_state_args(states));
         let rows = self.execute_sql_with_new_session(ctx, 
             &format!(
@@ -70,7 +70,7 @@ impl TaskManager {
 		and state in ({})",
                 holders(states.len())
             ),
-            &sql_args(&args),
+            &args,
         )?;
         Ok(rows.iter().map(|row| row2_sub_task(row)).collect())
     }
@@ -86,7 +86,7 @@ impl TaskManager {
         step: Step,
         states: &[SubtaskState],
     ) -> Result<Option<Subtask>> {
-        let mut args = vec![Arg::Str(tidb_id.to_owned()), Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0)];
+        let mut args = vec![SqlArg::from(tidb_id), SqlArg::from(task_id_to_key(task_id)), SqlArg::Signed(step.0)];
         args.extend(subtask_state_args(states));
         let rows = self.execute_sql_with_new_session(ctx, 
             &format!(
@@ -95,7 +95,7 @@ impl TaskManager {
 		and state in ({}) limit 1",
                 holders(states.len())
             ),
-            &sql_args(&args),
+            &args,
         )?;
         Ok(rows.first().map(|row| row2_sub_task(row)))
     }
@@ -106,9 +106,9 @@ impl TaskManager {
     /// The session or the statement failed.
     pub fn get_active_subtasks(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<SubtaskBase>> {
         let args = [
-            Arg::Str(task_id_to_key(task_id)),
-            Arg::Str(SUBTASK_STATE_PENDING.to_string()),
-            Arg::Str(SUBTASK_STATE_RUNNING.to_string()),
+            SqlArg::from(task_id_to_key(task_id)),
+            SqlArg::from(SUBTASK_STATE_PENDING.to_string()),
+            SqlArg::from(SUBTASK_STATE_RUNNING.to_string()),
         ];
         let rows = self.execute_sql_with_new_session(ctx, 
             &format!(
@@ -116,7 +116,7 @@ impl TaskManager {
 		select {BASIC_SUBTASK_COLUMNS} from mysql.tidb_background_subtask
 		where task_key = %? and state in (%?, %?)"
             ),
-            &sql_args(&args),
+            &args,
         )?;
         Ok(rows.iter().map(|row| row2_basic_sub_task(row)).collect())
     }
@@ -131,13 +131,13 @@ impl TaskManager {
         step: Step,
         state: &SubtaskState,
     ) -> Result<Vec<Subtask>> {
-        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Str(state.to_string()), Arg::Int(step.0)];
+        let args = [SqlArg::from(task_id_to_key(task_id)), SqlArg::from(state.to_string()), SqlArg::Signed(step.0)];
         let rows = self.execute_sql_with_new_session(ctx, 
             &format!(
                 "select {SUBTASK_COLUMNS} from mysql.tidb_background_subtask
 		where task_key = %? and state = %? and step = %?"
             ),
-            &sql_args(&args),
+            &args,
         )?;
         Ok(rows.iter().map(|row| row2_sub_task(row)).collect())
     }
@@ -148,11 +148,11 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed, or a summary is not Go's JSON.
     pub fn get_all_subtask_summary_by_step(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<Vec<SubtaskSummary>> {
-        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0)];
+        let args = [SqlArg::from(task_id_to_key(task_id)), SqlArg::Signed(step.0)];
         let rows = self.execute_sql_with_new_session(ctx, 
             "select summary from mysql.tidb_background_subtask
 		where task_key = %? and step = %?",
-            &sql_args(&args),
+            &args,
         )?;
         rows.iter()
             .map(|row| {
@@ -168,7 +168,7 @@ impl TaskManager {
     /// The session or the statement failed.
     pub fn get_subtask_row_count(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<i64> {
         let key = task_id_to_key(task_id);
-        let args = [Arg::Str(key.clone()), Arg::Int(step.0), Arg::Str(key), Arg::Int(step.0)];
+        let args = [SqlArg::from(key.clone()), SqlArg::Signed(step.0), SqlArg::from(key), SqlArg::Signed(step.0)];
         let rows = self.execute_sql_with_new_session(ctx, 
             "select
     	cast(sum(json_extract(summary, '$.row_count')) as signed) as row_count
@@ -177,7 +177,7 @@ impl TaskManager {
 			union all
 			select summary from mysql.tidb_background_subtask_history where task_key = %? and step = %?
 		) as combined",
-            &sql_args(&args),
+            &args,
         )?;
         Ok(rows.first().map_or(0, |row| row.get_int64(0)))
     }
@@ -188,10 +188,10 @@ impl TaskManager {
     /// The session or the statement failed.
     pub fn update_subtask_summary(&self, ctx: &tidb_gocontext::Context, subtask_id: i64, summary: &SubtaskSummary) -> Result<()> {
         let summary_bytes = serde_json::to_string(summary).map_err(|error| StorageError::Other(error.to_string()))?;
-        let args = [Arg::Str(summary_bytes), Arg::Int(subtask_id)];
+        let args = [SqlArg::from(summary_bytes), SqlArg::Signed(subtask_id)];
         self.execute_sql_with_new_session(ctx, 
             "update mysql.tidb_background_subtask set summary = %? where id = %?",
-            &sql_args(&args),
+            &args,
         )
         .map(drop)
     }
@@ -201,14 +201,14 @@ impl TaskManager {
     /// # Errors
     /// The session or the statement failed.
     pub fn get_subtask_cnt_group_by_states(&self, ctx: &tidb_gocontext::Context, task_id: i64, step: Step) -> Result<HashMap<SubtaskState, i64>> {
-        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0)];
+        let args = [SqlArg::from(task_id_to_key(task_id)), SqlArg::Signed(step.0)];
         let rows = self.execute_sql_with_new_session(ctx, 
             "
 		select state, count(*)
 		from mysql.tidb_background_subtask
 		where task_key = %? and step = %?
 		group by state",
-            &sql_args(&args),
+            &args,
         )?;
         Ok(rows
             .iter()
@@ -227,12 +227,12 @@ impl TaskManager {
         task_id: i64,
         step: Step,
     ) -> Result<(HashMap<SubtaskState, i64>, Vec<SubtaskError>)> {
-        let args = [Arg::Str(task_id_to_key(task_id)), Arg::Int(step.0)];
+        let args = [SqlArg::from(task_id_to_key(task_id)), SqlArg::Signed(step.0)];
         let rows = self.execute_sql_with_new_session(ctx, 
             "select state, error
 			from mysql.tidb_background_subtask
 			where task_key = %? and step = %?",
-            &sql_args(&args),
+            &args,
         )?;
         let mut cnt_by_states: HashMap<SubtaskState, i64> = HashMap::with_capacity(rows.len());
         let mut errors = Vec::new();
@@ -256,14 +256,14 @@ impl TaskManager {
     /// JSON.
     pub fn get_subtask_errors(&self, ctx: &tidb_gocontext::Context, task_id: i64) -> Result<Vec<Option<SubtaskError>>> {
         let args = [
-            Arg::Str(task_id_to_key(task_id)),
-            Arg::Str(SUBTASK_STATE_FAILED.to_string()),
-            Arg::Str(SUBTASK_STATE_CANCELED.to_string()),
+            SqlArg::from(task_id_to_key(task_id)),
+            SqlArg::from(SUBTASK_STATE_FAILED.to_string()),
+            SqlArg::from(SUBTASK_STATE_CANCELED.to_string()),
         ];
         let rows = self.execute_sql_with_new_session(ctx, 
             "select error from mysql.tidb_background_subtask
              where task_key = %? AND state in (%?, %?)",
-            &sql_args(&args),
+            &args,
         )?;
         rows.iter()
             .map(|row| unmarshal_subtask_error(row.get_bytes(0), row.is_null(0)))
@@ -282,9 +282,9 @@ impl TaskManager {
         self.with_new_txn(ctx, &mut |se| {
             for subtask in subtasks {
                 let args = [
-                    Arg::Str(subtask.exec_id.clone()),
-                    Arg::Int(subtask.id),
-                    Arg::Str(subtask.state.to_string()),
+                    SqlArg::from(subtask.exec_id.clone()),
+                    SqlArg::Signed(subtask.id),
+                    SqlArg::from(subtask.state.to_string()),
                 ];
                 exec_sql(ctx,
                     se,
@@ -292,7 +292,7 @@ impl TaskManager {
 				update mysql.tidb_background_subtask
 				set exec_id = %?
 				where id = %? and state = %?",
-                    &sql_args(&args),
+                    &args,
                 )?;
             }
             Ok(())

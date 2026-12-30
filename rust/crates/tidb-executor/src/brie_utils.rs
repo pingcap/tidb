@@ -44,11 +44,7 @@ fn show_restored_create_database(vars: &StmtContext, db: &DBInfo, br_comment: &s
         true,
         vars.sql_mode().ansi_quotes,
     );
-    let text = match &rows[0][1] {
-        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-        _ => String::new(),
-    };
-    format!("{br_comment}{text}")
+    format!("{br_comment}{}", rows[0][1].get_string())
 }
 
 /// Go `BRIECreateDatabase`: `CreateSchemaWithInfo` with `OnExistError`, a
@@ -259,10 +255,7 @@ pub fn construct_result_of_show_create_placement_policy(policy: &PolicyInfo) -> 
         .map(|s| s.read().to_clause())
         .unwrap_or_default();
     let rows = crate::show::create_placement_policy::rows(policy.name.original(), policy.name.original(), &settings);
-    match &rows[0][1] {
-        tidb_datatype::Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-        _ => String::new(),
-    }
+    rows[0][1].get_string().into_owned()
 }
 
 /// Go `tidbGlueSession.CreatePlacementPolicy`: duplicated policies are

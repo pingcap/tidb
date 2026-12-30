@@ -3567,7 +3567,7 @@ impl TiDBTableValues {
                 session,
                 tidb_kv::INTERNAL_TXN_SYS_VAR,
                 "SELECT VARIABLE_VALUE FROM mysql.tidb WHERE VARIABLE_NAME=%?",
-                &[tidb_sqlescape::SqlArg::String(name.as_bytes())],
+                &[tidb_sqlescape::SqlArg::string(name.as_bytes())],
             )
         })?;
         tidb_domain::sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
@@ -3590,9 +3590,9 @@ impl TiDBTableValues {
                     &[],
                     "REPLACE INTO mysql.tidb (variable_name, variable_value, comment) VALUES (%?, %?, %?)",
                     &[
-                        tidb_sqlescape::SqlArg::String(name.as_bytes()),
-                        tidb_sqlescape::SqlArg::String(value.as_bytes()),
-                        tidb_sqlescape::SqlArg::String(comment.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(name.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(value.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(comment.as_bytes()),
                     ],
                 )
                 .map(drop)

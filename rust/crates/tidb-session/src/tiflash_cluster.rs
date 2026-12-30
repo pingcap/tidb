@@ -80,10 +80,7 @@ impl TiFlashClusterInfo for SessionTiFlashCluster {
                 &mut warnings,
             );
             for row in rows {
-                let text = |index: usize| match row.get(index) {
-                    Some(tidb_datatype::Datum::Bytes(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
-                    _ => None,
-                };
+                let text = |index: usize| row.get(index).and_then(tidb_datatype::Datum::text);
                 if text(4).as_deref() != Some("cpu-logical-cores") {
                     continue;
                 }

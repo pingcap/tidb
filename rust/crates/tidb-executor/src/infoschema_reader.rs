@@ -1209,11 +1209,7 @@ pub fn ddl_jobs_rows(
     let mut rows = Vec::new();
     for job in jobs {
         let job_rows = crate::ddl_jobs::ddl_job_rows(job, false, catalog, tz);
-        let names = |cell: &Datum| match cell {
-            Datum::Bytes(bytes) => String::from_utf8_lossy(bytes).go_to_lower(),
-            _ => String::new(),
-        };
-        let (schema, table) = (names(&job_rows[0][1]), names(&job_rows[0][2]));
+        let (schema, table) = (job_rows[0][1].get_string().go_to_lower(), job_rows[0][2].get_string().go_to_lower());
         if !visibility.allows(&schema, &table, PrivMask::Any) {
             continue;
         }
@@ -1990,7 +1986,7 @@ fn go_sprint_json(value: &serde_json::Value) -> String {
 /// sent to TiFlash. TiFlash's parser does not know MySQL's `\Z` for ASCII SUB
 /// (0x1a) and reads it as a `Z`, so that escape is written `\x1a`.
 fn escape_tiflash_string_literal(value: &str) -> String {
-    let escaped = tidb_sqlescape::must_escape_sql_text("%?", &[tidb_sqlescape::SqlArg::String(value.as_bytes())]);
+    let escaped = tidb_sqlescape::must_escape_sql_text("%?", &[tidb_sqlescape::SqlArg::string(value.as_bytes())]);
     if !value.contains('\x1a') {
         return escaped;
     }

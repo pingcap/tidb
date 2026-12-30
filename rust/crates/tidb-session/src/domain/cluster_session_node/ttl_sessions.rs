@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use tidb_timeutil::TimeZone;
-use tidb_ttl_ttlworker::{InfoSchemaRef, Row, SessionVars, Store, TtlSessionContext};
+use tidb_ttl_ttlworker::{InfoSchemaRef, SessionVars, Store, TtlSessionContext};
 
 use super::sessions::{ClusterStatsSessionContext, ClusterStatsSessionState, ClusterStatsSqlExecutor};
 use super::Domain;
@@ -151,7 +151,6 @@ impl tidb_ttl_ttlworker::InfoSchema for CatalogInfoSchema {
 
 /// Go `%?` arguments as `ExecuteInternal` binds them.
 impl tidb_ttl::session::SessionContext for TtlClusterSessionContext {
-    type Row = Row;
     type Store = Store;
     type InfoSchema = InfoSchemaRef;
     type SessionVars = dyn SessionVars;

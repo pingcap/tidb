@@ -430,15 +430,6 @@ mod tests {
         }
     }
 
-    fn datum_i64(d: &Datum) -> i64 {
-        // Go `Datum.GetInt64` reads the raw integer word for both int and
-        // uint kinds.
-        match d {
-            Datum::Int(v) => *v,
-            Datum::UInt(v) => *v as i64,
-            other => panic!("expected integer datum, got {other:?}"),
-        }
-    }
 
     /// Go `killSessIfNeeded` while the victim still runs the statement it was
     /// killed in: it waits for it, and neither picks a victim again nor
@@ -492,9 +483,9 @@ mod tests {
 
         let check_result = |datums: &[Datum], i: i64| {
             assert_eq!(datum_str(&datums[1]), "SessionKill");
-            assert_eq!(datum_i64(&datums[2]), i);
-            assert_eq!(datum_i64(&datums[3]), 2 * i);
-            assert_eq!(datum_i64(&datums[4]), i);
+            assert_eq!(datums[2].get_int64(), i);
+            assert_eq!(datums[3].get_int64(), 2 * i);
+            assert_eq!(datums[4].get_int64(), i);
             assert_eq!(datum_str(&datums[7]), (4 * i).to_string());
             assert_eq!(datum_str(&datums[8]), (2 * i).to_string());
             assert_eq!(datum_str(&datums[9]), (3 * i).to_string());

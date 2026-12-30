@@ -96,12 +96,12 @@ fn build_compare_materialized_view_select_sql(schema: &str, table: &str, visible
     };
     let mut columns = Vec::with_capacity(visible.len());
     for column in visible {
-        columns.push(escape("%n", &[SqlArg::String(column.name.original().as_bytes())])?);
+        columns.push(escape("%n", &[SqlArg::string(column.name.original().as_bytes())])?);
     }
     Ok(format!(
         "SELECT {} FROM {}",
         columns.join(", "),
-        escape("%n.%n", &[SqlArg::String(schema.as_bytes()), SqlArg::String(table.as_bytes())])?
+        escape("%n.%n", &[SqlArg::string(schema.as_bytes()), SqlArg::string(table.as_bytes())])?
     ))
 }
 
@@ -116,7 +116,7 @@ fn resolve_compare_materialized_view_output_writer_batch_bytes() -> usize {
 /// the same value of the output column's type.
 fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
     let quoted = |bytes: &[u8]| {
-        tidb_sqlescape::escape_sql_text("%?", &[SqlArg::String(bytes)]).map_err(|error| plain(error.to_string()))
+        tidb_sqlescape::escape_sql_text("%?", &[SqlArg::string(bytes)]).map_err(|error| plain(error.to_string()))
     };
     Ok(match datum {
         Datum::Null => "NULL".to_owned(),
@@ -125,7 +125,7 @@ fn datum_sql_literal(datum: &Datum) -> Result<String, DriverError> {
         Datum::Real(value) | Datum::Float32(value) => format!("{value:?}"),
         Datum::Decimal(value) => value.to_string(),
         Datum::String(value) => quoted(value.bytes())?,
-        Datum::Bytes(value) => tidb_sqlescape::escape_sql_text("%?", &[SqlArg::Bytes(Some(value))])
+        Datum::Bytes(value) => tidb_sqlescape::escape_sql_text("%?", &[SqlArg::bytes(Some(value))])
             .map_err(|error| plain(error.to_string()))?,
         Datum::BinaryLiteral(value) | Datum::Bit(value) => {
             format!("x'{}'", tidb_goruntime::go_hex::encode_to_string(&value.as_bytes()))
@@ -165,7 +165,7 @@ impl<S: MvSession> CompareOutputWriter<S> {
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/executor/beforeCompareOutputWriteTxn", &mut ());
         let prefix = tidb_sqlescape::escape_sql_text(
             "INSERT INTO %n.%n VALUES ",
-            &[SqlArg::String(self.schema.as_bytes()), SqlArg::String(self.table.as_bytes())],
+            &[SqlArg::string(self.schema.as_bytes()), SqlArg::string(self.table.as_bytes())],
         )
         .map_err(|error| plain(error.to_string()))?;
         let rows = std::mem::take(&mut self.pending);
@@ -221,7 +221,7 @@ fn warn_output_cleanup(schema: &str, table: &str, error: &DriverError) {
 /// Go master `cleanupCompareMaterializedViewOutputTable`.
 fn drop_compare_materialized_view_output_table<S: MvSession>(ddl: &mut S, schema: &str, table: &str) {
     if let Err(error) =
-        sys_sql(ddl, "DROP TABLE IF EXISTS %n.%n", &[SqlArg::String(schema.as_bytes()), SqlArg::String(table.as_bytes())])
+        sys_sql(ddl, "DROP TABLE IF EXISTS %n.%n", &[SqlArg::string(schema.as_bytes()), SqlArg::string(table.as_bytes())])
     {
         warn_output_cleanup(schema, table, &error);
     }
@@ -463,7 +463,7 @@ pub trait MviewCompareExec: MvSession {
     fn open_compare_materialized_view_snapshot_session(&self, snapshot_ts: u64) -> Result<Self, DriverError> {
         let mut sys = self.open_refresh_system_session()?;
         let snapshot = if snapshot_ts == 0 { String::new() } else { snapshot_ts.to_string() };
-        sys_sql(&mut sys, "SET @@tidb_snapshot = %?", &[SqlArg::String(snapshot.as_bytes())])?;
+        sys_sql(&mut sys, "SET @@tidb_snapshot = %?", &[SqlArg::string(snapshot.as_bytes())])?;
         Ok(sys)
     }
 

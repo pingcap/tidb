@@ -41,11 +41,7 @@ pub fn read_refresh_source_ids<E>(exec: &mut ExecSql<'_, E>, mview_id: i64) -> R
     )?;
     Ok(rows
         .iter()
-        .filter_map(|row| match row.first() {
-            Some(Datum::Int(id)) => Some(*id),
-            Some(Datum::UInt(id)) => i64::try_from(*id).ok(),
-            _ => None,
-        })
+        .filter_map(|row| row.first().and_then(Datum::int_bits))
         .collect())
 }
 

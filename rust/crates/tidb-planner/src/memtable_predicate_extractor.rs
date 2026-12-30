@@ -1599,12 +1599,10 @@ impl SlowQueryExtractor {
         // Go `coder.DecodeOne(handle.EncodedCol(0), 0, Datetime)`: a time key
         // column is its packed form under the uint flag.
         let (_, datum) = tidb_codec::decode_one(encoded).map_err(|error| format!("{error:?}"))?;
-        let packed = match datum {
-            tidb_datatype::Datum::UInt(packed) => packed,
-            tidb_datatype::Datum::Int(packed) => packed as u64,
-            tidb_datatype::Datum::Null => return Ok(0),
-            other => return Err(format!("invalid slow query time handle {other:?}")),
-        };
+        if datum.is_null() {
+            return Ok(0);
+        }
+        let packed = datum.uint_bits().ok_or_else(|| format!("invalid slow query time handle {datum:?}"))?;
         let time = tidb_datatype::Time::from_packed_uint(packed, tidb_datatype::TimeType::DateTime, 6)
             .map_err(|error| format!("{error:?}"))?;
         let Ok(datetime) = time.core_time().naive_datetime() else {

@@ -94,19 +94,7 @@ pub enum StatementReadShape {
 /// operation's terms', a CTE's or a subquery's.
 #[must_use]
 pub fn has_lock_clause(stmt: &tidb_ast::Stmt) -> bool {
-    struct Finder(bool);
-    impl tidb_ast::VisitorRef for Finder {
-        fn enter(&mut self, node: &dyn std::any::Any) -> bool {
-            self.0 = self.0 || node.is::<tidb_ast::SelectLock>();
-            self.0
-        }
-        fn leave(&mut self, _node: &dyn std::any::Any) -> bool {
-            true
-        }
-    }
-    let mut finder = Finder(false);
-    tidb_ast::Visitable::accept_ref(stmt, &mut finder);
-    finder.0
+    tidb_ast::any_node(stmt, |node| node.is::<tidb_ast::SelectLock>())
 }
 
 /// The shape of a query with or without a locking clause. Go

@@ -214,7 +214,7 @@ impl<C: SessionContext + ?Sized + 'static> GlobalVarCache<C> {
     fn get_tidb_table_value(&self, name: &str) -> Result<String, String> {
         let rows = self.query(
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?",
-            &[SqlArg::from("mysql"), SqlArg::from("tidb"), SqlArg::String(name.as_bytes())],
+            &[SqlArg::from("mysql"), SqlArg::from("tidb"), SqlArg::string(name.as_bytes())],
         )?;
         sysvar_cache::tidb_table_value(name, &rows).map_err(|error| error.to_string())
     }

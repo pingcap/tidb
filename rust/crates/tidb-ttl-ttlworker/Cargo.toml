@@ -38,6 +38,7 @@ tidb-vardef = { path = "../tidb-vardef" }
 tidb-codec = { path = "../tidb-codec" }
 tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
+tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-intest = { path = "../tidb-intest" }
 tidb-domain-serverinfo = { path = "../tidb-domain-serverinfo" }
 tidb-extworkload = { path = "../tidb-extworkload" }

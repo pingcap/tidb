@@ -65,8 +65,8 @@ impl WlCacheWorker {
             WHERE category = %? AND type = %?
             ORDER BY version DESC LIMIT 1",
                 &[
-                    SqlArg::String(FEEDBACK_CATEGORY.as_bytes()),
-                    SqlArg::String(TABLE_READ_COST.as_bytes()),
+                    SqlArg::string(FEEDBACK_CATEGORY.as_bytes()),
+                    SqlArg::string(TABLE_READ_COST.as_bytes()),
                 ],
             ) {
                 Ok(rows) => rows,
@@ -100,8 +100,8 @@ impl WlCacheWorker {
                 "SELECT table_id, value FROM mysql.tidb_workload_values
             WHERE category = %? AND type = %? AND version = %?",
                 &[
-                    SqlArg::String(FEEDBACK_CATEGORY.as_bytes()),
-                    SqlArg::String(TABLE_READ_COST.as_bytes()),
+                    SqlArg::string(FEEDBACK_CATEGORY.as_bytes()),
+                    SqlArg::string(TABLE_READ_COST.as_bytes()),
                     SqlArg::Unsigned(latest_version_in_storage),
                 ],
             ) {

@@ -66,12 +66,13 @@ use tidb_ttl::cache::table::{
 };
 use tidb_ttl::cache::task::{
     insert_into_ttl_task, peek_waiting_ttl_task, row_to_ttl_task, select_from_ttl_task_with_id,
-    select_from_ttl_task_with_job_id, SqlArg, TTLTaskState, TaskStatus, SELECT_FROM_TTL_TASK,
+    select_from_ttl_task_with_job_id, TTLTaskState, TaskStatus, SELECT_FROM_TTL_TASK,
 };
 use tidb_ttl::cache::ttlstatus::{
     row_to_table_status, select_from_ttl_table_status_with_id, JobStatus,
 };
-use tidb_ttl::session::{ResultRow, TtlSession};
+use tidb_sqlescape::SqlArg;
+use tidb_ttl::session::TtlSession;
 use tidb_kv::Key;
 
 // -------------------------------------------------------------------------
@@ -1330,53 +1331,11 @@ fn test_validate_key_prefix() {
 // task_test.go / ttlstatus_test.go
 // -------------------------------------------------------------------------
 
-/// A scripted result row.
-struct MockRow {
-    cells: Vec<Option<Cell>>,
-}
-
-enum Cell {
-    Int(i64),
-    Text(String),
-    Bytes(Vec<u8>),
-    Datetime(Time),
-}
-
 fn datetime(text: &str) -> Time {
     // A fixed, valid datetime; the exact instant is irrelevant to these
     // assertions, only that the column round-trips as a `Time`.
     let _ = text;
     Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()
-}
-
-impl ResultRow for MockRow {
-    fn is_null(&self, col_idx: usize) -> bool {
-        self.cells.get(col_idx).is_none_or(Option::is_none)
-    }
-    fn get_int64(&self, col_idx: usize) -> i64 {
-        match &self.cells[col_idx] {
-            Some(Cell::Int(v)) => *v,
-            other => panic!("column {col_idx} is not an int: {}", other.is_some()),
-        }
-    }
-    fn get_string(&self, col_idx: usize) -> String {
-        match &self.cells[col_idx] {
-            Some(Cell::Text(v)) => v.clone(),
-            _ => panic!("column {col_idx} is not text"),
-        }
-    }
-    fn get_bytes(&self, col_idx: usize) -> Vec<u8> {
-        match &self.cells[col_idx] {
-            Some(Cell::Bytes(v)) => v.clone(),
-            _ => panic!("column {col_idx} is not bytes"),
-        }
-    }
-    fn get_time(&self, col_idx: usize) -> Time {
-        match &self.cells[col_idx] {
-            Some(Cell::Datetime(v)) => *v,
-            _ => panic!("column {col_idx} is not a datetime"),
-        }
-    }
 }
 
 /// Go `TestRowToTTLTask`'s decoding half.
@@ -1388,24 +1347,22 @@ fn test_row_to_ttl_task() {
     let now = datetime("2026-01-01 00:00:00");
 
     // Go's first assertion: NULL scan ranges.
-    let row = MockRow {
-        cells: vec![
-            Some(Cell::Text("test-job".to_owned())),
-            Some(Cell::Int(1)),
-            Some(Cell::Int(1)),
-            None,
-            None,
-            Some(Cell::Datetime(now)),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(Cell::Datetime(now)),
-            None,
-        ],
-    };
+    let row = vec![
+        Datum::new_string_datum(b"test-job".to_vec()),
+        Datum::new_int(1),
+        Datum::new_int(1),
+        Datum::Null,
+        Datum::Null,
+        Datum::new_time(now),
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::new_time(now),
+        Datum::Null,
+    ];
     let task = row_to_ttl_task(&row).unwrap();
     assert_eq!(task.job_id, "test-job");
     assert_eq!(task.table_id, 1);
@@ -1420,25 +1377,23 @@ fn test_row_to_ttl_task() {
     // then decoded back into their original datums.
     let range_start = encode_key(&[Datum::new_int(1)]).expect("an int datum is always encodable");
     let range_end = encode_key(&[Datum::new_int(2)]).expect("an int datum is always encodable");
-    let row = MockRow {
-        cells: vec![
-            Some(Cell::Text("test-job".to_owned())),
-            Some(Cell::Int(1)),
-            Some(Cell::Int(1)),
-            Some(Cell::Bytes(range_start.clone())),
-            Some(Cell::Bytes(range_end.clone())),
-            Some(Cell::Datetime(now)),
-            Some(Cell::Text("owner".to_owned())),
-            Some(Cell::Text("addr".to_owned())),
-            Some(Cell::Datetime(now)),
-            // An empty status column defaults to "waiting".
-            Some(Cell::Text(String::new())),
-            Some(Cell::Datetime(now)),
-            Some(Cell::Text("{\"total_rows\":3}".to_owned())),
-            Some(Cell::Datetime(now)),
-            None,
-        ],
-    };
+    let row = vec![
+        Datum::new_string_datum(b"test-job".to_vec()),
+        Datum::new_int(1),
+        Datum::new_int(1),
+        Datum::new_bytes_datum(range_start.clone()),
+        Datum::new_bytes_datum(range_end.clone()),
+        Datum::new_time(now),
+        Datum::new_string_datum(b"owner".to_vec()),
+        Datum::new_string_datum(b"addr".to_vec()),
+        Datum::new_time(now),
+        // An empty status column defaults to "waiting".
+        Datum::new_string_datum(Vec::new()),
+        Datum::new_time(now),
+        Datum::new_string_datum(b"{\"total_rows\":3}".to_vec()),
+        Datum::new_time(now),
+        Datum::Null,
+    ];
     let task = row_to_ttl_task(&row).unwrap();
     assert_eq!(task.scan_range_start, Some(vec![Datum::new_int(1)]));
     assert_eq!(task.scan_range_end, Some(vec![Datum::new_int(2)]));
@@ -1454,24 +1409,22 @@ fn test_row_to_ttl_task() {
     );
 
     // A non-NULL but empty range column stays unset, as Go's comment notes.
-    let row = MockRow {
-        cells: vec![
-            Some(Cell::Text("j".to_owned())),
-            Some(Cell::Int(1)),
-            Some(Cell::Int(1)),
-            Some(Cell::Bytes(Vec::new())),
-            Some(Cell::Bytes(Vec::new())),
-            Some(Cell::Datetime(now)),
-            None,
-            None,
-            None,
-            Some(Cell::Text("running".to_owned())),
-            None,
-            None,
-            Some(Cell::Datetime(now)),
-            None,
-        ],
-    };
+    let row = vec![
+        Datum::new_string_datum(b"j".to_vec()),
+        Datum::new_int(1),
+        Datum::new_int(1),
+        Datum::new_bytes_datum(Vec::new()),
+        Datum::new_bytes_datum(Vec::new()),
+        Datum::new_time(now),
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::new_string_datum(b"running".to_vec()),
+        Datum::Null,
+        Datum::Null,
+        Datum::new_time(now),
+        Datum::Null,
+    ];
     let task = row_to_ttl_task(&row).unwrap();
     assert!(task.scan_range_start.is_none());
     assert!(task.scan_range_end.is_none());
@@ -1479,9 +1432,9 @@ fn test_row_to_ttl_task() {
     assert_eq!(task.scan_index_id, None);
 
     // Go master c5c97d97a64: `scan_index_id` is read back.
-    let mut cells = row.cells;
-    cells[13] = Some(Cell::Int(42));
-    let task = row_to_ttl_task(&MockRow { cells }).unwrap();
+    let mut row = row;
+    row[13] = Datum::new_int(42);
+    let task = row_to_ttl_task(&row).unwrap();
     assert_eq!(task.scan_index_id, Some(42));
 }
 
@@ -1490,23 +1443,21 @@ fn test_row_to_ttl_task() {
 #[test]
 fn test_row_to_ttl_task_rejects_invalid_state_json() {
     let now = datetime("2026-01-01 00:00:00");
-    let row = MockRow {
-        cells: vec![
-            Some(Cell::Text("j".to_owned())),
-            Some(Cell::Int(1)),
-            Some(Cell::Int(1)),
-            None,
-            None,
-            Some(Cell::Datetime(now)),
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(Cell::Text("{not-json".to_owned())),
-            Some(Cell::Datetime(now)),
-        ],
-    };
+    let row = vec![
+        Datum::new_string_datum(b"j".to_vec()),
+        Datum::new_int(1),
+        Datum::new_int(1),
+        Datum::Null,
+        Datum::Null,
+        Datum::new_time(now),
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::Null,
+        Datum::new_string_datum(b"{not-json".to_vec()),
+        Datum::new_time(now),
+    ];
     assert!(row_to_ttl_task(&row).is_err());
 }
 
@@ -1515,15 +1466,15 @@ fn test_row_to_ttl_task_rejects_invalid_state_json() {
 #[test]
 fn test_row_to_table_status() {
     let now = datetime("2026-01-01 00:00:00");
-    let mut cells: Vec<Option<Cell>> = (0..17).map(|_| None).collect();
-    cells[0] = Some(Cell::Int(1));
-    cells[1] = Some(Cell::Int(2));
-    cells[2] = Some(Cell::Text("test str".to_owned()));
-    cells[3] = Some(Cell::Text("test job id".to_owned()));
-    cells[4] = Some(Cell::Datetime(now));
-    cells[7] = Some(Cell::Text("summary".to_owned()));
-    cells[15] = Some(Cell::Text(String::new()));
-    let row = MockRow { cells };
+    let mut cells = vec![Datum::Null; 17];
+    cells[0] = Datum::new_int(1);
+    cells[1] = Datum::new_int(2);
+    cells[2] = Datum::new_string_datum(b"test str".to_vec());
+    cells[3] = Datum::new_string_datum(b"test job id".to_vec());
+    cells[4] = Datum::new_time(now);
+    cells[7] = Datum::new_string_datum(b"summary".to_vec());
+    cells[15] = Datum::new_string_datum(Vec::new());
+    let row = cells;
 
     let status = row_to_table_status(&row).unwrap();
     assert_eq!(status.table_id, 1);
@@ -1546,7 +1497,7 @@ fn test_row_to_table_status() {
 fn test_ttl_task_statements() {
     let (sql, args) = select_from_ttl_task_with_job_id("test-job");
     assert_eq!(sql, format!("{SELECT_FROM_TTL_TASK} WHERE job_id = %?"));
-    assert_eq!(args, vec![SqlArg::Str("test-job".to_owned())]);
+    assert_eq!(args, vec![SqlArg::from("test-job")]);
 
     let (sql, args) = select_from_ttl_task_with_id("test-job", 7);
     assert_eq!(
@@ -1555,7 +1506,7 @@ fn test_ttl_task_statements() {
     );
     assert_eq!(
         args,
-        vec![SqlArg::Str("test-job".to_owned()), SqlArg::Int(7)]
+        vec![SqlArg::from("test-job"), SqlArg::Signed(7)]
     );
 
     let (sql, args) = peek_waiting_ttl_task("2026-01-01 00:00:00");
@@ -1566,7 +1517,7 @@ fn test_ttl_task_statements() {
         " WHERE status = 'waiting' OR (owner_hb_time < %? AND status = 'running') ORDER BY created_time ASC"
     );
     assert!(sql.starts_with(SELECT_FROM_TTL_TASK));
-    assert_eq!(args, vec![SqlArg::Str("2026-01-01 00:00:00".to_owned())]);
+    assert_eq!(args, vec![SqlArg::from("2026-01-01 00:00:00")]);
 
     assert!(SELECT_FROM_TTL_TASK.starts_with("SELECT LOW_PRIORITY\n\tjob_id,"));
     assert!(SELECT_FROM_TTL_TASK.ends_with("\tcreated_time,\n\tscan_index_id FROM mysql.tidb_ttl_task"));
@@ -1589,13 +1540,13 @@ fn test_ttl_task_statements() {
     assert_eq!(
         args,
         vec![
-            SqlArg::Str("test-job".to_owned()),
-            SqlArg::Int(1),
-            SqlArg::Int(7),
-            SqlArg::Bytes(encode_key(&range_start).unwrap()),
-            SqlArg::Bytes(encode_key(&range_end).unwrap()),
-            SqlArg::Time(now),
-            SqlArg::Time(now),
+            SqlArg::from("test-job"),
+            SqlArg::Signed(1),
+            SqlArg::Signed(7),
+            SqlArg::Bytes(Some(encode_key(&range_start).unwrap().into())),
+            SqlArg::Bytes(Some(encode_key(&range_end).unwrap().into())),
+            SqlArg::Time(now.core_time().naive_datetime().ok()),
+            SqlArg::Time(now.core_time().naive_datetime().ok()),
             SqlArg::Null,
         ]
     );
@@ -1744,7 +1695,6 @@ impl GlobalTimeZoneContext {
 }
 
 impl tidb_ttl::session::SessionContext for GlobalTimeZoneContext {
-    type Row = NoRow;
     type Store = ();
     type InfoSchema = ();
     type SessionVars = ();
@@ -1816,33 +1766,6 @@ impl tidb_sqlexec::SqlExecutor for GlobalTimeZoneContext {
         _statement: &tidb_ast::Stmt,
     ) -> tidb_sqlexec::Result<Option<Box<dyn tidb_sqlexec::RecordSet>>> {
         Ok(None)
-    }
-}
-
-/// A `chunk.Row` this fixture never reads.
-struct NoRow;
-
-impl From<Vec<Datum>> for NoRow {
-    fn from(_datums: Vec<Datum>) -> Self {
-        NoRow
-    }
-}
-
-impl ResultRow for NoRow {
-    fn is_null(&self, _col_idx: usize) -> bool {
-        true
-    }
-    fn get_int64(&self, _col_idx: usize) -> i64 {
-        0
-    }
-    fn get_string(&self, _col_idx: usize) -> String {
-        String::new()
-    }
-    fn get_bytes(&self, _col_idx: usize) -> Vec<u8> {
-        Vec::new()
-    }
-    fn get_time(&self, _col_idx: usize) -> Time {
-        Time::new(CoreTime::default(), TimeType::DateTime, 0).unwrap()
     }
 }
 

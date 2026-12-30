@@ -330,11 +330,7 @@ impl tidb_executor::admin::AdminExec for Session {
         self.set_session_sys_var(TIDB_OPT_USE_INVISIBLE_INDEXES, origin)?;
         let rows = rows?;
         // Go `rows[0].GetInt64(0)`.
-        Ok(match rows.first().and_then(|row| row.first()) {
-            Some(tidb_datatype::Datum::Int(count)) => *count,
-            Some(tidb_datatype::Datum::UInt(count)) => *count as i64,
-            _ => 0,
-        })
+        Ok(rows.first().and_then(|row| row.first()).map_or(0, tidb_datatype::Datum::get_int64))
     }
 
     /// Go `executeFlush`'s `NotifyUpdateAllUsersPrivilege`: the domain

@@ -412,6 +412,8 @@ class GoCopyAudit(unittest.TestCase):
             ("a", "unsupported_ddl", "MysqlError::from_terror(&tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL.gen_with_stack(text))"),
             ("a", "Datum::get_string", "match row.get(0) { Some(Datum::String(it)) => String::from_utf8_lossy(it.bytes()).into_owned(), _ => none() }"),
             ("a", "Datum::to_bytes_ref", "match it { Datum::Int(it) => it.to_string(), Datum::UInt(it) => it.to_string(), _ => none() }"),
+            ("a", "Datum::int_bits", "match row.first() { Some(Datum::Int(it)) => Some(*it), Some(Datum::UInt(it)) => Some(*it as i64), _ => None }"),
+            ("a", "SqlArg", "match self { Self::Text(it) => tidb_sqlescape::SqlArg::string(it.as_bytes()), Self::Id(it) => tidb_sqlescape::SqlArg::Signed(*it) }"),
             ("a", "with_truncate_level", "flags.with_ignore_truncate_err(level == Level::Ignore).with_truncate_as_warning(level == Level::Warn)"),
         )
         self.assertEqual([helper for _, helper, _ in by_hand], [helper for helper, *_ in audit.HAND])

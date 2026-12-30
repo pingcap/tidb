@@ -302,9 +302,9 @@ fn query_analyze_status_since(
         &[std::sync::Arc::new(tidb_sqlexec::exec_option_use_cur_session)],
         "SELECT state FROM mysql.analyze_jobs WHERE table_schema = %? AND table_name = %? AND start_time >= %?",
         &[
-            tidb_sqlescape::SqlArg::String(db_name.as_bytes()),
-            tidb_sqlescape::SqlArg::String(tbl_name.as_bytes()),
-            tidb_sqlescape::SqlArg::String(start_time_str.as_bytes()),
+            tidb_sqlescape::SqlArg::string(db_name.as_bytes()),
+            tidb_sqlescape::SqlArg::string(tbl_name.as_bytes()),
+            tidb_sqlescape::SqlArg::string(start_time_str.as_bytes()),
         ],
     );
     let _ = sess_ctx.set_time_zone(&original_time_zone);

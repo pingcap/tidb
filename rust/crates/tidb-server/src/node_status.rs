@@ -16,6 +16,7 @@
 //! service and the HTTP GLOBAL settings, assembled from what the domain's
 //! session factory supplies.
 
+use tidb_datatype::DatumRow as _;
 use tidb_session::domain::cluster_session_node::DomainSessionSettings as _;
 use std::sync::Arc;
 
@@ -139,7 +140,7 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             sql.push_str(&conditions.join(" AND "));
         }
         let args: Vec<tidb_sqlescape::SqlArg<'_>> =
-            params.iter().map(|param| tidb_sqlescape::SqlArg::String(param.as_bytes())).collect();
+            params.iter().map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes())).collect();
         let rows = factory
             .advanced_sys_session_pool()
             .with_session(|session| {
@@ -150,26 +151,17 @@ pub(crate) fn schema_storage(factory: &Arc<Domain>) -> crate::http_status::Schem
             })
             .map_err(|error| error.to_string())?;
         // Go `chunk.Row.GetString` / `GetInt64`, which read NULL as empty.
-        let text = |datum: Option<&tidb_datatype::Datum>| match datum {
-            Some(tidb_datatype::Datum::Null) | None => String::new(),
-            Some(datum) => datum.sql_string().unwrap_or_default(),
-        };
-        let int = |datum: Option<&tidb_datatype::Datum>| match datum {
-            Some(tidb_datatype::Datum::Int(value)) => *value,
-            Some(tidb_datatype::Datum::UInt(value)) => *value as i64,
-            _ => 0,
-        };
         let messages: Vec<SchemaTableStorage> = rows
             .iter()
             .map(|row| SchemaTableStorage {
-                table_schema: text(row.first()),
-                table_name: text(row.get(1)),
-                table_rows: int(row.get(2)),
-                avg_row_length: int(row.get(3)),
-                data_length: int(row.get(4)),
-                max_data_length: int(row.get(5)),
-                index_length: int(row.get(6)),
-                data_free: int(row.get(7)),
+                table_schema: row.get_string(0),
+                table_name: row.get_string(1),
+                table_rows: row.get_int64(2),
+                avg_row_length: row.get_int64(3),
+                data_length: row.get_int64(4),
+                max_data_length: row.get_int64(5),
+                index_length: row.get_int64(6),
+                data_free: row.get_int64(7),
             })
             .collect();
         if is_single {

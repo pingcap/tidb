@@ -15,7 +15,7 @@
 
 //! Go `chunk.Row`'s getters, for a row of an internal statement's result.
 
-use crate::Datum;
+use crate::{CoreTime, Datum, Time, TimeType};
 
 /// Getters over a row of datums, named as a chunk row's: each answers its
 /// zero value for a NULL cell, and for a cell the row does not have.
@@ -32,6 +32,8 @@ pub trait DatumRow {
     fn get_bytes(&self, index: usize) -> &[u8];
     /// Go `Row.GetString`, and `GetEnum(index).String()` of an ENUM cell.
     fn get_string(&self, index: usize) -> String;
+    /// Go `Row.GetTime`: NULL is the zero time.
+    fn get_time(&self, index: usize) -> Time;
 }
 
 impl DatumRow for [Datum] {
@@ -57,6 +59,13 @@ impl DatumRow for [Datum] {
 
     fn get_string(&self, index: usize) -> String {
         String::from_utf8_lossy(self.get_bytes(index)).into_owned()
+    }
+
+    fn get_time(&self, index: usize) -> Time {
+        match self.get(index) {
+            Some(Datum::Time(value)) => *value,
+            _ => Time::new(CoreTime::from_raw(0), TimeType::DateTime, 0).expect("the zero time is valid"),
+        }
     }
 }
 

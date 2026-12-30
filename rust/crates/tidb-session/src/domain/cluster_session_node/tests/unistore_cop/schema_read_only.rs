@@ -818,7 +818,8 @@ fn test_schema_read_only_queued_ddl() {
 /// transaction, which `TIDB_TRX` hides from users.
 #[test]
 fn test_schema_read_only_internal_ttl_transaction() {
-    use tidb_ttl::session::{ResultRow as _, Session as _};
+    use tidb_datatype::DatumRow as _;
+    use tidb_ttl::session::Session as _;
     let _fp = enable_read_only_ddl();
     let (stack, _users) = cop_backed_stack();
     let factory = &stack.factory;

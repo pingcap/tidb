@@ -800,7 +800,7 @@ fn async_notify_event(
         .map_err(|error| DdlPlanError::Encode(error.to_string()))
         .and_then(|event| {
             use tidb_sqlescape::SqlArg;
-            let args = [SqlArg::Signed(job.id), SqlArg::Signed(sub_job_id), SqlArg::Bytes(Some(&event))];
+            let args = [SqlArg::Signed(job.id), SqlArg::Signed(sub_job_id), SqlArg::bytes(Some(&event))];
             txn.execute(tidb_ddl_notifier::TABLE_STORE_INSERT, "ddl_notifier", &args)
                 .map_err(DdlPlanError::from_mysql_error)
         })

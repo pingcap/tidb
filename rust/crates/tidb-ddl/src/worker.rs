@@ -3379,8 +3379,8 @@ mod schema_sync_tests {
                     &[],
                     "UPDATE HIGH_PRIORITY mysql.global_variables SET variable_value = %? WHERE variable_name = %?",
                     &[
-                        tidb_sqlescape::SqlArg::String(limit.as_bytes()),
-                        tidb_sqlescape::SqlArg::String(b"tidb_ddl_error_count_limit"),
+                        tidb_sqlescape::SqlArg::string(limit.as_bytes()),
+                        tidb_sqlescape::SqlArg::string(b"tidb_ddl_error_count_limit"),
                     ],
                 ) {
                     Ok(_) => break,

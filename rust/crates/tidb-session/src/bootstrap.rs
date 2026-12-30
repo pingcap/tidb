@@ -137,7 +137,7 @@ pub(crate) fn execute_internal(
 /// second).
 pub fn check_bootstrapped(s: &mut dyn UpgradeSession) -> Result<bool, String> {
     //  Check if system db exists.
-    if let Err(error) = execute_internal(s, "USE %n", &[SqlArg::String(b"mysql")]) {
+    if let Err(error) = execute_internal(s, "USE %n", &[SqlArg::string(b"mysql")]) {
         if error.code != tidb_mysql::errors::errcode::ErrBadDB {
             return Err(format!("check bootstrap error: {}", error.error_string()));
         }
@@ -206,7 +206,7 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
 			Super_priv,Create_tmp_table_priv,Lock_tables_priv,Execute_priv,Create_view_priv,Show_view_priv,Operate_view_priv,Create_routine_priv,Alter_routine_priv,Index_priv,Create_user_priv,Event_priv,Repl_slave_priv,Repl_client_priv,Trigger_priv,Create_role_priv,Drop_role_priv,Account_locked,
 		    Shutdown_priv,Reload_priv,FILE_priv,Config_priv,Create_Tablespace_Priv,User_attributes,Token_issuer) VALUES
 		("localhost", "root", %?, "auth_socket", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "Y", "N", "Y", "Y", "Y", "Y", "Y", null, "")"#,
-            &[SqlArg::String(user.name.as_bytes())],
+            &[SqlArg::string(user.name.as_bytes())],
         )?;
     } else {
         must_execute(
@@ -241,20 +241,20 @@ pub fn do_dml_works(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap flag. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(BOOTSTRAPPED_VAR.as_bytes()),
-            SqlArg::String(VAR_TRUE.as_bytes()),
-            SqlArg::String(VAR_TRUE.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(BOOTSTRAPPED_VAR.as_bytes()),
+            SqlArg::string(VAR_TRUE.as_bytes()),
+            SqlArg::string(VAR_TRUE.as_bytes()),
         ],
     )?;
     must_execute(
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES(%?, %?, "Bootstrap version. Do not delete.")"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_SERVER_VERSION_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_SERVER_VERSION_VAR.as_bytes()),
             SqlArg::Signed(CURRENT_BOOTSTRAP_VERSION),
         ],
     )?;
@@ -293,9 +293,9 @@ pub(crate) fn get_tidb_var(
         s,
         "SELECT HIGH_PRIORITY VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME= %?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(name.as_bytes()),
         ],
     )?;
     let Some(row) = rows.first() else {
@@ -338,9 +338,9 @@ pub(crate) fn init_global_variable_if_not_exists(
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(name.as_bytes()),
         ],
     )
     .map_err(|error| error.error_string())?;
@@ -352,9 +352,9 @@ pub(crate) fn init_global_variable_if_not_exists(
         s,
         "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(name.as_bytes()),
             val,
         ],
     )
@@ -368,12 +368,12 @@ pub(crate) fn write_oom_action(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_DEF_OOM_ACTION.as_bytes()),
-            SqlArg::String(log.as_bytes()),
-            SqlArg::String(comment.as_bytes()),
-            SqlArg::String(log.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_DEF_OOM_ACTION.as_bytes()),
+            SqlArg::string(log.as_bytes()),
+            SqlArg::string(comment.as_bytes()),
+            SqlArg::string(log.as_bytes()),
         ],
     )
 }
@@ -386,9 +386,9 @@ pub(crate) fn update_bootstrap_ver(s: &mut dyn UpgradeSession) -> UpgradeResult 
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB bootstrap version.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_SERVER_VERSION_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_SERVER_VERSION_VAR.as_bytes()),
             SqlArg::Signed(CURRENT_BOOTSTRAP_VERSION),
             SqlArg::Signed(CURRENT_BOOTSTRAP_VERSION),
         ],

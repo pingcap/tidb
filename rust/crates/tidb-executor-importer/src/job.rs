@@ -264,10 +264,10 @@ pub fn get_active_job_cnt(
         conn,
         sql,
         &[
-            SqlArg::String(JOB_STATUS_PENDING.as_bytes()),
-            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
-            SqlArg::String(table_schema.as_bytes()),
-            SqlArg::String(table_name.as_bytes()),
+            SqlArg::string(JOB_STATUS_PENDING.as_bytes()),
+            SqlArg::string(JOB_STATUS_RUNNING.as_bytes()),
+            SqlArg::string(table_schema.as_bytes()),
+            SqlArg::string(table_name.as_bytes()),
         ],
     )?;
     Ok(rows.first().map_or(0, |row| row.get_int64(0)))
@@ -294,15 +294,15 @@ pub fn create_job(
 		(table_schema, table_name, table_id, group_key, created_by, parameters, source_file_size, status, step)
 		VALUES (%?, %?, %?, %?, %?, %?, %?, %?, %?);",
         &[
-            SqlArg::String(db.as_bytes()),
-            SqlArg::String(table.as_bytes()),
+            SqlArg::string(db.as_bytes()),
+            SqlArg::string(table.as_bytes()),
             SqlArg::Signed(table_id),
-            SqlArg::String(group_key.as_bytes()),
-            SqlArg::String(user.as_bytes()),
-            SqlArg::Bytes(Some(&bytes)),
+            SqlArg::string(group_key.as_bytes()),
+            SqlArg::string(user.as_bytes()),
+            SqlArg::bytes(Some(&bytes)),
             SqlArg::Signed(source_file_size),
-            SqlArg::String(JOB_STATUS_PENDING.as_bytes()),
-            SqlArg::String(JOB_STEP_NONE.as_bytes()),
+            SqlArg::string(JOB_STATUS_PENDING.as_bytes()),
+            SqlArg::string(JOB_STEP_NONE.as_bytes()),
         ],
     )?;
     let rows = exec(ctx, conn, "SELECT LAST_INSERT_ID();", &[])?;
@@ -327,7 +327,7 @@ pub fn start_job(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i64
         "UPDATE mysql.tidb_import_jobs
 		SET update_time = CURRENT_TIMESTAMP(6), start_time = CURRENT_TIMESTAMP(6), status = %?, step = %?
 		WHERE id = %? AND status = %?;",
-        &[SqlArg::String(JOB_STATUS_RUNNING.as_bytes()), SqlArg::String(step.as_bytes()), SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_PENDING.as_bytes())],
+        &[SqlArg::string(JOB_STATUS_RUNNING.as_bytes()), SqlArg::string(step.as_bytes()), SqlArg::Signed(job_id), SqlArg::string(JOB_STATUS_PENDING.as_bytes())],
     )
     .map(|_| ())
 }
@@ -340,7 +340,7 @@ pub fn job_2_step(ctx: &dyn ExecutionContext, conn: &dyn SqlExecutor, job_id: i6
         "UPDATE mysql.tidb_import_jobs
 			SET update_time = CURRENT_TIMESTAMP(6), step = %?
 			WHERE id = %? AND status = %?;",
-        &[SqlArg::String(step.as_bytes()), SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_RUNNING.as_bytes())],
+        &[SqlArg::string(step.as_bytes()), SqlArg::Signed(job_id), SqlArg::string(JOB_STATUS_RUNNING.as_bytes())],
     )
     .map(|_| ())
 }
@@ -359,7 +359,7 @@ pub fn update_job_prepared_info(
         conn,
         "SELECT parameters FROM mysql.tidb_import_jobs
 		WHERE id = %? AND status = %?;",
-        &[SqlArg::Signed(job_id), SqlArg::String(JOB_STATUS_RUNNING.as_bytes())],
+        &[SqlArg::Signed(job_id), SqlArg::string(JOB_STATUS_RUNNING.as_bytes())],
     )?;
     let Some(row) = rows.first() else { return Ok(()) };
     let text = row.get_string(0);
@@ -380,9 +380,9 @@ pub fn update_job_prepared_info(
 				WHERE id = %? AND status = %?;",
         &[
             SqlArg::Signed(source_file_size),
-            SqlArg::Bytes(Some(&bytes)),
+            SqlArg::bytes(Some(&bytes)),
             SqlArg::Signed(job_id),
-            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
+            SqlArg::string(JOB_STATUS_RUNNING.as_bytes()),
         ],
     )
     .map(|_| ())
@@ -407,11 +407,11 @@ pub fn finish_job(
 		SET update_time = CURRENT_TIMESTAMP(6), end_time = CURRENT_TIMESTAMP(6), status = %?, step = %?, summary = %?
 		WHERE id = %? AND status = %?;",
         &[
-            SqlArg::String(JOB_STATUS_FINISHED.as_bytes()),
-            SqlArg::String(JOB_STEP_NONE.as_bytes()),
-            SqlArg::String(summary.as_bytes()),
+            SqlArg::string(JOB_STATUS_FINISHED.as_bytes()),
+            SqlArg::string(JOB_STEP_NONE.as_bytes()),
+            SqlArg::string(summary.as_bytes()),
             SqlArg::Signed(job_id),
-            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
+            SqlArg::string(JOB_STATUS_RUNNING.as_bytes()),
         ],
     )
     .map(|_| ())
@@ -433,12 +433,12 @@ pub fn fail_job(
 			SET update_time = CURRENT_TIMESTAMP(6), end_time = CURRENT_TIMESTAMP(6), status = %?, error_message = %?, summary = %?
 			WHERE id = %? AND status IN (%?, %?);",
         &[
-            SqlArg::String(JOB_STATUS_FAILED.as_bytes()),
-            SqlArg::String(error_msg.as_bytes()),
-            SqlArg::String(summary.as_bytes()),
+            SqlArg::string(JOB_STATUS_FAILED.as_bytes()),
+            SqlArg::string(error_msg.as_bytes()),
+            SqlArg::string(summary.as_bytes()),
             SqlArg::Signed(job_id),
-            SqlArg::String(JOB_STATUS_PENDING.as_bytes()),
-            SqlArg::String(JOB_STATUS_RUNNING.as_bytes()),
+            SqlArg::string(JOB_STATUS_PENDING.as_bytes()),
+            SqlArg::string(JOB_STATUS_RUNNING.as_bytes()),
         ],
     )
     .map(|_| ())
@@ -467,13 +467,13 @@ pub fn get_jobs_by_group_key(
     let mut args = Vec::new();
     if !has_super_priv {
         clauses.push("created_by = %?");
-        args.push(SqlArg::String(user.as_bytes()));
+        args.push(SqlArg::string(user.as_bytes()));
     }
     if group_key.is_empty() {
         clauses.push("GROUP_KEY != ''");
     } else {
         clauses.push("GROUP_KEY = %?");
-        args.push(SqlArg::String(group_key.as_bytes()));
+        args.push(SqlArg::string(group_key.as_bytes()));
     }
     let sql = format!("{BASE_QUERY_SQL} WHERE {}", clauses.join(" AND "));
     get_job_info_from_sql(ctx, conn, &sql, &args)
@@ -490,7 +490,7 @@ pub fn get_all_viewable_jobs(
         get_job_info_from_sql(ctx, conn, BASE_QUERY_SQL, &[])
     } else {
         let sql = format!("{BASE_QUERY_SQL} WHERE created_by = %?");
-        get_job_info_from_sql(ctx, conn, &sql, &[SqlArg::String(user.as_bytes())])
+        get_job_info_from_sql(ctx, conn, &sql, &[SqlArg::string(user.as_bytes())])
     }
 }
 
@@ -517,7 +517,7 @@ fn cancel_job_in_state(
 			SET update_time = CURRENT_TIMESTAMP(6), status = %?, error_message = 'cancelled by user'
 			WHERE id = %? AND status IN ({markers});"
     );
-    let mut args = vec![SqlArg::String(JOB_STATUS_CANCELLED.as_bytes()), SqlArg::Signed(job_id)];
-    args.extend(states.iter().map(|s| SqlArg::String(s.as_bytes())));
+    let mut args = vec![SqlArg::string(JOB_STATUS_CANCELLED.as_bytes()), SqlArg::Signed(job_id)];
+    args.extend(states.iter().map(|s| SqlArg::string(s.as_bytes())));
     exec(ctx, conn, &sql, &args).map(|_| ())
 }

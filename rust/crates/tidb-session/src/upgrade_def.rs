@@ -321,7 +321,7 @@ fn upgrade_to_ver3(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(
         s,
         "UPDATE HIGH_PRIORITY %n.%n SET variable_value = '0' WHERE variable_name = 'tx_read_only';",
-        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables")],
+        &[SqlArg::string(b"mysql"), SqlArg::string(b"global_variables")],
     )
 }
 
@@ -511,11 +511,11 @@ pub(crate) fn write_system_tz(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB Global System Timezone.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(SYSTEM_TZ_VAR.as_bytes()),
-            SqlArg::String(tz.as_bytes()),
-            SqlArg::String(tz.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(SYSTEM_TZ_VAR.as_bytes()),
+            SqlArg::string(tz.as_bytes()),
+            SqlArg::string(tz.as_bytes()),
         ],
     )
 }
@@ -622,12 +622,12 @@ pub(crate) fn write_new_collation_parameter(s: &mut dyn UpgradeSession, flag: bo
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(NEW_COLLATION_ENABLED_VAR.as_bytes()),
-            SqlArg::String(b.as_bytes()),
-            SqlArg::String(comment.as_bytes()),
-            SqlArg::String(b.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(NEW_COLLATION_ENABLED_VAR.as_bytes()),
+            SqlArg::string(b.as_bytes()),
+            SqlArg::string(comment.as_bytes()),
+            SqlArg::string(b.as_bytes()),
         ],
     )
 }
@@ -674,10 +674,10 @@ pub(crate) fn write_stmt_summary_vars(s: &mut dyn UpgradeSession) -> UpgradeResu
             s,
             sql,
             &[
-                SqlArg::String(b"mysql"),
-                SqlArg::String(b"global_variables"),
-                SqlArg::String(value.as_bytes()),
-                SqlArg::String(name.as_bytes()),
+                SqlArg::string(b"mysql"),
+                SqlArg::string(b"global_variables"),
+                SqlArg::string(value.as_bytes()),
+                SqlArg::string(name.as_bytes()),
             ],
         )?;
     }
@@ -812,10 +812,10 @@ pub(crate) fn insert_builtin_bind_info_row(s: &mut dyn UpgradeSession) -> Upgrad
         r#"INSERT HIGH_PRIORITY INTO mysql.bind_info(original_sql, bind_sql, default_db, status, create_time, update_time, charset, collation, source)
 						VALUES (%?, %?, "mysql", %?, "0000-00-00 00:00:00", "0000-00-00 00:00:00", "", "", %?)"#,
         &[
-            SqlArg::String(BUILTIN_PSEUDO_SQL_4_BIND_LOCK.as_bytes()),
-            SqlArg::String(BUILTIN_PSEUDO_SQL_4_BIND_LOCK.as_bytes()),
-            SqlArg::String(STATUS_BUILTIN.as_bytes()),
-            SqlArg::String(STATUS_BUILTIN.as_bytes()),
+            SqlArg::string(BUILTIN_PSEUDO_SQL_4_BIND_LOCK.as_bytes()),
+            SqlArg::string(BUILTIN_PSEUDO_SQL_4_BIND_LOCK.as_bytes()),
+            SqlArg::string(STATUS_BUILTIN.as_bytes()),
+            SqlArg::string(STATUS_BUILTIN.as_bytes()),
         ],
     )
 }
@@ -945,11 +945,11 @@ fn write_memory_quota_query(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         "INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, %?) ON DUPLICATE KEY UPDATE VARIABLE_VALUE=%?",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(TIDB_DEF_MEMORY_QUOTA_QUERY.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(TIDB_DEF_MEMORY_QUOTA_QUERY.as_bytes()),
             SqlArg::Signed(32 << 30),
-            SqlArg::String(comment.as_bytes()),
+            SqlArg::string(comment.as_bytes()),
             SqlArg::Signed(32 << 30),
         ],
     )
@@ -1053,7 +1053,7 @@ fn upgrade_to_ver80(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 fn upgrade_to_ver81(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Check if tidb_enable_index_merge exists in mysql.GLOBAL_VARIABLES.
     // If not, insert "tidb_enable_index_merge | off".
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_INDEX_MERGE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_INDEX_MERGE, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver82(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1168,9 +1168,9 @@ pub(crate) fn upgrade_to_ver99_before(s: &mut dyn UpgradeSession) -> UpgradeResu
         s,
         "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(vardef::TIDB_ENABLE_MDL.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(vardef::TIDB_ENABLE_MDL.as_bytes()),
             SqlArg::Signed(0),
         ],
     )
@@ -1212,7 +1212,7 @@ fn upgrade_to_ver104(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 /// Go `upgradeToVer105`: for users that upgrade TiDB from a pre-6.0 version, we want to disable tidb cost model2 by default to keep plans unchanged.
 fn upgrade_to_ver105(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_COST_MODEL_VERSION, SqlArg::String(b"1"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_COST_MODEL_VERSION, SqlArg::string(b"1"))
 }
 
 fn upgrade_to_ver106(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1248,9 +1248,9 @@ fn replace_global_variable(s: &mut dyn UpgradeSession, name: &str, value: SqlArg
         s,
         "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(name.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(name.as_bytes()),
             value,
         ],
     )
@@ -1274,29 +1274,29 @@ fn upgrade_to_ver133(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         s,
         "UPDATE HIGH_PRIORITY %n.%n set VARIABLE_VALUE = %? where VARIABLE_NAME = %? and VARIABLE_VALUE = %?;",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(vardef_defaults::DEF_TIDB_SERVER_MEMORY_LIMIT.as_bytes()),
-            SqlArg::String(vardef::TIDB_SERVER_MEMORY_LIMIT.as_bytes()),
-            SqlArg::String(b"0"),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(vardef_defaults::DEF_TIDB_SERVER_MEMORY_LIMIT.as_bytes()),
+            SqlArg::string(vardef::TIDB_SERVER_MEMORY_LIMIT.as_bytes()),
+            SqlArg::string(b"0"),
         ],
     )
 }
 
 fn upgrade_to_ver134(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    replace_global_variable(s, tidb_vardef::sysvar::FOREIGN_KEY_CHECKS, SqlArg::String(b"ON"))?;
-    replace_global_variable(s, vardef::TIDB_ENABLE_FOREIGN_KEY, SqlArg::String(b"ON"))?;
-    replace_global_variable(s, vardef::TIDB_ENABLE_HISTORICAL_STATS, SqlArg::String(b"ON"))?;
-    replace_global_variable(s, vardef::TIDB_ENABLE_PLAN_REPLAYER_CAPTURE, SqlArg::String(b"ON"))?;
+    replace_global_variable(s, tidb_vardef::sysvar::FOREIGN_KEY_CHECKS, SqlArg::string(b"ON"))?;
+    replace_global_variable(s, vardef::TIDB_ENABLE_FOREIGN_KEY, SqlArg::string(b"ON"))?;
+    replace_global_variable(s, vardef::TIDB_ENABLE_HISTORICAL_STATS, SqlArg::string(b"ON"))?;
+    replace_global_variable(s, vardef::TIDB_ENABLE_PLAN_REPLAYER_CAPTURE, SqlArg::string(b"ON"))?;
     must_execute(
         s,
         "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE = %? WHERE VARIABLE_NAME = %? AND VARIABLE_VALUE = %?;",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(b"4"),
-            SqlArg::String(vardef::TIDB_STORE_BATCH_SIZE.as_bytes()),
-            SqlArg::String(b"0"),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(b"4"),
+            SqlArg::string(vardef::TIDB_STORE_BATCH_SIZE.as_bytes()),
+            SqlArg::string(b"0"),
         ],
     )
 }
@@ -1319,7 +1319,7 @@ fn upgrade_to_ver137(_s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 /// Go `upgradeToVer138`: for users that upgrade TiDB from a version below 7.0, we want to enable tidb tidb_enable_null_aware_anti_join by default.
 fn upgrade_to_ver138(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    replace_global_variable(s, vardef::TIDB_OPTIMIZER_ENABLE_NAAJ, SqlArg::String(b"ON"))
+    replace_global_variable(s, vardef::TIDB_OPTIMIZER_ENABLE_NAAJ, SqlArg::string(b"ON"))
 }
 
 fn upgrade_to_ver139(_s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1338,9 +1338,9 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(vardef::TIDB_PREP_PLAN_CACHE_SIZE.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(vardef::TIDB_PREP_PLAN_CACHE_SIZE.as_bytes()),
         ],
     )
     .map_err(|error| error.error_string())?;
@@ -1356,10 +1356,10 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         s,
         "INSERT HIGH_PRIORITY IGNORE INTO %n.%n VALUES (%?, %?);",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(vardef::TIDB_SESSION_PLAN_CACHE_SIZE.as_bytes()),
-            SqlArg::String(val.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(vardef::TIDB_SESSION_PLAN_CACHE_SIZE.as_bytes()),
+            SqlArg::string(val.as_bytes()),
         ],
     )?;
     let threshold =
@@ -1367,12 +1367,12 @@ fn upgrade_to_ver141(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     replace_global_variable(
         s,
         vardef::TIDB_LOAD_BASED_REPLICA_READ_THRESHOLD,
-        SqlArg::String(threshold.as_bytes()),
+        SqlArg::string(threshold.as_bytes()),
     )
 }
 
 fn upgrade_to_ver142(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NON_PREPARED_PLAN_CACHE, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver143(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1381,7 +1381,7 @@ fn upgrade_to_ver143(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver144(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_INVALIDATION_ON_FRESH_STATS, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_INVALIDATION_ON_FRESH_STATS, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver146(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1479,9 +1479,9 @@ pub(crate) fn write_ddl_table_version(s: &mut dyn UpgradeSession) -> UpgradeResu
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "DDL Table Version. Do not delete.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(DDL_TABLE_VERSION_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(DDL_TABLE_VERSION_VAR.as_bytes()),
             SqlArg::Signed(ddl_table_version),
             SqlArg::Signed(ddl_table_version),
         ],
@@ -1564,17 +1564,17 @@ fn upgrade_to_ver198(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver209(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_RESOURCE_CONTROL_STRICT_MODE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_RESOURCE_CONTROL_STRICT_MODE, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver210(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Check if tidb_analyze_column_options exists in mysql.GLOBAL_VARIABLES.
     // If not, set tidb_analyze_column_options to ALL since this is the old behavior before we introduce this variable.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ANALYZE_COLUMN_OPTIONS, SqlArg::String(b"ALL"))?;
+    init_global_variable_if_not_exists(s, vardef::TIDB_ANALYZE_COLUMN_OPTIONS, SqlArg::string(b"ALL"))?;
 
     // Check if tidb_opt_projection_push_down exists in mysql.GLOBAL_VARIABLES.
     // If not, set tidb_opt_projection_push_down to Off since this is the old behavior before we introduce this variable.
-    init_global_variable_if_not_exists(s, vardef::TIDB_OPT_PROJECTION_PUSH_DOWN, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_OPT_PROJECTION_PUSH_DOWN, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver211(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1622,7 +1622,7 @@ fn upgrade_to_ver214(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 }
 
 fn upgrade_to_ver215(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_INL_JOIN_INNER_MULTI_PATTERN, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_INL_JOIN_INNER_MULTI_PATTERN, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver216(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1678,9 +1678,9 @@ pub(crate) fn write_cluster_id(s: &mut dyn UpgradeSession) -> UpgradeResult {
         s,
         r#"INSERT HIGH_PRIORITY INTO %n.%n VALUES (%?, %?, "TiDB Cluster ID.") ON DUPLICATE KEY UPDATE VARIABLE_VALUE= %?"#,
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"tidb"),
-            SqlArg::String(CLUSTER_ID_VAR.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"tidb"),
+            SqlArg::string(CLUSTER_ID_VAR.as_bytes()),
             SqlArg::Unsigned(cluster_id),
             SqlArg::Unsigned(cluster_id),
         ],
@@ -1804,7 +1804,7 @@ fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let rows = exec_sql(
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
-        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(vardef::TIDB_ANALYZE_VERSION.as_bytes())],
+        &[SqlArg::string(b"mysql"), SqlArg::string(b"global_variables"), SqlArg::string(vardef::TIDB_ANALYZE_VERSION.as_bytes())],
     )?;
     // The value should normally never be null, but check defensively to avoid a potential panic.
     let Some(row) = rows.first() else {
@@ -1829,29 +1829,29 @@ fn upgrade_to_ver255(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         s,
         "UPDATE HIGH_PRIORITY %n.%n SET VARIABLE_VALUE=%? WHERE VARIABLE_NAME=%? AND VARIABLE_VALUE=%?;",
         &[
-            SqlArg::String(b"mysql"),
-            SqlArg::String(b"global_variables"),
-            SqlArg::String(new_value.as_bytes()),
-            SqlArg::String(vardef::TIDB_ANALYZE_VERSION.as_bytes()),
-            SqlArg::String(old_value.as_bytes()),
+            SqlArg::string(b"mysql"),
+            SqlArg::string(b"global_variables"),
+            SqlArg::string(new_value.as_bytes()),
+            SqlArg::string(vardef::TIDB_ANALYZE_VERSION.as_bytes()),
+            SqlArg::string(old_value.as_bytes()),
         ],
     )
 }
 
 fn upgrade_to_ver256(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING, SqlArg::String(b"ON"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_PLAN_CACHE_SKIP_STATS_ON_BINDING, SqlArg::string(b"ON"))
 }
 
 fn upgrade_to_ver277(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // Keep old behavior for upgraded clusters.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_NO_BACKSLASH_ESCAPES_IN_LIKE, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     let rows = exec_sql(
         s,
         "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%?;",
-        &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(vardef::TIDB_DIST_SQL_SCAN_CONCURRENCY.as_bytes())],
+        &[SqlArg::string(b"mysql"), SqlArg::string(b"global_variables"), SqlArg::string(vardef::TIDB_DIST_SQL_SCAN_CONCURRENCY.as_bytes())],
     )?;
     let Some(row) = rows.first() else {
         return Ok(());
@@ -1863,12 +1863,12 @@ fn upgrade_to_ver278(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     init_global_variable_if_not_exists(
         s,
         vardef::TIDB_ANALYZE_DIST_SQL_SCAN_CONCURRENCY,
-        SqlArg::String(value.as_bytes()),
+        SqlArg::string(value.as_bytes()),
     )
 }
 
 fn upgrade_to_ver279(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_IGNORE_INLIST_PLAN_DIGEST, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_IGNORE_INLIST_PLAN_DIGEST, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver280(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -1877,7 +1877,7 @@ fn upgrade_to_ver280(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 
 fn upgrade_to_ver281(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     // the prior default behavior is "0.8", keep it for compatibility for old clusters.
-    init_global_variable_if_not_exists(s, vardef::TIDB_DEFAULT_STR_MATCH_SELECTIVITY, SqlArg::String(b"0.8"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_DEFAULT_STR_MATCH_SELECTIVITY, SqlArg::string(b"0.8"))
 }
 
 /// Go `bindingDigestUpdate`.
@@ -1975,7 +1975,7 @@ fn upgrade_to_ver282(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         must_execute(
             s,
             "UPDATE HIGH_PRIORITY mysql.bind_info SET status=%?, sql_digest=NULL, plan_digest=NULL WHERE _tidb_rowid=%?",
-            &[SqlArg::String(STATUS_DELETED.as_bytes()), SqlArg::Signed(update.row_id)],
+            &[SqlArg::string(STATUS_DELETED.as_bytes()), SqlArg::Signed(update.row_id)],
         )?;
     }
     // Actually update the original_sql and sql_digest for non-duplicated rows.
@@ -1987,8 +1987,8 @@ fn upgrade_to_ver282(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
             s,
             "UPDATE HIGH_PRIORITY mysql.bind_info SET original_sql=%?, sql_digest=%? WHERE _tidb_rowid=%?",
             &[
-                SqlArg::String(update.original_sql.as_bytes()),
-                SqlArg::String(update.sql_digest.as_bytes()),
+                SqlArg::string(update.original_sql.as_bytes()),
+                SqlArg::string(update.sql_digest.as_bytes()),
                 SqlArg::Signed(update.row_id),
             ],
         )?;
@@ -2027,7 +2027,7 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         let rows = exec_sql(
             s,
             "SELECT VARIABLE_VALUE FROM %n.%n WHERE VARIABLE_NAME=%? FOR UPDATE;",
-            &[SqlArg::String(b"mysql"), SqlArg::String(b"global_variables"), SqlArg::String(LEGACY_VARIABLE.as_bytes())],
+            &[SqlArg::string(b"mysql"), SqlArg::string(b"global_variables"), SqlArg::string(LEGACY_VARIABLE.as_bytes())],
         )?;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Read", &mut ());
         let Some(row) = rows.first() else {
@@ -2039,10 +2039,10 @@ fn upgrade_to_ver284(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
             s,
             "REPLACE HIGH_PRIORITY INTO %n.%n VALUES (%?, %?);",
             &[
-                SqlArg::String(b"mysql"),
-                SqlArg::String(b"global_variables"),
-                SqlArg::String(vardef::TIDB_ENABLE_TXN_FILE.as_bytes()),
-                SqlArg::String(enable.as_bytes()),
+                SqlArg::string(b"mysql"),
+                SqlArg::string(b"global_variables"),
+                SqlArg::string(vardef::TIDB_ENABLE_TXN_FILE.as_bytes()),
+                SqlArg::string(enable.as_bytes()),
             ],
         )?;
         tidb_failpoint::inject_call("github.com/pingcap/tidb/pkg/session/afterUpgradeToVer284Replace", &mut ());
@@ -2092,7 +2092,7 @@ fn upgrade_to_ver317(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
     must_execute(s, "UPDATE HIGH_PRIORITY mysql.user SET Operate_view_priv='Y' WHERE Super_priv='Y'", &[])?;
     // Preserve the old behavior for upgraded clusters that do not have a
     // persisted value.
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_ADAPTIVE_LIMIT_SCAN, SqlArg::string(b"OFF"))
 }
 
 fn upgrade_to_ver318(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
@@ -2150,7 +2150,7 @@ fn upgrade_to_ver322(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
 /// clusters: a node of an old version cannot run the tasks, so only new
 /// clusters get the ON default.
 fn upgrade_to_ver323(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
-    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE, SqlArg::String(b"OFF"))
+    init_global_variable_if_not_exists(s, vardef::TIDB_ENABLE_DIST_TASK_AUTO_ANALYZE, SqlArg::string(b"OFF"))
 }
 
 /// Go `upgradeToVer324`: "Existing IMPORT INTO and LOAD DATA jobs may use
@@ -2161,7 +2161,7 @@ fn upgrade_to_ver324(s: &mut dyn UpgradeSession, _ver: i64) -> UpgradeResult {
         return init_global_variable_if_not_exists(
             s,
             vardef::TIDB_CLOUD_STORAGE_ALLOWED_ENDPOINTS,
-            SqlArg::String(b"*"),
+            SqlArg::string(b"*"),
         );
     }
     Ok(())
