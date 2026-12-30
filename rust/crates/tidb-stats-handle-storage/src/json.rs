@@ -177,10 +177,9 @@ fn cmsketch_to_json(
     let top_n = topn.map(|topn| {
         topn.entries()
             .iter()
-            .enumerate()
-            .map(|(index, entry)| {
+            .map(|entry| {
                 Some(JsonCmSketchTopN {
-                    data: Some(topn.with_resolved_bytes(index, encode_to_string)),
+                    data: Some(encode_to_string(&entry.encoded)),
                     count: entry.count,
                 })
             })

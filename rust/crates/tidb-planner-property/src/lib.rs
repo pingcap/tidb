@@ -708,35 +708,9 @@ pub fn columns_with_unique_ids(unique_ids: &[i64]) -> Vec<tidb_expr::column::Col
 }
 
 impl PhysicalProperty {
-    /// `property.NewPhysicalProperty`: a required order over `cols`, all in
+    /// Go `NewPhysicalProperty`: a required order over `cols`, all in
     /// the same direction.
     pub fn new(
-        task_tp: TaskType,
-        cols: &[tidb_expr::column::Column],
-        desc: bool,
-        expected_cnt: f64,
-        enforced: bool,
-    ) -> Self {
-        Self {
-            sort_items: cols.iter().map(|col| SortItem::new(col.clone(), desc)).collect(),
-            task_tp,
-            expected_cnt,
-            can_add_enforcer: enforced,
-            mpp_partition_cols: Vec::new(),
-            mpp_partition_tp: MppPartitionType::default(),
-            sort_items_for_partition: Vec::new(),
-            cte_producer_status: CteProducerStatus::default(),
-            vector_prop: VectorProperty::default(),
-            no_cop_push_down: false,
-            advisory_sort_items: Vec::new(),
-            index_join_prop: None,
-            partial_order_info: None,
-            skip_scan_info: None,
-        }
-    }
-
-    /// Go `NewPhysicalProperty`, retaining complete column values.
-    pub fn new_physical_property(
         task_tp: TaskType,
         cols: &[tidb_expr::column::Column],
         desc: bool,

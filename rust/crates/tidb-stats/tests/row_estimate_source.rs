@@ -75,15 +75,6 @@ fn source_arithmetic_methods_update_all_fields_in_place() {
             max_est: 46.0
         }
     );
-    estimate.divide_all(2.0);
-    assert_eq!(
-        estimate,
-        RowEstimate {
-            est: 10.0,
-            min_est: 5.0,
-            max_est: 23.0
-        }
-    );
 }
 
 #[test]

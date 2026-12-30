@@ -18,9 +18,8 @@
 //! Datum/tablecodec encoding, sampled TopN construction, protobuf snapshots,
 //! and the statistics handle are not silently replaced by test fixtures.
 
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
-use tidb_goruntime::sync::RwLock;
 
 use chrono::Utc;
 use tidb_datatype::Datum;
@@ -34,7 +33,7 @@ use tidb_stats::{
     query_top_n, query_value, sort_topn_meta,
     topn_between_count, topn_decoded_string, topn_display_string, topn_lower_bound,
     topn_meta_compare, topn_min_count, topn_total_count, CmsSketch, CodecError,
-    MergeError, SharedTopNBytes, TopN,
+    MergeError, TopN,
     TopNEntry,
 };
 
@@ -1145,29 +1144,6 @@ fn source_topn_sort_matches_go_1_25_10_pdqsort_duplicate_permutations() {
 }
 
 #[test]
-fn source_append_topn_aliases_the_callers_bytes() {
-    let encoded: SharedTopNBytes = Arc::new(RwLock::new(b"a".to_vec()));
-    let mut topn = TopN::new(1);
-    topn.append_top_n(Arc::clone(&encoded), 5);
-    topn.sort();
-    assert_eq!(topn.query_bytes(b"a"), Some(5));
-
-    *encoded.write().unwrap() = b"b".to_vec();
-    assert_eq!(topn.query_bytes(b"a"), None);
-    assert_eq!(topn.query_bytes(b"b"), Some(5));
-    assert_eq!(topn.entry_bytes(0).unwrap(), b"b");
-    assert_eq!(topn.display_string(), "TopN{length: 1, [([98], 5)]}");
-
-    let wire = encode_cmsketch_and_topn(None, Some(&topn)).unwrap();
-    assert!(wire.windows(3).any(|window| window == [0x0a, 0x01, b'b']));
-
-    let copied = topn.clone();
-    *encoded.write().unwrap() = b"c".to_vec();
-    assert_eq!(topn.query_bytes(b"c"), Some(5));
-    assert_eq!(copied.query_bytes(b"b"), Some(5));
-}
-
-#[test]
 fn source_query_value_supports_all_typed_datums_and_nil_cms_topn_hits() {
     let value = Datum::new_string_datum("typed");
     let encoded = tidb_codec::encode_value_in_timezone(&Utc, std::slice::from_ref(&value)).unwrap();
@@ -1369,14 +1345,11 @@ fn cmsketch_proto_small_vectors_and_nil_message_match_generated_go_wire() {
 }
 
 #[test]
-fn cmsketch_wire_uses_live_shared_topn_lengths_and_preserves_empty_keys() {
-    let key = Arc::new(RwLock::new(vec![b'a']));
-    let mut topn = TopN::new(2);
-    topn.append_top_n(Arc::clone(&key), u64::MAX);
-    topn.append(b"", 0);
-
+fn cmsketch_wire_holds_long_and_empty_topn_keys() {
     for length in [16_384, 0] {
-        *key.write().unwrap() = vec![b'b'; length];
+        let mut topn = TopN::new(2);
+        topn.append(&vec![b'b'; length], u64::MAX);
+        topn.append(b"", 0);
         let wire = encode_cmsketch_and_topn(None, Some(&topn)).unwrap();
         // Both TopN messages have an explicitly present data field.
         assert!(wire.ends_with(&[0x12, 0x04, 0x0a, 0x00, 0x10, 0x00, 0x18, 0x00]));
@@ -1436,7 +1409,7 @@ fn source_cmsketch_and_topn_from_proto_preserves_graph_and_ordering_semantics() 
         .data
         .as_mut()
         .unwrap()[0] = b'c';
-    assert_eq!(topn.entry_bytes(6).unwrap(), b"b");
+    assert_eq!(topn.entries()[6].encoded, b"b");
 
     let nil_and_empty_data = CmsSketchProto {
         rows: None,
@@ -1740,19 +1713,16 @@ fn source_topn_merge_ranking_and_spill() {
 }
 
 #[test]
-fn source_topn_merge_uses_live_shared_keys_and_owns_results() {
-    let encoded: SharedTopNBytes = Arc::new(RwLock::new(b"stale".to_vec()));
+fn source_topn_merge_wraps_counts_and_skips_empty_lists() {
     let mut shared = TopN::new(1);
-    shared.append_top_n(Arc::clone(&encoded), u64::MAX);
+    shared.append(b"same", u64::MAX);
     let mut owned = TopN::new(2);
     owned.append(b"same", 2);
     owned.append(b"other", 3);
     let mut zero = TopN::new(1);
     zero.append(b"skipped", 0);
 
-    *encoded.write().unwrap() = b"same".to_vec();
     let (selected, spilled) = merge_topn(&[None, Some(&shared), Some(&owned), Some(&zero)], 1);
-    *encoded.write().unwrap() = b"changed again".to_vec();
 
     assert_eq!(selected.unwrap().query_bytes(b"other"), Some(3));
     assert_eq!(
@@ -1773,10 +1743,8 @@ fn source_topn_merge_preserves_ranking_across_wide_key_prefixes() {
     first.append(&key(b""), 1);
     first.append(&key(b"a"), 2);
     first.append(&key(b"z"), 5);
-    let shared = Arc::new(RwLock::new(key(b"stale")));
     let mut second = TopN::new(1);
-    second.append_top_n(Arc::clone(&shared), 3);
-    *shared.write().unwrap() = key(b"a");
+    second.append(&key(b"a"), 3);
 
     let (selected, remainder) = merge_topn(&[Some(&first), Some(&second)], 1);
     assert_eq!(selected.unwrap().entries()[0], TopNEntry { encoded: key(b"a"), count: 5 });
@@ -1787,7 +1755,6 @@ fn source_topn_merge_preserves_ranking_across_wide_key_prefixes() {
     last.append(b"a", 5);
     last.append(&key(b"z"), 1);
     let (selected, remainder) = merge_topn(&[Some(&first), Some(&second), Some(&last)], 2);
-    *shared.write().unwrap() = b"changed".to_vec();
     let selected = selected.unwrap();
     assert_eq!(selected.entries(), [
         TopNEntry { encoded: b"a".to_vec(), count: 5 },

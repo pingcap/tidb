@@ -88,7 +88,7 @@ pub use cmsketch::{
 pub use cmsketch::{
     query_value, query_value_with_encoder, topn_decoded_string, topn_display_string,
     CmsSketch, MergeError,
-    SharedTopNBytes, TopN, TopNEntry,
+    TopN, TopNEntry,
 };
 pub use column::{column_is_all_evicted, copy_column, empty_column, Column, ColumnInfo};
 pub use constants::{DEFAULT_HISTOGRAM_BUCKETS, DEFAULT_TOP_N_VALUE};

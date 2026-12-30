@@ -61,7 +61,7 @@ fn top_n_equal(left: Option<&TopN>, right: Option<&TopN>) -> bool {
         return false;
     }
     match (left, right) {
-        (Some(left), Some(right)) => left.resolved_entries() == right.resolved_entries(),
+        (Some(left), Some(right)) => left.entries() == right.entries(),
         _ => false,
     }
 }
