@@ -198,7 +198,7 @@ fn flag() {
             func_expr("now", Vec::new()),
             Expr::Extract {
                 name: "EXTRACT".into(),
-                unit: "YEAR".to_string(),
+                unit: tidb_ast::TimeUnitType::Year,
                 value: Box::new(string("2009-07-02")),
             },
         ),

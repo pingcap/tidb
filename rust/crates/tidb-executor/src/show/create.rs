@@ -820,7 +820,7 @@ fn ttl_clause_text(table: &crate::TableCommon) -> String {
     let Some(info) = table.ttl_info() else {
         return String::new();
     };
-    let unit = tidb_model::time_unit_type_keyword(info.interval_time_unit).unwrap_or_default();
+    let unit = tidb_ast::TimeUnitType::from_i64(info.interval_time_unit);
     // Go's "this only happens for a table created in 6.5" fallback, where the
     // job interval had not been introduced yet.
     let job_interval = if info.job_interval.is_empty() {

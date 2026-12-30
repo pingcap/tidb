@@ -11,22 +11,6 @@ use tidb_chunk::{chunk::Chunk, column::Column};
 use tidb_datatype::{Datum, EvalType, MySqlDuration, Time, TimeType, TimestampInterval};
 use tidb_proto::tipb::ScalarFuncSig;
 
-fn interval(unit: &[u8]) -> Option<TimestampInterval> {
-    use TimestampInterval::*;
-    Some(match unit {
-        b"YEAR" => Year,
-        b"QUARTER" => Quarter,
-        b"MONTH" => Month,
-        b"WEEK" => Week,
-        b"DAY" => Day,
-        b"HOUR" => Hour,
-        b"MINUTE" => Minute,
-        b"SECOND" => Second,
-        b"MICROSECOND" => Microsecond,
-        _ => return None,
-    })
-}
-
 fn invalid_dates(ctx: &dyn Columns, left: Time, right: Time) -> Result<(), EvalError> {
     // Go handles both arguments, in order, and returns the last error.
     let mut error = Ok(());
@@ -93,7 +77,7 @@ pub(in crate::scalar_function) fn timestamp_diff_row(
         invalid_dates(ctx, *left, *right)?;
         return Ok(Datum::Null);
     }
-    Ok(Datum::Int(interval(unit.go_bytes()).map_or(0, |unit| {
+    Ok(Datum::Int(TimestampInterval::from_name(unit.go_bytes()).map_or(0, |unit| {
         left.core_time().timestamp_diff(right.core_time(), unit)
     })))
 }
@@ -152,7 +136,7 @@ fn write_difference<const TIMESTAMP: bool>(
         let (left_cells, right_cells) = (left.cells(), right.cells());
         let (left, right) = (left_cells.fixed::<8>(), right_cells.fixed::<8>());
         let units = units.as_ref().map(|units| units.cells());
-        let literal_interval = literal.flatten().and_then(interval);
+        let literal_interval = literal.flatten().and_then(TimestampInterval::from_name);
         return result.with_fixed_cells_mut(|output, bitmap| {
             for (row, dest) in output.iter_mut().enumerate() {
                 let unit = if let Some(units) = &units {
@@ -160,7 +144,7 @@ fn write_difference<const TIMESTAMP: bool>(
                         bitmap[row >> 3] &= !(1 << (row & 7));
                         continue;
                     };
-                    interval(unit)
+                    TimestampInterval::from_name(unit)
                 } else {
                     literal_interval
                 };
@@ -195,7 +179,7 @@ fn write_difference<const TIMESTAMP: bool>(
     let left = left.raw_cells();
     let right = right.raw_cells();
     let units = units.as_ref().map(|column| column.raw_cells());
-    let literal_interval = literal.flatten().and_then(interval);
+    let literal_interval = literal.flatten().and_then(TimestampInterval::from_name);
     result.with_fixed_cells_mut(|output, bitmap| {
         for (row, (dest, (&left, &right))) in output
             .iter_mut()
@@ -211,7 +195,7 @@ fn write_difference<const TIMESTAMP: bool>(
                 if TIMESTAMP {
                     let unit = units
                         .as_ref()
-                        .map_or(literal_interval, |units| interval(units.get(row)));
+                        .map_or(literal_interval, |units| TimestampInterval::from_name(units.get(row)));
                     unit.map_or(0, |unit| left.timestamp_diff(right, unit))
                 } else {
                     i64::from(left.date_diff(right))

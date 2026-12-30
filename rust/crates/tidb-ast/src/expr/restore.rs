@@ -105,11 +105,11 @@ impl Expr {
                 out.push_str("INTERVAL ");
                 value.format_into(out);
                 out.push(' ');
-                out.push_str(unit);
+                out.push_str(unit.as_str());
             }
             Self::Extract { unit, value, .. } => {
                 out.push_str("extract(");
-                out.push_str(unit);
+                out.push_str(unit.as_str());
                 out.push_str(" FROM ");
                 value.format_into(out);
                 out.push(')');
@@ -130,7 +130,7 @@ impl Expr {
                 ..
             } => {
                 out.push_str("timestampadd(");
-                out.push_str(unit);
+                out.push_str(unit.as_str());
                 out.push_str(", ");
                 interval.format_into(out);
                 out.push_str(", ");
@@ -139,7 +139,7 @@ impl Expr {
             }
             Self::TimestampDiff { unit, expr1, expr2, .. } => {
                 out.push_str("timestampdiff(");
-                out.push_str(unit);
+                out.push_str(unit.as_str());
                 out.push_str(", ");
                 expr1.format_into(out);
                 out.push_str(", ");
@@ -358,10 +358,10 @@ impl Expr {
                 restore_keyword(out, "INTERVAL ", context);
                 value.restore_into_with_context(out, context);
                 out.push(' ');
-                restore_keyword(out, unit, context);
+                restore_keyword(out, unit.as_str(), context);
             }
             Expr::Extract { name, unit, value } => restore_special_form(name, out, context, |out| {
-                restore_keyword(out, unit, context);
+                restore_keyword(out, unit.as_str(), context);
                 restore_keyword(out, " FROM ", context);
                 value.restore_into_with_context(out, context);
             }),
@@ -379,7 +379,7 @@ impl Expr {
             Expr::TimestampAdd { name, unit, interval: first, expr: second }
             | Expr::TimestampDiff { name, unit, expr1: first, expr2: second } => {
                 restore_special_form(name, out, context, |out| {
-                    restore_keyword(out, unit, context);
+                    restore_keyword(out, unit.as_str(), context);
                     out.push_str(", ");
                     first.restore_into_with_context(out, context);
                     out.push_str(", ");

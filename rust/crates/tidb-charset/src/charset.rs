@@ -422,25 +422,7 @@ impl Collation {
                 name
             }
         };
-        match utf8_alias(lowered) {
-            "binary" => Some(Self::Binary),
-            "ascii_bin" => Some(Self::AsciiBin),
-            "latin1_bin" => Some(Self::Latin1Bin),
-            "utf8_bin" => Some(Self::Utf8Bin),
-            "utf8_general_ci" => Some(Self::Utf8GeneralCi),
-            "utf8_unicode_ci" => Some(Self::Utf8UnicodeCi),
-            "utf8mb4_bin" => Some(Self::Utf8Mb4Bin),
-            "utf8mb4_general_ci" => Some(Self::Utf8Mb4GeneralCi),
-            "utf8mb4_unicode_ci" => Some(Self::Utf8Mb4UnicodeCi),
-            "utf8mb4_0900_ai_ci" => Some(Self::Utf8Mb40900AiCi),
-            "utf8mb4_0900_bin" => Some(Self::Utf8Mb40900Bin),
-            "utf8mb4_zh_pinyin_tidb_as_cs" => Some(Self::Utf8Mb4ZhPinyinTiDbAsCs),
-            "gbk_bin" => Some(Self::GbkBin),
-            "gbk_chinese_ci" => Some(Self::GbkChineseCi),
-            "gb18030_bin" => Some(Self::Gb18030Bin),
-            "gb18030_chinese_ci" => Some(Self::Gb18030ChineseCi),
-            _ => None,
-        }
+        exact_new_collation(utf8_alias(lowered))
     }
 }
 

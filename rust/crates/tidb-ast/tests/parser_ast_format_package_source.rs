@@ -289,7 +289,7 @@ fn ast_format() {
     assert_eq!(
         Expr::TimestampDiff {
             name: "TIMESTAMPDIFF".into(),
-            unit: "MONTH".to_string(),
+            unit: tidb_ast::TimeUnitType::Month,
             expr1: Box::new(string("2001-01-01")),
             expr2: Box::new(string("2001-02-02 12:03:05.123")),
         }
@@ -472,6 +472,6 @@ fn plain_func(name: &str, args: Vec<Expr>) -> Expr {
 fn interval(value: Expr, unit: &str) -> Expr {
     Expr::Interval {
         value: Box::new(value),
-        unit: unit.to_string(),
+        unit: tidb_ast::TimeUnitType::from_name(unit).expect("a time unit"),
     }
 }

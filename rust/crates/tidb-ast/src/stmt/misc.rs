@@ -139,7 +139,7 @@ pub enum CalibrateResourceOption {
     StartTime(Expr),
     EndTime(Expr),
     DurationString(String),
-    DurationInterval { value: Expr, unit: String },
+    DurationInterval { value: Expr, unit: crate::TimeUnitType },
 }
 
 /// `CALIBRATE RESOURCE` payload.
@@ -330,7 +330,7 @@ impl CalibrateResourceStmt {
                     out.push_str("DURATION INTERVAL ");
                     value.restore_into(out);
                     out.push(' ');
-                    out.push_str(&unit.to_ascii_uppercase());
+                    out.push_str(unit.as_str());
                 }
             }
         }

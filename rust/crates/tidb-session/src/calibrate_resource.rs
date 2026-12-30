@@ -189,8 +189,8 @@ impl Session {
     /// [`Self::parse_ts_expr`] of a `DATE_ADD` / `DATE_SUB` call. `DURATION
     /// <expr>` has no unit, which no SQL text can say: the call's date and
     /// interval are evaluated and `types.ParseDurationValue` refuses the unit.
-    fn parse_date_arith_ts(&mut self, call: &tidb_ast::Expr, unit: &str) -> Result<DateTime<Utc>, DriverError> {
-        if !unit.is_empty() {
+    fn parse_date_arith_ts(&mut self, call: &tidb_ast::Expr, unit: tidb_ast::TimeUnitType) -> Result<DateTime<Utc>, DriverError> {
+        if unit != tidb_ast::TimeUnitType::Invalid {
             return self.parse_ts_expr(call);
         }
         let tidb_ast::Expr::Func { args, .. } = call else {
@@ -246,14 +246,14 @@ impl Session {
                     end_time.get_or_insert(start + dur);
                     continue;
                 }
-                CalibrateResourceOption::DurationInterval { value, unit } => (value, unit.as_str()),
+                CalibrateResourceOption::DurationInterval { value, unit } => (value, *unit),
             };
             // interval duration
             let date_arith = |name: &str, date: tidb_ast::Expr| tidb_ast::Expr::Func {
                 name: name.into(),
                 args: vec![
                     date,
-                    tidb_ast::Expr::Interval { value: Box::new(value.clone()), unit: unit.to_owned() },
+                    tidb_ast::Expr::Interval { value: Box::new(value.clone()), unit },
                 ],
                 origin_position: 0,
             };

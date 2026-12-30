@@ -1123,7 +1123,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let col = item.col.clone();
         let offset = bound_offset(bound).expect("a non-unbounded, non-current-row bound");
         let (value_expr, unit) = match interval_unit(offset) {
-            Some(unit) => (interval_value(offset), Some(unit.to_owned())),
+            Some(unit) => (interval_value(offset), Some(unit)),
             None => (offset, None),
         };
 
@@ -1215,7 +1215,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 constant,
                 // Go: `types.NewStringDatum(unit)` typed `TypeVarchar`.
                 Expression::Constant(tidb_expr::constant::Constant::new(
-                    tidb_datatype::Datum::new_string_datum(unit.clone()),
+                    tidb_datatype::Datum::new_string_datum(unit.as_str()),
                     FieldType::new(FieldTypeCode::Varchar),
                 )),
             ],
@@ -1734,9 +1734,9 @@ pub fn bound_offset(bound: &AstFrameBound) -> Option<&Expr> {
 /// Go `ast.FrameBound.Unit != ast.TimeUnitInvalid`. This AST carries the unit
 /// INSIDE the offset expression, as [`Expr::Interval`].
 #[must_use]
-pub fn interval_unit(offset: &Expr) -> Option<&str> {
+pub fn interval_unit(offset: &Expr) -> Option<tidb_ast::TimeUnitType> {
     match offset {
-        Expr::Interval { unit, .. } => Some(unit.as_str()),
+        Expr::Interval { unit, .. } => Some(*unit),
         _ => None,
     }
 }

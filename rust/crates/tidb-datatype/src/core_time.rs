@@ -596,6 +596,25 @@ pub enum TimestampInterval {
     Microsecond,
 }
 
+impl TimestampInterval {
+    /// The interval an upper-case unit name spells.
+    #[must_use]
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        Some(match name {
+            b"YEAR" => Self::Year,
+            b"QUARTER" => Self::Quarter,
+            b"MONTH" => Self::Month,
+            b"WEEK" => Self::Week,
+            b"DAY" => Self::Day,
+            b"HOUR" => Self::Hour,
+            b"MINUTE" => Self::Minute,
+            b"SECOND" => Self::Second,
+            b"MICROSECOND" => Self::Microsecond,
+            _ => return None,
+        })
+    }
+}
+
 impl fmt::Debug for CoreTime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(self, f)

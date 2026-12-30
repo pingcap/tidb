@@ -20,6 +20,7 @@
 //! This mirrors Go's `FunctionCallKeyword` / `FunctionCallNonKeyword` /
 //! `FunctionCallGeneric` production families in `pkg/parser/parser.y`.
 
+use tidb_ast::TimeUnitType;
 use super::*;
 use tidb_lexer::kw;
 
@@ -85,44 +86,45 @@ impl<'sql> Parser<'sql> {
     }
 
     /// Go `TimeUnit`: a [`Self::parse_timestamp_unit`] or a composite unit.
-    pub(crate) fn parse_time_unit(&mut self) -> PResult<String> {
-        let token = self.peek();
-        match token.keyword {
-            kw::SECOND_MICROSECOND
-            | kw::MINUTE_MICROSECOND
-            | kw::MINUTE_SECOND
-            | kw::HOUR_MICROSECOND
-            | kw::HOUR_SECOND
-            | kw::HOUR_MINUTE
-            | kw::DAY_MICROSECOND
-            | kw::DAY_SECOND
-            | kw::DAY_MINUTE
-            | kw::DAY_HOUR
-            | kw::YEAR_MONTH => Ok(self.bump().text.to_ascii_uppercase()),
-            _ => self.parse_timestamp_unit(),
-        }
+    pub(crate) fn parse_time_unit(&mut self) -> PResult<TimeUnitType> {
+        let unit = match self.peek().keyword {
+            kw::SECOND_MICROSECOND => TimeUnitType::SecondMicrosecond,
+            kw::MINUTE_MICROSECOND => TimeUnitType::MinuteMicrosecond,
+            kw::MINUTE_SECOND => TimeUnitType::MinuteSecond,
+            kw::HOUR_MICROSECOND => TimeUnitType::HourMicrosecond,
+            kw::HOUR_SECOND => TimeUnitType::HourSecond,
+            kw::HOUR_MINUTE => TimeUnitType::HourMinute,
+            kw::DAY_MICROSECOND => TimeUnitType::DayMicrosecond,
+            kw::DAY_SECOND => TimeUnitType::DaySecond,
+            kw::DAY_MINUTE => TimeUnitType::DayMinute,
+            kw::DAY_HOUR => TimeUnitType::DayHour,
+            kw::YEAR_MONTH => TimeUnitType::YearMonth,
+            _ => return self.parse_timestamp_unit(),
+        };
+        self.advance();
+        Ok(unit)
     }
 
     /// Go `TimestampUnit`: a single unit, also under its `SQL_TSI_` name.
-    pub(crate) fn parse_timestamp_unit(&mut self) -> PResult<String> {
+    pub(crate) fn parse_timestamp_unit(&mut self) -> PResult<TimeUnitType> {
         let unit = match self.peek().keyword {
-            kw::MICROSECOND => "MICROSECOND",
-            kw::SECOND | kw::SQL_TSI_SECOND => "SECOND",
-            kw::MINUTE | kw::SQL_TSI_MINUTE => "MINUTE",
-            kw::HOUR | kw::SQL_TSI_HOUR => "HOUR",
-            kw::DAY | kw::SQL_TSI_DAY => "DAY",
-            kw::WEEK | kw::SQL_TSI_WEEK => "WEEK",
-            kw::MONTH | kw::SQL_TSI_MONTH => "MONTH",
-            kw::QUARTER | kw::SQL_TSI_QUARTER => "QUARTER",
-            kw::YEAR | kw::SQL_TSI_YEAR => "YEAR",
+            kw::MICROSECOND => TimeUnitType::Microsecond,
+            kw::SECOND | kw::SQL_TSI_SECOND => TimeUnitType::Second,
+            kw::MINUTE | kw::SQL_TSI_MINUTE => TimeUnitType::Minute,
+            kw::HOUR | kw::SQL_TSI_HOUR => TimeUnitType::Hour,
+            kw::DAY | kw::SQL_TSI_DAY => TimeUnitType::Day,
+            kw::WEEK | kw::SQL_TSI_WEEK => TimeUnitType::Week,
+            kw::MONTH | kw::SQL_TSI_MONTH => TimeUnitType::Month,
+            kw::QUARTER | kw::SQL_TSI_QUARTER => TimeUnitType::Quarter,
+            kw::YEAR | kw::SQL_TSI_YEAR => TimeUnitType::Year,
             _ => return Err(self.err_here("expected a time unit")),
         };
         self.advance();
-        Ok(unit.to_owned())
+        Ok(unit)
     }
 
     /// `NAME(unit, expr, expr)`: the grammar both of the next two share.
-    fn parse_timestamp_unit_call(&mut self) -> PResult<(tidb_ast::Name, String, [Box<Expr>; 2])> {
+    fn parse_timestamp_unit_call(&mut self) -> PResult<(tidb_ast::Name, TimeUnitType, [Box<Expr>; 2])> {
         let name = self.parse_call_name()?;
         let unit = self.parse_timestamp_unit()?;
         self.expect_op(",")?;
@@ -659,6 +661,6 @@ pub(super) enum Interval {
 fn days(n: Expr) -> Expr {
     Expr::Interval {
         value: Box::new(n),
-        unit: "DAY".to_owned(),
+        unit: TimeUnitType::Day,
     }
 }

@@ -34,8 +34,6 @@
 //!
 //! Narrowings, each named at its own definition site:
 //! - [`RegionCache`] `// boundary:` `tikv.Storage`/`tikv.RegionCache`.
-//! - [`TimeUnitType`] `// boundary:` `pkg/parser/ast.TimeUnitType`, not yet in
-//!   `tidb-ast`.
 //! - [`eval_expire_time`] carries two further boundaries at its own definition:
 //!   the zone type its DST correctness depends on, and the fact that Go's one
 //!   `exprstatic.ExprContext` serves as both build and eval context where Rust
@@ -49,6 +47,7 @@
 //!   ever read off them. The embedded `*model.TableInfo` keeps pointer identity
 //!   because `InfoSchemaCache.newTable` compares it with `==`.
 
+use tidb_ast::TimeUnitType;
 use std::cmp::Ordering;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone as _, Utc};
@@ -1257,127 +1256,6 @@ pub fn get_ascii_prefix_datum_from_bytes(bs: &[u8]) -> Datum {
 // -------------------------------------------------------------------------
 // Expiry evaluation
 // -------------------------------------------------------------------------
-
-/// Go `ast.TimeUnitType`, the closed set of `INTERVAL` units.
-///
-/// `// boundary:` `pkg/parser/ast.TimeUnitType` itself. `tidb-ast` does not
-/// carry that enum yet, and `TTLInfo.IntervalTimeUnit` is the raw `int` Go
-/// stores, so the discriminants below are pinned to Go's `iota` order and
-/// [`TimeUnitType::as_str`] reproduces Go's `String()` exactly — those two
-/// properties are the whole of what `EvalExpireTime` reads. When the enum
-/// lands in `tidb-ast`, this becomes a re-export.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i64)]
-pub enum TimeUnitType {
-    /// Go `TimeUnitInvalid`.
-    Invalid = 0,
-    /// Go `TimeUnitMicrosecond`.
-    Microsecond = 1,
-    /// Go `TimeUnitSecond`.
-    Second = 2,
-    /// Go `TimeUnitMinute`.
-    Minute = 3,
-    /// Go `TimeUnitHour`.
-    Hour = 4,
-    /// Go `TimeUnitDay`.
-    Day = 5,
-    /// Go `TimeUnitWeek`.
-    Week = 6,
-    /// Go `TimeUnitMonth`.
-    Month = 7,
-    /// Go `TimeUnitQuarter`.
-    Quarter = 8,
-    /// Go `TimeUnitYear`.
-    Year = 9,
-    /// Go `TimeUnitSecondMicrosecond`.
-    SecondMicrosecond = 10,
-    /// Go `TimeUnitMinuteMicrosecond`.
-    MinuteMicrosecond = 11,
-    /// Go `TimeUnitMinuteSecond`.
-    MinuteSecond = 12,
-    /// Go `TimeUnitHourMicrosecond`.
-    HourMicrosecond = 13,
-    /// Go `TimeUnitHourSecond`.
-    HourSecond = 14,
-    /// Go `TimeUnitHourMinute`.
-    HourMinute = 15,
-    /// Go `TimeUnitDayMicrosecond`.
-    DayMicrosecond = 16,
-    /// Go `TimeUnitDaySecond`.
-    DaySecond = 17,
-    /// Go `TimeUnitDayMinute`.
-    DayMinute = 18,
-    /// Go `TimeUnitDayHour`.
-    DayHour = 19,
-    /// Go `TimeUnitYearMonth`.
-    YearMonth = 20,
-}
-
-impl TimeUnitType {
-    /// Go's `ast.TimeUnitType(t.TTLInfo.IntervalTimeUnit)` conversion. An
-    /// out-of-range value becomes `TimeUnitInvalid`, which is what Go's
-    /// numeric conversion of an unknown `int` behaves as everywhere the unit
-    /// is only rendered.
-    #[must_use]
-    pub const fn from_i64(value: i64) -> Self {
-        match value {
-            1 => Self::Microsecond,
-            2 => Self::Second,
-            3 => Self::Minute,
-            4 => Self::Hour,
-            5 => Self::Day,
-            6 => Self::Week,
-            7 => Self::Month,
-            8 => Self::Quarter,
-            9 => Self::Year,
-            10 => Self::SecondMicrosecond,
-            11 => Self::MinuteMicrosecond,
-            12 => Self::MinuteSecond,
-            13 => Self::HourMicrosecond,
-            14 => Self::HourSecond,
-            15 => Self::HourMinute,
-            16 => Self::DayMicrosecond,
-            17 => Self::DaySecond,
-            18 => Self::DayMinute,
-            19 => Self::DayHour,
-            20 => Self::YearMonth,
-            _ => Self::Invalid,
-        }
-    }
-
-    /// Go `(TimeUnitType).String()`.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Invalid => "",
-            Self::Microsecond => "MICROSECOND",
-            Self::Second => "SECOND",
-            Self::Minute => "MINUTE",
-            Self::Hour => "HOUR",
-            Self::Day => "DAY",
-            Self::Week => "WEEK",
-            Self::Month => "MONTH",
-            Self::Quarter => "QUARTER",
-            Self::Year => "YEAR",
-            Self::SecondMicrosecond => "SECOND_MICROSECOND",
-            Self::MinuteMicrosecond => "MINUTE_MICROSECOND",
-            Self::MinuteSecond => "MINUTE_SECOND",
-            Self::HourMicrosecond => "HOUR_MICROSECOND",
-            Self::HourSecond => "HOUR_SECOND",
-            Self::HourMinute => "HOUR_MINUTE",
-            Self::DayMicrosecond => "DAY_MICROSECOND",
-            Self::DaySecond => "DAY_SECOND",
-            Self::DayMinute => "DAY_MINUTE",
-            Self::DayHour => "DAY_HOUR",
-            Self::YearMonth => "YEAR_MONTH",
-        }
-    }
-}
-
-impl std::fmt::Display for TimeUnitType {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
 
 /// Go `mockExpireTimeKey`: the unexported `context.Context` key the test-only
 /// expiry override is stored under.

@@ -1396,7 +1396,7 @@ fn check_partition_expr_args(
         }
         Expr::Extract { unit, value, .. } => check_partition_call_args(
             "extract",
-            Some(unit.as_str()),
+            Some(*unit),
             &[value.as_ref()],
             table,
         ),
@@ -1463,7 +1463,7 @@ fn check_no_timestamp_args(
 /// `Expr::Func` and `Expr::Extract` spellings of a call.
 fn check_partition_call_args(
     name: &str,
-    extract_unit: Option<&str>,
+    extract_unit: Option<tidb_ast::TimeUnitType>,
     args: &[&Expr],
     table: &TableInfo,
 ) -> Result<(), MysqlError> {
@@ -1507,17 +1507,20 @@ fn check_partition_call_args(
         // Go's `case ast.Extract:` switches on the UNIT, and its `default:`
         // is an unconditional 1486 -- so `EXTRACT(WEEK FROM d)` is refused
         // however good the argument is.
-        "extract" => match extract_unit.unwrap_or_default() {
-            "YEAR" | "YEAR_MONTH" | "QUARTER" | "MONTH" | "DAY" => ok(has_date),
-            "DAY_MICROSECOND" | "DAY_HOUR" | "DAY_MINUTE" | "DAY_SECOND" => ok(has_datetime),
-            "HOUR" | "HOUR_MINUTE" | "HOUR_SECOND" | "MINUTE" | "MINUTE_SECOND" | "SECOND"
-            | "MICROSECOND" | "HOUR_MICROSECOND" | "MINUTE_MICROSECOND" | "SECOND_MICROSECOND" => {
+        "extract" => {
+            use tidb_ast::TimeUnitType;
+            match extract_unit.unwrap_or_default() {
+            TimeUnitType::Year | TimeUnitType::YearMonth | TimeUnitType::Quarter | TimeUnitType::Month | TimeUnitType::Day => ok(has_date),
+            TimeUnitType::DayMicrosecond | TimeUnitType::DayHour | TimeUnitType::DayMinute | TimeUnitType::DaySecond => ok(has_datetime),
+            TimeUnitType::Hour | TimeUnitType::HourMinute | TimeUnitType::HourSecond | TimeUnitType::Minute | TimeUnitType::MinuteSecond | TimeUnitType::Second
+            | TimeUnitType::Microsecond | TimeUnitType::HourMicrosecond | TimeUnitType::MinuteMicrosecond | TimeUnitType::SecondMicrosecond => {
                 ok(has_time)
             }
             _ => Err(tidb_terror::MysqlError::from_terror(
                 &tidb_dbterror::ERR_WRONG_EXPR_IN_PARTITION_FUNC
                     .gen_with_stack_by_args(&[]),
             )),
+        }
         },
         // Go raises 1486 for a TIMESTAMP argument to these, because their
         // value depends on the session time zone.

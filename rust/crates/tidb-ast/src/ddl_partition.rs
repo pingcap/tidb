@@ -387,7 +387,7 @@ pub struct PartitionMethod {
     pub key_algorithm: Option<u64>,
     /// SYSTEM_TIME `INTERVAL expr <unit>` unit, retained separately so the
     /// expression does not lose its source role.
-    pub unit: Option<String>,
+    pub unit: Option<crate::TimeUnitType>,
     /// SYSTEM_TIME `LIMIT n`.
     pub limit: u64,
     /// The requested partition/subpartition count.
@@ -402,7 +402,7 @@ pub struct PartitionInterval {
     /// The interval magnitude.
     pub expr: Expr,
     /// Optional time unit.
-    pub unit: Option<String>,
+    pub unit: Option<crate::TimeUnitType>,
     /// `FIRST PARTITION LESS THAN (expr)`.
     pub first_range_end: Option<Expr>,
     /// `LAST PARTITION LESS THAN (expr)`.
@@ -549,7 +549,7 @@ impl PartitionMethod {
                 out.push_str(" INTERVAL ");
                 expr.restore_into(out);
                 out.push(' ');
-                out.push_str(unit);
+                out.push_str(unit.as_str());
             }
             if self.limit > 0 {
                 out.push_str(" LIMIT ");
@@ -574,7 +574,7 @@ impl PartitionMethod {
             interval.expr.restore_into(out);
             if let Some(unit) = &interval.unit {
                 out.push(' ');
-                out.push_str(unit);
+                out.push_str(unit.as_str());
             }
             out.push(')');
             if let Some(expr) = &interval.first_range_end {

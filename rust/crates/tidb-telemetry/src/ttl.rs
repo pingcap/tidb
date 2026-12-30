@@ -215,7 +215,7 @@ pub(crate) fn get_ttl_usage_info(sctx: &dyn Session) -> TtlUsageCounter {
                     "SELECT TIMESTAMPDIFF(HOUR, CURDATE() - INTERVAL {} MINUTE, CURDATE() - INTERVAL {} {})",
                     row.get(1).map_or(0, tidb_datatype::Datum::get_int64),
                     interval_expr,
-                    tidb_ttl::TimeUnitType::from_i64(*interval_unit),
+                    tidb_ast::TimeUnitType::from_i64(*interval_unit),
                 );
                 let inner_rows = match sctx.exec_restricted_sql(&eval_interval_sql) {
                     Ok(rows) if !rows.is_empty() => rows,

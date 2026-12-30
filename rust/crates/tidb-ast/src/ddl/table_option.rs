@@ -167,8 +167,8 @@ pub enum TableOption {
         column: String,
         /// The interval magnitude (a literal expression, restored as written).
         value: Box<Expr>,
-        /// The time-unit keyword, canonically uppercased (`DAY`, ...).
-        unit: String,
+        /// The time unit.
+        unit: crate::TimeUnitType,
     },
     /// `TTL_ENABLE [=] ('ON' | 'OFF')`.
     TtlEnable(bool),
@@ -317,7 +317,7 @@ impl TableOption {
                     out.push_str(" + INTERVAL ");
                     value.restore_into(out);
                     out.push(' ');
-                    out.push_str(unit);
+                    out.push_str(unit.as_str());
                 });
             }
             Self::TtlEnable(on) => {

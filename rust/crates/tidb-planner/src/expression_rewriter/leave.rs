@@ -2022,7 +2022,7 @@ fn func_call_with_own_grammar(
         // EXTRACT's evaluator selects the value's datetime/duration signature
         // from this unit and the second argument's static type.
         Expr::Extract { unit, value, .. } => {
-            ("extract", vec![keyword_constant(unit), rewrite_expr_resolved(value, resolver)?])
+            ("extract", vec![keyword_constant(unit.as_str()), rewrite_expr_resolved(value, resolver)?])
         }
         // The first GET_FORMAT argument is grammar, not an expression. Go's
         // parser turns it into the signature's first ETString constant and
@@ -2056,7 +2056,7 @@ fn func_call_with_own_grammar(
             ..
         } => {
             let args = vec![
-                keyword_constant(unit),
+                keyword_constant(unit.as_str()),
                 rewrite_expr_resolved(interval, resolver)?,
                 rewrite_expr_resolved(expr, resolver)?,
             ];
@@ -2064,7 +2064,7 @@ fn func_call_with_own_grammar(
         }
         Expr::TimestampDiff { unit, expr1, expr2, .. } => {
             let args = vec![
-                keyword_constant(unit),
+                keyword_constant(unit.as_str()),
                 rewrite_expr_resolved(expr1, resolver)?,
                 rewrite_expr_resolved(expr2, resolver)?,
             ];
@@ -2286,7 +2286,7 @@ fn func_call_to_expression(name: &str, args: &[Expr], resolver: &impl ColumnReso
     }
     if matches!(lowered.as_str(), "date_add" | "date_sub" | "adddate" | "subdate") {
         if let [date, Expr::Interval { value, unit }] = args {
-            return date_add_call(&lowered, (date, value, unit), resolver, &child_resolver);
+            return date_add_call(&lowered, (date, value, *unit), resolver, &child_resolver);
         }
     }
     if lowered == "char_func" {
@@ -2386,47 +2386,14 @@ fn sequence_call(
 #[inline(never)]
 fn date_add_call(
     lowered: &str,
-    (date, value, unit): (&Expr, &Expr, &str),
+    (date, value, unit): (&Expr, &Expr, tidb_ast::TimeUnitType),
     resolver: &impl ColumnResolver,
     child_resolver: &impl ColumnResolver,
 ) -> Result<Expression, EvalError> {
-    let unit = unit.to_ascii_uppercase();
-    // Only the units `date_add` itself implements are built.
-    // The composite units
-    // (`HOUR_MINUTE`, `DAY_SECOND`, `YEAR_MONTH`, ...) ARE
-    // built — `time_fn::calendar::date_add` handles them via
-    // `composite_spec`.
-    if !matches!(
-        unit.as_str(),
-        "DAY"
-            | "WEEK"
-            | "MONTH"
-            | "QUARTER"
-            | "YEAR"
-            | "HOUR"
-            | "MINUTE"
-            | "SECOND"
-            | "MICROSECOND"
-            | "YEAR_MONTH"
-            | "DAY_HOUR"
-            | "DAY_MINUTE"
-            | "DAY_SECOND"
-            | "DAY_MICROSECOND"
-            | "HOUR_MINUTE"
-            | "HOUR_SECOND"
-            | "HOUR_MICROSECOND"
-            | "MINUTE_SECOND"
-            | "MINUTE_MICROSECOND"
-            | "SECOND_MICROSECOND"
-    ) {
-        return Err(EvalError::Unsupported(
-            "this INTERVAL unit is not yet built for chunk evaluation",
-        ));
-    }
     let args = vec![
         rewrite_expr_resolved(date, child_resolver)?,
         rewrite_expr_resolved(value, child_resolver)?,
-        keyword_constant(&unit),
+        keyword_constant(unit.as_str()),
     ];
     let class = tidb_expr::builtin::funcs(lowered)
         .expect("builtin_time.go registers the DATE_ADD family");

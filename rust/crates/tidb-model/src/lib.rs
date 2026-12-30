@@ -153,7 +153,7 @@ pub use schema_diff::{AffectedOption, SchemaDiff};
 pub use schema_state::SchemaState;
 pub use table::{
     find_fk_info_by_name, get_idx_changing_field_type, new_table_affinity_info_with_level,
-    time_unit_type_from_keyword, time_unit_type_keyword, SessionInfo, StatsLoadItem, TTLInfo,
+    SessionInfo, StatsLoadItem, TTLInfo,
     TableAffinityInfo, TableCacheStatusType, TableItemID, TableLockInfo, TableLockState,
     TableLockTpInfo, TableNameInfo, TempTableType, TiFlashReplicaInfo, ViewInfo,
     DEFAULT_TTL_JOB_INTERVAL, OLD_DEFAULT_TTL_JOB_INTERVAL, STARTER_DEFAULT_TTL_JOB_INTERVAL,

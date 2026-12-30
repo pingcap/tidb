@@ -21,6 +21,7 @@
 use crate::ddl_executor::general_unsupported_ddl as unsupported;
 use std::borrow::Cow;
 
+use tidb_ast::TimeUnitType;
 use tidb_ast::{Expr, PartitionDefinition, PartitionDefinitionClause, PartitionInterval, PartitionType, PartitionValue};
 use tidb_datatype::{Datum, EvalType, FieldType};
 
@@ -88,19 +89,24 @@ fn value_string(value: &Datum) -> Result<String, MysqlError> {
     })
 }
 
-/// Go `TimeUnitType.String()` for the units INTERVAL partitioning accepts;
-/// `None` is `TimeUnitInvalid`, a plain integer step.
-fn time_unit(unit: Option<&str>) -> Result<Option<&'static str>, MysqlError> {
+/// The time unit INTERVAL partitioning steps by; `None` is Go's
+/// `TimeUnitInvalid`, a plain integer step.
+fn time_unit(unit: Option<TimeUnitType>) -> Result<Option<TimeUnitType>, MysqlError> {
     let Some(unit) = unit else {
         return Ok(None);
     };
-    const UNITS: [&str; 8] = [
-        "YEAR", "QUARTER", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND",
-    ];
-    UNITS
-        .iter()
-        .find(|candidate| candidate.eq_ignore_ascii_case(unit))
-        .map(|unit| Some(*unit))
+    matches!(
+        unit,
+        TimeUnitType::Year
+            | TimeUnitType::Quarter
+            | TimeUnitType::Month
+            | TimeUnitType::Week
+            | TimeUnitType::Day
+            | TimeUnitType::Hour
+            | TimeUnitType::Minute
+            | TimeUnitType::Second
+    )
+        .then_some(Some(unit))
         .ok_or_else(|| {
             MysqlError::from_terror(
         &tidb_dbterror::ERR_GENERAL_UNSUPPORTED_DDL
@@ -149,7 +155,7 @@ pub fn generate_part_defs_from_interval(
     }
     let column = interval_column_type(tb_info, "INTERVAL COLUMNS partitioning: could not find partitioning column")?;
     let column = column.as_ref();
-    let unit = time_unit(interval.unit.as_deref())?;
+    let unit = time_unit(interval.unit)?;
     let (Some(first), Some(last)) = (&interval.first_range_end, &interval.last_range_end) else {
         return Err(unsupported(FIRST_AND_LAST_REQUIRED));
     };
@@ -184,7 +190,7 @@ pub fn generate_part_defs_from_interval(
             );
             if let Some(unit) = unit {
                 message.push(' ');
-                message.push_str(unit);
+                message.push_str(unit.as_str());
             }
             message.push(')');
             return Err(unsupported(message));
@@ -256,7 +262,7 @@ pub fn generate_partition_definitions_from_interval<'a>(
     let (Some(first), Some(last)) = (&interval.first_range_end, &interval.last_range_end) else {
         return Err(unsupported(FIRST_AND_LAST_REQUIRED));
     };
-    let unit = time_unit(interval.unit.as_deref())?;
+    let unit = time_unit(interval.unit)?;
     let unsigned = column.is_none() && is_part_expr_unsigned(ctx, tb_info);
     if column.is_some() {
         for column in &collect_columns_type(tb_info)? {
@@ -487,11 +493,11 @@ pub fn get_partition_interval_from_table(
         const DAY: i64 = 24 * 60 * 60;
         let step = seconds / steps;
         let (step, unit) = if step < 28 * DAY {
-            (step, "SECOND")
+            (step, TimeUnitType::Second)
         } else if steps <= 3 {
-            (step / (28 * DAY), "MONTH")
+            (step / (28 * DAY), TimeUnitType::Month)
         } else {
-            (step / (30 * DAY), "MONTH")
+            (step / (30 * DAY), TimeUnitType::Month)
         };
         (
             parse(&step.to_string()).ok()?,
@@ -503,7 +509,7 @@ pub fn get_partition_interval_from_table(
     };
     let interval = PartitionInterval {
         expr: step,
-        unit: unit.map(str::to_owned),
+        unit,
         first_range_end: Some(first_expr),
         last_range_end: Some(last_expr),
         null_partition,

@@ -57,7 +57,7 @@ fn generic(schema: &str, name: &str, args: Vec<Expr>) -> Expr {
 fn interval(value: Expr, unit: &str) -> Expr {
     Expr::Interval {
         value: Box::new(value),
-        unit: unit.to_string(),
+        unit: tidb_ast::TimeUnitType::from_name(unit).expect("a time unit"),
     }
 }
 
@@ -220,7 +220,7 @@ fn func_call_expr_restore() {
         (
             Expr::Extract {
                 name: "EXTRACT".into(),
-                unit: "DAY".to_string(),
+                unit: tidb_ast::TimeUnitType::Day,
                 value: Box::new(string("2000-01-01")),
             },
             "EXTRACT(DAY FROM _UTF8MB4'2000-01-01')",
@@ -228,7 +228,7 @@ fn func_call_expr_restore() {
         (
             Expr::Extract {
                 name: "EXTRACT".into(),
-                unit: "DAY".to_string(),
+                unit: tidb_ast::TimeUnitType::Day,
                 value: Box::new(string("1999-01-01")),
             },
             "EXTRACT(DAY FROM _UTF8MB4'1999-01-01')",

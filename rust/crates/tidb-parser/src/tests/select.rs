@@ -1086,7 +1086,7 @@ fn window_frame_bound_visits_its_expression_and_interval_unit() {
     struct FrameVisitor {
         in_bound: bool,
         expression_roots: usize,
-        unit: Option<String>,
+        unit: Option<tidb_ast::TimeUnitType>,
     }
 
     impl Visitor for FrameVisitor {
@@ -1097,7 +1097,7 @@ fn window_frame_bound_visits_its_expression_and_interval_unit() {
                 if let Some(expr) = node.downcast_ref::<Expr>() {
                     self.expression_roots += 1;
                     if let Expr::Interval { unit, .. } = expr {
-                        self.unit = Some(unit.clone());
+                        self.unit = Some(*unit);
                     }
                 }
             }
@@ -1125,7 +1125,7 @@ fn window_frame_bound_visits_its_expression_and_interval_unit() {
         let mut visitor = FrameVisitor::default();
         assert!(statement.accept(&mut visitor));
         assert_eq!(visitor.expression_roots, expression_roots, "{sql}");
-        assert_eq!(visitor.unit.as_deref(), unit, "{sql}");
+        assert_eq!(visitor.unit.map(tidb_ast::TimeUnitType::as_str), unit, "{sql}");
     }
 }
 

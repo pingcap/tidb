@@ -39,6 +39,7 @@
 //!   because `createTTLTable` runs `CREATE TABLE` on a live store.
 
 // Runs on jemalloc, as the server binary does.
+use tidb_ast::TimeUnitType;
 use tidb_jemalloc as _;
 
 use std::time::Duration;
@@ -57,8 +58,7 @@ use tidb_tablecodec::table_key::{
 };
 use tidb_ttl::cache::base::BaseCache;
 use tidb_ttl::cache::table::{
-    eval_expire_time, set_mock_expire_time, TimeUnitType,
-};
+    eval_expire_time, set_mock_expire_time};
 use tidb_ttl::cache::table::{
     get_ascii_prefix_datum_from_bytes, get_next_bytes_handle_datum,
     get_next_int_datum_from_common_handle, get_next_int_handle, new_physical_table, KeyLocation,

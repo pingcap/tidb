@@ -157,10 +157,9 @@ pub enum TableHandle {
 /// The logical handle of a `kv.Handle`: a partition handle's inner one.
 impl From<&tidb_kv::Handle> for TableHandle {
     fn from(handle: &tidb_kv::Handle) -> Self {
-        match handle {
-            tidb_kv::Handle::Int(handle) => Self::Int(handle.value()),
-            tidb_kv::Handle::Common(handle) => Self::Common(handle.encoded().to_vec()),
-            tidb_kv::Handle::Partition(partition) => Self::from(partition.inner()),
+        match tidb_kv::HandleRef::from(handle) {
+            tidb_kv::HandleRef::Int(value) => Self::Int(value),
+            tidb_kv::HandleRef::Common(encoded) => Self::Common(encoded.to_vec()),
         }
     }
 }

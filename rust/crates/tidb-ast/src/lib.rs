@@ -258,6 +258,8 @@ mod flush;
 mod format;
 /// Go `index_full_text.go`.
 pub mod index_full_text;
+mod functions;
+pub use functions::TimeUnitType;
 mod label;
 pub use label::RECOMMEND_INDEX_STMT_LABEL;
 #[path = "stmt/load_data.rs"]

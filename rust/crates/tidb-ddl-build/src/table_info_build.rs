@@ -564,7 +564,7 @@ pub fn check_ttl_info_valid(
     tidb_ttl::eval_expire_time(
         &chrono::Utc::now(),
         &ttl.interval_expr_str,
-        tidb_ttl::TimeUnitType::from_i64(ttl.interval_time_unit),
+        tidb_ast::TimeUnitType::from_i64(ttl.interval_time_unit),
     )
     .map_err(|error| error.to_mysql_error())?;
     crate::check_ttl_job_interval(&ttl.job_interval)?;

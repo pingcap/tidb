@@ -186,7 +186,7 @@ fn create_table_stores_the_ttl_options_on_the_meta() {
     assert_eq!(ttl.interval_expr_str, "5");
     assert_eq!(
         ttl.interval_time_unit,
-        tidb_model::time_unit_type_from_keyword("DAY").unwrap(),
+        tidb_ast::TimeUnitType::Day as i64,
         "Go: ast.TimeUnitDay on the created meta"
     );
     assert!(ttl.enable, "Go defaults TTL_ENABLE to ON at create");

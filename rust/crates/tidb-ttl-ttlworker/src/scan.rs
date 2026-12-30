@@ -14,6 +14,7 @@
 
 //! Go `pkg/ttl/ttlworker/scan.go`.
 
+use tidb_ast::TimeUnitType;
 use tidb_gocontext::GoContext as _;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use tidb_goruntime::chan::Sender;
 use tidb_datatype::Datum;
 use tidb_logutil::bg_logger;
 use tidb_timer::go_time::{GoTime, MINUTE};
-use tidb_ttl::cache::table::{PhysicalTable, TimeUnitType};
+use tidb_ttl::cache::table::{PhysicalTable};
 use tidb_ttl::cache::task::TTLTask;
 use tidb_ttl::sql_builder::ScanQueryGenerator;
 use tidb_ttl_client::context::Context;

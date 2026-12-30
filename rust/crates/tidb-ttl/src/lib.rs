@@ -40,7 +40,7 @@ pub mod cache;
 pub mod session;
 pub mod sql_builder;
 
-pub use cache::table::{eval_expire_time, PhysicalTable, TimeUnitType};
+pub use cache::table::{eval_expire_time, PhysicalTable};
 pub use sql_builder::{
     build_delete_sql, format_sql_datum, Result, ScanQueryGenerator, SqlBuilder, SqlBuilderError,
 };

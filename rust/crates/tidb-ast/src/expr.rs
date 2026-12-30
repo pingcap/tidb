@@ -640,7 +640,7 @@ pub enum Expr {
         /// The interval's magnitude.
         value: Box<Expr>,
         /// The unit keyword, canonically uppercased (`DAY`, `MONTH`, ...).
-        unit: String,
+        unit: crate::TimeUnitType,
     },
     /// `EXTRACT(unit FROM expr)` — a genuinely separate general-purpose
     /// extraction syntax from `Interval` above, with its OWN grammar
@@ -656,7 +656,7 @@ pub enum Expr {
         /// The function name, as written.
         name: crate::Name,
         /// The unit keyword, canonically uppercased (`YEAR`, `DAY_HOUR`, ...).
-        unit: String,
+        unit: crate::TimeUnitType,
         /// The value to extract from.
         value: Box<Expr>,
     },
@@ -765,7 +765,7 @@ pub enum Expr {
         /// The function name, as written.
         name: crate::Name,
         /// The unit keyword, canonically uppercased.
-        unit: String,
+        unit: crate::TimeUnitType,
         /// The signed magnitude to add.
         interval: Box<Expr>,
         /// The datetime expression added to.
@@ -778,7 +778,7 @@ pub enum Expr {
         /// The function name, as written.
         name: crate::Name,
         /// The unit keyword, canonically uppercased.
-        unit: String,
+        unit: crate::TimeUnitType,
         /// The earlier datetime expression.
         expr1: Box<Expr>,
         /// The later datetime expression.
