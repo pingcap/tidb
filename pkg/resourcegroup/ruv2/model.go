@@ -42,8 +42,12 @@ type StmtUnits struct {
 	NetBytes float64
 	// CrossAZNetBytes is the subset of NetBytes identified as cross-AZ TiFlash traffic.
 	CrossAZNetBytes float64
+<<<<<<< HEAD
 	// FrontendCompileBytes is the UTF-8 byte length of the normalized SQL text,
 	// or zero when the statement hits the plan cache.
+=======
+	// FrontendCompileBytes is the UTF-8 byte length of the normalized SQL text.
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	FrontendCompileBytes float64
 	// HashStateRows measures constructed hash lookup or group state. TiFlash
 	// contributions retain their producer's size definition: distinct keys,

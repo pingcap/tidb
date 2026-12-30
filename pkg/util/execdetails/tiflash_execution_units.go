@@ -30,7 +30,10 @@ const (
 	TiFlashUnitHash
 	TiFlashUnitScan
 	TiFlashUnitNetwork
+<<<<<<< HEAD
 	TiFlashUnitJoin
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 )
 
 // TiFlashExecutionUnits retains raw MPP evidence separately from EXPLAIN's dummy
@@ -38,7 +41,10 @@ const (
 // Streamed summaries may already combine tasks, so Observed never proves coverage.
 type TiFlashExecutionUnits struct {
 	Rows                uint64
+<<<<<<< HEAD
 	JoinedRows          uint64
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	HashDistinctEntries uint64
 	HashBuildRows       uint64
 	UserReadBytes       uint64
@@ -55,10 +61,13 @@ func tiFlashExecutionUnits(summary *tipb.ExecutorExecutionSummary) TiFlashExecut
 		units.Rows = summary.GetNumProducedRows()
 		units.Observed |= TiFlashUnitRows
 	}
+<<<<<<< HEAD
 	if stats := summary.GetTiflashJoinStats(); stats != nil && stats.JoinedRows != nil {
 		units.JoinedRows = stats.GetJoinedRows()
 		units.Observed |= TiFlashUnitJoin
 	}
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	if stats := summary.GetTiflashHashTableStats(); stats != nil && stats.Size_ != nil {
 		switch stats.GetSizeKind() {
 		case tipb.TiFlashHashTableSizeKind_TIFLASH_HASH_TABLE_SIZE_KIND_DISTINCT_KEY_COUNT:
@@ -85,7 +94,11 @@ func tiFlashExecutionUnits(summary *tipb.ExecutorExecutionSummary) TiFlashExecut
 			units.Observed |= TiFlashUnitNetwork
 		}
 	}
+<<<<<<< HEAD
 	units.Missing = (TiFlashUnitRows | TiFlashUnitHash | TiFlashUnitScan | TiFlashUnitNetwork | TiFlashUnitJoin) &^ units.Observed
+=======
+	units.Missing = (TiFlashUnitRows | TiFlashUnitHash | TiFlashUnitScan | TiFlashUnitNetwork) &^ units.Observed
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	return units
 }
 
@@ -101,7 +114,10 @@ func (u *TiFlashExecutionUnits) merge(other TiFlashExecutionUnits) {
 		*dst += n
 	}
 	add(&u.Rows, other.Rows)
+<<<<<<< HEAD
 	add(&u.JoinedRows, other.JoinedRows)
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	add(&u.HashDistinctEntries, other.HashDistinctEntries)
 	add(&u.HashBuildRows, other.HashBuildRows)
 	add(&u.UserReadBytes, other.UserReadBytes)

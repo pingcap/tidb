@@ -24,11 +24,18 @@ import (
 
 func TestTiFlashExecutionUnits(t *testing.T) {
 	id := "HashJoin_1"
+<<<<<<< HEAD
 	rows, size, bytes, joined := uint64(8), uint64(1), uint64(20), uint64(12)
 	summary := &tipb.ExecutorExecutionSummary{
 		ExecutorId: &id, NumProducedRows: &rows,
 		TiflashHashTableStats: &tipb.TiFlashHashTableStats{Size_: &size},
 		TiflashJoinStats:      &tipb.TiFlashJoinStats{JoinedRows: &joined},
+=======
+	rows, size, bytes := uint64(8), uint64(1), uint64(20)
+	summary := &tipb.ExecutorExecutionSummary{
+		ExecutorId: &id, NumProducedRows: &rows,
+		TiflashHashTableStats: &tipb.TiFlashHashTableStats{Size_: &size},
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 		DetailInfo:            &tipb.ExecutorExecutionSummary_TiflashScanContext{TiflashScanContext: &tipb.TiFlashScanContext{UserReadBytes: &bytes}},
 		TiflashNetworkSummary: &tipb.TiFlashNetWorkSummary{InnerZoneSendBytes: &bytes, InterZoneSendBytes: &size, InnerZoneReceiveBytes: &bytes},
 	}
@@ -41,7 +48,10 @@ func TestTiFlashExecutionUnits(t *testing.T) {
 	require.True(t, found)
 	require.False(t, units.Invalid)
 	require.Equal(t, uint64(16), units.Rows)
+<<<<<<< HEAD
 	require.Equal(t, uint64(24), units.JoinedRows)
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	require.Equal(t, uint64(1), units.HashDistinctEntries)
 	require.Equal(t, uint64(8), units.HashBuildRows)
 	require.Equal(t, uint64(40), units.UserReadBytes)
@@ -144,6 +154,7 @@ func TestTiFlashExecutionUnitsColumnar(t *testing.T) {
 		})
 	}
 }
+<<<<<<< HEAD
 
 func TestTiFlashExecutionUnitsJoin(t *testing.T) {
 	id := "HashJoin_1"
@@ -183,3 +194,5 @@ func TestTiFlashExecutionUnitsJoin(t *testing.T) {
 		})
 	}
 }
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))

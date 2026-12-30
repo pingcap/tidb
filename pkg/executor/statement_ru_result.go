@@ -309,11 +309,14 @@ func (calculator statementRUCalculator) finalize() (statementRUFinalizedSnapshot
 		return statementRUFailed(statementRUOperatorInvalid), false
 	}
 	engineRU := calculator.engineResult(weights)
+<<<<<<< HEAD
 	// TotalRU already includes the original TiFlash RU, so add only the extra
 	// (multiplier - 1) copies: total - original TiFlash RU + scaled TiFlash RU.
 	result.TotalRU += engineRU.TiFlash * (statementRUTiFlashMultiplier - 1)
 	// Keep the per-engine value consistent with the adjusted statement total.
 	engineRU.TiFlash *= statementRUTiFlashMultiplier
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	for _, ru := range [...]float64{result.TotalRU, engineRU.TiDB, engineRU.TiKV, engineRU.TiFlash} {
 		if ru < 0 || math.IsNaN(ru) || math.IsInf(ru, 0) {
 			return statementRUFailed(statementRUOperatorInvalid), false
@@ -372,9 +375,12 @@ func publishStatementRUMetricsSafely(finalized statementRUFinalizedSnapshot) {
 			publishStatementRUFailureSafely(statementRUPanic)
 		}
 	}()
+<<<<<<< HEAD
 	if finalized.ttlJob {
 		metrics.RUV2TTLTotal.Add(finalized.result.TotalRU)
 	}
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	metrics.AddRUV2Results(finalized.engineRU.TiKV, finalized.engineRU.TiDB, finalized.engineRU.TiFlash, finalized.result.TotalRU, finalized.sqlType)
 	if finalized.report != nil {
 		publishStatementRUFullMetrics(finalized)

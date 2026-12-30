@@ -33,9 +33,12 @@ const (
 
 var statementRUEngineNames = [...]string{"tidb", "tikv", "tiflash"}
 
+<<<<<<< HEAD
 // Temporary multiplier for TiFlash RU experiments.
 const statementRUTiFlashMultiplier = 10
 
+=======
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 // Operator work follows its execution engine. A TiDB Reader additionally owns
 // remote scan evidence, which is attributed to the corresponding storage engine.
 type statementRUComputeUnits struct {
@@ -177,7 +180,13 @@ func (calculator statementRUCalculator) engineResult(weights ruv2.StmtWeights) s
 		TiKV: weights.CPUWork*tikv.cpuWork + weights.HashStateRow*tikv.hashStateRows +
 			weights.OperatorNum*tikv.operatorNum + weights.ScanByte*(units.ScanBytes-tiflash.scanBytes) +
 			weights.NetByte*(units.NetBytes-tiflash.netBytes) + weights.WriteKey*units.WriteKeys + weights.WriteByte*units.WriteBytes,
+<<<<<<< HEAD
 		TiFlash: calculator.tiFlashRU(weights),
+=======
+		TiFlash: weights.CPUWork*tiflash.cpuWork + weights.HashStateRow*tiflash.hashStateRows +
+			weights.OperatorNum*tiflash.operatorNum + weights.JoinOutputRow*tiflash.joinOutputRows +
+			weights.ScanByte*tiflash.scanBytes + weights.NetByte*tiflash.netBytes + weights.CrossAZNetByte*tiflash.crossAZNetBytes,
+>>>>>>> 304f32814d4 (executor, distsql: account for TiFlash MPP in statement RU (#71069))
 	}
 }
 
