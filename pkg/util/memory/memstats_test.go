@@ -16,6 +16,7 @@ package memory
 
 import (
 	"runtime"
+	"runtime/debug"
 	"runtime/metrics"
 	"sync"
 	"testing"
@@ -111,6 +112,14 @@ func TestReadMemStatsSemanticConsistency(t *testing.T) {
 }
 
 func TestForceReadMemStatsNoSTW(t *testing.T) {
+	// Positive control: legacy runtime.ReadMemStats must record a non-GC STW pause.
+	controlBefore := readOtherSTWCount(t)
+	var legacy runtime.MemStats
+	runtime.ReadMemStats(&legacy)
+	controlAfter := readOtherSTWCount(t)
+	require.Greater(t, controlAfter, controlBefore,
+		"expected runtime.ReadMemStats to trigger a non-GC STW")
+
 	ForceReadMemStats()
 	before := readOtherSTWCount(t)
 	for range 100 {
@@ -120,6 +129,73 @@ func TestForceReadMemStatsNoSTW(t *testing.T) {
 	}
 	after := readOtherSTWCount(t)
 	require.Equal(t, before, after)
+}
+
+// TestReadMemStatsSmallObjectDiscrepancy proves that under a small-object-heavy
+// workload without intermediate GC/mcache flush, ForceReadMemStats exhibits a
+// real but tightly bounded discrepancy relative to runtime.ReadMemStats.
+//
+// Per Go's runtime (internal/runtime/gc/sizeclasses.go and runtime/mcache.go):
+//   - Each P's mcache holds at most 1 active span per (sizeClass 1..67) x
+//     {scan, noscan} (134 span classes total), whose usable object capacity
+//     sums to 2,731,504 bytes (~2.605 MiB) per P (2,752,512 bytes of spans).
+//   - Process-wide worst-case unflushed HeapAlloc is therefore
+//     GOMAXPROCS * 2,731,504 bytes, independent of heap size or alloc count,
+//     because mcache.refill flushes each full span and GC prepareForSweep
+//     flushes all mcaches.
+//   - HeapInuse (objects + unused = inHeap) has 0 B mcache lag because inHeap
+//     is updated immediately at mheap.allocSpan / mheap.freeSpan.
+func TestReadMemStatsSmallObjectDiscrepancy(t *testing.T) {
+	const (
+		maxUnflushedBytesPerP = 2731504
+		bytesPerClass         = 2 << 20
+	)
+	sizeClasses := []int{32, 64, 128, 256, 512, 1024, 4096, 16384}
+	totalBytes := len(sizeClasses) * bytesPerClass
+
+	totalObjects := len(sizeClasses)
+	for _, sz := range sizeClasses {
+		totalObjects += bytesPerClass / sz
+	}
+	halfCap := totalObjects/2 + len(sizeClasses)
+	noscanSink := make([][]byte, 0, halfCap)
+	scanSink := make([][]*byte, 0, halfCap)
+	defer runtime.KeepAlive(noscanSink)
+	defer runtime.KeepAlive(scanSink)
+
+	runtime.GC()
+	prevGOGC := debug.SetGCPercent(-1)
+	defer debug.SetGCPercent(prevGOGC)
+
+	for _, sz := range sizeClasses {
+		halfCount := bytesPerClass / sz / 2
+		for range halfCount {
+			noscanSink = append(noscanSink, make([]byte, sz))
+			scanSink = append(scanSink, make([]*byte, sz/8))
+		}
+	}
+	// Guarantee at least one active unflushed noscan span per tested size class.
+	for _, sz := range sizeClasses {
+		noscanSink = append(noscanSink, make([]byte, sz))
+	}
+
+	got := ForceReadMemStats()
+	var stw runtime.MemStats
+	runtime.ReadMemStats(&stw)
+
+	require.Greater(t, stw.HeapAlloc, got.HeapAlloc,
+		"expected unflushed mcache small objects to cause a measurable HeapAlloc diff")
+	heapAllocDiff := stw.HeapAlloc - got.HeapAlloc
+	heapInuseDiff := absDiff(got.HeapInuse, stw.HeapInuse)
+	maxBound := uint64(runtime.GOMAXPROCS(0)) * maxUnflushedBytesPerP
+	t.Logf("small-object diff: got.HeapAlloc=%d stw.HeapAlloc=%d diff=%d "+
+		"perPBound=%d procBound=%d got.HeapInuse=%d stw.HeapInuse=%d inuseDiff=%d",
+		got.HeapAlloc, stw.HeapAlloc, heapAllocDiff,
+		maxUnflushedBytesPerP, maxBound, got.HeapInuse, stw.HeapInuse, heapInuseDiff)
+
+	require.LessOrEqual(t, heapAllocDiff, uint64(maxUnflushedBytesPerP))
+	require.GreaterOrEqual(t, got.HeapAlloc, uint64(totalBytes-maxUnflushedBytesPerP))
+	require.LessOrEqual(t, heapInuseDiff, uint64(1<<20))
 }
 
 func TestReadMemStatsConcurrent(t *testing.T) {
