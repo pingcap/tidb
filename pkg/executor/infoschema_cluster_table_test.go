@@ -288,6 +288,8 @@ func TestTiDBClusterInfo(t *testing.T) {
 	))
 	// issue:75144, a node registers its custom server-version while this node uses the default one.
 	originVersion := mysql.ServerVersion
+	// Restore it even if the query below fails.
+	t.Cleanup(func() { mysql.ServerVersion = originVersion })
 	mysql.ServerVersion = "8.0.18"
 	rows := tk.MustQuery("select version from information_schema.cluster_info where type = 'tidb'")
 	mysql.ServerVersion = originVersion
