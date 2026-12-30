@@ -3094,3 +3094,439 @@ func TestSubqueryPreEvaluationSEMSysVar(t *testing.T) {
 	err = tk.ExecToErr(`SELECT * FROM sem_view_db.v_inv_cluster`)
 	require.True(t, terror.ErrorEqual(err, plannererrors.ErrSpecificAccessDenied), "unexpected error: %v", err)
 }
+<<<<<<< HEAD
+=======
+
+func TestAlterRangePrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE PLACEMENT POLICY p_range_priv FOLLOWERS=2`)
+	t.Cleanup(func() {
+		rootTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+		rootTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+		rootTk.MustExec(`DROP PLACEMENT POLICY IF EXISTS p_range_priv`)
+	})
+
+	rootTk.MustExec(`CREATE USER 'range_no_priv'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`GRANT PLACEMENT_ADMIN ON *.* TO 'range_placement_admin'@'%'`)
+	rootTk.MustExec(`CREATE USER 'range_super'@'%'`)
+	rootTk.MustExec(`GRANT SUPER ON *.* TO 'range_super'@'%'`)
+
+	noPrivTk := testkit.NewTestKit(t, store)
+	require.NoError(t, noPrivTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_no_priv", Hostname: "%", AuthUsername: "range_no_priv", AuthHostname: "%",
+	}, nil, nil, nil))
+	for _, sql := range []string{
+		`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE global PLACEMENT POLICY = default`,
+		`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`,
+		`ALTER RANGE meta PLACEMENT POLICY = default`,
+	} {
+		err := noPrivTk.ExecToErr(sql)
+		require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+	}
+
+	adminTk := testkit.NewTestKit(t, store)
+	require.NoError(t, adminTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_placement_admin", Hostname: "%", AuthUsername: "range_placement_admin", AuthHostname: "%",
+	}, nil, nil, nil))
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = 'p_range_priv'`)
+	adminTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+	adminTk.MustExec(`ALTER RANGE meta PLACEMENT POLICY = default`)
+
+	rootTk.MustExec(`REVOKE PLACEMENT_ADMIN ON *.* FROM 'range_placement_admin'@'%'`)
+	err := adminTk.ExecToErr(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	require.EqualError(t, err, "[planner:1227]Access denied; you need (at least one of) the SUPER or PLACEMENT_ADMIN privilege(s) for this operation")
+
+	superTk := testkit.NewTestKit(t, store)
+	require.NoError(t, superTk.Session().Auth(&auth.UserIdentity{
+		Username: "range_super", Hostname: "%", AuthUsername: "range_super", AuthHostname: "%",
+	}, nil, nil, nil))
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = 'p_range_priv'`)
+	superTk.MustExec(`ALTER RANGE global PLACEMENT POLICY = default`)
+}
+
+func TestNormalObjectNameUsedByTemporaryTable(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec("create database tmp_name")
+	rootTk.MustExec("create database tmp_name_src")
+	rootTk.MustExec("use tmp_name")
+	rootTk.MustExec("create table t (id int, v int)")
+	rootTk.MustExec("insert into t values (1, 1)")
+	rootTk.MustExec("create view v as select 1 as a")
+	rootTk.MustExec("create sql security invoker view v_invoker as select * from t")
+	rootTk.MustExec("create definer = 'root'@'%' view v_definer as select * from t")
+	rootTk.MustExec("create sequence s")
+	rootTk.MustExec("set tidb_mview_enable = on")
+	rootTk.MustExec("create table base (id int, v int)")
+	rootTk.MustExec("create materialized view log on base (id)")
+	rootTk.MustExec("create table tmp_name_src.src (id int)")
+	rootTk.MustExec("create user u_tmp_name, u_tmp_name_other")
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name_other")
+	rootTk.MustExec("grant create temporary tables on tmp_name.* to u_tmp_name")
+	rootTk.MustExec("grant select, show view on tmp_name.v_invoker to u_tmp_name")
+	rootTk.MustExec("grant select on tmp_name.v_definer to u_tmp_name")
+	rootTk.MustExec("grant alter, create, drop, insert on tmp_name_src.* to u_tmp_name")
+
+	tk := testkit.NewTestKit(t, store)
+	require.NoError(t, tk.Session().Auth(&auth.UserIdentity{Username: "u_tmp_name", Hostname: "%"}, nil, nil, nil))
+	tk.MustExec("use tmp_name")
+
+	// The privileges are checked again when the prepared statement is executed.
+	rootTk.MustExec("grant select on tmp_name.t to u_tmp_name")
+	tk.MustExec("prepare stmt_invoker from 'select * from v_invoker'")
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	tk.MustQuery("execute stmt_invoker").Check(testkit.Rows("1 1"))
+	rootTk.MustExec("revoke select on tmp_name.t from u_tmp_name")
+
+	// These statements work on normal tables, views and sequences. The results don't depend on whether there are
+	// temporary tables with the same names.
+	checkNormalObjects := func() {
+		for _, sql := range []string{
+			"revoke select on t from u_tmp_name_other",
+			"grant select on t to u_tmp_name_other",
+			"create view new_obj as select 1 as a",
+			"create or replace view v as select 2 as a",
+			"drop view v",
+			"show create view v",
+			"create sequence new_obj",
+			"alter sequence s restart with 100",
+			"drop sequence s",
+			"show create sequence s",
+			"create table new_obj (id int)",
+			"recover table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj",
+			"flashback table tmp_name.new_obj to new_obj1",
+			"rename table tmp_name_src.src to new_obj",
+			"rename table tmp_name_src.src to t, t to tmp_name_src.dst",
+			"alter table tmp_name_src.src rename to new_obj",
+			"alter table tmp_name_src.src add column c int, rename to new_obj",
+			"show table t next_row_id",
+			"show create materialized view log on base",
+			"show materialized view log on base wait_purge",
+			"execute stmt_invoker",
+			"select * from v_invoker",
+			"select (select count(*) from v_invoker)",
+			"insert into t_tmp select * from v_invoker",
+			"explain select * from v_invoker",
+		} {
+			err := tk.ExecToErr(sql)
+			require.Error(t, err, sql)
+			require.True(t, plannererrors.ErrTableaccessDenied.Equal(err) || plannererrors.ErrPrivilegeCheckFail.Equal(err), "%s: %v", sql, err)
+		}
+		tk.MustQuery("select * from v_definer").Check(testkit.Rows("1 1"))
+	}
+	checkRenameTarget := func() {
+		// Only the last new name is not in tmp_name_src.
+		err := tk.ExecToErr("rename table tmp_name_src.src to tmp_name_src.src1, tmp_name_src.src1 to new_obj")
+		require.ErrorContains(t, err, "CREATE command denied to user 'u_tmp_name'@'%' for table 'new_obj'")
+	}
+	tk.MustExec("create temporary table t_tmp (id int, v int)")
+	checkNormalObjects()
+	checkRenameTarget()
+	for _, name := range []string{"t", "v", "s", "new_obj", "`$mlog$base`"} {
+		tk.MustExec("create temporary table " + name + " (id int, v int)")
+	}
+	checkNormalObjects()
+	checkRenameTarget()
+	rootTk.MustQuery("select table_name, table_priv from mysql.tables_priv where user = 'u_tmp_name_other'").Check(testkit.Rows("t Select"))
+	rootTk.MustQuery("select * from v").Check(testkit.Rows("1"))
+	rootTk.MustQuery("select nextval(s)").Check(testkit.Rows("1"))
+
+	// These statements work on the temporary tables.
+	for _, sql := range []string{
+		"insert into t values (2, 2)",
+		"replace into t values (3, 3)",
+		"update t set v = 20 where id = 2",
+		"delete from t where id = 3",
+		"with cte as (select * from t) select * from cte",
+		"(select * from t) union all (select * from v)",
+		"select * from t for update",
+		"select (select v from t)",
+		"set @a = (select v from t)",
+		"do (select v from t)",
+		"explain select * from t",
+		"explain analyze select * from t",
+		"trace select * from t",
+		"show create table t",
+		"show placement for table t",
+		"show tables where 1 in (select id from t)",
+		"show index from t where 1 in (select id from t)",
+		"analyze table t",
+		"prepare stmt from 'select * from t where id = ?'",
+		"set @id = 2",
+		"execute stmt using @id",
+		"truncate table t",
+		"drop table t",
+	} {
+		rs, err := tk.Exec(sql)
+		require.NoError(t, err, sql)
+		if rs != nil {
+			tk.ResultSetToResult(rs, sql)
+		}
+	}
+	// DDL statements don't support temporary tables.
+	for _, sql := range []string{
+		"alter table v add column c int",
+		"create index idx on v(id)",
+		"drop index idx on v",
+	} {
+		tk.MustGetErrCode(sql, errno.ErrUnsupportedDDLOperation)
+	}
+
+	// The temporary table can't be exchanged, but the statement still commits the transaction as other DDL statements.
+	rootTk.MustExec("create table tmp_name_src.p (id int, v int) partition by range (id) (partition p0 values less than (10))")
+	rootTk.MustExec("create table tmp_name_src.log (id int)")
+	tk.MustExec("begin")
+	tk.MustExec("insert into tmp_name_src.log values (1)")
+	tk.MustGetErrCode("alter table tmp_name_src.p exchange partition p0 with table v", errno.ErrPartitionExchangeTempTable)
+	tk.MustExec("rollback")
+	rootTk.MustQuery("select * from tmp_name_src.log").Check(testkit.Rows("1"))
+
+	// The expressions in the administration statements can read the temporary tables.
+	rootTk.MustExec("grant super, config on *.* to u_tmp_name")
+	tk.MustExec("admin show ddl jobs where job_id = (select max(id) from v)")
+	err := tk.ExecToErr("admin show ddl jobs where job_id = (select max(id) from tmp_name_src.p)")
+	require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "%v", err)
+	// The privileges are checked before the type of the component.
+	require.ErrorContains(t, tk.ExecToErr("set config tidb `log.level` = (select max(id) from v)"), "TiDB doesn't support to change configs online")
+	err = tk.ExecToErr("set config tidb `log.level` = (select max(id) from tmp_name_src.p)")
+	require.True(t, plannererrors.ErrTableaccessDenied.Equal(err), "%v", err)
+
+	// The sequence is shown even if there is a temporary table with the same name.
+	rootTk.MustExec("create temporary table s (id int)")
+	rs, err := rootTk.Exec("show create sequence s")
+	require.NoError(t, err)
+	require.Equal(t, "Sequence", rs.Fields()[0].ColumnAsName.O)
+	require.Equal(t, "Create Sequence", rs.Fields()[1].ColumnAsName.O)
+	require.NoError(t, rs.Close())
+}
+
+func TestSelectForUpdateFastPlanPrivilege(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE lock_priv_db`)
+	rootTk.MustExec(`CREATE TABLE lock_priv_db.t (id INT PRIMARY KEY, u INT UNIQUE, v INT)`)
+	rootTk.MustExec(`INSERT INTO lock_priv_db.t VALUES (1, 10, 100), (2, 20, 200)`)
+
+	rootTk.MustExec(`CREATE USER 'lock_ro'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON lock_priv_db.t TO 'lock_ro'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_upd'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, UPDATE ON lock_priv_db.t TO 'lock_upd'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_del'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, DELETE ON lock_priv_db.t TO 'lock_del'@'%'`)
+	rootTk.MustExec(`CREATE USER 'lock_tbl'@'%'`)
+	rootTk.MustExec(`GRANT SELECT, LOCK TABLES ON lock_priv_db.* TO 'lock_tbl'@'%'`)
+
+	roTk := testkit.NewTestKit(t, store)
+	require.NoError(t, roTk.Session().Auth(&auth.UserIdentity{
+		Username: "lock_ro", Hostname: "%", AuthUsername: "lock_ro", AuthHostname: "%",
+	}, nil, nil, nil))
+
+	// Plain PointGet and BatchPointGet SELECT remain allowed with SELECT privilege only.
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1`).Check(testkit.Rows("1 10 100"))
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id IN (1, 2)`).Sort().Check(testkit.Rows("1 10 100", "2 20 200"))
+
+	// Locking reads on PointGet, BatchPointGet, and TableDual fast paths require UPDATE, DELETE, or LOCK TABLES.
+	lockingQueries := []string{
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE NOWAIT`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE WAIT 1`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE OF t`,
+		`SELECT * FROM lock_priv_db.t WHERE u = 10 FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE u IN (10, 20) FOR UPDATE`,
+		`SELECT * FROM lock_priv_db.t WHERE id = 9999999999 FOR UPDATE`,
+	}
+	for _, sql := range lockingQueries {
+		err := roTk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
+		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
+	}
+
+	// Non-promoted FOR SHARE requires SELECT only; promoted FOR SHARE requires locking privileges.
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 1`)
+	roTk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR SHARE`).Check(testkit.Rows("1 10 100"))
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 1`)
+	for _, sql := range []string{
+		`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR SHARE`,
+		`SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR SHARE`,
+	} {
+		err := roTk.ExecToErr(sql)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "sql=%s err=%v", sql, err)
+		require.Contains(t, err.Error(), "SELECT with locking clause", "sql=%s", sql)
+	}
+	roTk.MustExec(`SET @@tidb_enable_shared_lock_promotion = 0`)
+	roTk.MustExec(`SET @@tidb_enable_noop_functions = 0`)
+
+	roTk.MustExec(`BEGIN`)
+	err := roTk.ExecToErr(`SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "err=%v", err)
+	roTk.MustExec(`ROLLBACK`)
+
+	// Users with UPDATE, DELETE, or LOCK TABLES succeed and keep using PointGet / BatchPointGet.
+	for _, user := range []string{"lock_upd", "lock_del", "lock_tbl"} {
+		tk := testkit.NewTestKit(t, store)
+		require.NoError(t, tk.Session().Auth(&auth.UserIdentity{
+			Username: user, Hostname: "%", AuthUsername: user, AuthHostname: "%",
+		}, nil, nil, nil))
+		tk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`).Check(testkit.Rows("1 10 100"))
+		tk.MustQuery(`SELECT id, u, v FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`).Sort().Check(testkit.Rows("1 10 100", "2 20 200"))
+		tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM lock_priv_db.t WHERE id = 1 FOR UPDATE`).CheckContain("Point_Get")
+		tk.MustQuery(`EXPLAIN FORMAT='brief' SELECT * FROM lock_priv_db.t WHERE id IN (1, 2) FOR UPDATE`).CheckContain("Batch_Point_Get")
+	}
+}
+
+func TestMalformedHashingPasswordAuth(t *testing.T) {
+	store := createStoreAndPrepareDB(t)
+	rootTk := testkit.NewTestKit(t, store)
+
+	validSalt := "01234567890123456789"
+	validDigest := strings.Repeat("a", 43)
+	validPayload := validSalt + validDigest
+
+	malformedHashes := []struct {
+		name string
+		hash string
+	}{
+		{"non_dollar_70", strings.Repeat("x", 58) + "$A$005$12345"},
+		{"rounds_zero_70", "$A$000$" + validPayload},
+		{"rounds_neg_70", "$A$-01$" + validPayload},
+		{"rounds_plus_70", "$A$+05$" + validPayload},
+		{"digest_type_B_70", "$B$005$" + validPayload},
+		{"salt_short", "$A$005$short"},
+		{"rounds_overflow", "$A$7FFFFFFFFFFFFFFF$" + validPayload},
+	}
+
+	insertUser := func(user, plugin, hash string) {
+		rootTk.MustExec(
+			"INSERT INTO mysql.user (Host, User, authentication_string, plugin) VALUES ('%', ?, ?, ?)",
+			user, hash, plugin,
+		)
+	}
+	insertUserHex := func(user, plugin, hashHex string) {
+		rootTk.MustExec(
+			"INSERT INTO mysql.user (Host, User, authentication_string, plugin) VALUES ('%', ?, UNHEX(?), ?)",
+			user, hashHex, plugin,
+		)
+	}
+
+	for _, p := range []struct {
+		tag    string
+		plugin string
+	}{
+		{"sha2", mysql.AuthCachingSha2Password},
+		{"sm3", mysql.AuthTiDBSM3Password},
+	} {
+		for _, tc := range malformedHashes {
+			insertUser(fmt.Sprintf("bad_%s_%s", p.tag, tc.name), p.plugin, tc.hash)
+		}
+		insertUser(fmt.Sprintf("empty_%s", p.tag), p.plugin, "")
+		insertUser(fmt.Sprintf("fff_%s", p.tag), p.plugin, "$A$FFF$"+validPayload)
+		rootTk.MustExec(
+			"INSERT INTO mysql.user (Host, User, authentication_string, plugin, user_attributes) VALUES ('%', ?, '', ?, ?)",
+			fmt.Sprintf("badsec_%s", p.tag),
+			p.plugin,
+			fmt.Sprintf(`{"additional_password": "$A$000$%s"}`, validPayload),
+		)
+	}
+	insertUserHex("ok_sha2_005", mysql.AuthCachingSha2Password, "24412430303524031A69251C34295C4B35167C7F1E5A7B63091349503974624D34504B5A424679354856336868686F52485A736E4A733368786E427575516C73446469496537")
+	insertUserHex("ok_sha2_00a", mysql.AuthCachingSha2Password, "24412430304124486E7F14660B5C7E5F0F5F4173051401605F4F1A73486F7A515950515A756B4730346F3875347154467470763061733772574C414235573473436531594C43")
+	insertUser("ok_sha2_001", mysql.AuthCachingSha2Password, "$A$001$01234567890123456789DNqfbUS3KF2i3eAp7mzNRoCNpPERpdYQN3rQulIHZjA")
+	insertUserHex("ok_sm3_005", mysql.AuthTiDBSM3Password, "24412430303524031a69251c34295c4b35167c7f1e5a7b63091349536c72627066426a635061762e556e6c63533159414d7762317261324a5a3047756b4244664177434e3043")
+	insertUser("ok_sm3_001", mysql.AuthTiDBSM3Password, "$A$001$01234567890123456789QIhtDy6HqozOF2YkdnqZmKm/FimFA/YwhDlrZIhTh8/")
+	insertUser("ok_native", mysql.AuthNativePassword, auth.EncodePassword("nativepwd"))
+
+	rootTk.MustExec("FLUSH PRIVILEGES")
+
+	tk := testkit.NewTestKit(t, store)
+	pm := privilege.GetPrivilegeManager(tk.Session()).(*privileges.UserPrivileges)
+	sctx := tk.Session().(sessionctx.Context)
+	ctx := context.Background()
+
+	for _, p := range []struct {
+		tag    string
+		plugin string
+	}{
+		{"sha2", mysql.AuthCachingSha2Password},
+		{"sm3", mysql.AuthTiDBSM3Password},
+	} {
+		for _, tc := range malformedHashes {
+			user := fmt.Sprintf("bad_%s_%s", p.tag, tc.name)
+			_, err := pm.GetAuthPluginForConnection(ctx, user, "%")
+			require.Error(t, err, "user=%s", user)
+			_, err = pm.GetUserResources(user, "%")
+			require.Error(t, err, "user=%s", user)
+			require.NotPanics(t, func() {
+				_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: user, Hostname: "%"}, user, "%", []byte("foobar"), nil, sctx.GetSessionVars(), nil)
+			})
+			require.True(t, terror.ErrorEqual(err, privileges.ErrAccessDenied), "user=%s err=%v", user, err)
+		}
+
+		// Empty primary password remains valid.
+		emptyUser := fmt.Sprintf("empty_%s", p.tag)
+		gotPlugin, err := pm.GetAuthPluginForConnection(ctx, emptyUser, "%")
+		require.NoError(t, err)
+		require.Equal(t, "", gotPlugin)
+		_, err = pm.GetUserResources(emptyUser, "%")
+		require.NoError(t, err)
+		_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: emptyUser, Hostname: "%"}, emptyUser, "%", nil, nil, sctx.GetSessionVars(), nil)
+		require.NoError(t, err)
+
+		// $A$FFF$ passes metadata validation; skip ConnectionVerification to avoid 4,095,000 rounds in unit tests.
+		fffUser := fmt.Sprintf("fff_%s", p.tag)
+		gotPlugin, err = pm.GetAuthPluginForConnection(ctx, fffUser, "%")
+		require.NoError(t, err)
+		require.Equal(t, p.plugin, gotPlugin)
+		_, err = pm.GetUserResources(fffUser, "%")
+		require.NoError(t, err)
+
+		// Empty primary with malformed secondary additional_password must fail without panicking.
+		badSecUser := fmt.Sprintf("badsec_%s", p.tag)
+		require.NotPanics(t, func() {
+			_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: badSecUser, Hostname: "%"}, badSecUser, "%", []byte("foobar"), nil, sctx.GetSessionVars(), nil)
+		})
+		require.True(t, terror.ErrorEqual(err, privileges.ErrAccessDenied), "user=%s err=%v", badSecUser, err)
+	}
+
+	// Valid hashing-plugin accounts authenticate normally.
+	for _, tc := range []struct {
+		user     string
+		plugin   string
+		password string
+	}{
+		{"ok_sha2_005", mysql.AuthCachingSha2Password, "foobar"},
+		{"ok_sha2_00a", mysql.AuthCachingSha2Password, "test123"},
+		{"ok_sha2_001", mysql.AuthCachingSha2Password, ""},
+		{"ok_sm3_005", mysql.AuthTiDBSM3Password, "foobar"},
+		{"ok_sm3_001", mysql.AuthTiDBSM3Password, ""},
+	} {
+		gotPlugin, err := pm.GetAuthPluginForConnection(ctx, tc.user, "%")
+		require.NoError(t, err, "user=%s", tc.user)
+		require.Equal(t, tc.plugin, gotPlugin, "user=%s", tc.user)
+		_, err = pm.GetUserResources(tc.user, "%")
+		require.NoError(t, err, "user=%s", tc.user)
+		_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: tc.user, Hostname: "%"}, tc.user, "%", []byte(tc.password), nil, sctx.GetSessionVars(), nil)
+		require.NoError(t, err, "user=%s", tc.user)
+	}
+
+	// Valid mysql_native_password keeps existing behavior.
+	gotPlugin, err := pm.GetAuthPluginForConnection(ctx, "ok_native", "%")
+	require.NoError(t, err)
+	require.Equal(t, mysql.AuthNativePassword, gotPlugin)
+	_, err = pm.GetUserResources("ok_native", "%")
+	require.NoError(t, err)
+	nativeSalt := []byte("01234567890123456789")
+	stage1 := auth.Sha1Hash([]byte("nativepwd"))
+	stage2 := auth.Sha1Hash(stage1)
+	scramble := auth.Sha1Hash(append(append([]byte(nil), nativeSalt...), stage2...))
+	for i := range scramble {
+		scramble[i] ^= stage1[i]
+	}
+	_, err = pm.ConnectionVerification(&auth.UserIdentity{Username: "ok_native", Hostname: "%"}, "ok_native", "%", scramble, nativeSalt, sctx.GetSessionVars(), nil)
+	require.NoError(t, err)
+}
+>>>>>>> 4ccbef0fb50 (planner: ignore local temporary tables for statements on normal objects (#75753))
