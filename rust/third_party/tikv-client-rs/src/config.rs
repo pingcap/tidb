@@ -26,7 +26,7 @@ pub use client_go::*;
 pub struct Config {
     pub committer_concurrency: usize,
     pub max_txn_ttl: u64,
-    pub tikv_client: TiKvClient,
+    pub tikv_client: TiKVClient,
     pub security: Security,
     pub pd_client: PdClient,
     pub pessimistic_txn: PessimisticTxn,
@@ -77,7 +77,7 @@ impl Default for Config {
         Config {
             committer_concurrency: 128,
             max_txn_ttl: 60 * 60 * 1000,
-            tikv_client: TiKvClient::default(),
+            tikv_client: TiKVClient::default(),
             security: Security::default(),
             pd_client: PdClient::default(),
             pessimistic_txn: PessimisticTxn::default(),

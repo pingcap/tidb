@@ -1,16 +1,4 @@
-// Copyright 2026 PingCAP, Inc.
-//
-// Licensed under the Apache License, Version 2.0 (the "License");
-// you may not use this file except in compliance with the License.
-// You may obtain a copy of the License at
-//
-//     http://www.apache.org/licenses/LICENSE-2.0
-//
-// Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an "AS IS" BASIS,
-// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-// See the License for the specific language governing permissions and
-// limitations under the License.
+// Copyright 2026 TiKV Project Authors. Licensed under Apache-2.0.
 
 //! Go tags a configuration field for TOML and JSON apart; serde has one set
 //! of attributes. A configuration serializes in its JSON form, and inside
@@ -39,6 +27,11 @@ pub fn is_toml_form() -> bool {
     TOML_FORM.get()
 }
 
+/// Go's tag `json:"-"` on a field that TOML has, for `skip_serializing_if`.
+pub fn json_hidden<T>(_: &T) -> bool {
+    !is_toml_form()
+}
+
 /// Go `time.Duration`, here as nanoseconds: a number in JSON. TOML writes
 /// the text of `Duration.String` and reads that or a number.
 pub mod duration {
@@ -49,7 +42,7 @@ pub mod duration {
     /// The number, or in the TOML form the text.
     pub fn serialize<S: Serializer>(value: &i64, serializer: S) -> Result<S::Ok, S::Error> {
         if super::is_toml_form() {
-            serializer.serialize_str(&crate::format_go_duration(*value))
+            serializer.serialize_str(&crate::time::format_go_duration(*value))
         } else {
             serializer.serialize_i64(*value)
         }
@@ -70,7 +63,7 @@ pub mod duration {
                 i64::try_from(v).map_err(E::custom)
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<i64, E> {
-                crate::parse_duration(v).map_err(|_| E::custom(format!("invalid duration: {v:?}")))
+                crate::time::parse_duration(v).map_err(|_| E::custom(format!("invalid duration: {v:?}")))
             }
         }
         deserializer.deserialize_any(V)

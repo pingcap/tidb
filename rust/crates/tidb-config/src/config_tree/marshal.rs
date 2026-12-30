@@ -31,7 +31,7 @@ use std::fmt;
 use serde::de::Unexpected;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_toml_form};
+pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_toml_form, json_hidden};
 
 /// Go `toml.NewEncoder(w).Encode(value)`.
 ///
@@ -39,11 +39,6 @@ pub(crate) use tidb_config_configtypes::toml_form::{duration, in_toml_form, is_t
 /// Whatever the TOML serializer reports.
 pub fn to_toml(value: &impl Serialize) -> Result<String, toml::ser::Error> {
     in_toml_form(|| toml::to_string(value))
-}
-
-/// Go's tag `json:"-"` on a field that TOML has.
-pub(crate) fn json_hidden<T>(_: &T) -> bool {
-    !is_toml_form()
 }
 
 /// Go's tag `json:",omitempty"`; TOML writes the field always.

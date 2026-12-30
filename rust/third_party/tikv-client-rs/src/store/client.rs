@@ -186,7 +186,7 @@ pub struct TikvConnect {
     grpc_initial_stream_window_size: Option<u32>,
     grpc_initial_connection_window_size: Option<u32>,
     grpc_connection_count: usize,
-    batch_config: crate::config::TiKvClient,
+    batch_config: crate::config::TiKVClient,
     open_tracing_enable: bool,
     /// client-go `option.codec.GetKeyspaceID()`; `None` for `NullspaceID`.
     keyspace_id: Option<u32>,
@@ -348,7 +348,7 @@ impl TikvConnect {
             grpc_initial_stream_window_size,
             grpc_initial_connection_window_size,
             grpc_connection_count,
-            batch_config: crate::config::TiKvClient::default(),
+            batch_config: crate::config::TiKVClient::default(),
             open_tracing_enable: false,
             keyspace_id: None,
         }
@@ -358,7 +358,7 @@ impl TikvConnect {
     /// BatchCommands worker. The connection settings above are extracted for
     /// Tonic construction; batching must keep the source configuration as a
     /// whole because its collection policy has several coupled fields.
-    pub fn with_tikv_client_config(mut self, config: crate::config::TiKvClient) -> Self {
+    pub fn with_tikv_client_config(mut self, config: crate::config::TiKVClient) -> Self {
         self.batch_config = config;
         self
     }
@@ -635,7 +635,7 @@ mod tests {
             .await
             .unwrap();
         let address = server.addr().unwrap();
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 0;
         let connector = TikvConnect::new(
             Arc::new(SecurityManager::default()),
@@ -655,7 +655,7 @@ mod tests {
             .await
             .unwrap();
         let address = server.addr().unwrap();
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         let connector = TikvConnect::new(
             Arc::new(SecurityManager::default()),
@@ -1023,7 +1023,7 @@ mod tests {
             )],
             Duration::from_secs(1),
         );
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let client = client.with_batch_worker(&config);
         let worker = client.batch_worker.as_ref().unwrap().clone();
@@ -1053,7 +1053,7 @@ mod tests {
                 Duration::from_secs(1),
             );
             let client = if batch {
-                client.with_batch_worker(&crate::config::TiKvClient::default())
+                client.with_batch_worker(&crate::config::TiKVClient::default())
             } else {
                 client
             };
@@ -1113,7 +1113,7 @@ mod tests {
             ],
             Duration::from_secs(5),
         )
-        .with_batch_worker(&crate::config::TiKvClient::default());
+        .with_batch_worker(&crate::config::TiKVClient::default());
         let owner = crate::async_util::Cancellation::default();
         let request = kvrpcpb::GetRequest::default();
         let call = crate::async_util::with_background_rpc_context(
@@ -1180,7 +1180,7 @@ mod tests {
             })
         })));
         let address = server.addr().unwrap();
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         let client = KvRpcClient::new(
             vec![test_client(format!("http://{address}")).await],
@@ -1326,7 +1326,7 @@ mod tests {
             vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
-        .with_batch_worker(&crate::config::TiKvClient::default());
+        .with_batch_worker(&crate::config::TiKVClient::default());
         let traces = Arc::new(Mutex::new(Vec::new()));
         let observed = traces.clone();
 
@@ -1390,7 +1390,7 @@ mod tests {
             vec![test_client(format!("http://{address}")).await],
             Duration::from_secs(1),
         )
-        .with_batch_worker(&crate::config::TiKvClient::default());
+        .with_batch_worker(&crate::config::TiKVClient::default());
         let request = kvrpcpb::GetRequest {
             context: Some(kvrpcpb::Context {
                 region_id: 3,
@@ -2002,7 +2002,7 @@ impl KvRpcClient {
             == expected
     }
 
-    pub(crate) fn with_batch_worker(mut self, config: &crate::config::TiKvClient) -> Self {
+    pub(crate) fn with_batch_worker(mut self, config: &crate::config::TiKVClient) -> Self {
         if let Some(dispatcher) = BatchCommandsDispatcher::from_config(self.clone(), config) {
             let dispatcher = Arc::new(dispatcher);
             self.batch_worker = Some(Arc::new(dispatcher.spawn_worker(config)));
@@ -2015,7 +2015,7 @@ impl KvRpcClient {
     /// taking from `queue` (a store's queue its homes share) or its own.
     pub(crate) fn with_local_batch_worker(
         mut self,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
         queue: Option<crate::store::batch::BatchQueue>,
     ) -> Self {
         if let Some(dispatcher) = BatchCommandsDispatcher::from_config(self.clone(), config) {

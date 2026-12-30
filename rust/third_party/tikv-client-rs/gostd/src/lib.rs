@@ -18,5 +18,6 @@ pub mod strconv;
 // Reads the CPU's clock counters.
 #[allow(unsafe_code)]
 pub mod time;
+pub mod toml_form;
 pub mod url;
 pub mod utf8;

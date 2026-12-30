@@ -5080,6 +5080,7 @@ dependencies = [
  "tidb-go-strconv",
  "tidb-goruntime",
  "tidb-jemalloc",
+ "tikv-client-gostd",
  "toml",
 ]
 
@@ -18448,6 +18449,7 @@ dependencies = [
  "itoa",
  "libc",
  "memchr",
+ "serde",
  "simdutf8",
  "utf8_iter",
 ]

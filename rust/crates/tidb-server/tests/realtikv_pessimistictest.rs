@@ -2062,8 +2062,8 @@ impl AsyncCommitConfig {
     pub(super) fn set(safe_window: std::time::Duration, allowed_clock_drift: std::time::Duration) -> Self {
         let previous = tikv_client::config::get_global_config();
         let mut next = (*previous).clone();
-        next.tikv_client.async_commit.safe_window = safe_window;
-        next.tikv_client.async_commit.allowed_clock_drift = allowed_clock_drift;
+        next.tikv_client.async_commit.safe_window = safe_window.as_nanos() as i64;
+        next.tikv_client.async_commit.allowed_clock_drift = allowed_clock_drift.as_nanos() as i64;
         tikv_client::config::store_global_config(next);
         Self(previous)
     }

@@ -215,7 +215,8 @@ pub(crate) fn delay_for_async_commit() {
         return;
     }
     let config = tikv_client::config::get_global_config();
-    let duration = config.tikv_client.async_commit.safe_window + config.tikv_client.async_commit.allowed_clock_drift;
+    let async_commit = config.tikv_client.async_commit;
+    let duration = std::time::Duration::from_nanos((async_commit.safe_window + async_commit.allowed_clock_drift).max(0) as u64);
     tidb_ddl_logutil::ddl_logger().info(
         "sleep before DDL finishes to make async commit and 1PC safe",
         &[tidb_log::Field::duration("duration", duration)],

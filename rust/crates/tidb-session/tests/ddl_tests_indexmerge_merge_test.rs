@@ -505,8 +505,8 @@ fn test_add_index_merge_conflict_with_pessimistic() {
     let mut tk = TestKit::new();
     // Go `TestMain`: a DDL without the metadata lock waits for no async commit.
     let _restore = tikv_client::config::update_global(|config| {
-        config.tikv_client.async_commit.safe_window = std::time::Duration::ZERO;
-        config.tikv_client.async_commit.allowed_clock_drift = std::time::Duration::ZERO;
+        config.tikv_client.async_commit.safe_window = 0;
+        config.tikv_client.async_commit.allowed_clock_drift = 0;
     });
     tk.must_exec("use test");
     let mut tk2 = tk.new_tk();

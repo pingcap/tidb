@@ -751,27 +751,34 @@ impl Config {
     /// Go `Config.GetTiKVConfig`.
     pub fn get_tikv_config(&self) -> tikvcfg::Config {
         let zone_label = self.labels.get("zone").cloned().unwrap_or_default();
-        tikvcfg::Config {
-            committer_concurrency: i64::from(
-                tidb_tikvutil::COMMITTER_CONCURRENCY.load(std::sync::atomic::Ordering::SeqCst),
-            ),
-            max_txn_ttl: self.performance.max_txn_ttl,
-            tikv_client: self.tikv_client.clone(),
-            security: self.security.cluster_security(),
-            pd_client: self.pd_client,
-            pessimistic_txn: tikvcfg::PessimisticTxn {
-                max_retry_count: self.pessimistic_txn.max_retry_count,
-            },
-            txn_local_latches: self.txn_local_latches,
-            stores_refresh_interval: self.stores_refresh_interval,
-            open_tracing_enable: self.open_tracing.enable,
-            path: self.path.clone(),
-            enable_forwarding: self.enable_forwarding,
-            txn_scope: zone_label.clone(),
-            zone_label,
-            enable_async_batch_get: self.performance.enable_async_batch_get,
-            ..tikvcfg::Config::default()
-        }
+        let mut config = tikvcfg::Config::default();
+        config.committer_concurrency =
+            tidb_tikvutil::COMMITTER_CONCURRENCY.load(std::sync::atomic::Ordering::SeqCst).max(0) as usize;
+        config.max_txn_ttl = self.performance.max_txn_ttl;
+        config.tikv_client = self.tikv_client.clone();
+        config.security = self.security.cluster_security();
+        config.pd_client = self.pd_client;
+        config.pessimistic_txn.max_retry_count = self.pessimistic_txn.max_retry_count as u64;
+        config.txn_local_latches = self.txn_local_latches;
+        config.stores_refresh_interval = self.stores_refresh_interval;
+        config.open_tracing_enable = self.open_tracing.enable;
+        config.path.clone_from(&self.path);
+        config.enable_forwarding = self.enable_forwarding;
+        config.txn_scope.clone_from(&zone_label);
+        config.zone_label = zone_label;
+        config.enable_async_batch_get = self.performance.enable_async_batch_get;
+        config
+    }
+
+    /// Go's server start parses `store-liveness-timeout`, and accepts zero
+    /// but no negative.
+    pub fn store_liveness_timeout(&self) -> Result<std::time::Duration, String> {
+        let text = &self.tikv_client.store_liveness_timeout;
+        tidb_config_configtypes::parse_duration(text)
+            .ok()
+            .and_then(|nanos| u64::try_from(nanos).ok())
+            .map(std::time::Duration::from_nanos)
+            .ok_or_else(|| format!("invalid duration value for store-liveness-timeout: {text}"))
     }
 
     /// Go `Config.Valid`.
@@ -943,7 +950,7 @@ impl Config {
         self.txn_local_latches.valid()?;
         self.pd_client.valid()?;
         self.tikv_client.valid()?;
-        self.tikv_client.store_liveness_timeout_duration()?;
+        self.store_liveness_timeout()?;
         self.trx_summary.valid()?;
         if self.deploy_mode != Mode::Starter {
             if self.external_workload.is_configured() {
@@ -1849,7 +1856,7 @@ metric-label = "keyspace_meta_label_a"
         store_global_config(config);
         assert!(table_lock_enabled());
         assert_eq!(table_lock_delay_clean(), 5);
-        assert_eq!(get_txn_scope_from_config(), tikvcfg::GLOBAL_TXN_SCOPE);
+        assert_eq!(get_txn_scope_from_config(), tikv_client::oracle::GLOBAL_TXN_SCOPE);
         update_global(|config| {
             config.labels.insert("zone".into(), "dc-1".into());
         });
@@ -1988,7 +1995,7 @@ mod update_concurrency_tests {
         .join()
         .unwrap();
         assert_eq!(get_global_config().labels.get("tls-vis-test").map(String::as_str), Some("v1"));
-        assert_eq!(crate::tikvcfg::async_batch_get_enabled(), flipped_async);
+        assert_eq!(tikvcfg::with_global_config(|config| config.enable_async_batch_get), flipped_async);
         restore();
         assert_eq!(get_global_config().labels.get("tls-vis-test"), None);
     }

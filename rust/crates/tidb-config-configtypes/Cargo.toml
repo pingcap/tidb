@@ -11,6 +11,7 @@ description = "TiDB pkg/config/configtypes: config value types (Rust)."
 workspace = true
 
 [dependencies]
+gostd = { path = "../../third_party/tikv-client-rs/gostd", package = "tikv-client-gostd" }
 tidb-go-strconv = { path = "../tidb-go-strconv" }
 tidb-goruntime = { path = "../tidb-goruntime" }
 serde = { workspace = true }

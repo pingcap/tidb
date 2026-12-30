@@ -1341,23 +1341,11 @@ impl<Req: KvRequest> Dispatch<Req> {
         }
         // client-go's own client times the RPC inside the interceptor.
         let result = stats.done_with_elapsed(result, rpc_duration.saturating_sub(admission.token_wait));
-        result.and_then(|mut response| {
-            let exec_details = crate::store::exec_details_v2_mut(response.as_mut());
-            if let Some(details) = exec_details.filter(|_| {
-                self.physical_endpoint_type == crate::store::EndpointType::TiKv
-                    && !crate::resource_control::should_bypass(&self.request)
-            }) {
-                let (read_rpc_count, write_rpc_count) = if self.request.is_resource_control_write() {
-                    (0, 1)
-                } else {
-                    (1, 0)
-                };
-                crate::config::update_tikv_ru_v2_from_exec_details_v2(
-                    Some(details),
-                    read_rpc_count,
-                    write_rpc_count,
-                    self.ru_details().map(Arc::as_ref),
-                );
+        result.and_then(|response| {
+            // client-go `collectRUV2FromExecDetails`.
+            if let Some(ru_details) = self.ru_details().filter(|_| !crate::resource_control::should_bypass(&self.request)) {
+                let details = crate::store::exec_details_v2(response.as_ref());
+                ru_details.add_ru_v2(details.and_then(|details| details.ru_v2.as_ref()));
             }
             let mut response = self.request.typed_response(response);
             self.request
@@ -6854,7 +6842,7 @@ mod test {
             Ok(Box::new(kvrpcpb::GetResponse {
                 exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                     ru_v2: Some(kvrpcpb::Ruv2 {
-                        storage_processed_keys_get: 4,
+                        coprocessor_response_bytes: 4,
                         ..Default::default()
                     }),
                     ..Default::default()
@@ -6883,117 +6871,57 @@ mod test {
         })
         .await;
 
-        let accumulated = details.drain_ru_v2().unwrap();
-        assert_eq!(accumulated.read_rpc_count, 1);
-        assert_eq!(accumulated.storage_processed_keys_get, 4);
+        assert_eq!(details.drain_ru_v2().unwrap().coprocessor_response_bytes, 4);
     }
 
+    /// client-go `TestSendRequestAsyncCollectsCoprocessorResponseBytes`.
     #[tokio::test]
-    async fn source_test_send_request_async_update_tikv_ruv2() {
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::GetRequest>());
-            Ok(Box::new(kvrpcpb::GetResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2 {
-                        storage_processed_keys_get: 3,
+    async fn a_response_charges_its_coprocessor_response_bytes_unless_bypassed() {
+        let sent = kvrpcpb::Ruv2 {
+            coprocessor_response_bytes: 11,
+            kv_engine_cache_miss: 7,
+            ..Default::default()
+        };
+        for (request_source, charged) in [("", Some(11)), ("xxx_internal_others", None)] {
+            let answer = sent.clone();
+            let client = MockKvClient::with_dispatch_hook(move |request| {
+                assert!(request.is::<kvrpcpb::PrewriteRequest>());
+                Ok(Box::new(kvrpcpb::PrewriteResponse {
+                    exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
+                        ru_v2: Some(answer.clone()),
                         ..Default::default()
-                    }),
+                    })),
                     ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::GetRequest::default(),
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-
-        let response_ru = response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(response_ru.read_rpc_count, 1);
-        assert_eq!(response_ru.write_rpc_count, 0);
-        let accumulated = details.drain_ru_v2().unwrap();
-        assert_eq!(accumulated.read_rpc_count, 1);
-        assert_eq!(accumulated.storage_processed_keys_get, 3);
-
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::PrewriteRequest>());
-            Ok(Box::new(kvrpcpb::PrewriteResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2::default()),
+                }))
+            });
+            let details = Arc::new(crate::RuDetails::new());
+            let request = kvrpcpb::PrewriteRequest {
+                context: Some(kvrpcpb::Context {
+                    request_source: request_source.to_owned(),
                     ..Default::default()
-                })),
+                }),
                 ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::PrewriteRequest::default(),
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-        let response_ru = response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(response_ru.read_rpc_count, 0);
-        assert_eq!(response_ru.write_rpc_count, 1);
-        assert_eq!(details.drain_ru_v2().unwrap().write_rpc_count, 1);
-    }
-
-    #[tokio::test]
-    async fn source_ru_v2_skips_non_tikv_endpoints() {
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::GetRequest>());
-            Ok(Box::new(kvrpcpb::GetResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2::default()),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let store = RegionStore::new(MockPdClient::region1(), Arc::new(client))
-            .with_physical_store(41, crate::store::EndpointType::TiFlash);
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            kvrpcpb::GetRequest::default(),
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(store)
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-
-        assert_eq!(
-            response
-                .exec_details_v2
+            };
+            let response = PlanBuilder::new(Arc::new(MockPdClient::default()), Keyspace::Disable, request)
+                .ru_details(details.clone())
+                .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
+                .await
                 .unwrap()
-                .ru_v2
-                .unwrap()
-                .read_rpc_count,
-            0
-        );
-        assert!(details.drain_ru_v2().is_none());
+                .plan()
+                .execute()
+                .await
+                .unwrap();
+            assert_eq!(response.exec_details_v2.unwrap().ru_v2.unwrap(), sent);
+            let drained = details.drain_ru_v2();
+            assert_eq!(
+                drained,
+                charged.map(|coprocessor_response_bytes| kvrpcpb::Ruv2 {
+                    coprocessor_response_bytes,
+                    ..Default::default()
+                })
+            );
+            assert!(details.drain_ru_v2().is_none());
+        }
     }
 
     /// client-go's caller backs off once more on the region error of a store
@@ -7019,55 +6947,6 @@ mod test {
             .await
             .unwrap_err();
         assert_eq!(error.to_string(), "tikv disk full");
-    }
-
-    #[tokio::test]
-    async fn source_ru_v2_skips_internal_bypass_requests() {
-        let client = MockKvClient::with_dispatch_hook(|request| {
-            assert!(request.is::<kvrpcpb::GetRequest>());
-            Ok(Box::new(kvrpcpb::GetResponse {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2 {
-                        storage_processed_keys_get: 3,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }))
-        });
-        let details = Arc::new(crate::RuDetails::new());
-        let request = kvrpcpb::GetRequest {
-            context: Some(kvrpcpb::Context {
-                request_source: "internal_others".to_owned(),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let response = PlanBuilder::new(
-            Arc::new(MockPdClient::default()),
-            Keyspace::Disable,
-            request,
-        )
-        .ru_details(details.clone())
-        .single_region_with_store(RegionStore::new(MockPdClient::region1(), Arc::new(client)))
-        .await
-        .unwrap()
-        .plan()
-        .execute()
-        .await
-        .unwrap();
-
-        assert_eq!(
-            response
-                .exec_details_v2
-                .unwrap()
-                .ru_v2
-                .unwrap()
-                .read_rpc_count,
-            0
-        );
-        assert!(details.drain_ru_v2().is_none());
     }
 
     #[tokio::test]

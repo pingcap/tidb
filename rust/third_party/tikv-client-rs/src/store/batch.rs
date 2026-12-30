@@ -268,12 +268,12 @@ struct BatchCollectionPolicy {
 
 impl BatchCollectionPolicy {
     #[inline(never)]
-    fn from_config(config: &crate::config::TiKvClient) -> Self {
+    fn from_config(config: &crate::config::TiKVClient) -> Self {
         let (trigger, _) = TurboBatchTrigger::from_policy(&config.batch_policy);
         Self {
             max_batch_size: usize::try_from(config.max_batch_size).unwrap_or(usize::MAX),
             batch_wait_size: usize::try_from(config.batch_wait_size).unwrap_or(usize::MAX),
-            max_batch_wait_time: config.max_batch_wait_time,
+            max_batch_wait_time: Duration::from_nanos(u64::try_from(config.max_batch_wait_time).unwrap_or(0)),
             overload_threshold: config.overload_threshold,
             turbo_wait_time: trigger.turbo_wait_time(),
             trigger,
@@ -1334,7 +1334,7 @@ pub(crate) struct BatchQueue {
 }
 
 impl BatchQueue {
-    pub(crate) fn new(config: &crate::config::TiKvClient) -> Self {
+    pub(crate) fn new(config: &crate::config::TiKVClient) -> Self {
         let capacity =
             usize::try_from(config.max_batch_size).expect("enabled batch size fits usize");
         let (sender, receiver) = mpsc::channel(capacity);
@@ -2411,7 +2411,7 @@ impl BatchCommandsDispatcher {
     /// enable batching for the configured `max-batch-size`.
     pub(crate) fn from_config(
         client: KvRpcClient,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
     ) -> Option<Self> {
         let queue_capacity = usize::try_from(config.max_batch_size).ok()?;
         (queue_capacity != 0).then(|| {
@@ -2428,7 +2428,7 @@ impl BatchCommandsDispatcher {
     /// dispatcher/stream registry.
     pub(crate) fn spawn_worker(
         self: Arc<Self>,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
     ) -> BatchCommandsWorker {
         self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, false, None)
     }
@@ -2438,7 +2438,7 @@ impl BatchCommandsDispatcher {
     /// on other threads wake it as a goroutine is woken.
     pub(crate) fn spawn_local_worker(
         self: Arc<Self>,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
         queue: Option<BatchQueue>,
     ) -> BatchCommandsWorker {
         self.spawn_worker_with_idle_timeout(config, BATCH_IDLE_TIMEOUT, true, queue)
@@ -2446,7 +2446,7 @@ impl BatchCommandsDispatcher {
 
     fn spawn_worker_with_idle_timeout(
         self: Arc<Self>,
-        config: &crate::config::TiKvClient,
+        config: &crate::config::TiKVClient,
         idle_timeout: Duration,
         local: bool,
         queue: Option<BatchQueue>,
@@ -3696,10 +3696,10 @@ mod tests {
             sender.send(delayed).await.unwrap();
         });
 
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 4;
         config.batch_wait_size = 2;
-        config.max_batch_wait_time = Duration::from_millis(20);
+        config.max_batch_wait_time = 20_000_000;
         config.overload_threshold = 0;
         let mut policy = BatchCollectionPolicy::from_config(&config);
         let mut collector = BatchRequestCollector::new();
@@ -3771,10 +3771,10 @@ mod tests {
 
     #[test]
     fn source_collection_policy_prioritizes_overload_then_turbo_wait() {
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         config.batch_wait_size = 3;
-        config.max_batch_wait_time = Duration::from_millis(5);
+        config.max_batch_wait_time = 5_000_000;
         config.overload_threshold = 200;
         let mut policy = BatchCollectionPolicy::from_config(&config);
         assert_eq!(
@@ -3786,7 +3786,7 @@ mod tests {
             None
         );
 
-        config.max_batch_wait_time = Duration::ZERO;
+        config.max_batch_wait_time = 0;
         let mut policy = BatchCollectionPolicy::from_config(&config);
         // The first short positive interval establishes the source moving
         // average and activates the standard turbo policy.
@@ -4284,7 +4284,7 @@ mod tests {
             Channel::from_static("http://127.0.0.1:1").connect_lazy().into(),
         )];
         let client = KvRpcClient::new(clients, Duration::from_secs(1));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 0;
         assert!(BatchCommandsDispatcher::from_config(client.clone(), &config).is_none());
 
@@ -4305,7 +4305,7 @@ mod tests {
             Duration::from_secs(1),
         );
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 4));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 4;
         let worker = dispatcher.clone().spawn_worker(&config);
         let mut first = worker.submit(empty(1), 0, "invalid\nforward-1").await;
@@ -4686,7 +4686,7 @@ mod tests {
         );
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 2));
         let published = dispatcher.pending.register(1, "");
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let worker = dispatcher.clone().spawn_worker(&config);
 
@@ -4714,7 +4714,7 @@ mod tests {
         .with_connection_info("127.0.0.1:1".to_owned(), 1);
         let cached = client.clone();
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 2));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let worker = dispatcher
             .clone()
@@ -4742,7 +4742,7 @@ mod tests {
             )
             .with_connection_info("127.0.0.1:1".to_owned(), 1)
         };
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let queue = BatchQueue::new(&config);
         let first = Arc::new(BatchCommandsDispatcher::new(pool(), 2));
@@ -4796,10 +4796,10 @@ mod tests {
             2,
         ));
         dispatcher.transport_layer_load.store(1, Ordering::Release);
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         config.batch_wait_size = 2;
-        config.max_batch_wait_time = Duration::from_millis(30);
+        config.max_batch_wait_time = 30_000_000;
         config.overload_threshold = 0;
         let worker = dispatcher
             .clone()
@@ -5187,7 +5187,7 @@ mod tests {
         dispatcher
             .panic_next_send_loop
             .store(true, Ordering::Release);
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 2;
         let worker = dispatcher.spawn_worker(&config);
 
@@ -5232,7 +5232,7 @@ mod tests {
             KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
             4,
         ));
-        let worker = dispatcher.clone().spawn_worker(&crate::config::TiKvClient::default());
+        let worker = dispatcher.clone().spawn_worker(&crate::config::TiKVClient::default());
         let before = LOCAL_SPAWNS.load(Ordering::SeqCst);
         let mut submission = worker.submit(empty(1), 0, "").await;
         assert!(matches!(
@@ -5263,7 +5263,7 @@ mod tests {
         dispatcher
             .panic_after_collect
             .store(true, Ordering::Release);
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 4;
         let worker = dispatcher.clone().spawn_worker(&config);
 
@@ -5437,7 +5437,7 @@ mod tests {
             KvRpcClient::new(vec![TikvClient::new(channel.into())], Duration::from_secs(1)),
             8,
         ));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         let worker = dispatcher.clone().spawn_worker(&config);
         // The server closes this stream after its answer. The epoch keeps
@@ -5534,7 +5534,7 @@ mod tests {
             Duration::from_secs(1),
         );
         let dispatcher = Arc::new(BatchCommandsDispatcher::new(client, 8));
-        let mut config = crate::config::TiKvClient::default();
+        let mut config = crate::config::TiKVClient::default();
         config.max_batch_size = 8;
         let worker = dispatcher.clone().spawn_worker(&config);
         let mut direct = worker.submit(empty(11), 0, "").await;

@@ -102,7 +102,6 @@ macro_rules! streaming_response {
             stream: Option<tonic::Streaming<$item>>,
             timeout: Duration,
             ru_details: Option<Arc<crate::RuDetails>>,
-            count_read_rpc: bool,
             bypass_ru_v2: bool,
         }
 
@@ -118,7 +117,7 @@ macro_rules! streaming_response {
                 let Some(stream) = self.stream.as_mut() else {
                     return Ok(None);
                 };
-                let mut response = crate::go::transport::timeout(self.timeout, stream.message())
+                let response = crate::go::transport::timeout(self.timeout, stream.message())
                     .await
                     .map_err(|_| {
                         Error::GrpcAPI(tonic::Status::deadline_exceeded(
@@ -126,23 +125,20 @@ macro_rules! streaming_response {
                         ))
                     })?
                     .map_err(Error::from)?;
-                if let Some(response) = response.as_mut() {
-                    self.update_ru_v2(response);
+                if let Some(response) = response.as_ref() {
+                    self.add_ru_v2(response);
                 }
                 Ok(response)
             }
 
-            fn update_ru_v2(&mut self, response: &mut dyn Any) {
-                let read_rpc_count = i64::from(std::mem::take(&mut self.count_read_rpc));
+            /// Go `CopStreamResponse.Recv`: charges what the response reports.
+            fn add_ru_v2(&self, response: &dyn Any) {
                 if self.bypass_ru_v2 {
                     return;
                 }
-                crate::config::update_tikv_ru_v2_from_exec_details_v2(
-                    exec_details_v2_mut(response),
-                    read_rpc_count,
-                    0,
-                    self.ru_details.as_deref(),
-                );
+                if let Some(ru_details) = self.ru_details.as_deref() {
+                    ru_details.add_ru_v2(exec_details_v2(response).and_then(|details| details.ru_v2.as_ref()));
+                }
             }
 
             /// A mock stream whose `Recv` answers `err` once its items are
@@ -176,7 +172,6 @@ impl CoprocessorStreamResponse {
             stream: None,
             timeout: Duration::ZERO,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }
     }
@@ -199,7 +194,6 @@ impl MppStreamResponse {
             stream: None,
             timeout: Duration::ZERO,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }
     }
@@ -215,7 +209,6 @@ impl BatchCoprocessorStreamResponse {
             stream: None,
             timeout: Duration::ZERO,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }
     }
@@ -683,42 +676,8 @@ fn request_start_timestamp(request: &dyn Any) -> u64 {
     0
 }
 
-/// Returns the mutable execution details carried by a successful unary TiKV
-/// response. This is the native counterpart of client-go's protobuf
+/// The execution details a unary TiKV response carries: client-go's
 /// `getExecDetailsV2` interface assertion.
-pub(crate) fn exec_details_v2_mut(response: &mut dyn Any) -> Option<&mut kvrpcpb::ExecDetailsV2> {
-    macro_rules! detail_response {
-        ($($response:ty),+ $(,)?) => {
-            $(
-                if response.is::<$response>() {
-                    return response
-                        .downcast_mut::<$response>()
-                        .and_then(|response| response.exec_details_v2.as_deref_mut());
-                }
-            )+
-        };
-    }
-    detail_response!(
-        kvrpcpb::GetResponse,
-        kvrpcpb::PrewriteResponse,
-        kvrpcpb::PessimisticLockResponse,
-        kvrpcpb::PessimisticRollbackResponse,
-        kvrpcpb::TxnHeartBeatResponse,
-        kvrpcpb::CheckTxnStatusResponse,
-        kvrpcpb::CheckSecondaryLocksResponse,
-        kvrpcpb::CommitResponse,
-        kvrpcpb::BatchGetResponse,
-        kvrpcpb::BatchRollbackResponse,
-        kvrpcpb::ScanLockResponse,
-        kvrpcpb::ResolveLockResponse,
-        kvrpcpb::FlushResponse,
-        kvrpcpb::BufferBatchGetResponse,
-        coprocessor::Response,
-    );
-    None
-}
-
-/// Immutable companion used by source transport latency accounting.
 pub(crate) fn exec_details_v2(response: &dyn Any) -> Option<&kvrpcpb::ExecDetailsV2> {
     macro_rules! detail_response {
         ($($response:ty),+ $(,)?) => {
@@ -1759,24 +1718,17 @@ impl Request for CoprocessorStreamRequest {
                 ))
             })?
             .map_err(Error::from)?;
-        let mut response = CoprocessorStreamResponse {
+        let response = CoprocessorStreamResponse {
             first,
             buffered: std::collections::VecDeque::new(),
             recv_err: None,
             stream: Some(stream),
             timeout,
             ru_details: self.ru_details.clone(),
-            count_read_rpc: true,
             bypass_ru_v2: crate::resource_control::RequestInfo::from_store_request(self).bypass,
         };
-        if let Some(first) = response.first.as_mut() {
-            let read_rpc_count = i64::from(std::mem::take(&mut response.count_read_rpc));
-            crate::config::update_tikv_ru_v2_from_exec_details_v2(
-                exec_details_v2_mut(first),
-                read_rpc_count,
-                0,
-                response.ru_details.as_deref(),
-            );
+        if let Some(first) = response.first.as_ref() {
+            response.add_ru_v2(first);
         }
         Ok(Box::new(response))
     }
@@ -1925,7 +1877,6 @@ impl Request for BatchCoprocessorStreamRequest {
             stream: Some(stream),
             timeout,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }))
     }
@@ -2072,7 +2023,6 @@ impl Request for MppStreamRequest {
             stream: Some(stream),
             timeout,
             ru_details: None,
-            count_read_rpc: false,
             bypass_ru_v2: true,
         }))
     }
@@ -3048,73 +2998,13 @@ mod tests {
     }
 
     #[test]
-    fn source_test_completed_tikv_ruv2_rpc_count() {
-        let details = Arc::new(crate::RuDetails::new());
-        let mut stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: false,
-        };
-        let mut first = coprocessor::Response {
+    #[allow(non_snake_case)]
+    fn source_go_tikvrpc_TestCopStreamResponseRecvBypass() {
+        let response = coprocessor::Response {
             exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
                 ru_v2: Some(kvrpcpb::Ruv2 {
-                    storage_processed_keys_get: 2,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-        let mut second = coprocessor::Response {
-            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                ru_v2: Some(kvrpcpb::Ruv2 {
-                    storage_processed_keys_get: 3,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })),
-            ..Default::default()
-        };
-
-        stream.update_ru_v2(&mut first);
-        stream.update_ru_v2(&mut second);
-
-        assert_eq!(
-            first.exec_details_v2.unwrap().ru_v2.unwrap().read_rpc_count,
-            1
-        );
-        assert_eq!(
-            second
-                .exec_details_v2
-                .unwrap()
-                .ru_v2
-                .unwrap()
-                .read_rpc_count,
-            0
-        );
-        let accumulated = details.drain_ru_v2().unwrap();
-        assert_eq!(accumulated.read_rpc_count, 1);
-        assert_eq!(accumulated.storage_processed_keys_get, 5);
-
-        let bypass_details = Arc::new(crate::RuDetails::new());
-        let mut bypass_stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(bypass_details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: true,
-        };
-        let mut bypass_response = coprocessor::Response {
-            exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                ru_v2: Some(kvrpcpb::Ruv2 {
+                    kv_engine_cache_miss: 1,
+                    coprocessor_response_bytes: 4,
                     storage_processed_keys_get: 2,
                     storage_processed_keys_batch_get: 3,
                     ..Default::default()
@@ -3123,80 +3013,27 @@ mod tests {
             })),
             ..Default::default()
         };
-        bypass_stream.update_ru_v2(&mut bypass_response);
-        assert!(!bypass_stream.count_read_rpc);
-        let bypass_ru = bypass_response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(bypass_ru.read_rpc_count, 0);
-        assert_eq!(bypass_ru.storage_processed_keys_get, 2);
-        assert_eq!(bypass_ru.storage_processed_keys_batch_get, 3);
-        assert!(bypass_details.drain_ru_v2().is_none());
-    }
-
-    #[test]
-    #[allow(non_snake_case)]
-    fn source_go_tikvrpc_TestCopStreamResponseRecvBypass() {
-        fn response() -> coprocessor::Response {
-            coprocessor::Response {
-                exec_details_v2: Some(Box::new(kvrpcpb::ExecDetailsV2 {
-                    ru_v2: Some(kvrpcpb::Ruv2 {
-                        kv_engine_cache_miss: 1,
-                        storage_processed_keys_get: 2,
-                        storage_processed_keys_batch_get: 3,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                })),
-                ..Default::default()
-            }
-        }
-
-        let charged_details = Arc::new(crate::RuDetails::new());
-        let mut charged_stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(charged_details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: false,
+        let drained = |bypass_ru_v2| {
+            let details = Arc::new(crate::RuDetails::new());
+            let stream = CoprocessorStreamResponse {
+                first: None,
+                buffered: std::collections::VecDeque::new(),
+                recv_err: None,
+                stream: None,
+                timeout: Duration::from_secs(1),
+                ru_details: Some(details.clone()),
+                bypass_ru_v2,
+            };
+            stream.add_ru_v2(&response);
+            let drained = details.drain_ru_v2();
+            assert_eq!(details.drain_ru_v2(), None);
+            drained
         };
-        let mut charged_response = response();
-        charged_stream.update_ru_v2(&mut charged_response);
-        assert!(!charged_stream.count_read_rpc);
-        assert!(charged_details.tikv_ru_v2() > 0.0);
-        let charged_ru = charged_response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(charged_ru.read_rpc_count, 1);
-        assert_eq!(charged_ru.kv_engine_cache_miss, 1);
-        assert_eq!(charged_ru.storage_processed_keys_get, 2);
-        assert_eq!(charged_ru.storage_processed_keys_batch_get, 3);
-        let drained = charged_details.drain_ru_v2().unwrap();
-        assert_eq!(drained.read_rpc_count, 1);
-        assert_eq!(drained.kv_engine_cache_miss, 1);
-        assert_eq!(drained.storage_processed_keys_get, 2);
-        assert_eq!(drained.storage_processed_keys_batch_get, 3);
-        assert!(charged_details.drain_ru_v2().is_none());
-
-        let bypass_details = Arc::new(crate::RuDetails::new());
-        let mut bypass_stream = CoprocessorStreamResponse {
-            first: None,
-            buffered: std::collections::VecDeque::new(),
-            recv_err: None,
-            stream: None,
-            timeout: Duration::from_secs(1),
-            ru_details: Some(bypass_details.clone()),
-            count_read_rpc: true,
-            bypass_ru_v2: true,
+        let charged = kvrpcpb::Ruv2 {
+            coprocessor_response_bytes: 4,
+            ..Default::default()
         };
-        let mut bypass_response = response();
-        bypass_stream.update_ru_v2(&mut bypass_response);
-        assert!(!bypass_stream.count_read_rpc);
-        assert_eq!(bypass_details.tikv_ru_v2(), 0.0);
-        let bypass_ru = bypass_response.exec_details_v2.unwrap().ru_v2.unwrap();
-        assert_eq!(bypass_ru.read_rpc_count, 0);
-        assert_eq!(bypass_ru.kv_engine_cache_miss, 1);
-        assert_eq!(bypass_ru.storage_processed_keys_get, 2);
-        assert_eq!(bypass_ru.storage_processed_keys_batch_get, 3);
-        assert!(bypass_details.drain_ru_v2().is_none());
+        assert_eq!(drained(false), Some(charged));
+        assert_eq!(drained(true), None);
     }
 }

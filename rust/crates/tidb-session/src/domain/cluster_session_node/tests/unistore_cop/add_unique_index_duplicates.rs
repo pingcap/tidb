@@ -557,7 +557,7 @@ fn mdl_off_write_only_insert_on_empty_table() {
     const PAUSE: &str = "tikvclient/beforePrewrite";
     const LONG: std::time::Duration = std::time::Duration::from_secs(10);
     let _config = tikv_client::config::update_global(|config| {
-        config.tikv_client.async_commit.safe_window = std::time::Duration::from_secs(1);
+        config.tikv_client.async_commit.safe_window = 1_000_000_000;
     });
     let fixture = Fixture::new(9750);
     run_all(&fixture.new, &["set @@tidb_enable_async_commit = 1", "set @@tidb_enable_1pc = 1"]).unwrap();

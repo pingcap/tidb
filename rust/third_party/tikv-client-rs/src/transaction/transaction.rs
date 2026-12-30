@@ -11313,7 +11313,7 @@ impl<PdC: PdClient> Committer<PdC> {
             .tikv_client
             .async_commit
             .safe_window
-            .as_millis() as i64;
+            / 1_000_000;
         self.max_commit_ts =
             current_timestamp.saturating_add(crate::oracle::compose_ts(safe_window_ms, 0));
         Ok(())
