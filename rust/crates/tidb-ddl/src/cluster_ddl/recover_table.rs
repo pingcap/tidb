@@ -440,7 +440,7 @@ pub(super) fn on_recover_table(
             let mut table_info = table.read().clone();
             table_info.state = SchemaState::PUBLIC;
             table_info.update_ts = start_ts;
-            let mut tids = add_index::partition_ids(&table_info);
+            let mut tids = add_index::get_partition_ids(&table_info);
             tids.push(table_info.id);
             if table_info.partition.is_none() {
                 tids = vec![table_info.id];

@@ -149,14 +149,14 @@ pub(crate) fn is_plain_regexp(pattern: &[u8]) -> bool {
     })
 }
 
+/// Go `ErrRegexp`.
+static ERR_REGEXP: std::sync::LazyLock<tidb_terror::TerrorError> =
+    std::sync::LazyLock::new(|| tidb_dbterror::ErrClass(tidb_terror::TerrorClass::Expression).new_std(1139));
+
 /// Go `ErrRegexp` (`ClassExpression.NewStd(mysql.ErrRegexp)`, 1139):
 /// `Got error '%-.64s' from regexp`.
 pub(crate) fn err_regexp(message: &str) -> EvalError {
     use tidb_mysql::errors::FormatArg;
-    use tidb_terror::{TerrorClass, TerrorError};
-    static ERR_REGEXP: std::sync::LazyLock<TerrorError> = std::sync::LazyLock::new(|| {
-        tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(1139)
-    });
     EvalError::Conversion(ERR_REGEXP.gen_with_stack_by_args(&[FormatArg::from(message)]))
 }
 
@@ -166,10 +166,6 @@ pub(crate) fn err_regexp(message: &str) -> EvalError {
 /// so the wrapped text is never cut.
 pub(crate) fn err_regexp_wrapping_error(message: &str) -> EvalError {
     use tidb_mysql::errors::FormatArg;
-    use tidb_terror::{TerrorClass, TerrorError};
-    static ERR_REGEXP: std::sync::LazyLock<TerrorError> = std::sync::LazyLock::new(|| {
-        tidb_dbterror::ErrClass(TerrorClass::Expression).new_std(1139)
-    });
     EvalError::Conversion(ERR_REGEXP.gen_with_stack_by_args(&[FormatArg::new(
         message,
         message,

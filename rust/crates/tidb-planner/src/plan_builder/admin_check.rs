@@ -128,11 +128,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let indices: Vec<GoShared<IndexInfo>> = match index {
             Some(index_name) => {
                 let idx_name = index_name.to_lowercase();
-                let Some(idx) = table_info
-                    .read()
-                    .indices
-                    .iter_deref()
-                    .find(|index| index.read().name.lowercase() == idx_name)
+                let Some(idx) = table_info.read().find_index_by_name(&idx_name)
                 else {
                     return Err(PlanError::internal(format!("secondary index {index_name} does not exist")));
                 };

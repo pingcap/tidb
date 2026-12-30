@@ -539,10 +539,7 @@ fn add_columns_with_virtual_exprs(table: &TableInfo, cols: &mut CalcOnceMap, vir
         let column = column.read();
         for dependency in column.dependences.snapshot() {
             let Ok(dependency) = dependency.as_utf8() else { continue };
-            let Some(base) = table
-                .columns
-                .iter_deref()
-                .find(|candidate| candidate.read().name.lowercase() == tidb_hack::go_to_lower(dependency))
+            let Some(base) = tidb_model::find_column_info(&table.columns, dependency)
             else {
                 continue;
             };
@@ -1399,10 +1396,7 @@ fn get_analyze_column_list(specified_columns: &[String], tbl: &TableNameW) -> Re
     specified_columns
         .iter()
         .map(|col_name| {
-            table
-                .columns
-                .iter_deref()
-                .find(|col| col.read().name.lowercase() == tidb_hack::go_to_lower(col_name))
+            tidb_model::find_column_info(&table.columns, col_name)
                 .ok_or_else(|| {
                     PlanError::from(
                         tidb_plannererrors::ERR_ANALYZE_MISS_COLUMN

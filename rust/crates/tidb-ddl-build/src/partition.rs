@@ -339,10 +339,7 @@ pub fn check_columns_partition_type(tb_info: &TableInfo) -> Result<(), MysqlErro
 
 /// Go `findColumnByName`.
 pub(crate) fn find_column_by_name(name_l: &str, table: &TableInfo) -> Option<GoShared<ColumnInfo>> {
-    table
-        .columns
-        .iter_deref()
-        .find(|column| column.read().name.lowercase() == name_l)
+    tidb_model::find_column_info(&table.columns, &name_l)
 }
 
 /// Go `buildPartitionDefinitionsInfo`: the stored form of `definitions` for

@@ -18,7 +18,7 @@
 //! indexes that go with it to the delete range. A rolling-back ADD COLUMN
 //! runs the same steps from delete-only.
 
-use super::add_index::{action_step, partition_ids};
+use super::add_index::{action_step, get_partition_ids};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -284,7 +284,7 @@ pub(super) fn on_drop_column(
                 write.schema_version,
                 Some(GoShared::new(info.clone())),
             );
-            args.write().partition_ids = partition_ids(&info);
+            args.write().partition_ids = get_partition_ids(&info);
             active.job.fill_args(Some(args.clone()));
         }
     }

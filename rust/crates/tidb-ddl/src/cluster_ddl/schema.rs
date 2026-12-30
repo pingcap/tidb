@@ -972,7 +972,7 @@ fn drop_database(txn: &mut JobTxn<'_>, active: &mut ActiveDdlJob, db_info: &DBIn
     // Go `appendPhysicalTableIDs`: each table's ID, then its partitions'.
     let dropped_ids: Vec<i64> = tables
         .iter()
-        .flat_map(|table| std::iter::once(table.id).chain(add_index::partition_ids(table)))
+        .flat_map(|table| std::iter::once(table.id).chain(add_index::get_partition_ids(table)))
         .collect();
     active.job.fill_finished_args(Some(GoShared::new(tidb_model::DropSchemaArgs {
         all_dropped_table_ids: GoField::new(GoSharedSlice::from_vec(dropped_ids)),

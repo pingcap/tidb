@@ -127,10 +127,7 @@ fn check_valid(
             ));
         };
         let child = child.read();
-        let Some(fk) = child
-            .foreign_keys
-            .iter_deref()
-            .find(|fk| fk.read().name.lowercase() == referred.child_fk_name.lowercase())
+        let Some(fk) = tidb_model::find_fk_info_by_name(&child.foreign_keys, referred.child_fk_name.lowercase())
         else {
             continue;
         };

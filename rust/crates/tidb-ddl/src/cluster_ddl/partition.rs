@@ -323,7 +323,7 @@ fn truncated_partition_ids(
     table: &str,
 ) -> Result<Vec<i64>, TerrorError> {
     if all {
-        return Ok(definitions.iter().map(|definition| definition.id).collect());
+        return Ok(get_partition_ids_from_definitions(definitions));
     }
     let mut ids = Vec::with_capacity(names.len());
     for name in names {
@@ -853,7 +853,7 @@ pub(super) fn on_add_table_partition(
                 definitions.extend(adding.iter().cloned());
                 partition.definitions = definitions.into();
                 partition.adding_definitions = Default::default();
-                adding.iter().map(|definition| definition.id).collect::<Vec<_>>()
+                get_partition_ids_from_definitions(&adding)
             };
             crate::pre_split::pre_split_and_scatter_by_job(txn.region_store().as_ref(), &active.job, &info, Some(&adding_ids));
             {
@@ -1093,10 +1093,7 @@ pub(super) fn on_drop_table_partition(
         SchemaState::DELETE_REORGANIZATION => {
             let partition = job_partition(active, &info)?;
             let dropped = partition.read().dropping_definitions.snapshot();
-            let physical_table_ids = dropped
-                .iter()
-                .map(|definition| definition.id)
-                .collect::<Vec<_>>();
+            let physical_table_ids = get_partition_ids_from_definitions(&dropped);
             if has_global_index(&info) {
                 let old_info = get_table_info_with_dropping_partitions(&info);
                 if let Some(step) = clean_global_index_entries_from_dropped_partitions(
@@ -1456,6 +1453,23 @@ fn replace_truncate_partitions(
         }
     }
     (old_definitions, new_definitions)
+}
+
+/// Go `getPartitionDef`: the partition named `part_name` and its place.
+pub(super) fn get_partition_def(
+    tbl_info: &TableInfo,
+    part_name: &str,
+) -> Result<(usize, tidb_model::PartitionDefinition), TerrorError> {
+    let definitions = tbl_info
+        .get_partition_info()
+        .map(|partition| partition.read().definitions.snapshot())
+        .unwrap_or_default();
+    let lower = part_name.go_to_lower();
+    match definitions.iter().position(|definition| definition.name.lowercase() == lower) {
+        Some(index) => Ok((index, definitions[index].clone())),
+        None => Err(tidb_table::table_errors::ERR_UNKNOWN_PARTITION
+            .gen_with_stack_by_args(&[part_name.into(), tbl_info.name.original().into()])),
+    }
 }
 
 /// Go `getPartitionIDsFromDefinitions`.

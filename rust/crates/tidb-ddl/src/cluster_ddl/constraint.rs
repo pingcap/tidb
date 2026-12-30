@@ -132,10 +132,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
         let (schema, stored) = self.get_schema_and_table_by_ident(ident)?;
         let (job, constraint_name) = {
             let stored = stored.read();
-            let constraint = stored
-                .constraints
-                .iter_deref()
-                .find(|constraint| constraint.read().name.lowercase() == name.go_to_lower())
+            let constraint = stored.find_constraint_info_by_name(&name.go_to_lower())
                 .ok_or_else(|| tidb_dbterror::ERR_CONSTRAINT_NOT_FOUND.gen_with_stack_by_args(&[name.into()]))?;
             let constraint_name = constraint.read().name.clone();
             (self.table_job(action, &schema, &stored), constraint_name)

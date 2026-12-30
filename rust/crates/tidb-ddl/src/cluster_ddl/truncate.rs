@@ -62,7 +62,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             let mut job = self.table_job(ActionType::ACTION_TRUNCATE_TABLE, &schema, &stored);
             add_scatter_region(&mut job, self.context);
-            (job, add_index::partition_ids(&stored))
+            (job, add_index::get_partition_ids(&stored))
         };
         // `assignGIDsForJobs` draws the new table and partition ids.
         self.do_ddl_job2(
@@ -183,7 +183,7 @@ pub(super) fn on_truncate_table(
     let mut old_partition_ids = Vec::new();
     let mut new_partition_ids = args.read().new_partition_ids.get().snapshot();
     if info.get_partition_info().is_some() {
-        old_partition_ids = add_index::partition_ids(&info);
+        old_partition_ids = add_index::get_partition_ids(&info);
         // The new partition ids, since all the old data is encoded with the
         // old ones and can no longer be accessed.
         new_partition_ids = truncate_table_by_reassign_partition_ids(txn, &info, new_partition_ids)?;

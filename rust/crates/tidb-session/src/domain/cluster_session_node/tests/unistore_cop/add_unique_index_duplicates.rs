@@ -68,7 +68,7 @@ fn run_all(kit: &Kit, statements: &[&str]) -> Result<(), String> {
 fn domain_index(stack: &UnistoreClusterStack) -> Option<IndexInfo> {
     let (_, table) = stack.factory.catalog.get_latest().table_info_by_name("test", "t")?;
     let table = table.read();
-    table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx").map(|index| index.read().clone())
+    table.find_index_by_name("idx").map(|index| index.read().clone())
 }
 
 /// Go `dom.Reload()`, up to schema `version`.

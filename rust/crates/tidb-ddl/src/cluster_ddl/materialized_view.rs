@@ -98,7 +98,7 @@ pub(crate) fn check_materialized_view_group_key_index_constraints(
         return Ok(());
     }
     let lower = tidb_hack::go_to_lower(index_name);
-    let name = if let Some(index) = table.indices.iter_deref().find(|index| index.read().name.lowercase() == lower) {
+    let name = if let Some(index) = table.find_index_by_name(&lower) {
         let index = index.read();
         if !index.unique && !index.primary {
             return Ok(());

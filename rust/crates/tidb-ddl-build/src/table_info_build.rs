@@ -647,10 +647,7 @@ pub fn set_region_split_policy(
         table.table_split_policy = Some(GoShared::new(policy));
         return;
     }
-    if let Some(index) = table
-        .indices
-        .iter_deref()
-        .find(|index| index.read().name.lowercase() == index_name)
+    if let Some(index) = table.find_index_by_name(&index_name)
     {
         index.write().region_split_policy = Some(GoShared::new(policy));
     }

@@ -17,7 +17,7 @@
 //! `onDropIndex` -- write-only, delete-only, delete-reorganization, gone --
 //! leaving the entries to the delete range the finished job records.
 
-use super::add_index::{action_step, modify_index_args, drop_index_column_flag, partition_ids, remove_dependent_hidden_columns, remove_index_info};
+use super::add_index::{action_step, modify_index_args, drop_index_column_flag, get_partition_ids, remove_dependent_hidden_columns, remove_index_info};
 use super::table::{job_args, update_version_and_table_info};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -334,7 +334,7 @@ pub(super) fn on_drop_index(
             arg.columnar_index_type = first.get_columnar_index_type();
         }
         if !first.global {
-            args.partition_ids = partition_ids(&stored).into();
+            args.partition_ids = get_partition_ids(&stored).into();
         }
     }
     active.job.fill_finished_args(Some(drop_args));

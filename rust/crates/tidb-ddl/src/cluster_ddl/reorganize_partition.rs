@@ -916,11 +916,7 @@ enum PartitionReorgWork {
 fn phase_scope(info: &TableInfo, phase: PartitionReorgPhase) -> (Vec<i64>, Vec<i64>) {
     let partition = info.partition.as_ref().expect("a reorganized table").read();
     let ids = |definitions: &GoSharedSlice<PartitionDefinition>| {
-        definitions
-            .snapshot()
-            .iter()
-            .map(|definition| definition.id)
-            .collect::<Vec<_>>()
+        super::partition::get_partition_ids_from_definitions(&definitions.snapshot())
     };
     match phase {
         PartitionReorgPhase::CopyRows => (ids(&partition.dropping_definitions), Vec::new()),

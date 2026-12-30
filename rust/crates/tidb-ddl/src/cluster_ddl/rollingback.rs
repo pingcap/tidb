@@ -271,18 +271,7 @@ fn delete_truncate_partition_replacement_affinity_groups(
         return Ok(());
     }
     // A previous step may already have committed some replacement partitions.
-    let committed: std::collections::HashSet<i64> = table
-        .get_partition_info()
-        .map(|partition| {
-            partition
-                .read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|definition| definition.id)
-                .collect()
-        })
-        .unwrap_or_default();
+    let committed = super::add_index::get_partition_ids(&table);
     let unused: Vec<i64> = new_partition_ids
         .into_iter()
         .filter(|id| !committed.contains(id))

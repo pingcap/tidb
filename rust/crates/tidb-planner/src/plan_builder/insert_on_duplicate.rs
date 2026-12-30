@@ -377,9 +377,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                 .iter()
                 .zip(&table_schema.columns)
                 .filter_map(|((name, _), column)| {
-                    info.columns
-                        .iter_deref()
-                        .find(|col| col.read().name.lowercase() == tidb_hack::go_to_lower_cow(name))
+                    tidb_model::find_column_info(&info.columns, name)
                         .map(|col_info| (column.unique_id, col_info.clone()))
                 })
                 .collect()

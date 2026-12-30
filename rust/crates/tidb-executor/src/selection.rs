@@ -300,12 +300,7 @@ impl<C: Columns + Send> Executor for SelectionExec<C> {
             },
         );
         injected?;
-        let child_chunk = self.child.new_chunk();
-        self.tracker.replace_bytes_used(child_chunk.memory_usage())?;
-        self.child_chunk = Some(child_chunk);
-        self.input_row = 0;
-        self.selected.clear();
-        Ok(())
+        self.open_self()
     }
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {

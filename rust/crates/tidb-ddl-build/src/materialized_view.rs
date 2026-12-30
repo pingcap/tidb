@@ -424,7 +424,7 @@ pub fn build_materialized_view_log_table_info(
         {
             return Err(column_exists());
         }
-        let Some(base_col) = base.columns.iter_deref().find(|c| c.read().name.lowercase() == lower) else {
+        let Some(base_col) = tidb_model::find_column_info(&base.columns, &lower) else {
             return Err(DdlAdmissionError::from_terror(
                 &tidb_infoschema::infoschema_errors::ERR_COLUMN_NOT_EXISTS
                     .gen_with_stack_by_args(&[col.clone().into(), base_name.to_owned().into()]),

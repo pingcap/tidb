@@ -988,7 +988,7 @@ pub(super) fn on_drop_table_or_view(
         }
         SchemaState::DELETE_ONLY => {
             info.state = SchemaState::NONE;
-            let old_partition_ids = add_index::partition_ids(&info);
+            let old_partition_ids = add_index::get_partition_ids(&info);
             let old_rule_ids = label_rules::label_rule_ids_of_tables(
                 txn.keyspace(),
                 &active.job.schema_name.to_string(),

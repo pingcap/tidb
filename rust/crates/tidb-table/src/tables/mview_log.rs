@@ -151,10 +151,7 @@ pub fn wrap_table_with_materialized_view_log(
     validate_mlog_meta_column(&mlog_meta).map_err(|e| error(format!("wrap table with mlog: {e:?}")))?;
     let mut tracked_base_offsets = Vec::with_capacity(log_info.columns.len());
     for tracked in log_info.columns.iter() {
-        let offset = base_meta
-            .columns
-            .iter_deref()
-            .find(|column| column.read().name.lowercase() == tracked.lowercase())
+        let offset = tidb_model::find_column_info(&base_meta.columns, tracked.lowercase())
             .map(|column| column.read().offset)
             .ok_or_else(|| error(format!("wrap table with mlog: base column {} not found", tracked.original())))?;
         tracked_base_offsets.push(usize::try_from(offset).unwrap_or(usize::MAX));

@@ -344,10 +344,7 @@ pub fn has_restore_registry_route_schema(table: &TableInfo) -> bool {
         return false;
     }
     let find_index = |name: &str| {
-        table
-            .indices
-            .iter_deref()
-            .find(|i| i.read().name.lowercase() == name)
+        table.find_index_by_name(&name)
     };
     if find_index(RESTORE_REGISTRY_LEGACY_INDEX_NAME).is_some() {
         return false;

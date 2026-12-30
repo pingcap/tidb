@@ -601,11 +601,7 @@ impl Session {
             return Ok(());
         }
         let tbl_info = self.non_transactional_table(&schema, &table_name.name)?.meta();
-        let Some(col_info) = tbl_info
-            .read()
-            .columns
-            .iter_deref()
-            .find(|col| col.read().name.lowercase() == column)
+        let Some(col_info) = tidb_model::find_column_info(&tbl_info.read().columns, &column)
         else {
             return Ok(());
         };

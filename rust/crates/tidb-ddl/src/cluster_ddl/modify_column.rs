@@ -29,7 +29,7 @@
 
 use tidb_model::job_enums::modify_type;
 
-use super::add_index::{action_step, do_reorg_work_for_create_index, partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
+use super::add_index::{action_step, do_reorg_work_for_create_index, get_partition_ids, reorg_step, AddIndexReorg, ColumnDataCheck, ColumnReorgSpec, CreateIndexReorg, ReorgOutcome, ReorgResult, ReorgStageRequest};
 use super::table::{job_args, revertible_point_with_table, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::executor_alter::{Executor, ExecutorResult};
 use super::*;
@@ -1721,7 +1721,7 @@ fn rollback_modify_column_job_with_reorg(
         Some(GoShared::new(target.info.clone())),
     );
     args.index_ids = changing_index_ids;
-    args.partition_ids = partition_ids(&target.info);
+    args.partition_ids = get_partition_ids(&target.info);
     active
         .job
         .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -1759,7 +1759,7 @@ fn rollback_modify_column_job_with_index_reorg(
         write.schema_version,
         Some(GoShared::new(target.info.clone())),
     );
-    args.partition_ids = partition_ids(&target.info);
+    args.partition_ids = get_partition_ids(&target.info);
     active
         .job
         .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -2854,7 +2854,7 @@ fn do_modify_column_index_reorg(
         );
         removed.extend(args.redundant_idxs.iter().copied());
         args.index_ids = removed;
-        args.partition_ids = partition_ids(&target.info);
+        args.partition_ids = get_partition_ids(&target.info);
         active
             .job
             .fill_finished_args(Some(GoShared::new(args.clone())));
@@ -3360,7 +3360,7 @@ fn do_modify_column_type_with_data(
                 .iter()
                 .map(|index| index.read().id)
                 .collect();
-            args.partition_ids = partition_ids(&target.info);
+            args.partition_ids = get_partition_ids(&target.info);
             active
                 .job
                 .fill_finished_args(Some(GoShared::new(args.clone())));

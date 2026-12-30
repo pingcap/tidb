@@ -1614,7 +1614,7 @@ pub(crate) mod tests {
         let (table_id, idx1_id) = {
             let (_, table) = factory.catalog_snapshot().table_info_by_name("tidb", "test").unwrap();
             let table = table.read();
-            let idx1 = table.indices.iter_deref().find(|index| index.read().name.lowercase() == "idx1").unwrap();
+            let idx1 = table.find_index_by_name("idx1").unwrap();
             let id = idx1.read().id;
             (table.id, id)
         };

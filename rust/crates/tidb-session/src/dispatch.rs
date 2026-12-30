@@ -680,10 +680,7 @@ fn update_schema(
                 if index.state != tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
-                let found = old
-                    .indices
-                    .iter_deref()
-                    .find(|old_index| old_index.read().name.lowercase() == index.name.lowercase())
+                let found = old.find_index_by_name(index.name.lowercase())
                     .map(|old_index| old_index.read().id);
                 if found != Some(index.id) {
                     let copy = copy.get_or_insert_with(|| new.clone_like_go());
@@ -697,10 +694,7 @@ fn update_schema(
                 if column.state != tidb_model::SchemaState::PUBLIC {
                     continue;
                 }
-                let old_column = old
-                    .columns
-                    .iter_deref()
-                    .find(|old_column| old_column.read().name.lowercase() == column.name.lowercase());
+                let old_column = tidb_model::find_column_info(&old.columns, column.name.lowercase());
                 if old_column.is_some_and(|old_column| old_column.read().id != column.id) {
                     tidb_log::info(
                         "public column changed",

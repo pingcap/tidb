@@ -89,10 +89,7 @@ fn encode_key_from_row(
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     let idx_name = idx_name.to_lowercase();
-    let Some(idx_info) = tbl_info
-        .indices
-        .iter_deref()
-        .find(|index| index.read().name.lowercase() == idx_name)
+    let Some(idx_info) = tbl_info.find_index_by_name(&idx_name)
     else {
         return Err(raw("index not found"));
     };
@@ -155,19 +152,12 @@ fn find_common_or_partitioned_table(
     let tbl_info = tbl.meta();
     let tbl_info = tbl_info.read();
     if !part_name.is_empty() {
-        let Some(pi) = tbl_info.get_partition_info() else {
+        if tbl_info.get_partition_info().is_none() {
             return Err(raw("not a partitioned table"));
-        };
-        // Go `tables.FindPartitionByName`.
-        let part_name = part_name.to_lowercase();
-        let pid = pi.read().definitions.snapshot().iter().find(|def| def.name.lowercase() == part_name).map(|def| def.id);
-        return match pid {
-            Some(pid) => Ok((std::sync::Arc::clone(&entry), pid)),
-            None => Err(EncodeKeyError::Eval(EvalError::Conversion(
-                tidb_table::table_errors::ERR_UNKNOWN_PARTITION
-                    .gen_with_stack_by_args(&[part_name.into(), tbl_info.name.original().to_owned().into()]),
-            ))),
-        };
+        }
+        let pid = tidb_table::partition_routing::find_partition_by_name(&tbl_info, part_name)
+            .map_err(|error| EncodeKeyError::Eval(EvalError::Conversion(error)))?;
+        return Ok((std::sync::Arc::clone(&entry), pid));
     }
     let id = tbl_info.id;
     drop(tbl_info);

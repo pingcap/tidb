@@ -65,18 +65,7 @@ pub fn pre_split_and_scatter_table(
     session_zone: &tidb_datatype::SessionTimeZone,
     timeout: Duration,
 ) {
-    let partitions: Vec<i64> = table
-        .get_partition_info()
-        .map(|info| {
-            info.read()
-                .definitions
-                .snapshot()
-                .iter()
-                .map(|definition| definition.id)
-                .collect()
-        })
-        .unwrap_or_default();
-    pre_split_and_scatter(store, table, &partitions, scatter_scope, session_zone, timeout);
+    pre_split_and_scatter(store, table, &crate::cluster_ddl::add_index::get_partition_ids(table), scatter_scope, session_zone, timeout);
 }
 
 /// Go `preSplitAndScatter(w.sess.Context, jobCtx.store, tblInfo, ...)` of a

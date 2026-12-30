@@ -1477,10 +1477,7 @@ fn fast_check_plan(
 ) -> Option<(tidb_model::GoShared<tidb_model::TableInfo>, Vec<tidb_model::GoShared<tidb_model::IndexInfo>>)> {
     let candidates: Vec<_> = match only_index {
         Some(name) => {
-            let found = table
-                .indices
-                .iter_deref()
-                .find(|index| index.read().name.lowercase() == name.to_lowercase())
+            let found = table.find_index_by_name(&name.to_lowercase())
                 .filter(|index| index.read().state == tidb_model::SchemaState::PUBLIC)?;
             vec![found]
         }

@@ -1337,10 +1337,7 @@ fn add_column_ddl_initializes_statistics_like_go() {
             .1;
         let table = table.read();
         let column_id = |name: &str| {
-            table
-                .columns
-                .iter_deref()
-                .find(|column| column.read().name.lowercase() == name)
+            tidb_model::find_column_info(&table.columns, &name)
                 .expect("added column is published")
                 .read()
                 .id

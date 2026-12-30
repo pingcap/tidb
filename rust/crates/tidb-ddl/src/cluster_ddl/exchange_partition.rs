@@ -60,25 +60,7 @@ impl<E: ExecutorStore> Executor<'_, E> {
             }
             check_exchange_partition(&partitioned, &standalone)?;
             // Go `tables.FindPartitionByName`.
-            let partition_id = partitioned
-                .get_partition_info()
-                .and_then(|info| {
-                    info.read()
-                        .definitions
-                        .snapshot()
-                        .into_iter()
-                        .find(|definition| definition.name.lowercase() == partition_name)
-                        .map(|definition| definition.id)
-                })
-                .ok_or_else(|| {
-                    exchange_refusal(
-                        &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
-                        format!(
-                            "Unknown partition '{partition_name}' in table '{}'",
-                            partitioned.name.original()
-                        ),
-                    )
-                })?;
+            let partition_id = tidb_table::partition_routing::find_partition_by_name(&partitioned, &partition_name)?;
             check_exchange_partition_table_def_compatible(&partitioned, &standalone)?;
             (
                 self.table_job(ActionType::ACTION_EXCHANGE_TABLE_PARTITION, &standalone_schema, &standalone),
@@ -228,23 +210,7 @@ pub(super) fn on_exchange_table_partition(
         ));
     };
     let mut partitioned = partitioned.read().clone();
-    // Go `getPartitionDef`.
-    let Some(definition) = partitioned.get_partition_info().and_then(|info| {
-        info.read()
-            .definitions
-            .snapshot()
-            .into_iter()
-            .find(|definition| definition.name.lowercase() == args.partition_name)
-    }) else {
-        return Err(exchange_refusal(
-            &tidb_table::table_errors::ERR_UNKNOWN_PARTITION,
-            format!(
-                "Unknown partition '{}' in table '{}'",
-                args.partition_name,
-                partitioned.name.original()
-            ),
-        ));
-    };
+    let (_, definition) = super::partition::get_partition_def(&partitioned, &args.partition_name)?;
     if active.job.schema_state == SchemaState::NONE {
         if partitioned.state != SchemaState::PUBLIC {
             return Err(cancel_ddl_job(
@@ -675,19 +641,9 @@ pub fn check_exchange_partition_record_validation(
         ));
     };
     let pi = pi.read();
-    // Go `getPartitionDef`.
     let definitions = pi.definitions.snapshot();
-    let index = definitions
-        .iter()
-        .position(|definition| definition.name.lowercase() == plan.partition_name)
-        .ok_or_else(|| {
-            tidb_terror::MysqlError::from_terror(
-                &tidb_table::table_errors::ERR_UNKNOWN_PARTITION.gen_with_stack_by_args(&[
-                    plan.partition_name.as_str().into(),
-                    pt.name.original().into(),
-                ]),
-            )
-        })?;
+    let (index, _) = super::partition::get_partition_def(pt, &plan.partition_name)
+        .map_err(|error| tidb_terror::MysqlError::from_terror(&error))?;
 
     let mut buf = String::from("select 1 from %n.%n where ");
     let mut params = vec![
@@ -712,7 +668,7 @@ pub fn check_exchange_partition_record_validation(
             // BIGINT, and only BIT(64) holds a value above its maximum.
             let bare = pi.expr.strip_prefix('`').and_then(|name| name.strip_suffix('`')).unwrap_or(&pi.expr);
             let bare = bare.replace("``", "`").to_lowercase();
-            let column = pt.columns.iter_deref().find(|column| column.read().name.lowercase() == bare);
+            let column = tidb_model::find_column_info(&pt.columns, &bare);
             if let Some(column) = column {
                 let column = column.read();
                 if column.field_type.code() == tidb_datatype::FieldTypeCode::Bit && column.field_type.flen() == 64 {
@@ -1132,10 +1088,7 @@ fn check_exchange_partition_table_def_compatible(partitioned: &TableInfo, standa
                 ),
             ));
         }
-        let Some(target) = standalone
-            .indices
-            .iter_deref()
-            .find(|candidate| candidate.read().name.lowercase() == source.name.lowercase())
+        let Some(target) = standalone.find_index_by_name(source.name.lowercase())
         else {
             return Err(different_metadata());
         };

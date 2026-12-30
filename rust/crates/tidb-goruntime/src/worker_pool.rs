@@ -82,21 +82,14 @@ impl LanePool {
             }
             state.in_flight += 1;
         }
-        let activity = Arc::clone(&self.activity);
-        let result = crate::goroutine::go(move || {
-            let _guard = LaneActivityGuard { activity };
+        // A goroutine that cannot start drops the guard with its closure.
+        let guard = LaneActivityGuard { activity: Arc::clone(&self.activity) };
+        crate::goroutine::go(move || {
+            let _guard = guard;
             task();
-        });
-        if result.is_err() {
-            let mut state = self
-                .activity
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.in_flight = state.in_flight.saturating_sub(1);
-            self.activity.done.notify_all();
-        }
-        result.map(drop).map_err(|_| ())
+        })
+        .map(drop)
+        .map_err(|_| ())
     }
 
     /// Waits for every task started so far (Go `wg.Wait()`); unlike `Drop`,

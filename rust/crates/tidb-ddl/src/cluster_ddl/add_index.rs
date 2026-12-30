@@ -866,7 +866,7 @@ pub(crate) fn job_concurrency(job: &Job) -> usize {
 }
 
 /// Go `getPartitionIDs`.
-pub(super) fn partition_ids(table: &TableInfo) -> Vec<i64> {
+pub(crate) fn get_partition_ids(table: &TableInfo) -> Vec<i64> {
     table
         .get_partition_info()
         .map(|info| {
@@ -882,7 +882,7 @@ pub(super) fn partition_ids(table: &TableInfo) -> Vec<i64> {
 
 /// The physical tables a non-global index's entries live under.
 pub(super) fn physical_ids(table: &TableInfo) -> Vec<i64> {
-    let partitions = partition_ids(table);
+    let partitions = get_partition_ids(table);
     if partitions.is_empty() {
         vec![table.id]
     } else {
@@ -895,7 +895,7 @@ pub(super) fn physical_ids(table: &TableInfo) -> Vec<i64> {
 /// entries are prefixed with the table ID, so any global index starts the
 /// merge there; the partitions follow unless every index is global.
 fn merge_physical_ids(table: &TableInfo, indexes: &[GoShared<IndexInfo>]) -> Vec<i64> {
-    let partitions = partition_ids(table);
+    let partitions = get_partition_ids(table);
     if partitions.is_empty() || !indexes.iter().any(|index| index.read().global) {
         return physical_ids(table);
     }
@@ -1441,7 +1441,7 @@ fn finish_add_index(
 ) -> PersistedDdlActionStep {
     active.job.fill_finished_args(Some(GoShared::new(tidb_model::ModifyIndexArgs {
         index_args: index_args.into(),
-        partition_ids: partition_ids(info).into(),
+        partition_ids: get_partition_ids(info).into(),
         op_type: tidb_model::IndexOp::ADD_INDEX,
     })));
     active.job.finish_table_job(
@@ -1614,7 +1614,7 @@ pub(super) fn get_null_col_infos(info: &TableInfo, index: &IndexInfo) -> Vec<GoS
         .iter_deref()
         .filter_map(|part| {
             let name = part.read().name.lowercase().to_owned();
-            info.columns.iter_handles().flatten().find(|column| column.read().name.lowercase() == name)
+            tidb_model::find_column_info(&info.columns, &name)
         })
         .filter(|column| {
             let column = column.read();
@@ -2029,7 +2029,7 @@ fn convert_add_index_to_rollback(
     }
     let original_state = indexes[0].read().state;
     let mut drop_args = tidb_model::ModifyIndexArgs {
-        partition_ids: partition_ids(info).into(),
+        partition_ids: get_partition_ids(info).into(),
         op_type: tidb_model::IndexOp::ROLLBACK_ADD_INDEX,
         ..tidb_model::ModifyIndexArgs::default()
     };

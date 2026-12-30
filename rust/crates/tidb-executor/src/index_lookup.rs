@@ -655,12 +655,7 @@ impl IndexLookUpExecutor {
         let mut idx_tbl_cols = Vec::with_capacity(is.idx_cols.len());
         for col in is.columns.iter().take(is.idx_cols.len()) {
             let name = col.read().name.lowercase().to_owned();
-            let found = shared
-                .table_info
-                .read()
-                .columns
-                .iter_deref()
-                .find(|table_col| table_col.read().name.lowercase() == name);
+            let found = tidb_model::find_column_info(&shared.table_info.read().columns, &name);
             match found {
                 Some(table_col) => idx_tbl_cols.push(table_col),
                 None => {
