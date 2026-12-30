@@ -171,8 +171,10 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			"filter(abcd wxyz IN test.t_multi.b)", "LIKE",
 		)
 		const query = "explain format='brief' select id from t_multi where "
+		const matchAndDisjunction = a + " and (" + b + " or " + c + ")"
+		const twoDisjunctions = "(" + a + " or " + b + ") and (" + c + " or " + d + ")"
 		for _, tc := range []struct{ predicate, tree string }{
-			{"(" + a + " or " + b + ") and (" + c + " or " + d + ")", "((A OR B) AND (C OR D))"},
+			{twoDisjunctions, "((A OR B) AND (C OR D))"},
 			{"(" + a + " or not " + b + ") and (" + c + " or not " + d + ")", "((A OR NOT(B)) AND (C OR NOT(D)))"},
 			{a + " and (" + b + " or " + b + ")", "(A AND B)"},
 			{a + " and " + a + " and " + tenant + " and " + tenant, "(A AND T)"},
@@ -197,12 +199,34 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			a + " and " + appleOnB + " and " + c + " order by " + appleOnB + " desc limit 10").
 			CheckContain("ftsIndex:top10 (filter(apple IN test.t_multi.a) AND (apple IN test.t_multi.b AND filter(citrus IN test.t_multi.a)))->_FTS_SCORE")
 
+		// The score alias ranks by A alone, even when both B and C match.
+		scorePlan := tk.MustQuery("explain format='brief' select id, " + a + " as score from t_multi where " +
+			matchAndDisjunction + " order by score desc limit 10").String()
+		require.Contains(t, abbreviate.Replace(scorePlan), "ftsIndex:top10 (A AND filter((B OR C)))->_FTS_SCORE")
+		require.Contains(t, scorePlan, "_FTS_SCORE:desc, offset:0, count:10")
+
+		// A match inside OR cannot supply an individual score in either clause.
+		for _, tc := range []struct {
+			predicate string
+			nested    []string
+		}{
+			{matchAndDisjunction, []string{b, c}},
+			{twoDisjunctions, []string{a, b, c, d}},
+		} {
+			for _, match := range tc.nested {
+				tk.MustContainErrMsg("explain select "+match+" from t_multi where "+tc.predicate,
+					"'FTS_MATCH_WORD()' in SELECT must match the one in WHERE")
+				tk.MustContainErrMsg(query+tc.predicate+" order by "+match+" desc limit 10",
+					"'FTS_MATCH_WORD()' in ORDER BY must match the one in WHERE")
+			}
+		}
+
 		// Only A scores. All filters must be applied before limiting the candidates.
 		const rank = " order by " + a + " desc limit 10"
 		for _, tc := range []struct{ clause, tree, restriction string }{
 			{both + " order by " + a + " desc limit 7 offset 3", "top10 (A AND filter(B))", ""},
 			{both + " and " + tenant + rank, "top10 (A AND filter((filter(B) AND T)))", ""},
-			{a + " and (" + b + " or " + c + ")" + rank, "top10 (A AND filter((B OR C)))", ""},
+			{matchAndDisjunction + rank, "top10 (A AND filter((B OR C)))", ""},
 			{a + " and not (" + b + " or " + tenant + ")" + rank, "(A AND filter(NOT(B)))", `ne(test.t_multi.d, "tenant")`},
 			{both + " and id > 5" + rank, "(A AND filter(B))", "range:(5,+inf]"},
 			{both + " and length(c) > 5" + rank, "(A AND filter(B))", "gt(length(test.t_multi.c), 5)"},
