@@ -168,7 +168,7 @@ func NewMVService(ctx context.Context, se basic.SessionPool, helper Helper, cfg 
 		serverRefreshInterval: cfg.ServerRefreshInterval,
 	}
 	mgr.refreshTaskConcurrencyRatioBits.Store(math.Float64bits(cfg.RefreshTaskConcurrencyRatio))
-	if err := mgr.setFetchInterval(cfg.FetchInterval); err != nil {
+	if err := mgr.SetFetchInterval(cfg.FetchInterval); err != nil {
 		panic(fmt.Sprintf("invalid MV service fetch interval config: fetch_interval=%s err=%v",
 			cfg.FetchInterval, err))
 	}
@@ -232,8 +232,8 @@ func (t *MVService) GetRefreshTaskConcurrencyRatio() float64 {
 	return ratio
 }
 
-// setFetchInterval sets metadata fetch interval.
-func (t *MVService) setFetchInterval(interval time.Duration) error {
+// SetFetchInterval sets the interval between periodic metadata reloads.
+func (t *MVService) SetFetchInterval(interval time.Duration) error {
 	if interval <= 0 {
 		return fmt.Errorf("fetch interval must be positive")
 	}

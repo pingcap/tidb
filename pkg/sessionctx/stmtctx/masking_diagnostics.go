@@ -38,6 +38,24 @@ const txnRetryableMark = "[try again later]"
 var errMaskingDiagnosticHidden = errors.NewNoStackError(
 	"the error message is hidden because the statement reads a column masked by a masking policy")
 
+var legacyDataLengthWarning = regexp.MustCompile(`^(Data Too Long, field len [0-9]+, data len )[0-9]+$`)
+
+// RedactLegacySessionWarnings removes actual data lengths from restored conversion warnings.
+// Older snapshots store formatted messages and do not record whether the statement read masked data.
+func RedactLegacySessionWarnings(warnings []SQLWarn) []SQLWarn {
+	redacted := slices.Clone(warnings)
+	for i, warning := range warnings {
+		te, ok := errors.Cause(warning.Err).(*terror.Error)
+		if !ok || te.Code() != errno.ErrDataTooLong {
+			continue
+		}
+		if match := legacyDataLengthWarning.FindStringSubmatch(te.GetMsg()); match != nil {
+			redacted[i].Err = te.FastGen(match[1] + maskingRedactedValue)
+		}
+	}
+	return redacted
+}
+
 // maskingExtraRedactArgPos lists the errors that embed data values in the
 // arguments at the given positions although errno does not mark them for
 // tidb_redact_log. The errors that errno marks need no entry here.
@@ -70,7 +88,6 @@ var maskingNoDataArgCodes = map[uint16]struct{}{
 	errno.ErrBadDB:                      {},
 	errno.ErrBadField:                   {},
 	errno.ErrBadNull:                    {},
-	errno.ErrDataTooLong:                {},
 }
 
 // maskingTemplateAliases lists, for an error code, the other errors whose
@@ -245,6 +262,18 @@ func keepTxnRetryableMark(te *terror.Error, redacted error) error {
 // te is not a data-carrying error. Redacting its result again changes nothing.
 func redactMaskingDataValues(te *terror.Error) error {
 	tmpl, args := te.MessageTemplate(), te.Args()
+	if te.Code() == errno.ErrDataTooLong {
+		// The same code also reports the actual length of converted data.
+		switch tmpl {
+		case errno.MySQLErrName[errno.ErrDataTooLong].Raw, "Data Too Long, field len %d", "Data Too Long, field len %d, data len ?":
+			return te
+		case "Data Too Long, field len %d, data len %d":
+			if len(args) == 2 {
+				return te.FastGen("Data Too Long, field len %d, data len ?", args[0])
+			}
+		}
+		return te.FastGen("Data too long")
+	}
 	if pos, ok := maskingRedactArgPosByTemplate[tmpl]; ok && len(args) == len(printfVerb.FindAllStringIndex(tmpl, -1)) {
 		kept := make([]any, 0, len(args))
 		for i, arg := range args {

@@ -171,6 +171,8 @@ const (
 	TiDBMLogPurgeHistTableID = ReservedGlobalIDUpperBound - 68
 	// TiDBMViewFastRefreshSourceInfoTableID is the table ID of `tidb_mview_fast_refresh_source_info`.
 	TiDBMViewFastRefreshSourceInfoTableID = ReservedGlobalIDUpperBound - 69
+	// TiDBMVServiceScheduleSyncStateTableID is the table ID of `tidb_mvservice_schedule_sync_state`.
+	TiDBMVServiceScheduleSyncStateTableID = ReservedGlobalIDUpperBound - 70
 )
 
 // IsReservedID checks if the given ID is a reserved global ID.

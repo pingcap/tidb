@@ -20,6 +20,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/errno"
+	"github.com/pingcap/tidb/pkg/kv"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/external"
 	"github.com/stretchr/testify/require"
@@ -310,4 +314,75 @@ func assertMaxForeignKeyAndConstraintID(t *testing.T, tk *testkit.TestKit, name 
 	meta := external.GetTableByName(t, tk, "test", name).Meta()
 	require.Equal(t, fkID, meta.MaxForeignKeyID, name)
 	require.Equal(t, constraintID, meta.MaxConstraintID, name)
+}
+
+func TestIssue74272ExchangePartitionPartialIndex(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+	newKit := func(t *testing.T) *testkit.TestKit {
+		t.Helper()
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("set @@tidb_enable_exchange_partition = 1")
+		return tk
+	}
+
+	t.Run("non-unique partial index", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE staging (id INT, v INT, w INT, PRIMARY KEY (id, w), KEY iv (v) WHERE v > 10)`)
+		tk.MustExec(`CREATE TABLE events (id INT, v INT, w INT, PRIMARY KEY (id, w), KEY iv (v))
+			PARTITION BY RANGE (w) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`INSERT INTO staging VALUES (1, 3, 1), (2, 20, 1), (3, 5, 1)`)
+
+		tk.MustGetErrCode(`ALTER TABLE events EXCHANGE PARTITION p0 WITH TABLE staging`, errno.ErrTablesDifferentMetadata)
+		tk.MustGetErrCode(`ALTER TABLE events EXCHANGE PARTITION p0 WITH TABLE staging WITHOUT VALIDATION`, errno.ErrTablesDifferentMetadata)
+
+		tk.MustQuery(`SELECT id, v, w FROM staging ORDER BY id`).Check(testkit.Rows("1 3 1", "2 20 1", "3 5 1"))
+		tk.MustQuery(`SELECT COUNT(*) FROM events`).Check(testkit.Rows("0"))
+		tk.MustExec(`ADMIN CHECK TABLE staging`)
+		tk.MustExec(`ADMIN CHECK TABLE events`)
+	})
+
+	t.Run("unique partial index", func(t *testing.T) {
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE staging2 (id INT, v INT, w INT, PRIMARY KEY (id, w), UNIQUE KEY uk (v, w) WHERE v > 10)`)
+		tk.MustExec(`CREATE TABLE events2 (id INT, v INT, w INT, PRIMARY KEY (id, w), UNIQUE KEY uk (v, w))
+			PARTITION BY RANGE (w) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`INSERT INTO staging2 VALUES (1, 3, 1), (2, 20, 1)`)
+
+		tk.MustGetErrCode(`ALTER TABLE events2 EXCHANGE PARTITION p0 WITH TABLE staging2`, errno.ErrTablesDifferentMetadata)
+		tk.MustGetErrCode(`ALTER TABLE events2 EXCHANGE PARTITION p0 WITH TABLE staging2 WITHOUT VALIDATION`, errno.ErrTablesDifferentMetadata)
+
+		tk.MustQuery(`SELECT id, v, w FROM staging2 ORDER BY id`).Check(testkit.Rows("1 3 1", "2 20 1"))
+		tk.MustQuery(`SELECT COUNT(*) FROM events2`).Check(testkit.Rows("0"))
+		tk.MustExec(`ADMIN CHECK TABLE staging2`)
+		tk.MustExec(`ADMIN CHECK TABLE events2`)
+	})
+
+	t.Run("partial index added via alter table", func(t *testing.T) {
+		if model.GetJobVerInUse() == model.JobVersion1 {
+			t.Skip("JobVersion1 job args do not carry the partial index condition")
+		}
+		standalone := kv.StandAloneTiDB
+		fastReorg := vardef.EnableFastReorg.Swap(true)
+		kv.StandAloneTiDB = true
+		t.Cleanup(func() {
+			kv.StandAloneTiDB = standalone
+			vardef.EnableFastReorg.Store(fastReorg)
+		})
+
+		tk := newKit(t)
+		tk.MustExec(`CREATE TABLE staging3 (id INT, v INT, w INT, PRIMARY KEY (id, w))`)
+		tk.MustExec(`CREATE TABLE events3 (id INT, v INT, w INT, PRIMARY KEY (id, w), KEY iv (v))
+			PARTITION BY RANGE (w) (PARTITION p0 VALUES LESS THAN (100), PARTITION p1 VALUES LESS THAN (MAXVALUE))`)
+		tk.MustExec(`INSERT INTO staging3 VALUES (1, 3, 1), (2, 20, 1)`)
+		tk.MustExec(`ALTER TABLE staging3 ADD INDEX iv (v) WHERE v > 10`)
+
+		tk.MustGetErrCode(`ALTER TABLE events3 EXCHANGE PARTITION p0 WITH TABLE staging3`, errno.ErrTablesDifferentMetadata)
+		tk.MustGetErrCode(`ALTER TABLE events3 EXCHANGE PARTITION p0 WITH TABLE staging3 WITHOUT VALIDATION`, errno.ErrTablesDifferentMetadata)
+
+		tk.MustQuery(`SELECT id, v, w FROM staging3 ORDER BY id`).Check(testkit.Rows("1 3 1", "2 20 1"))
+		tk.MustQuery(`SELECT COUNT(*) FROM events3`).Check(testkit.Rows("0"))
+		tk.MustExec(`ADMIN CHECK TABLE staging3`)
+		tk.MustExec(`ADMIN CHECK TABLE events3`)
+	})
 }

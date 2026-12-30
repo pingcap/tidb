@@ -237,6 +237,9 @@ func (c *CollectPredicateColumnsPoint) collectAndPruneDataSources(plan base.Logi
 func pruneIndexesForDataSource(ds *logicalop.DataSource, keptIndexIDs map[int64]map[int64]struct{}) {
 	vars := ds.SCtx().GetSessionVars()
 	threshold := vars.OptIndexPruneThreshold
+	if len(ds.AllPossibleAccessPaths) > 1 {
+		vars.RecordRelevantOptVar(vardef.TiDBOptIndexPruneThreshold)
+	}
 	// Early return if pruning is disabled (threshold < 0)
 	if threshold < 0 {
 		return

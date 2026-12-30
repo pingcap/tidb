@@ -60,6 +60,11 @@ func convertAddIdxJob2RollbackJob(
 		job.State = model.JobStateRollingback
 		return 0, err
 	}
+	// The ingest error path can request conversion twice in one step. Preserve
+	// the first rollback transition and its schema version.
+	if job.IsRollingback() && jobCtx.stepOutcome != nil {
+		return jobCtx.stepOutcome.schemaVer, errors.Trace(err)
+	}
 
 	dropArgs := &model.ModifyIndexArgs{
 		PartitionIDs: getPartitionIDs(tblInfo),
@@ -75,10 +80,6 @@ func convertAddIdxJob2RollbackJob(
 				col.DelFlag(mysql.PreventNullInsertFlag)
 			}
 		}
-		// If add index job rollbacks in write reorganization state, its need to delete all keys which has been added.
-		// Its work is the same as drop index job do.
-		// The write reorganization state in add index job that likes write only state in drop index job.
-		// So the next state is delete only state.
 		indexInfo.State = model.StateDeleteOnly
 		dropArgs.IndexArgs = append(dropArgs.IndexArgs, &model.IndexArg{
 			IndexName: indexInfo.Name,
@@ -162,6 +163,14 @@ func rollingbackModifyColumn(jobCtx *jobContext, job *model.Job) (ver int64, err
 		// The job hasn't been handled and we cancel it directly.
 		job.State = model.JobStateCancelled
 		return ver, dbterror.ErrCancelledDDLJob
+	case model.ModifyTypeRenameOnly:
+		// A rename never sets temporary column flags. They may belong to a sibling ADD PRIMARY KEY.
+		if job.SchemaState == model.StateNone {
+			job.State = model.JobStateCancelled
+			return ver, dbterror.ErrCancelledDDLJob
+		}
+		job.State = model.JobStateRunning
+		return ver, nil
 	case model.ModifyTypeNoReorg, model.ModifyTypeNoReorgWithCheck, model.ModifyTypePrecheck:
 		if job.SchemaState == model.StateNone {
 			// When change null to not null, although state is unchanged with none, the oldCol flag's has been changed to preNullInsertFlag.

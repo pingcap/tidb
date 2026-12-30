@@ -56,15 +56,9 @@ func (e *AnalyzeExec) handleGlobalStats(statsHandle *analyze.Handle, globalStats
 			statsHandle.StartAnalyzeJob(job)
 
 			mergeStatsErr := func() error {
-				globalOpts := e.opts
-				if e.OptionsMap != nil {
-					if v2Options, ok := e.OptionsMap[globalStatsID.tableID]; ok {
-						globalOpts = v2Options.FilledOpts
-					}
-				}
 				err := statsHandle.MergePartitionStats2GlobalStatsByTableID(
 					e.Ctx(),
-					globalOpts, e.Ctx().GetInfoSchema().(infoschema.InfoSchema),
+					e.optionsFor(tableID).Histogram, e.Ctx().GetInfoSchema().(infoschema.InfoSchema),
 					&info,
 					globalStatsID.tableID,
 				)
