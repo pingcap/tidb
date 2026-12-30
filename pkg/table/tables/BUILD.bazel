@@ -80,7 +80,11 @@ go_test(
     ],
     embed = [":tables"],
     flaky = True,
+<<<<<<< HEAD
     shard_count = 44,
+=======
+    shard_count = 50,
+>>>>>>> b0a5f4353fb (ddl, table, executor: fix duplicate checks during ADD UNIQUE INDEX (#74429))
     deps = [
         "//pkg/ddl",
         "//pkg/domain",
