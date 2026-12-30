@@ -3910,7 +3910,7 @@ func TestSubqueryPreEvaluationDefinerView(t *testing.T) {
 		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = (SELECT x FROM definer_secret.v_def_sleep)`,
 		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = (SELECT SLEEP(3))`,
 		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = (SELECT (SELECT SLEEP(3)))`,
-		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = 1 OR EXISTS(SELECT SLEEP(3))`,
+		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = 1 OR EXISTS(SELECT 1 FROM DUAL WHERE SLEEP(3) = 0)`,
 		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret IN (SELECT (SELECT SLEEP(3)))`,
 		`SELECT 1 FROM definer_secret.col_priv_t WHERE secret = ANY (SELECT (SELECT SLEEP(3)))`,
 	} {
