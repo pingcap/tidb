@@ -1852,7 +1852,7 @@ impl UnionStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unistore::{Mutation, MvccStore};
+    use unistore::MockEngine;
 
     trait TestMemBuffer {
         fn set_value(&mut self, key: &[u8], value: &[u8]);
@@ -2909,36 +2909,45 @@ mod tests {
     }
 
     #[test]
-    fn pipelined_memdb_can_use_the_reusable_unistore_crate_as_its_remote_backend() {
-        let store = Arc::new(MvccStore::new());
+    fn pipelined_memdb_reads_what_it_flushed_to_the_mock_store() {
+        let store = MockEngine::new();
         let remote_get = {
             let store = store.clone();
             move |keys: &[Vec<u8>]| {
                 Ok(keys
                     .iter()
-                    .filter_map(|key| store.get(key, u64::MAX).map(|value| (key.clone(), value)))
+                    .filter_map(|key| {
+                        let value = store.get(key, u64::MAX, Default::default(), &[]).unwrap();
+                        value.map(|(value, _)| (key.clone(), value))
+                    })
                     .collect())
             }
         };
-        let flush = {
-            let store = store.clone();
-            move |generation, db: Arc<MemDb>| {
-                let mut iterator = db.iter(None, None);
-                let mut mutations = Vec::new();
-                while iterator.valid() {
-                    let key = iterator.key().to_vec();
-                    let value = iterator.value().to_vec();
-                    mutations.push(if value.is_empty() {
-                        Mutation::Delete { key }
-                    } else {
-                        Mutation::Put { key, value }
-                    });
-                    iterator.next().unwrap();
-                }
-                store
-                    .commit(generation * 2 + 1, generation * 2 + 2, mutations)
-                    .map_err(|error| PipelinedError::message(error.to_string()))
+        let flush = move |generation, db: Arc<MemDb>| {
+            let mut iterator = db.iter(None, None);
+            let mut mutations = Vec::new();
+            while iterator.valid() {
+                let key = iterator.key().to_vec();
+                let value = iterator.value();
+                mutations.push(if value.is_empty() {
+                    unistore::delete_mutation(key)
+                } else {
+                    unistore::put_mutation(key, value)
+                });
+                iterator.next().unwrap();
             }
+            let keys: Vec<_> = mutations.iter().map(|mutation| mutation.key.clone()).collect();
+            let (start_version, commit_ts) = (generation * 2 + 1, generation * 2 + 2);
+            let errors = store.prewrite(&crate::proto::kvrpcpb::PrewriteRequest {
+                primary_lock: keys[0].clone(),
+                mutations,
+                start_version,
+                ..Default::default()
+            });
+            assert!(errors.iter().all(Option::is_none), "{errors:?}");
+            store
+                .commit(&keys, start_version, commit_ts)
+                .map_err(|error| PipelinedError::message(error.to_string()))
         };
         let db = new_pipelined_mem_db(remote_get, flush);
         db.set_flush_option(1, 1, 1);

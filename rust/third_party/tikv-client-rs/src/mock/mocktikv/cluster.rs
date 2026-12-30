@@ -5,7 +5,8 @@ use std::time::Duration;
 use crate::kv::codec;
 use crate::mock::cluster::Cluster as ClusterContract;
 use crate::proto::metapb::{self, Buckets, Peer, Region, RegionEpoch, Store, StoreLabel};
-use unistore::{IsolationLevel, MockEngine};
+use crate::proto::kvrpcpb::IsolationLevel;
+use unistore::MockEngine;
 
 pub type RegionLookup = (Region, Option<Peer>, Option<Buckets>, Vec<Peer>);
 
@@ -572,7 +573,7 @@ impl Cluster {
             end,
             i32::MAX as usize,
             u64::MAX,
-            IsolationLevel::SnapshotIsolation,
+            IsolationLevel::Si,
             &[],
             false,
         );
@@ -927,10 +928,10 @@ mod tests {
         for (timestamp, key) in [b"c", b"d", b"e", b"f", b"g"].into_iter().enumerate() {
             let start_ts = timestamp as u64 * 2 + 1;
             assert_eq!(
-                engine.prewrite(&unistore::PrewriteRequest {
-                    mutations: vec![unistore::TxnMutation::put(key, key)],
-                    primary: key.to_vec(),
-                    start_ts,
+                engine.prewrite(&crate::proto::kvrpcpb::PrewriteRequest {
+                    mutations: vec![unistore::put_mutation(key, key)],
+                    primary_lock: key.to_vec(),
+                    start_version: start_ts,
                     ..Default::default()
                 }),
                 vec![None]

@@ -12,10 +12,7 @@ use crate::store::{
     CoprocessorStreamResponse, KvClient, Request,
 };
 use crate::{Error, Result};
-use unistore::{
-    Action, Assertion, AssertionLevel, MockEngine, MockError, MvccInfo, Op, PessimisticAction,
-    PessimisticLockKeyResultType, PessimisticWakeUpMode, PrewriteRequest, TxnMutation,
-};
+use unistore::{MockEngine, MockError, MvccInfo};
 
 use super::{Cluster, Session};
 
@@ -364,7 +361,7 @@ impl RpcClient {
                 "KvPrewrite: key not in region"
             );
         }
-        let mut source = prewrite_request(request);
+        let mut source = request.clone();
         if source.use_async_commit || source.try_one_pc {
             // TiKV chooses the commit lower bound from its own clock. A delayed
             // prewrite therefore has to fall back once that bound exceeds the
@@ -372,7 +369,7 @@ impl RpcClient {
             // would leave an already-expired async-commit transaction active.
             let server_min_commit_ts = source
                 .min_commit_ts
-                .max(source.start_ts.saturating_add(1))
+                .max(source.start_version.saturating_add(1))
                 .max(crate::oracle::go_time_to_ts(
                     std::time::SystemTime::now(),
                 ));
@@ -403,7 +400,7 @@ impl RpcClient {
         Ok(kvrpcpb::PrewriteResponse {
             errors: errors.into_iter().flatten().map(key_error).collect(),
             min_commit_ts: if succeeded && source.use_async_commit && !source.try_one_pc {
-                source.min_commit_ts.max(source.start_ts.saturating_add(1))
+                source.min_commit_ts.max(source.start_version.saturating_add(1))
             } else {
                 0
             },
@@ -456,8 +453,7 @@ impl RpcClient {
                     .map_or(0, |context| context.region_id),
             )
             .await;
-        let source = pessimistic_lock_request(request);
-        let (errors, results) = self.engine.pessimistic_lock(&source);
+        let (errors, results) = self.engine.pessimistic_lock(request);
         // client-go mocktikv does not implement server-side lock waiting.
         // simulateServerSideWaitLock delays the original Locked response;
         // only a subsequent client request may try to acquire the lock again.
@@ -471,26 +467,6 @@ impl RpcClient {
         {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
-        let protobuf_results: Vec<_> = results
-            .iter()
-            .map(|result| kvrpcpb::PessimisticLockKeyResult {
-                r#type: match result.result_type {
-                    PessimisticLockKeyResultType::Normal => {
-                        kvrpcpb::PessimisticLockKeyResultType::LockResultNormal as i32
-                    }
-                    PessimisticLockKeyResultType::LockedWithConflict => {
-                        kvrpcpb::PessimisticLockKeyResultType::LockResultLockedWithConflict as i32
-                    }
-                    PessimisticLockKeyResultType::Failed => {
-                        kvrpcpb::PessimisticLockKeyResultType::LockResultFailed as i32
-                    }
-                },
-                value: result.value.clone(),
-                existence: result.existence,
-                locked_with_conflict_ts: result.locked_with_conflict_ts,
-                ..Default::default()
-            })
-            .collect();
         let key_errors = errors
             .into_iter()
             .flatten()
@@ -500,8 +476,8 @@ impl RpcClient {
             errors: key_errors,
             ..Default::default()
         };
-        if source.wake_up_mode == PessimisticWakeUpMode::ForceLock {
-            response.results = protobuf_results;
+        if request.wake_up_mode() == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock {
+            response.results = results;
         } else if response.errors.is_empty() {
             if request.return_values {
                 response.values = results.iter().map(|result| result.value.clone()).collect();
@@ -642,7 +618,7 @@ impl RpcClient {
                 .engine
                 .lock_info_by_key(&request.primary_key, request.lock_ts)
             {
-                if lock.primary != request.primary_key {
+                if lock.primary_lock != request.primary_key {
                     return Ok(kvrpcpb::CheckTxnStatusResponse {
                         error: Some(Box::new(kvrpcpb::KeyError {
                             primary_mismatch: Some(kvrpcpb::PrimaryMismatch {
@@ -668,7 +644,7 @@ impl RpcClient {
                 Ok((ttl, commit_version, action)) => kvrpcpb::CheckTxnStatusResponse {
                     lock_ttl: ttl,
                     commit_version,
-                    action: proto_action(action),
+                    action: action as i32,
                     lock_info: self
                         .engine
                         .lock_info_by_key(&request.primary_key, request.lock_ts)
@@ -1381,7 +1357,7 @@ impl RpcClient {
                 &end,
                 u32::MAX as usize,
                 u64::MAX,
-                unistore::IsolationLevel::SnapshotIsolation,
+                kvrpcpb::IsolationLevel::Si,
                 &[],
                 false,
             )
@@ -1509,12 +1485,7 @@ impl KvClient for RpcClient {
 pub fn put_mutations(pairs: &[(&[u8], &[u8])]) -> Vec<kvrpcpb::Mutation> {
     pairs
         .iter()
-        .map(|(key, value)| kvrpcpb::Mutation {
-            op: kvrpcpb::Op::Put as i32,
-            key: key.to_vec(),
-            value: value.to_vec(),
-            ..Default::default()
-        })
+        .map(|(key, value)| unistore::put_mutation(*key, *value))
         .collect()
 }
 
@@ -1526,115 +1497,16 @@ pub fn must_prewrite(
     ttl: u64,
 ) -> bool {
     engine
-        .prewrite(&PrewriteRequest {
-            mutations: mutations.iter().map(txn_mutation).collect(),
-            primary: primary.as_bytes().to_vec(),
-            start_ts,
-            ttl,
+        .prewrite(&kvrpcpb::PrewriteRequest {
+            mutations: mutations.to_vec(),
+            primary_lock: primary.as_bytes().to_vec(),
+            start_version: start_ts,
+            lock_ttl: ttl,
             min_commit_ts: start_ts + 1,
             ..Default::default()
         })
         .into_iter()
         .all(|error| error.is_none())
-}
-
-fn prewrite_request(request: &kvrpcpb::PrewriteRequest) -> PrewriteRequest {
-    PrewriteRequest {
-        mutations: request.mutations.iter().map(txn_mutation).collect(),
-        primary: request.primary_lock.clone(),
-        start_ts: request.start_version,
-        ttl: request.lock_ttl,
-        txn_size: request.txn_size,
-        for_update_ts: request.for_update_ts,
-        min_commit_ts: request.min_commit_ts,
-        pessimistic_actions: request
-            .pessimistic_actions
-            .iter()
-            .map(
-                |action| match kvrpcpb::prewrite_request::PessimisticAction::try_from(*action) {
-                    Ok(kvrpcpb::prewrite_request::PessimisticAction::DoPessimisticCheck) => {
-                        PessimisticAction::DoCheck
-                    }
-                    Ok(kvrpcpb::prewrite_request::PessimisticAction::DoConstraintCheck) => {
-                        PessimisticAction::ConstraintCheck
-                    }
-                    _ => PessimisticAction::Skip,
-                },
-            )
-            .collect(),
-        for_update_ts_constraints: request
-            .for_update_ts_constraints
-            .iter()
-            .map(|constraint| unistore::ForUpdateTsConstraint {
-                index: constraint.index,
-                expected_for_update_ts: constraint.expected_for_update_ts,
-            })
-            .collect(),
-        assertion_level: match kvrpcpb::AssertionLevel::try_from(request.assertion_level) {
-            Ok(kvrpcpb::AssertionLevel::Fast) => AssertionLevel::Fast,
-            Ok(kvrpcpb::AssertionLevel::Strict) => AssertionLevel::Strict,
-            _ => AssertionLevel::Off,
-        },
-        resolved_locks: request
-            .context
-            .as_ref()
-            .map_or_else(Vec::new, |context| context.resolved_locks.clone()),
-        use_async_commit: request.use_async_commit,
-        try_one_pc: request.try_one_pc,
-        secondaries: request.secondaries.clone(),
-        max_commit_ts: request.max_commit_ts,
-    }
-}
-
-fn pessimistic_lock_request(
-    request: &kvrpcpb::PessimisticLockRequest,
-) -> unistore::PessimisticLockRequest {
-    unistore::PessimisticLockRequest {
-        mutations: request.mutations.iter().map(txn_mutation).collect(),
-        primary: request.primary_lock.clone(),
-        start_ts: request.start_version,
-        for_update_ts: request.for_update_ts,
-        ttl: request.lock_ttl,
-        min_commit_ts: request.min_commit_ts,
-        wait_timeout: request.wait_timeout,
-        return_values: request.return_values,
-        check_existence: request.check_existence,
-        lock_only_if_exists: request.lock_only_if_exists,
-        wake_up_mode: if request.wake_up_mode
-            == kvrpcpb::PessimisticLockWakeUpMode::WakeUpModeForceLock as i32
-        {
-            PessimisticWakeUpMode::ForceLock
-        } else {
-            PessimisticWakeUpMode::Normal
-        },
-        resource_group_tag: request
-            .context
-            .as_ref()
-            .map_or_else(Vec::new, |context| context.resource_group_tag.clone()),
-    }
-}
-
-fn txn_mutation(mutation: &kvrpcpb::Mutation) -> TxnMutation {
-    TxnMutation {
-        op: match kvrpcpb::Op::try_from(mutation.op).unwrap_or(kvrpcpb::Op::Put) {
-            kvrpcpb::Op::Put => Op::Put,
-            kvrpcpb::Op::Del => Op::Delete,
-            kvrpcpb::Op::Lock => Op::Lock,
-            kvrpcpb::Op::SharedLock => Op::SharedLock,
-            kvrpcpb::Op::Rollback => Op::Rollback,
-            kvrpcpb::Op::Insert => Op::Insert,
-            kvrpcpb::Op::PessimisticLock => Op::PessimisticLock,
-            kvrpcpb::Op::SharedPessimisticLock => Op::SharedPessimisticLock,
-            kvrpcpb::Op::CheckNotExists => Op::CheckNotExists,
-        },
-        key: mutation.key.clone(),
-        value: mutation.value.clone(),
-        assertion: match kvrpcpb::Assertion::try_from(mutation.assertion) {
-            Ok(kvrpcpb::Assertion::Exist) => Assertion::Exist,
-            Ok(kvrpcpb::Assertion::NotExist) => Assertion::NotExist,
-            _ => Assertion::None,
-        },
-    }
 }
 
 fn key_error(error: MockError) -> kvrpcpb::KeyError {
@@ -1682,17 +1554,7 @@ fn key_error(error: MockError) -> kvrpcpb::KeyError {
                 lock_ts,
                 lock_key,
                 deadlock_key_hash,
-                wait_chain: wait_chain
-                    .into_iter()
-                    .map(|entry| crate::proto::deadlock::WaitForEntry {
-                        txn: entry.transaction,
-                        wait_for_txn: entry.wait_for_transaction,
-                        key_hash: entry.key_hash,
-                        key: entry.key,
-                        resource_group_tag: entry.resource_group_tag,
-                        wait_time: entry.wait_time,
-                    })
-                    .collect(),
+                wait_chain,
                 ..Default::default()
             }),
             ..Default::default()
@@ -1732,11 +1594,7 @@ fn key_error(error: MockError) -> kvrpcpb::KeyError {
             assertion_failed: Some(kvrpcpb::AssertionFailed {
                 start_ts,
                 key,
-                assertion: match assertion {
-                    Assertion::None => kvrpcpb::Assertion::None as i32,
-                    Assertion::Exist => kvrpcpb::Assertion::Exist as i32,
-                    Assertion::NotExist => kvrpcpb::Assertion::NotExist as i32,
-                },
+                assertion: assertion as i32,
                 existing_start_ts,
                 existing_commit_ts,
             }),
@@ -1765,33 +1623,25 @@ fn proto_pair(pair: unistore::Pair) -> kvrpcpb::KvPair {
     }
 }
 
-fn proto_lock_info(lock: unistore::LockInfo) -> kvrpcpb::LockInfo {
-    let lock_type = match lock.lock_type {
-        Op::SharedLock => kvrpcpb::Op::Lock as i32,
-        Op::SharedPessimisticLock => kvrpcpb::Op::PessimisticLock as i32,
-        lock_type => proto_op(lock_type),
-    };
-    kvrpcpb::LockInfo {
-        primary_lock: lock.primary,
-        lock_version: lock.start_ts,
-        key: lock.key,
-        lock_ttl: lock.ttl,
-        txn_size: lock.txn_size,
-        lock_type,
-        lock_for_update_ts: lock.for_update_ts,
-        min_commit_ts: lock.min_commit_ts,
-        use_async_commit: lock.use_async_commit,
-        secondaries: lock.secondaries,
-        ..Default::default()
+/// A lock as TiKV reports it: a shared lock's holder shows the exclusive type.
+pub(crate) fn proto_lock_info(mut lock: kvrpcpb::LockInfo) -> kvrpcpb::LockInfo {
+    match lock.lock_type() {
+        kvrpcpb::Op::SharedLock => lock.set_lock_type(kvrpcpb::Op::Lock),
+        kvrpcpb::Op::SharedPessimisticLock => lock.set_lock_type(kvrpcpb::Op::PessimisticLock),
+        _ => {}
     }
+    lock
 }
 
-fn proto_scan_locks(locks: Vec<unistore::LockInfo>) -> Vec<kvrpcpb::LockInfo> {
+fn proto_scan_locks(locks: Vec<kvrpcpb::LockInfo>) -> Vec<kvrpcpb::LockInfo> {
     let mut by_key = BTreeMap::<Vec<u8>, (Vec<kvrpcpb::LockInfo>, Vec<kvrpcpb::LockInfo>)>::new();
     for lock in locks {
         let key = lock.key.clone();
         let (ordinary, shared) = by_key.entry(key).or_default();
-        if matches!(lock.lock_type, Op::SharedLock | Op::SharedPessimisticLock) {
+        if matches!(
+            lock.lock_type(),
+            kvrpcpb::Op::SharedLock | kvrpcpb::Op::SharedPessimisticLock
+        ) {
             shared.push(proto_lock_info(lock));
         } else {
             ordinary.push(proto_lock_info(lock));
@@ -1816,7 +1666,7 @@ fn proto_scan_locks(locks: Vec<unistore::LockInfo>) -> Vec<kvrpcpb::LockInfo> {
 fn proto_mvcc_info(info: MvccInfo) -> kvrpcpb::MvccInfo {
     kvrpcpb::MvccInfo {
         lock: info.lock.map(|lock| kvrpcpb::MvccLock {
-            r#type: proto_op(lock.op),
+            r#type: lock.op as i32,
             start_ts: lock.start_ts,
             primary: lock.primary,
             short_value: if lock.value.len() <= 64 {
@@ -1826,52 +1676,8 @@ fn proto_mvcc_info(info: MvccInfo) -> kvrpcpb::MvccInfo {
             },
             ..Default::default()
         }),
-        writes: info
-            .writes
-            .into_iter()
-            .map(|write| kvrpcpb::MvccWrite {
-                r#type: proto_op(write.write_type),
-                start_ts: write.start_ts,
-                commit_ts: write.commit_ts,
-                short_value: write.short_value,
-                ..Default::default()
-            })
-            .collect(),
-        values: info
-            .values
-            .into_iter()
-            .map(|value| kvrpcpb::MvccValue {
-                start_ts: value.start_ts,
-                value: value.value,
-            })
-            .collect(),
-    }
-}
-
-fn proto_op(op: Op) -> i32 {
-    match op {
-        Op::Put => kvrpcpb::Op::Put as i32,
-        Op::Delete => kvrpcpb::Op::Del as i32,
-        Op::Lock => kvrpcpb::Op::Lock as i32,
-        Op::Rollback => kvrpcpb::Op::Rollback as i32,
-        Op::Insert => kvrpcpb::Op::Insert as i32,
-        Op::PessimisticLock => kvrpcpb::Op::PessimisticLock as i32,
-        Op::CheckNotExists => kvrpcpb::Op::CheckNotExists as i32,
-        Op::SharedLock => kvrpcpb::Op::SharedLock as i32,
-        Op::SharedPessimisticLock => kvrpcpb::Op::SharedPessimisticLock as i32,
-    }
-}
-
-fn proto_action(action: Action) -> i32 {
-    match action {
-        Action::NoAction => kvrpcpb::Action::NoAction as i32,
-        Action::TtlExpireRollback => kvrpcpb::Action::TtlExpireRollback as i32,
-        Action::LockNotExistRollback => kvrpcpb::Action::LockNotExistRollback as i32,
-        Action::MinCommitTsPushed => kvrpcpb::Action::MinCommitTsPushed as i32,
-        Action::TtlExpirePessimisticRollback => {
-            kvrpcpb::Action::TtlExpirePessimisticRollback as i32
-        }
-        Action::LockNotExistDoNothing => kvrpcpb::Action::LockNotExistDoNothing as i32,
+        writes: info.writes,
+        values: info.values,
     }
 }
 
@@ -2029,23 +1835,21 @@ mod tests {
 
     #[test]
     fn scan_lock_response_keeps_key_order_when_shared_and_exclusive_locks_mix() {
-        let lock = |key: &[u8], start_ts: u64, lock_type| unistore::LockInfo {
-            primary: key.to_vec(),
-            start_ts,
+        let lock = |key: &[u8], start_ts: u64, lock_type| kvrpcpb::LockInfo {
+            primary_lock: key.to_vec(),
+            lock_version: start_ts,
             key: key.to_vec(),
-            ttl: 1,
+            lock_ttl: 1,
             txn_size: 1,
-            lock_type,
-            for_update_ts: start_ts,
-            min_commit_ts: 0,
-            use_async_commit: false,
-            secondaries: Vec::new(),
+            lock_type: lock_type as i32,
+            lock_for_update_ts: start_ts,
+            ..Default::default()
         };
         let response = proto_scan_locks(vec![
-            lock(b"a", 1, Op::SharedPessimisticLock),
-            lock(b"a", 2, Op::SharedPessimisticLock),
-            lock(b"b", 3, Op::PessimisticLock),
-            lock(b"c", 4, Op::SharedPessimisticLock),
+            lock(b"a", 1, kvrpcpb::Op::SharedPessimisticLock),
+            lock(b"a", 2, kvrpcpb::Op::SharedPessimisticLock),
+            lock(b"b", 3, kvrpcpb::Op::PessimisticLock),
+            lock(b"c", 4, kvrpcpb::Op::SharedPessimisticLock),
         ]);
 
         assert_eq!(

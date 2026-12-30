@@ -117,7 +117,7 @@ fn source_2pc_assert_primary(
     primary: &[u8],
 ) {
     let lock = cluster.engine().mvcc_get_by_key(key).lock.unwrap();
-    assert_eq!(lock.op, unistore::Op::PessimisticLock);
+    assert_eq!(lock.op, kvrpcpb::Op::PessimisticLock);
     assert_eq!(lock.primary, primary);
 }
 
@@ -255,11 +255,11 @@ fn source_go_integration_tests_2pc_test_TestCommitBeforePrewrite() {
     let key = b"~2pc/commit-before-prewrite".to_vec();
     let start_ts = 10;
     engine.rollback(std::slice::from_ref(&key), start_ts).unwrap();
-    let error = engine.prewrite(&unistore::PrewriteRequest {
-        mutations: vec![unistore::TxnMutation::put(key.clone(), b"value".to_vec())],
-        primary: key,
-        start_ts,
-        ttl: 3_000,
+    let error = engine.prewrite(&kvrpcpb::PrewriteRequest {
+        mutations: vec![unistore::put_mutation(key.clone(), b"value".to_vec())],
+        primary_lock: key,
+        start_version: start_ts,
+        lock_ttl: 3_000,
         min_commit_ts: start_ts + 1,
         ..Default::default()
     });
@@ -427,28 +427,28 @@ fn source_go_integration_tests_2pc_test_TestDeleteYourWritesTTL() {
 fn source_go_integration_tests_2pc_test_TestPrewriteRollback() {
     let engine = unistore::MockEngine::new();
     let keys = [b"~2pc/prewrite-rollback/a".to_vec(), b"~2pc/prewrite-rollback/b".to_vec()];
-    let initial = unistore::PrewriteRequest {
+    let initial = kvrpcpb::PrewriteRequest {
         mutations: keys
             .iter()
-            .map(|key| unistore::TxnMutation::put(key.clone(), b"old".to_vec()))
+            .map(|key| unistore::put_mutation(key.clone(), b"old".to_vec()))
             .collect(),
-        primary: keys[0].clone(),
-        start_ts: 1,
-        ttl: 3_000,
+        primary_lock: keys[0].clone(),
+        start_version: 1,
+        lock_ttl: 3_000,
         min_commit_ts: 2,
         ..Default::default()
     };
     assert!(engine.prewrite(&initial).iter().all(Option::is_none));
     engine.commit(&keys, 1, 2).unwrap();
 
-    let update = unistore::PrewriteRequest {
+    let update = kvrpcpb::PrewriteRequest {
         mutations: keys
             .iter()
-            .map(|key| unistore::TxnMutation::put(key.clone(), b"new".to_vec()))
+            .map(|key| unistore::put_mutation(key.clone(), b"new".to_vec()))
             .collect(),
-        primary: keys[0].clone(),
-        start_ts: 3,
-        ttl: 3_000,
+        primary_lock: keys[0].clone(),
+        start_version: 3,
+        lock_ttl: 3_000,
         min_commit_ts: 4,
         ..Default::default()
     };
@@ -458,7 +458,7 @@ fn source_go_integration_tests_2pc_test_TestPrewriteRollback() {
             .get(
                 &keys[0],
                 u64::MAX,
-                unistore::IsolationLevel::ReadCommitted,
+                kvrpcpb::IsolationLevel::Rc,
                 &[],
             )
             .unwrap()
@@ -473,7 +473,7 @@ fn source_go_integration_tests_2pc_test_TestPrewriteRollback() {
             .get(
                 &keys[1],
                 u64::MAX,
-                unistore::IsolationLevel::SnapshotIsolation,
+                kvrpcpb::IsolationLevel::Si,
                 &[],
             )
             .unwrap()
@@ -560,11 +560,11 @@ fn source_go_integration_tests_2pc_test_TestContextCancelRetryable() {
         let mut winner = source_integration_transaction(&pd, false).await;
         assert!(cluster
             .engine()
-            .prewrite(&unistore::PrewriteRequest {
-                mutations: vec![unistore::TxnMutation::put(key_b.clone(), b"locked".to_vec())],
-                primary: key_b.clone(),
-                start_ts: lock_start_ts,
-                ttl: 3_000,
+            .prewrite(&kvrpcpb::PrewriteRequest {
+                mutations: vec![unistore::put_mutation(key_b.clone(), b"locked".to_vec())],
+                primary_lock: key_b.clone(),
+                start_version: lock_start_ts,
+                lock_ttl: 3_000,
                 min_commit_ts: lock_start_ts + 1,
                 ..Default::default()
             })
@@ -2250,7 +2250,7 @@ fn source_go_integration_tests_2pc_test_TestDeleteYourWriteCauseGhostPrimary() {
         assert!(cluster.engine().mvcc_get_by_key(&k1).lock.is_none());
         for key in [&k2, &k3] {
             let lock = cluster.engine().mvcc_get_by_key(key).lock.unwrap();
-            assert_eq!(lock.op, unistore::Op::Put);
+            assert_eq!(lock.op, kvrpcpb::Op::Put);
             assert_eq!(lock.primary, k2);
         }
         committer.commit_primary().await.unwrap();
@@ -2433,7 +2433,7 @@ fn source_go_integration_tests_2pc_test_TestDeleteAllYourWritesWithSFU() {
         assert!(cluster.engine().mvcc_get_by_key(&k1).lock.is_none());
         for key in [&k2, &k3] {
             let lock = cluster.engine().mvcc_get_by_key(key).lock.unwrap();
-            assert_eq!(lock.op, unistore::Op::Lock);
+            assert_eq!(lock.op, kvrpcpb::Op::Lock);
             assert_eq!(lock.primary, k2);
         }
         committer.commit_primary().await.unwrap();
@@ -2517,12 +2517,12 @@ fn source_go_integration_tests_2pc_test_TestPkNotFound() {
             .engine()
             .check_txn_status(&k1, start_ts, start_ts, current_ts, true, true)
             .unwrap();
-        assert_eq!(first.2, unistore::Action::TtlExpirePessimisticRollback);
+        assert_eq!(first.2, kvrpcpb::Action::TtlExpirePessimisticRollback);
         let second = cluster
             .engine()
             .check_txn_status(&k1, start_ts, start_ts, current_ts, true, true)
             .unwrap();
-        assert_eq!(second.2, unistore::Action::LockNotExistDoNothing);
+        assert_eq!(second.2, kvrpcpb::Action::LockNotExistDoNothing);
         // The source constructs lockKey2 with TTL=0, which means resolve it
         // unconditionally. The ordinary Rust lock path re-reads the stored
         // lock metadata, so let its equivalent 100 ms TTL expire first.
@@ -2562,7 +2562,7 @@ fn source_go_integration_tests_2pc_test_TestPkNotFound() {
             .engine()
             .check_txn_status(&k1, start_ts, start_ts, current_ts, true, true)
             .unwrap();
-        assert_eq!(third.2, unistore::Action::LockNotExistDoNothing);
+        assert_eq!(third.2, kvrpcpb::Action::LockNotExistDoNothing);
         transaction2.rollback().await.unwrap();
         transaction3.rollback().await.unwrap();
         holder.rollback().await.unwrap();
@@ -2780,10 +2780,10 @@ fn source_go_integration_tests_2pc_test_TestPushPessimisticLock() {
         committer.prewrite().await.unwrap();
 
         let primary = cluster.engine().mvcc_get_by_key(&k1).lock.unwrap();
-        assert_eq!(primary.op, unistore::Op::PessimisticLock);
+        assert_eq!(primary.op, kvrpcpb::Op::PessimisticLock);
         assert_eq!(primary.primary, k1);
         let secondary = cluster.engine().mvcc_get_by_key(&k2).lock.unwrap();
-        assert_eq!(secondary.op, unistore::Op::Put);
+        assert_eq!(secondary.op, kvrpcpb::Op::Put);
         assert_eq!(secondary.primary, k1);
 
         let mut transaction2 = source_integration_transaction(&pd, false).await;
@@ -2854,7 +2854,7 @@ fn source_go_integration_tests_2pc_test_TestResolveMixed() {
         source_2pc_assert_primary(&cluster, &pessimistic, &primary);
         let optimistic = secondaries[0].clone();
         let optimistic_lock = cluster.engine().mvcc_get_by_key(&optimistic).lock.unwrap();
-        assert_eq!(optimistic_lock.op, unistore::Op::Put);
+        assert_eq!(optimistic_lock.op, kvrpcpb::Op::Put);
         assert_eq!(optimistic_lock.primary, primary);
         assert!(optimistic_lock.txn_size >= threshold as u64);
 

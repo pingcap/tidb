@@ -12406,7 +12406,6 @@ dependencies = [
  "tidb-failpoint",
  "tidb-goruntime",
  "tidb-hint",
- "tidb-infoschema",
  "tidb-intest",
  "tidb-intset",
  "tidb-jemalloc",
@@ -18799,6 +18798,7 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.19",
  "tikv-client-farmhash",
+ "tikv-client-kvproto",
 ]
 
 [[package]]

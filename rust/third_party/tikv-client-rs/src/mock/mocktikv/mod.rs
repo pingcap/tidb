@@ -15,14 +15,11 @@ pub use cluster::{
     bootstrap_with_single_store, region_contains, Cluster, RegionLookup, RegionState,
 };
 pub use pd::{GcBarrier, GcState, MockPdClient};
+#[cfg(test)]
+pub(crate) use rpc::proto_lock_info;
 pub use rpc::{must_prewrite, put_mutations, CoprocessorHandler, RpcClient, REQUEST_MAX_SIZE};
 pub use session::Session;
-pub use unistore::{
-    Action, Assertion, AssertionLevel, IsolationLevel, LockInfo, LockRecord, MockEngine, MockError,
-    MvccInfo, Op, Pair, PessimisticAction, PessimisticLockKeyResult, PessimisticLockKeyResultType,
-    PessimisticLockRequest, PessimisticWakeUpMode, PrewriteRequest, TxnMutation, WriteRecord,
-    WriteType,
-};
+pub use unistore::{LockRecord, MockEngine, MockError, MvccInfo, Pair, WriteRecord, WriteType};
 
 /// TiKV's memcomparable storage-key representation.
 #[derive(Clone, Debug, Default, Eq, Ord, PartialEq, PartialOrd)]

@@ -36,7 +36,6 @@ tidb-ttl-client = { path = "../tidb-ttl-client" }
 tidb-ttl-metrics = { path = "../tidb-ttl-metrics" }
 tidb-vardef = { path = "../tidb-vardef" }
 tidb-codec = { path = "../tidb-codec" }
-tidb-sqlkiller = { path = "../tidb-sqlkiller" }
 tidb-sqlexec = { path = "../tidb-sqlexec" }
 tidb-sqlescape = { path = "../tidb-sqlescape" }
 tidb-intest = { path = "../tidb-intest" }

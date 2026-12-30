@@ -8,18 +8,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
 
-/// One edge in the transaction wait-for graph.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct WaitForEntry {
-    pub transaction: u64,
-    pub wait_for_transaction: u64,
-    pub key_hash: u64,
-    pub key: Vec<u8>,
-    pub resource_group_tag: Vec<u8>,
-    pub wait_time: u64,
-}
+use kvproto::deadlock::WaitForEntry;
 
-/// The key hash associated with the edge which closes a deadlock cycle.
+/// One edge in the transaction wait-for graph.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeadlockError {
     pub key_hash: u64,
@@ -77,8 +68,8 @@ impl DeadlockDetector {
     ) -> Result<(), DeadlockError> {
         let mut wait_for = self.wait_for.lock().expect("deadlock graph lock poisoned");
         let edge = WaitForEntry {
-            transaction: source_transaction,
-            wait_for_transaction,
+            txn: source_transaction,
+            wait_for_txn: wait_for_transaction,
             key_hash,
             key,
             resource_group_tag,
@@ -111,13 +102,13 @@ impl DeadlockDetector {
         }
         let next_transactions = wait_for.get(&wait_for_transaction)?;
         for next in next_transactions {
-            if next.wait_for_transaction == source_transaction {
+            if next.wait_for_txn == source_transaction {
                 return Some((next.key_hash, vec![next.clone()]));
             }
             if let Some((key_hash, mut path)) = Self::detect_from(
                 wait_for,
                 source_transaction,
-                next.wait_for_transaction,
+                next.wait_for_txn,
                 visited,
             ) {
                 path.insert(0, next.clone());
@@ -128,9 +119,9 @@ impl DeadlockDetector {
     }
 
     fn register(wait_for: &mut HashMap<u64, Vec<WaitForEntry>>, edge: WaitForEntry) {
-        let edges = wait_for.entry(edge.transaction).or_default();
+        let edges = wait_for.entry(edge.txn).or_default();
         if !edges.iter().any(|candidate| {
-            candidate.wait_for_transaction == edge.wait_for_transaction
+            candidate.wait_for_txn == edge.wait_for_txn
                 && candidate.key_hash == edge.key_hash
         }) {
             edges.push(edge);
@@ -150,7 +141,7 @@ impl DeadlockDetector {
         let mut wait_for = self.wait_for.lock().expect("deadlock graph lock poisoned");
         let remove_transaction = if let Some(edges) = wait_for.get_mut(&transaction) {
             if let Some(index) = edges.iter().position(|candidate| {
-                candidate.wait_for_transaction == wait_for_transaction
+                candidate.wait_for_txn == wait_for_transaction
                     && candidate.key_hash == key_hash
             }) {
                 edges.remove(index);
@@ -207,24 +198,24 @@ mod tests {
                 key_hash: 200,
                 wait_chain: vec![
                     WaitForEntry {
-                        transaction: 1,
-                        wait_for_transaction: 2,
+                        txn: 1,
+                        wait_for_txn: 2,
                         key_hash: 100,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),
                         wait_time: 0,
                     },
                     WaitForEntry {
-                        transaction: 2,
-                        wait_for_transaction: 3,
+                        txn: 2,
+                        wait_for_txn: 3,
                         key_hash: 200,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),
                         wait_time: 0,
                     },
                     WaitForEntry {
-                        transaction: 3,
-                        wait_for_transaction: 1,
+                        txn: 3,
+                        wait_for_txn: 1,
                         key_hash: 300,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),
@@ -271,16 +262,16 @@ mod tests {
                 key_hash: 11,
                 wait_chain: vec![
                     WaitForEntry {
-                        transaction: 1,
-                        wait_for_transaction: 2,
+                        txn: 1,
+                        wait_for_txn: 2,
                         key_hash: 11,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),
                         wait_time: 0,
                     },
                     WaitForEntry {
-                        transaction: 2,
-                        wait_for_transaction: 1,
+                        txn: 2,
+                        wait_for_txn: 1,
                         key_hash: 21,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),
@@ -326,16 +317,16 @@ mod tests {
                 key_hash: 99,
                 wait_chain: vec![
                     WaitForEntry {
-                        transaction: 9,
-                        wait_for_transaction: 9,
+                        txn: 9,
+                        wait_for_txn: 9,
                         key_hash: 99,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),
                         wait_time: 0,
                     },
                     WaitForEntry {
-                        transaction: 9,
-                        wait_for_transaction: 9,
+                        txn: 9,
+                        wait_for_txn: 9,
                         key_hash: 100,
                         key: Vec::new(),
                         resource_group_tag: Vec::new(),

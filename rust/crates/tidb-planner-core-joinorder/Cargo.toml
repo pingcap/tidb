@@ -21,7 +21,6 @@ tidb-ast = { path = "../tidb-ast" }
 tidb-datatype = { path = "../tidb-datatype" }
 tidb-expr = { path = "../tidb-expr" }
 tidb-hint = { path = "../tidb-hint" }
-tidb-infoschema = { path = "../tidb-infoschema" }
 tidb-mysql = { path = "../tidb-mysql" }
 tidb-exprctx = { path = "../tidb-exprctx" }
 tidb-vardef = { path = "../tidb-vardef" }

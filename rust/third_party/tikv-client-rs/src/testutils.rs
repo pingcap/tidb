@@ -16,7 +16,7 @@ pub use crate::mock::mocktikv::{
 };
 pub use crate::request::Keyspace;
 /// The lock [`MockError::Locked`] reports: client-go's `ErrLocked`.
-pub use unistore::LockInfo as ErrLocked;
+pub use crate::proto::kvrpcpb::LockInfo as ErrLocked;
 pub use unistore::MockEngine as MvccStore;
 
 /// Creates a mock TiKV RPC client, concrete cluster, and PD client.
@@ -30,7 +30,8 @@ pub fn new_mock_tikv(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mock::mocktikv::{MockError, Op};
+    use crate::mock::mocktikv::MockError;
+    use crate::proto::kvrpcpb::Op;
 
     fn assert_cluster_contract<T: Cluster>() {}
 
@@ -50,17 +51,15 @@ mod tests {
         };
         let locked = ErrLocked {
             key: b"key".to_vec(),
-            primary: b"key".to_vec(),
-            start_ts: 1,
-            for_update_ts: 0,
-            ttl: 100,
+            primary_lock: b"key".to_vec(),
+            lock_version: 1,
+            lock_for_update_ts: 0,
+            lock_ttl: 100,
             txn_size: 1,
-            lock_type: Op::Put,
-            min_commit_ts: 0,
-            use_async_commit: false,
-            secondaries: Vec::new(),
+            lock_type: Op::Put as i32,
+            ..Default::default()
         };
-        assert!(matches!(MockError::Locked(locked), MockError::Locked(ErrLocked { start_ts: 1, .. })));
+        assert!(matches!(MockError::Locked(locked), MockError::Locked(ErrLocked { lock_version: 1, .. })));
         assert_eq!(bootstrap_with_single_store(&cluster), (1, 2, 3));
 
         let (_, cluster, _) = new_mock_tikv("", None).unwrap();

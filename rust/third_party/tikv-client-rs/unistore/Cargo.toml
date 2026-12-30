@@ -10,6 +10,7 @@ description = "Reusable in-process MVCC and raw-KV engine for TiKV client tests"
 publish = false
 
 [dependencies]
+kvproto = { path = "../kvproto", package = "tikv-client-kvproto" }
 farmhash = { path = "../farmhash", package = "tikv-client-farmhash" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
