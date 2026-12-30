@@ -1222,16 +1222,16 @@ func (s *Server) KillWithNormalCloseMsg(connectionID uint64, query bool, maxExec
 }
 
 // KillRemote authorizes the target session and interrupts it if it is still current.
-func (s *Server) KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
-	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmtFromRemote, false, authorize)
+func (s *Server) KillRemote(ctx context.Context, connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
+	return s.killAuthorizedSession(ctx, connectionID, query, sessmgr.NormalCloseMsgKillStmtFromRemote, authorize)
 }
 
 // KillLocalSQL authorizes and interrupts the target of a local SQL KILL.
 func (s *Server) KillLocalSQL(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error {
-	return s.killAuthorizedSession(connectionID, query, sessmgr.NormalCloseMsgKillStmt, !query, authorize)
+	return s.killAuthorizedSession(context.Background(), connectionID, query, sessmgr.NormalCloseMsgKillStmt, authorize)
 }
 
-func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCloseMsg string, allowPreviousOwner bool, authorize func(*auth.UserIdentity) error) error {
+func (s *Server) killAuthorizedSession(ctx context.Context, connectionID uint64, query bool, normalCloseMsg string, authorize func(*auth.UserIdentity) error) error {
 	if authorize == nil {
 		return errors.New("KILL requires authorization")
 	}
@@ -1239,23 +1239,28 @@ func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCl
 	conn := s.clients[connectionID]
 	s.rwlock.RUnlock()
 	if conn == nil {
-		if s.dom != nil {
-			// All internal processes require the same privilege. A missing ID is a no-op.
-			if err := authorize(nil); err == nil {
-				s.dom.SysProcTracker().KillSysProcess(connectionID)
-			} else if s.dom.HasSysProcess(connectionID) {
-				return err
-			}
+		if s.dom == nil || !s.dom.HasSysProcess(connectionID) {
+			return nil
 		}
-		return nil
+		if err := authorize(nil); err != nil {
+			return err
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		killed, err := s.dom.KillSysProcessWithContext(ctx, connectionID)
+		if killed {
+			metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
+		}
+		return err
 	}
 
 	conn.ctx.RLock()
 	target := conn.ctx.TiDBContext
 	previous := conn.ctx.changeUserFrom
 	var identity auth.UserIdentity
-	if allowPreviousOwner && previous != nil {
-		// Local KILL CONNECTION can interrupt the handshake. Check the last
+	if !query && previous != nil {
+		// KILL CONNECTION can interrupt the handshake. Check the last
 		// authenticated account, including its SEM restrictions.
 		identity = previous.authenticatedUser
 	} else if target != nil {
@@ -1270,7 +1275,7 @@ func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCl
 	if err := authorize(&identity); err != nil {
 		return err
 	}
-	killer, err := s.interruptAuthorizedSession(connectionID, conn, target, previous, query, normalCloseMsg)
+	killer, err := s.interruptAuthorizedSession(ctx, connectionID, conn, target, previous, query, normalCloseMsg)
 	if err != nil {
 		return err
 	}
@@ -1278,7 +1283,7 @@ func (s *Server) killAuthorizedSession(connectionID uint64, query bool, normalCl
 	return nil
 }
 
-func (s *Server) interruptAuthorizedSession(connectionID uint64, conn *clientConn, target, previous *TiDBContext, query bool, normalCloseMsg string) (*sqlkiller.SQLKiller, error) {
+func (s *Server) interruptAuthorizedSession(ctx context.Context, connectionID uint64, conn *clientConn, target, previous *TiDBContext, query bool, normalCloseMsg string) (*sqlkiller.SQLKiller, error) {
 	s.rwlock.RLock()
 	defer s.rwlock.RUnlock()
 	conn.ctx.RLock()
@@ -1286,6 +1291,10 @@ func (s *Server) interruptAuthorizedSession(connectionID uint64, conn *clientCon
 	// CHANGE USER can finish authentication without replacing target again.
 	if s.clients[connectionID] != conn || conn.ctx.TiDBContext != target || conn.ctx.changeUserFrom != previous {
 		return nil, errors.New("KILL target session changed")
+	}
+	// The RPC can expire during authorization or while waiting for these locks.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	metrics.ServerEventCounter.WithLabelValues(metrics.EventKill).Inc()
 	return s.signalKillLocked(conn, query, false, false, normalCloseMsg), nil

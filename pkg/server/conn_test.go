@@ -767,6 +767,8 @@ func TestKillConnectionDuringChangeUser(t *testing.T) {
 		t.Helper()
 		srv, cc, client := newRunningResetTestConn(t, store, "holder")
 		original := cc.getCtx()
+		holder := testkit.NewTestKitWithSession(t, store, original.Session)
+		holder.MustQuery("SELECT GET_LOCK('change_user_kill', 0)").Check(testkit.Rows("1"))
 		cc.capability |= mysql.ClientPluginAuth
 		done := startResetTestRun(t.Context(), t, cc, client)
 		// Omit the plugin name so the server waits for the client's auth switch response.
@@ -791,13 +793,26 @@ func TestKillConnectionDuringChangeUser(t *testing.T) {
 		srv, cc, client, done, _ := startChangeUser(t)
 		id := cc.connectionID
 		allow := func(*auth.UserIdentity) error { return nil }
-		require.ErrorContains(t, srv.KillRemote(id, false, allow), "no authenticated session")
+		require.ErrorContains(t, srv.KillRemote(t.Context(), id, true, allow), "no authenticated session")
 		require.ErrorContains(t, srv.KillLocalSQL(id, true, allow), "no authenticated session")
 
 		killAsOperator(t, srv, id)
 		requireConnClosedAndRemoved(t, srv, id, client, done)
 	}
 	t.Run("connection admin", killWhileWaiting)
+	t.Run("remote connection kill releases original lock", func(t *testing.T) {
+		srv, cc, client, done, _ := startChangeUser(t)
+		id := cc.connectionID
+		probe := testkit.NewTestKit(t, store)
+		probe.MustQuery("SELECT IS_FREE_LOCK('change_user_kill')").Check(testkit.Rows("0"))
+		require.NoError(t, srv.KillRemote(t.Context(), id, false, func(owner *auth.UserIdentity) error {
+			require.Equal(t, "holder", owner.AuthUsername)
+			require.Equal(t, "%", owner.AuthHostname)
+			return nil
+		}))
+		requireConnClosedAndRemoved(t, srv, id, client, done)
+		probe.MustQuery("SELECT IS_FREE_LOCK('change_user_kill')").Check(testkit.Rows("1"))
+	})
 	sem.Enable()
 	t.Cleanup(sem.Disable)
 	t.Run("SEM protected owner", killWhileWaiting)

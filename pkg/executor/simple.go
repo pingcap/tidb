@@ -3126,9 +3126,18 @@ func executeRemoteKill(ctx context.Context, sctx sessionctx.Context, authorizati
 	if !ok {
 		return errors.New("remote KILL is unavailable")
 	}
-	return killer.KillRemote(authorization.ConnID, authorization.Query, func(target *auth.UserIdentity) error {
+	err := killer.KillRemote(ctx, authorization.ConnID, authorization.Query, func(target *auth.UserIdentity) error {
 		return authorization.authorizeTarget(ctx, sctx, target)
 	})
+	if err != nil {
+		return err
+	}
+	logger := logutil.Logger(ctx)
+	if ip := sctx.GetSessionVars().SourceAddr.IP; len(ip) != 0 {
+		logger = logger.With(zap.String("sourceAddr", ip.String()))
+	}
+	logger.Info("Processed remote KILL request", zap.Uint64("conn", authorization.ConnID), zap.Bool("query", authorization.Query))
+	return nil
 }
 
 func (authorization remoteKillAuthorization) authorizeTarget(ctx context.Context, sctx sessionctx.Context, target *auth.UserIdentity) error {

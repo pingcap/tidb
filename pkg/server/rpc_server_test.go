@@ -31,10 +31,13 @@ import (
 	"github.com/pingcap/tidb/pkg/store/helper"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/util/globalconn"
+	"github.com/pingcap/tidb/pkg/util/logutil"
 	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/tikv/client-go/v2/tikv"
 	"github.com/tikv/client-go/v2/tikvrpc"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -50,9 +53,10 @@ func TestRemoteKillRPCRetry(t *testing.T) {
 	server := &Server{dom: dom, clients: map[uint64]*clientConn{conn.connectionID: conn}}
 
 	var attempts atomic.Int32
+	core, logs := observer.New(zap.InfoLevel)
 	grpcServer := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		attempt := attempts.Add(1)
-		resp, err := handler(ctx, req)
+		resp, err := handler(logutil.WithLogger(ctx, zap.New(core)), req)
 		if attempt == 1 && err == nil && resp.(*coprocessor.Response).GetOtherError() == "" {
 			// The target executed the KILL, but the client cannot see the response.
 			return nil, status.Error(codes.Unavailable, "test dropped the first KILL response")
@@ -92,6 +96,12 @@ func TestRemoteKillRPCRetry(t *testing.T) {
 	require.Equal(t, before+1, promtestutil.ToFloat64(kills))
 	require.Error(t, target.GetSessionVars().SQLKiller.HandleSignal())
 	require.Contains(t, resp.Resp.(*coprocessor.Response).GetOtherError(), "remote KILL retry is not supported")
+	entries := logs.FilterMessage("Processed remote KILL request").All()
+	require.Len(t, entries, 1)
+	fields := entries[0].ContextMap()
+	require.Equal(t, conn.connectionID, fields["conn"])
+	require.Equal(t, true, fields["query"])
+	require.Equal(t, "127.0.0.1", fields["sourceAddr"])
 }
 
 func TestUnsupportedTiKVRPC(t *testing.T) {

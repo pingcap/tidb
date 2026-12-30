@@ -164,7 +164,7 @@ func (remoteKillTestPrivileges) RequestDynamicVerificationWithUser(_ context.Con
 	return name == "RESTRICTED_USER_ADMIN"
 }
 
-func (m *remoteKillTestManager) KillRemote(_ uint64, _ bool, authorize func(*auth.UserIdentity) error) error {
+func (m *remoteKillTestManager) KillRemote(_ context.Context, _ uint64, _ bool, authorize func(*auth.UserIdentity) error) error {
 	if err := authorize(m.target); err != nil {
 		return err
 	}

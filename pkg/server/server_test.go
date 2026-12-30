@@ -31,6 +31,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/extension"
 	"github.com/pingcap/tidb/pkg/keyspace"
+	"github.com/pingcap/tidb/pkg/metrics"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/auth"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
@@ -48,6 +49,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/chunk"
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/replayer"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 	uatomic "go.uber.org/atomic"
 )
@@ -78,9 +80,9 @@ func TestRemoteKillDoesNotInterruptReplacementSession(t *testing.T) {
 	conn := &clientConn{connectionID: 1}
 	conn.SetCtx(original)
 	server := &Server{clients: map[uint64]*clientConn{conn.connectionID: conn}}
-	require.Error(t, server.KillRemote(conn.connectionID, true, nil))
+	require.Error(t, server.KillRemote(t.Context(), conn.connectionID, true, nil))
 
-	err := server.KillRemote(conn.connectionID, false, func(account *auth.UserIdentity) error {
+	err := server.KillRemote(t.Context(), conn.connectionID, false, func(account *auth.UserIdentity) error {
 		require.Equal(t, "%", account.AuthHostname)
 		conn.SetCtx(replacement)
 		return nil
@@ -90,12 +92,20 @@ func TestRemoteKillDoesNotInterruptReplacementSession(t *testing.T) {
 	require.NoError(t, original.GetSessionVars().SQLKiller.HandleSignal())
 	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
 
-	require.ErrorContains(t, server.KillRemote(conn.connectionID, true, func(*auth.UserIdentity) error {
+	require.ErrorContains(t, server.KillRemote(t.Context(), conn.connectionID, true, func(*auth.UserIdentity) error {
 		t.Fatal("authorization ran before login completed")
 		return nil
 	}), "no authenticated session")
 	replacement.authenticatedUser = auth.UserIdentity{AuthUsername: "app", AuthHostname: "localhost"}
-	require.NoError(t, server.KillRemote(conn.connectionID, true, func(account *auth.UserIdentity) error {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, server.KillRemote(ctx, conn.connectionID, true, func(*auth.UserIdentity) error {
+		cancel()
+		return nil
+	}), context.Canceled)
+	require.NoError(t, replacement.GetSessionVars().SQLKiller.HandleSignal())
+
+	require.NoError(t, server.KillRemote(t.Context(), conn.connectionID, true, func(account *auth.UserIdentity) error {
 		require.Equal(t, "localhost", account.AuthHostname)
 		return nil
 	}))
@@ -113,17 +123,27 @@ func TestRemoteKillInternalProcess(t *testing.T) {
 		require.Nil(t, account)
 		return context.Canceled
 	}
-	require.NoError(t, server.KillRemote(id, true, deny))
+	kills := metrics.ServerEventCounter.WithLabelValues(metrics.EventKill)
+	before := promtestutil.ToFloat64(kills)
+	require.NoError(t, server.KillRemote(t.Context(), id, true, deny))
 	tracker := server.dom.SysProcTracker()
 	require.NoError(t, tracker.Track(id, proc))
 	defer tracker.UnTrack(id)
-	require.ErrorIs(t, server.KillRemote(id, true, deny), context.Canceled)
+	require.ErrorIs(t, server.KillRemote(t.Context(), id, true, deny), context.Canceled)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	require.ErrorIs(t, server.KillRemote(ctx, id, true, func(*auth.UserIdentity) error {
+		cancel()
+		return nil
+	}), context.Canceled)
 	require.NoError(t, proc.GetSessionVars().SQLKiller.HandleSignal())
-	require.NoError(t, server.KillRemote(id, true, func(account *auth.UserIdentity) error {
+	require.Equal(t, before, promtestutil.ToFloat64(kills))
+	require.NoError(t, server.KillRemote(t.Context(), id, true, func(account *auth.UserIdentity) error {
 		require.Nil(t, account)
 		return nil
 	}))
 	require.Error(t, proc.GetSessionVars().SQLKiller.HandleSignal())
+	require.Equal(t, before+1, promtestutil.ToFloat64(kills))
 }
 
 func TestIssue46197(t *testing.T) {

@@ -332,6 +332,46 @@ func mockFactory() (pools.Resource, error) {
 	return nil, errors.New("mock factory should not be called")
 }
 
+func TestKillSysProcessCanceledWhileWaitingForLock(t *testing.T) {
+	store, err := mockstore.NewMockStore()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, store.Close()) }()
+	dom := NewDomain(store, 80*time.Millisecond, 0, 0, mockFactory)
+	defer dom.Close()
+	proc := mock.NewContext()
+	const id = 123
+	require.NoError(t, dom.sysProcesses.Track(id, proc))
+	defer dom.sysProcesses.UnTrack(id)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	var killed bool
+	var killErr error
+	func() {
+		mu := dom.sysProcesses.mu
+		mu.RLock()
+		defer mu.RUnlock()
+		go func() {
+			killed, killErr = dom.KillSysProcessWithContext(ctx, id)
+			close(done)
+		}()
+		// With our read lock held, another reader can only be blocked by a queued writer.
+		require.Eventually(t, func() bool {
+			if !mu.TryRLock() {
+				return true
+			}
+			mu.RUnlock()
+			return false
+		}, 5*time.Second, time.Millisecond)
+		cancel()
+	}()
+	<-done
+	require.ErrorIs(t, killErr, context.Canceled)
+	require.False(t, killed)
+	require.NoError(t, proc.GetSessionVars().SQLKiller.HandleSignal())
+}
+
 func TestAdvancedSysSessionPoolUsesDomainBoundFactory(t *testing.T) {
 	store, err := mockstore.NewMockStore()
 	require.NoError(t, err)

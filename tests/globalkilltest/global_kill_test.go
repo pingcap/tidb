@@ -555,6 +555,7 @@ func checkKillQuery(ctx context.Context, t *testing.T, observer *sql.DB, target,
 		requireNoKillWarnings(ctx, t, issuer)
 	} else {
 		requireKillWarning(ctx, t, issuer, wantWarning)
+		require.True(t, isRunning(), "SLEEP on connection %d ended before KILL rejection was observed", id)
 		wantInterrupted = 0
 	}
 	err = <-done

@@ -893,6 +893,7 @@ func TestKillStmt(t *testing.T) {
 	result.Check(testkit.Rows())
 
 	tk.MustExecToErr("kill rand()", "Invalid operation. Please use 'KILL TIDB [CONNECTION | QUERY] [connectionID | CONNECTION_ID()]' instead")
+	tk.MustGetErrCode("kill connection_id()", mysql.ErrQueryInterrupted)
 	// remote kill is tested in `tests/globalkilltest`
 }
 

@@ -15,6 +15,7 @@
 package sessmgr
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"net"
@@ -262,7 +263,7 @@ type NormalCloseKiller interface {
 // The required callback runs without connection or process locks. A nil
 // account asks whether the caller can interrupt internal processes.
 type RemoteKiller interface {
-	KillRemote(connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
+	KillRemote(ctx context.Context, connectionID uint64, query bool, authorize func(*auth.UserIdentity) error) error
 }
 
 // LocalSQLKiller applies SQL KILL authorization to the current local session.
