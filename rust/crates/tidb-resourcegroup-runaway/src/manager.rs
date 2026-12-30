@@ -152,7 +152,7 @@ pub struct Manager {
 
     /// Go `runawaySyncer`: syncs runaway watch records.
     pub(crate) runaway_syncer: Syncer,
-    pub(crate) sys_session_pool: Arc<dyn SessionPool>,
+    pub(crate) sys_session_pool: Arc<SessionPool>,
 }
 
 /// Go's `exit chan struct{}`, closed once.
@@ -192,7 +192,7 @@ impl Manager {
     pub fn new(
         resource_group_ctl: Arc<dyn ResourceGroupsController>,
         server_addr: &str,
-        pool: Arc<dyn SessionPool>,
+        pool: Arc<SessionPool>,
         exit: Arc<ExitSignal>,
         info_cache: Arc<dyn InfoCache>,
         ddl: Arc<dyn DdlOwner>,

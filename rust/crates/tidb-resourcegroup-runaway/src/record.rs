@@ -479,7 +479,7 @@ fn in_transaction(
 ///
 /// # Errors
 /// Whatever the statements report.
-pub fn handle_runaway_watch_done(pool: &dyn SessionPool, record: &QuarantineRecord) -> Result<(), String> {
+pub fn handle_runaway_watch_done(pool: &SessionPool, record: &QuarantineRecord) -> Result<(), String> {
     on_session(pool, |session| {
         in_transaction(session, |session| {
             let (sql, params) = record.gen_insertion_done_stmt();
@@ -493,18 +493,11 @@ pub fn handle_runaway_watch_done(pool: &dyn SessionPool, record: &QuarantineReco
 /// Go `sysSessionPool.Get()` ... `Put(se)` around `body`; a failed `Get` is
 /// annotated `get session failed`.
 pub(crate) fn on_session<T>(
-    pool: &dyn SessionPool,
+    pool: &SessionPool,
     body: impl FnOnce(&dyn SqlSession) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut body = Some(body);
-    let mut outcome = None;
-    pool.with_session(&mut |session| {
-        if let Some(body) = body.take() {
-            outcome = Some(body(session));
-        }
-    })
-    .map_err(|error| format!("get session failed: {error}"))?;
-    outcome.unwrap_or_else(|| Err("get session failed".to_owned()))
+    pool.call(|session| Ok::<_, tidb_syssession::SysSessionError>(body(session)))
+        .map_err(|error| format!("get session failed: {error}"))?
 }
 
 /// Go `ExecRCRestrictedSQL`: a restricted statement of the resource-control
@@ -512,7 +505,7 @@ pub(crate) fn on_session<T>(
 ///
 /// # Errors
 /// Whatever the statement reports.
-pub fn exec_rc_restricted_sql(pool: &dyn SessionPool, sql: &str, params: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
+pub fn exec_rc_restricted_sql(pool: &SessionPool, sql: &str, params: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
     on_session(pool, |session| {
         session
             .get_restricted_sql_executor()

@@ -127,9 +127,9 @@ impl SqlSession for RecordingPool {
     }
 }
 
-impl SessionPool for RecordingPool {
-    fn with_session(&self, body: &mut dyn FnMut(&dyn SqlSession)) -> Result<(), String> {
-        body(self);
+impl tidb_syssession::SessionPool<dyn SqlSession> for RecordingPool {
+    fn with_session(&self, f: &mut dyn FnMut(&(dyn SqlSession + 'static)) -> bool) -> tidb_syssession::Result<()> {
+        f(self);
         Ok(())
     }
 }
@@ -158,7 +158,7 @@ fn manager(groups: Arc<FakeGroups>) -> (Arc<Manager>, Arc<RecordingPool>) {
     let manager = Manager::new(
         groups,
         "127.0.0.1:4000",
-        Arc::clone(&pool) as Arc<dyn SessionPool>,
+        Arc::clone(&pool) as Arc<SessionPool>,
         Arc::new(ExitSignal::default()),
         Arc::new(NoTables),
         Arc::new(NotOwner),

@@ -81,13 +81,8 @@ pub trait SqlSession {
     fn get_restricted_sql_executor(&self) -> std::sync::Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>;
 }
 
-/// Go `util.SessionPool`: `body` runs on a session got from the pool, which
-/// is put back afterwards.
-pub trait SessionPool: Send + Sync {
-    /// # Errors
-    /// The pool's `Get` error.
-    fn with_session(&self, body: &mut dyn FnMut(&dyn SqlSession)) -> Result<(), String>;
-}
+/// Go `util.SessionPool` of [`SqlSession`]s.
+pub type SessionPool = dyn tidb_syssession::SessionPool<dyn SqlSession>;
 
 /// Go `*infoschema.InfoCache`'s latest schema, as the syncer and the record
 /// GC read it.

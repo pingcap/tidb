@@ -19,68 +19,14 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use tidb_datatype::Datum;
-use tidb_sqlescape::SqlArg;
-use tidb_workloadlearning::{Handle, Session, SessionPool, WlCacheWorker};
+use tidb_workloadlearning::{Handle, SessionPool, WlCacheWorker};
 
 use super::{Domain, DomainWorker, UsageWorkerStop};
-use crate::sys_session::{DomainSysSession, DomainSysSessionPool};
-
-/// Go `kv.WithInternalSourceType(ctx, kv.InternalTxnWorkloadLearning)`.
-struct InternalTxnWorkloadLearning;
+use crate::sys_session::DomainSysSessionPool;
 
 /// Go `do.sysSessionPool` as `workloadlearning` uses it.
-pub struct SysSessionPool(pub Arc<DomainSysSessionPool>);
-
-struct PooledSession<'a> {
-    session: &'a tidb_syssession::Session<dyn DomainSysSession>,
-}
-
-impl PooledSession<'_> {
-    fn with_context<T>(&self, callback: impl FnOnce(&dyn DomainSysSession) -> Result<T, String>) -> Result<T, String> {
-        crate::sys_session::with_context(self.session, callback)
-    }
-}
-
-impl Session for PooledSession<'_> {
-    fn exec_restricted_sql(&self, sql: &str, args: &[SqlArg<'_>]) -> Result<Vec<Vec<Datum>>, String> {
-        use tidb_sqlexec::RestrictedSqlExecutor;
-        // Go passes no options, so the statement runs on its own pooled
-        // session, not inside this session's transaction.
-        self.session
-            .exec_restricted_sql(&InternalTxnWorkloadLearning, &[], sql, args)
-            .map(|(rows, _)| rows)
-            .map_err(|error| error.to_string())
-    }
-
-    fn new_txn(&self) -> Result<(), String> {
-        // Go `sessiontxn.NewTxn`: `EnterNewTxnDefault`, the session's
-        // `tidb_txn_mode` -- pessimistic for an internal session.
-        self.with_context(|context| context.new_txn(tidb_kv::INTERNAL_TXN_WORKLOAD_LEARNING, true))
-    }
-
-    fn txn_start_ts(&self) -> Result<u64, String> {
-        self.with_context(|context| context.transaction_start_ts(true).map_err(|error| error.to_string()))
-    }
-
-    fn commit_txn(&self) -> Result<(), String> {
-        self.with_context(|context| context.commit_txn())
-    }
-
-    fn enable_non_prepared_plan_cache(&self) {
-        let _ = self.with_context(|context| {
-            context.set_enable_non_prepared_plan_cache(true);
-            Ok(())
-        });
-    }
-}
-
-impl SessionPool for SysSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn Session) -> Result<(), String>) -> Result<(), String> {
-        self.0
-            .with_session(|session| f(&PooledSession { session }).map_err(tidb_syssession::SysSessionError::new))
-            .map_err(|error| error.to_string())
-    }
+pub fn workload_learning_sessions(pool: Arc<DomainSysSessionPool>) -> Arc<SessionPool> {
+    Arc::new(tidb_syssession::SessionPoolView::new(pool, |context, run| run(context.workload_learning_session())))
 }
 
 /// The node's `readTableCostWorker`.
@@ -89,8 +35,7 @@ pub(super) struct WorkloadLearningWorker(#[allow(dead_code)] DomainWorker);
 impl WorkloadLearningWorker {
     pub(super) fn start(factory: &Arc<Domain>) -> Self {
         let stop = Arc::new(UsageWorkerStop::default());
-        let pool: Arc<dyn SessionPool> =
-            Arc::new(SysSessionPool(factory.advanced_sys_session_pool()));
+        let pool = workload_learning_sessions(factory.advanced_sys_session_pool());
         let handle = Handle::new(Arc::clone(&pool));
         let cache = WlCacheWorker::new(pool);
         let weak: Weak<Domain> = Arc::downgrade(factory);

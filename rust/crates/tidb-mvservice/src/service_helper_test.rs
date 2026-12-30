@@ -456,12 +456,13 @@ impl tidb_stats_handle_autoanalyze_exec::AutoAnalyzeSessionContext for Recording
 /// Go `recordingSessionPool`: the one session, `onGet` called first.
 pub(crate) struct RecordingSessionPool(pub(crate) Arc<RecordingSessionContext>, pub(crate) Option<Box<dyn Fn() + Send + Sync>>);
 
-impl SessionPool for RecordingSessionPool {
-    fn with_session(&self, f: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
+impl tidb_syssession::SessionPool<dyn MVServiceSessionContext> for RecordingSessionPool {
+    fn with_session(&self, f: &mut dyn FnMut(&(dyn MVServiceSessionContext + 'static)) -> bool) -> tidb_syssession::Result<()> {
         if let Some(on_get) = &self.1 {
             on_get();
         }
-        f(self.0.as_ref())
+        f(self.0.as_ref());
+        Ok(())
     }
 }
 
@@ -692,7 +693,7 @@ fn test_mv_service_refresh_alert_corrects_a_delayed_checkers_write() {
     let next = now.add(24 * 60 * MINUTE);
     let (se, pool) = new_recording_session();
     with_mock_info_schema(&se, vec![alerting_mv()]);
-    let pool: Arc<dyn SessionPool> = Arc::new(pool);
+    let pool: Arc<SessionPool> = Arc::new(pool);
     let new_checker = |id: &str| {
         let svc = crate::service_settings::new_mv_service(
             Context::background(),

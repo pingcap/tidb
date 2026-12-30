@@ -38,9 +38,9 @@ const MS: i64 = SECOND / 1000;
 /// Go `mockSessionPool`.
 pub(crate) struct MockSessionPool;
 
-impl SessionPool for MockSessionPool {
-    fn with_session(&self, _: &mut dyn FnMut(&dyn MVServiceSessionContext) -> Result<(), MvsError>) -> Result<(), MvsError> {
-        Err(MvsError::Other("mockSessionPool has no session".to_owned()))
+impl tidb_syssession::SessionPool<dyn MVServiceSessionContext> for MockSessionPool {
+    fn with_session(&self, _: &mut dyn FnMut(&(dyn MVServiceSessionContext + 'static)) -> bool) -> tidb_syssession::Result<()> {
+        Err(tidb_syssession::SysSessionError::new("mockSessionPool has no session"))
     }
 }
 
@@ -179,7 +179,7 @@ fn emit(signal: &Option<(Sender<i64>, Receiver<i64>)>, id: i64) {
 }
 
 impl MVTaskHandler for MockMVServiceHelper {
-    fn refresh_mv(&self, _: &Context, _: &dyn SessionPool, mview_id: i64) -> Result<GoTime, MvsError> {
+    fn refresh_mv(&self, _: &Context, _: &SessionPool, mview_id: i64) -> Result<GoTime, MvsError> {
         emit(&self.refresh_signal, mview_id);
         let mut knobs = self.knobs.lock().unwrap();
         knobs.last_refresh_id = mview_id;
@@ -193,7 +193,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         }
     }
 
-    fn purge_mv_log(&self, _: &Context, _: &dyn SessionPool, mlog_id: i64) -> Result<GoTime, MvsError> {
+    fn purge_mv_log(&self, _: &Context, _: &SessionPool, mlog_id: i64) -> Result<GoTime, MvsError> {
         emit(&self.purge_signal, mlog_id);
         let mut knobs = self.knobs.lock().unwrap();
         knobs.last_purge_id = mlog_id;
@@ -208,13 +208,13 @@ impl MVTaskHandler for MockMVServiceHelper {
     }
 
     /// Go mock: the configured outcome, the cooldown time when none is set.
-    fn try_backoff_refresh_manual_cancel(&self, _: &Context, _: &dyn SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
+    fn try_backoff_refresh_manual_cancel(&self, _: &Context, _: &SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
         self.refresh_manual_cancel_backoff_calls.fetch_add(1, SeqCst);
         let (applied, applied_next) = self.knobs.lock().unwrap().refresh_manual_cancel_backoff.clone();
         (applied, applied_next.unwrap_or_else(|| next.clone()), None)
     }
 
-    fn try_backoff_purge_manual_cancel(&self, _: &Context, _: &dyn SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
+    fn try_backoff_purge_manual_cancel(&self, _: &Context, _: &SessionPool, _: i64, next: &GoTime) -> (bool, GoTime, Option<MvsError>) {
         self.purge_manual_cancel_backoff_calls.fetch_add(1, SeqCst);
         let (applied, applied_next) = self.knobs.lock().unwrap().purge_manual_cancel_backoff.clone();
         (applied, applied_next.unwrap_or_else(|| next.clone()), None)
@@ -223,7 +223,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn sync_mv_refresh_alert_states(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
         updated_at: &GoTime,
         states: &[RefreshAlertTask],
     ) -> Result<(), MvsError> {
@@ -234,12 +234,12 @@ impl MVTaskHandler for MockMVServiceHelper {
         knobs.sync_refresh_alert_err.clone().map_or(Ok(()), Err)
     }
 
-    fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, _: &dyn SessionPool) -> Result<(), MvsError> {
+    fn cleanup_stale_mv_refresh_alerts(&self, _: &Context, _: &SessionPool) -> Result<(), MvsError> {
         self.cleanup_stale_refresh_alert_calls.fetch_add(1, SeqCst);
         self.knobs.lock().unwrap().cleanup_stale_refresh_alert_err.clone().map_or(Ok(()), Err)
     }
 
-    fn load_all_tidb_mv_log_purge(&self, _: &Context, _: &dyn SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
+    fn load_all_tidb_mv_log_purge(&self, _: &Context, _: &SessionPool) -> Result<HashMap<i64, Arc<MlogPurgeTask>>, MvsError> {
         self.fetch_logs_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.fetch_logs_err {
@@ -257,7 +257,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn load_all_tidb_mv_log_accumulation_tasks(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
     ) -> Result<HashMap<i64, MlogAccumulationTask>, MvsError> {
         self.fetch_accumulation_task_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
@@ -270,7 +270,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn load_tidb_mv_log_accumulation_row_counts(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
         tasks: &HashMap<i64, MlogAccumulationTask>,
     ) -> Result<HashMap<i64, u64>, MvsError> {
         self.fetch_accumulation_row_count_calls.fetch_add(1, SeqCst);
@@ -304,7 +304,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         Ok(ret)
     }
 
-    fn load_all_tidb_mv_log_analyze_tasks(&self, _: &Context, _: &dyn SessionPool) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError> {
+    fn load_all_tidb_mv_log_analyze_tasks(&self, _: &Context, _: &SessionPool) -> Result<HashMap<i64, MlogAnalyzeTask>, MvsError> {
         self.fetch_analyze_task_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.fetch_analyze_tasks_err {
@@ -313,7 +313,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         Ok(knobs.fetch_analyze_tasks.clone())
     }
 
-    fn analyze_mv_log(&self, _: &Context, _: &dyn SessionPool, mlog_id: i64) -> Result<(), MvsError> {
+    fn analyze_mv_log(&self, _: &Context, _: &SessionPool, mlog_id: i64) -> Result<(), MvsError> {
         self.last_analyze_id.store(mlog_id, SeqCst);
         self.analyze_mlog_calls.fetch_add(1, SeqCst);
         let (entered, block, err) = {
@@ -329,7 +329,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         err.map_or(Ok(()), Err)
     }
 
-    fn load_all_tidb_mv_refresh(&self, _: &Context, _: &dyn SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
+    fn load_all_tidb_mv_refresh(&self, _: &Context, _: &SessionPool) -> Result<HashMap<i64, Arc<MViewTask>>, MvsError> {
         self.fetch_view_calls.fetch_add(1, SeqCst);
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.fetch_views_err {
@@ -347,7 +347,7 @@ impl MVTaskHandler for MockMVServiceHelper {
         Ok(knobs.fetch_views.clone())
     }
 
-    fn get_current_tso(&self, _: &Context, _: &dyn SessionPool) -> Result<u64, MvsError> {
+    fn get_current_tso(&self, _: &Context, _: &SessionPool) -> Result<u64, MvsError> {
         let knobs = self.knobs.lock().unwrap();
         if let Some(err) = &knobs.current_tso_err {
             return Err(err.clone());
@@ -358,7 +358,7 @@ impl MVTaskHandler for MockMVServiceHelper {
     fn purge_mv_history_before_tso(
         &self,
         _: &Context,
-        _: &dyn SessionPool,
+        _: &SessionPool,
         current_tso: u64,
         mview_refresh_retention: i64,
         mlog_purge_retention: i64,

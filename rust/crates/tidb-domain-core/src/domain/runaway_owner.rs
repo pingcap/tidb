@@ -21,35 +21,26 @@ use std::sync::Arc;
 use tidb_resourcegroup_runaway as runaway;
 
 use super::Domain;
-use crate::sys_session::{DomainSysSession, DomainSysSessionPool};
+use crate::sys_session::DomainSysSessionPool;
 
 /// Go `do.sysSessionPool` as the runaway package runs SQL on it.
-pub(super) struct RunawaySessions(pub(super) Arc<DomainSysSessionPool>);
+pub(super) fn runaway_sessions(pool: Arc<DomainSysSessionPool>) -> Arc<runaway::SessionPool> {
+    Arc::new(tidb_syssession::SessionPoolView::<_, dyn runaway::SqlSession>::new(pool, |context, run| {
+        run(&PooledSqlSession(context.sql_executor(), context.restricted_sql_executor()));
+    }))
+}
 
 /// One pooled internal session: Go's `ExecuteInternal` and
 /// `ExecRestrictedSQL(ExecOptionUseCurSession)` both run on it.
-struct RunawaySession<'a>(&'a dyn DomainSysSession);
+struct PooledSqlSession(Arc<dyn tidb_sqlexec::SqlExecutor>, Arc<dyn tidb_sqlexec::RestrictedSqlExecutor>);
 
-impl runaway::SqlSession for RunawaySession<'_> {
+impl runaway::SqlSession for PooledSqlSession {
     fn get_sql_executor(&self) -> Arc<dyn tidb_sqlexec::SqlExecutor> {
-        self.0.sql_executor()
+        Arc::clone(&self.0)
     }
 
     fn get_restricted_sql_executor(&self) -> Arc<dyn tidb_sqlexec::RestrictedSqlExecutor> {
-        self.0.restricted_sql_executor()
-    }
-}
-
-impl runaway::SessionPool for RunawaySessions {
-    fn with_session(&self, body: &mut dyn FnMut(&dyn runaway::SqlSession)) -> Result<(), String> {
-        self.0
-            .with_session(|session| {
-                session.with_session_context(|context| {
-                    body(&RunawaySession(context));
-                    Ok::<(), tidb_syssession::SysSessionError>(())
-                })
-            })
-            .map_err(|error| error.to_string())
+        Arc::clone(&self.1)
     }
 }
 
@@ -98,7 +89,7 @@ impl RunawayRuntime {
         let manager = runaway::Manager::new(
             controller,
             &server_addr,
-            Arc::new(RunawaySessions(domain.advanced_sys_session_pool())),
+            runaway_sessions(domain.advanced_sys_session_pool()),
             Arc::clone(&exit),
             Arc::new(RunawayInfoCache(Arc::clone(&domain.catalog))),
             Arc::new(RunawayDdl(Arc::clone(&domain.ddl))),

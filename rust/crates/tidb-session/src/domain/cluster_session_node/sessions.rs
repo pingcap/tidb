@@ -1484,7 +1484,11 @@ impl tidb_ddl_session::Transaction for NodeDdlTransaction {
 }
 
 impl tidb_domain_core::sys_session::DomainSysSession for ClusterStatsSessionContext {
-    fn mv_service_session(&self) -> &dyn tidb_mvservice::MVServiceSessionContext {
+    fn mv_service_session(&self) -> &(dyn tidb_mvservice::MVServiceSessionContext + 'static) {
+        self
+    }
+
+    fn workload_learning_session(&self) -> &(dyn tidb_workloadlearning::Session + 'static) {
         self
     }
     fn ddl_statement_context(&self)->Result<tidb_sessionctx::StmtContext,String> {

@@ -385,7 +385,7 @@ struct RefreshAlertExecutionState {
 /// Go `MVService`: the in-memory scheduler and executor for MV
 /// refresh/purge tasks.
 pub struct MVService {
-    pub(crate) sys_session_pool: Arc<dyn SessionPool>,
+    pub(crate) sys_session_pool: Arc<SessionPool>,
     pub(crate) last_meta_fetch_millis: AtomicI64,
     pub(crate) ctx: Context,
     pub(crate) sch: ServerConsistentHash,
@@ -430,7 +430,7 @@ pub struct MVService {
 impl MVService {
     pub(crate) fn construct(
         ctx: Context,
-        se: Arc<dyn SessionPool>,
+        se: Arc<SessionPool>,
         helper: Arc<dyn Helper>,
         replicas: i64,
         executors: (Arc<TaskExecutor>, Arc<TaskExecutor>, Arc<TaskExecutor>),

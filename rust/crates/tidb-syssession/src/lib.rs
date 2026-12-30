@@ -56,6 +56,12 @@ impl fmt::Display for SysSessionError {
 
 impl Error for SysSessionError {}
 
+impl From<SysSessionError> for String {
+    fn from(error: SysSessionError) -> Self {
+        error.0
+    }
+}
+
 /// Result returned by this package.
 pub type Result<T> = std::result::Result<T, SysSessionError>;
 
@@ -969,6 +975,76 @@ impl<C: SessionContext + ?Sized + 'static> AdvancedSessionPool<C> {
     /// Configured channel capacity after Go normalization.
     pub fn capacity(&self) -> usize {
         self.capacity
+    }
+}
+
+/// Go `util.SessionPool` for a package that uses a session only as a `V`.
+pub trait SessionPool<V: ?Sized>: Send + Sync {
+    /// Go `pool.Get()`, `f`, then `pool.Put(se)`, or `pool.Destroy(se)` when
+    /// `f` answers false.
+    ///
+    /// # Errors
+    /// No session could be got.
+    fn with_session(&self, f: &mut dyn FnMut(&V) -> bool) -> Result<()>;
+}
+
+impl<V: ?Sized> dyn SessionPool<V> + '_ {
+    /// `f` on a pooled session, which goes back whatever `f` answers.
+    ///
+    /// # Errors
+    /// No session could be got, or `f`'s error.
+    pub fn call<T, E: From<SysSessionError>>(&self, f: impl FnOnce(&V) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        self.run(f, |_| true)
+    }
+
+    /// `f` on a pooled session, which is destroyed when `f` fails.
+    ///
+    /// # Errors
+    /// No session could be got, or `f`'s error.
+    pub fn call_or_destroy<T, E: From<SysSessionError>>(
+        &self,
+        f: impl FnOnce(&V) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        self.run(f, std::result::Result::is_ok)
+    }
+
+    fn run<T, E: From<SysSessionError>>(
+        &self,
+        f: impl FnOnce(&V) -> std::result::Result<T, E>,
+        keeps: fn(&std::result::Result<T, E>) -> bool,
+    ) -> std::result::Result<T, E> {
+        let (mut f, mut answer) = (Some(f), None);
+        self.with_session(&mut |session| {
+            answer = f.take().map(|f| f(session));
+            answer.as_ref().is_none_or(keeps)
+        })?;
+        answer.unwrap_or_else(|| Err(SysSessionError::new("the session pool ran nothing").into()))
+    }
+}
+
+/// An [`AdvancedSessionPool`] whose sessions `view` shows as `V`s.
+pub struct SessionPoolView<C: SessionContext + ?Sized + 'static, V: ?Sized> {
+    pool: Arc<AdvancedSessionPool<C>>,
+    view: fn(&C, &mut dyn FnMut(&V)),
+}
+
+impl<C: SessionContext + ?Sized + 'static, V: ?Sized> SessionPoolView<C, V> {
+    /// The sessions of `pool` as `view` shows them.
+    pub fn new(pool: Arc<AdvancedSessionPool<C>>, view: fn(&C, &mut dyn FnMut(&V))) -> Self {
+        Self { pool, view }
+    }
+}
+
+impl<C: SessionContext + ?Sized + 'static, V: ?Sized> SessionPool<V> for SessionPoolView<C, V> {
+    fn with_session(&self, f: &mut dyn FnMut(&V) -> bool) -> Result<()> {
+        let mut keep = true;
+        let returned = self.pool.with_session(|session| {
+            session.with_session_context(|context| {
+                (self.view)(context, &mut |view| keep = f(view));
+                if keep { Ok(()) } else { Err(SysSessionError::new("the session is not reused")) }
+            })
+        });
+        if keep { returned.map_err(|error| SysSessionError::new(error.to_string())) } else { Ok(()) }
     }
 }
 

@@ -36,7 +36,7 @@ use tidb_kv::kv_storage::Storage;
 use tidb_model::ResourceGroupInfo;
 use tidb_kv::{run_in_new_txn, INTERNAL_TXN_OTHERS};
 
-use super::runaway_owner::RunawaySessions;
+use super::runaway_owner::runaway_sessions;
 use super::{Domain, DomainWorker, UsageWorkerStop};
 
 /// The production dependencies of Go's RU statistics writer.
@@ -44,7 +44,7 @@ pub(super) struct ClusterRuStatsDeps<S: StoreClient> {
     /// The store, whose PD client reads the resource manager within the
     /// store's keyspace (Go `store.GetPDClient()`).
     opener: Arc<TikvStorage<S>>,
-    pool: RunawaySessions,
+    pool: Arc<tidb_resourcegroup_runaway::SessionPool>,
 }
 
 impl<S> ClusterRuStatsDeps<S>
@@ -55,13 +55,13 @@ where
         opener: Arc<TikvStorage<S>>,
         pool: Arc<crate::sys_session::DomainSysSessionPool>,
     ) -> Self {
-        Self { opener, pool: RunawaySessions(pool) }
+        Self { opener, pool: runaway_sessions(pool) }
     }
 
     /// Go `runaway.ExecRCRestrictedSQL(r.sessPool, sql, params)`.
     fn restricted_sql(&self, sql: &str, params: &[&str]) -> Result<Vec<Vec<tidb_datatype::Datum>>, RuStatsError> {
         let params: Vec<_> = params.iter().map(|param| tidb_sqlescape::SqlArg::string(param.as_bytes())).collect();
-        tidb_resourcegroup_runaway::record::exec_rc_restricted_sql(&self.pool, sql, &params).map_err(RuStatsError::Other)
+        tidb_resourcegroup_runaway::record::exec_rc_restricted_sql(&*self.pool, sql, &params).map_err(RuStatsError::Other)
     }
 
     /// Go `meta.NewReader(store.GetSnapshot(kv.MaxVersion))`.

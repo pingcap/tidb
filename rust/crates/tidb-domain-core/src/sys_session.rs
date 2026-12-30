@@ -84,7 +84,10 @@ pub trait DomainSysSession:
     ) -> Result<(), String>;
 
     /// Go master `pkg/mvservice`'s view of this session.
-    fn mv_service_session(&self) -> &dyn tidb_mvservice::MVServiceSessionContext;
+    fn mv_service_session(&self) -> &(dyn tidb_mvservice::MVServiceSessionContext + 'static);
+
+    /// `pkg/workloadlearning`'s view of this session.
+    fn workload_learning_session(&self) -> &(dyn tidb_workloadlearning::Session + 'static);
 
     /// The session package's own view of this session, which only it
     /// downcasts.

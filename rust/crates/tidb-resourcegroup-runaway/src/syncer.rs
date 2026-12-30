@@ -129,7 +129,7 @@ pub(crate) struct SyncState {
 
 /// Go `syncer`.
 pub(crate) struct Syncer {
-    sys_session_pool: Arc<dyn SessionPool>,
+    sys_session_pool: Arc<SessionPool>,
     info_cache: Arc<dyn InfoCache>,
     /// Go `mu` and what it guards.
     pub(crate) mu: Mutex<SyncState>,
@@ -137,7 +137,7 @@ pub(crate) struct Syncer {
 
 impl Syncer {
     /// Go `newSyncer`.
-    pub(crate) fn new(sys_session_pool: Arc<dyn SessionPool>, info_cache: Arc<dyn InfoCache>) -> Self {
+    pub(crate) fn new(sys_session_pool: Arc<SessionPool>, info_cache: Arc<dyn InfoCache>) -> Self {
         Self {
             sys_session_pool,
             info_cache,

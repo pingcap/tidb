@@ -6541,10 +6541,8 @@ fn the_async_load_drains_the_demand_on_the_domains_sessions_as_go() {
     assert_eq!(column.top_n.as_ref().map(|top_n| top_n.num()), Some(3));
 }
 
-fn workload_learning_pool(stack: &UnistoreClusterStack) -> Arc<dyn tidb_workloadlearning::SessionPool> {
-    Arc::new(tidb_domain_core::domain::workload_learning::SysSessionPool(
-        stack.factory.advanced_sys_session_pool(),
-    ))
+fn workload_learning_pool(stack: &UnistoreClusterStack) -> Arc<tidb_workloadlearning::SessionPool> {
+    tidb_domain_core::domain::workload_learning::workload_learning_sessions(stack.factory.advanced_sys_session_pool())
 }
 
 fn workload_metric(table: &str, scan_time: i64, mem_usage: i64, read_frequency: i64, read_cost: f64) -> tidb_workloadlearning::TableReadCostMetrics {

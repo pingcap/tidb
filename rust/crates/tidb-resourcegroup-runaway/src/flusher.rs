@@ -38,7 +38,7 @@ pub(crate) struct BatchFlusher<K, V> {
     last_flush_time: Option<Instant>,
     merge_fn: MergeFn<K, V>,
     gen_sql: GenSqlFn<K, V>,
-    pool: Arc<dyn SessionPool>,
+    pool: Arc<SessionPool>,
 }
 
 impl<K: Eq + Hash, V> BatchFlusher<K, V> {
@@ -49,7 +49,7 @@ impl<K: Eq + Hash, V> BatchFlusher<K, V> {
         threshold: usize,
         merge_fn: impl Fn(&mut HashMap<K, V>, K, V) + Send + 'static,
         gen_sql: impl Fn(&HashMap<K, V>) -> (String, Vec<SqlArg<'static>>) + Send + 'static,
-        pool: Arc<dyn SessionPool>,
+        pool: Arc<SessionPool>,
     ) -> Self {
         Self {
             name: name.to_owned(),

@@ -40,7 +40,9 @@ impl Session {
 impl tidb_executor::mview::MvSession for Session {
     fn open_refresh_system_session(&self) -> Result<Self, DriverError> {
         use crate::domain::cluster_session_node::DomainSessions as _;
-        self.system_session_domain()?.open_system_session().map_err(tidb_driver_error::DriverError::from)
+        let mut session = self.system_session_domain()?.open_system_session().map_err(tidb_driver_error::DriverError::from)?;
+        session.set_internal_request_source(tidb_kv::INTERNAL_TXN_MVIEW_MAINTENANCE);
+        Ok(session)
     }
 
     fn can_write_read_only_schema(&self, database: &str) -> bool {

@@ -47,10 +47,5 @@ pub trait Session {
     fn enable_non_prepared_plan_cache(&self);
 }
 
-/// Go `util.DestroyableSessionPool` as the package uses it: `Get`, then `Put`
-/// when `f` succeeds or `Destroy` when it fails.
-pub trait SessionPool: Send + Sync {
-    /// Runs `f` on a pooled session. An `Err` from getting the session is
-    /// Go's failed `Get`.
-    fn with_session(&self, f: &mut dyn FnMut(&dyn Session) -> Result<(), String>) -> Result<(), String>;
-}
+/// Go `util.DestroyableSessionPool` of [`Session`]s.
+pub type SessionPool = dyn tidb_syssession::SessionPool<dyn Session>;

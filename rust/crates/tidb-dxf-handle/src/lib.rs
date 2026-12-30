@@ -457,11 +457,12 @@ pub fn get_target_scope() -> String {
 /// # Errors
 /// No task manager is set, or the statement failed.
 pub fn update_pause_scale_in_flag(ctx: &tidb_gocontext::Context, flag: &tidb_dxf::schstatus::TtlFlag) -> Result<()> {
+    let ctx = tidb_dxf_storage::with_internal_source_type(ctx, tidb_kv::INTERNAL_DIST_TASK);
     let manager = get_task_manager()?;
     let bytes = tidb_stringutil::go_json_marshal(flag);
-    manager.with_new_txn(ctx, &mut |se| {
+    manager.with_new_txn(&ctx, &mut |se| {
         tidb_dxf_storage::exec_sql(
-            &tidb_sqlexec::BackgroundContext,
+            &ctx,
             se,
             "REPLACE INTO mysql.tidb(variable_name, variable_value) VALUES(%?, %?)",
             &[

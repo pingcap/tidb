@@ -37,13 +37,13 @@ pub struct TableReadCostCache {
 
 /// Go `WLCacheWorker`.
 pub struct WlCacheWorker {
-    sys_session_pool: Arc<dyn SessionPool>,
+    sys_session_pool: Arc<SessionPool>,
     table_read_cost_cache: RwLock<TableReadCostCache>,
 }
 
 impl WlCacheWorker {
     /// Go `NewWLCacheWorker`.
-    pub fn new(pool: Arc<dyn SessionPool>) -> Self {
+    pub fn new(pool: Arc<SessionPool>) -> Self {
         Self {
             sys_session_pool: pool,
             table_read_cost_cache: RwLock::new(TableReadCostCache::default()),
@@ -59,7 +59,7 @@ impl WlCacheWorker {
             .unwrap_or_else(PoisonError::into_inner)
             .version;
         let mut loaded = None;
-        let outcome = self.sys_session_pool.with_session(&mut |session| {
+        let outcome: Result<(), String> = self.sys_session_pool.call_or_destroy(|session| {
             let rows = match session.exec_restricted_sql(
                 "SELECT version FROM mysql.tidb_workload_values
             WHERE category = %? AND type = %?
