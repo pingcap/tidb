@@ -207,6 +207,28 @@ pub struct TxStructure<'a, T> {
     writable: bool,
 }
 
+/// The transaction as `kv.IncInt64` and `kv.GetInt64` see it.
+struct Counters<'a, T>(&'a mut T);
+
+impl<T: RawTransaction> tidb_kv::CounterStorage for Counters<'_, T> {
+    type Error = T::Error;
+
+    fn get(&mut self, key: &tidb_kv::Key) -> Result<Option<Vec<u8>>, T::Error> {
+        self.0.get(key.as_bytes())
+    }
+
+    fn set(&mut self, key: &tidb_kv::Key, value: &[u8]) -> Result<(), T::Error> {
+        self.0.set(key.as_bytes().to_vec(), value.to_vec())
+    }
+}
+
+fn counter_error<E: From<StructureError>>(error: tidb_kv::CounterError<E>) -> E {
+    match error {
+        tidb_kv::CounterError::Storage(error) => error,
+        tidb_kv::CounterError::InvalidInteger { .. } => StructureError::InvalidIntValue.into(),
+    }
+}
+
 impl<'a, T: RawTransaction> TxStructure<'a, T> {
     /// Go `NewStructure(txn, txn, prefix)`: reads and writes one transaction.
     pub fn new(transaction: &'a mut T, prefix: &[u8]) -> Self {
@@ -294,22 +316,16 @@ impl<'a, T: RawTransaction> TxStructure<'a, T> {
 
     /// Go `TxStructure.GetInt64`: a missing key is zero.
     pub fn get_int64(&mut self, key: &[u8]) -> Result<i64, T::Error> {
-        Ok(self.get(key)?.map_or(Ok(0), |stored| parse_int_value(&stored))?)
+        let key = tidb_kv::Key::from(self.string_data_key(key));
+        tidb_kv::get_int64(&mut Counters(self.transaction), &key).map_err(counter_error)
     }
 
     /// Go `TxStructure.Inc` via `kv.IncInt64`: read, add, write back as
     /// decimal ASCII, and return the incremented value.
     pub fn inc(&mut self, key: &[u8], step: i64) -> Result<i64, T::Error> {
         self.require_writable()?;
-        let encoded = self.string_data_key(key);
-        let current = self
-            .transaction
-            .get(&encoded)?
-            .map_or(Ok(0), |stored| parse_int_value(&stored))?;
-        let next = current.wrapping_add(step);
-        self.transaction
-            .set(encoded, encode_int_value(next))?;
-        Ok(next)
+        let key = tidb_kv::Key::from(self.string_data_key(key));
+        tidb_kv::inc_int64(&mut Counters(self.transaction), &key, step).map_err(counter_error)
     }
 
     /// Go `TxStructure.Iterate`: every string key in `[key, upper_bound)`.

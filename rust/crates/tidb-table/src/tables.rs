@@ -1391,14 +1391,17 @@ impl TableCommon {
             Ok((idx, definitions[idx].id))
         })?;
         if pi.can_have_overlapping_dropping_partition() && pi.is_dropping(idx as isize) {
-            let overlapping = if for_read { pi.get_overlapping_dropping_partition_idx(idx as isize) } else { -1 };
-            let Ok(overlapping) = usize::try_from(overlapping) else {
-                return Err(crate::partition_routing::RoutingError::NoPartitionForValue(format!(
-                    "matching a partition being dropped, '{}'",
-                    pi.definitions.with_visible(|definitions| definitions[idx].name.original().to_owned())
-                )));
-            };
-            idx = overlapping;
+            let mut refused = Some(crate::partition_routing::RoutingError::NoPartitionForValue(format!(
+                "matching a partition being dropped, '{}'",
+                pi.definitions.with_visible(|definitions| definitions[idx].name.original().to_owned())
+            )));
+            if for_read {
+                let (overlapping, still_refused) = pi.replace_with_overlapping_partition_idx(idx as isize, refused);
+                (idx, refused) = (overlapping.max(0) as usize, still_refused);
+            }
+            if let Some(refused) = refused {
+                return Err(refused);
+            }
             id = pi.definitions.with_visible(|definitions| definitions[idx].id);
         }
         Ok((idx, id))

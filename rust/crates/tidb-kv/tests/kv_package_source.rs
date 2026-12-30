@@ -789,7 +789,7 @@ struct CounterMap(BTreeMap<Key, Vec<u8>>);
 impl CounterStorage for CounterMap {
     type Error = MapError;
 
-    fn get(&self, key: &Key) -> Result<Option<Vec<u8>>, Self::Error> {
+    fn get(&mut self, key: &Key) -> Result<Option<Vec<u8>>, Self::Error> {
         Ok(self.0.get(key).cloned())
     }
 
@@ -818,9 +818,9 @@ fn TestIncInt64() {
 fn TestGetInt64() {
     let mut map = CounterMap::default();
     let key = Key::from_bytes(b"key".as_slice());
-    assert_eq!(get_int64(&map, &key).expect("missing"), 0);
+    assert_eq!(get_int64(&mut map, &key).expect("missing"), 0);
     inc_int64(&mut map, &key, 15).expect("increment");
-    assert_eq!(get_int64(&map, &key).expect("present"), 15);
+    assert_eq!(get_int64(&mut map, &key).expect("present"), 15);
 }
 
 #[test]

@@ -24,7 +24,6 @@
 //! | [`PlanBuilder::rewrite_gby_exprs`] | `rewriteGbyExprs` (:4066) |
 //! | [`PlanBuilder::extract_agg_funcs_in_exprs`] | `extractAggFuncsInExprs` (:2982) |
 //! | [`PlanBuilder::extract_agg_funcs_in_select_fields`] | `extractAggFuncsInSelectFields` (:2996) |
-//! | [`PlanBuilder::extract_agg_funcs_in_by_items`] | `extractAggFuncsInByItems` (:3011) |
 //! | `belongs_to_the_current_block` | `extractCorrelatedAggFuncs` (:3021) |
 //! | [`PlanBuilder::resolve_correlated_aggregates`] | `resolveCorrelatedAggregates` (:3306) + `correlatedAggregateResolver` (:3137-3305) |
 //! | [`resolve_from_select_fields`] | `resolveFromSelectFields` (:2607) |
@@ -268,17 +267,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let found = self.extract_agg_funcs_in_exprs(&mut exprs);
         for (field, expr) in fields.iter_mut().zip(exprs) {
             field.expr = expr;
-        }
-        found
-    }
-
-    /// Go `extractAggFuncsInByItems(byItems)`
-    /// (`logical_plan_builder.go:3011`).
-    pub fn extract_agg_funcs_in_by_items(&self, items: &mut [OrderItem]) -> Vec<Expr> {
-        let mut exprs: Vec<Expr> = items.iter().map(|item| item.expr.clone()).collect();
-        let found = self.extract_agg_funcs_in_exprs(&mut exprs);
-        for (item, expr) in items.iter_mut().zip(exprs) {
-            item.expr = expr;
         }
         found
     }
