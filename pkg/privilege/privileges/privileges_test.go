@@ -3127,6 +3127,132 @@ func TestColumnPrivilege4NonPreparePlanCache(t *testing.T) {
 
 func TestColumnPrivilege4PreparePlanCache(t *testing.T) {
 	store := createStoreAndPrepareDB(t)
+<<<<<<< HEAD
+=======
+	rootTk := testkit.NewTestKit(t, store)
+	rootTk.MustExec(`CREATE DATABASE definer_secret`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.base (id INT PRIMARY KEY, c INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.base VALUES (1, 42)`)
+	// Default views are SQL SECURITY DEFINER. The bodies hold non-correlated
+	// subqueries over a base table the caller is not allowed to read.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_exists AS SELECT EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AS x`)
+	// JOIN ON subqueries in a DEFINER view body must also pre-evaluate cleanly
+	// for a caller who only has SELECT on the view.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_join AS SELECT l.id FROM definer_secret.base l JOIN definer_secret.base r ON r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_join AS SELECT l.id FROM definer_secret.base l LEFT JOIN definer_secret.base r ON r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_on_exists AS SELECT l.id FROM definer_secret.base l JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_on_exists AS SELECT l.id FROM definer_secret.base l LEFT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	// The internal subquery column must not show up in a wildcard expansion.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_join_star AS SELECT * FROM definer_secret.base l JOIN (SELECT id AS rid, c AS rc FROM definer_secret.base) r ON r.rc = (SELECT MAX(c) FROM definer_secret.base)`)
+	// Outer joins with ON subqueries must keep inner-side columns nullable so
+	// null-rejected predicates and outer join elimination work correctly.
+	rootTk.MustExec(`CREATE TABLE definer_secret.left_tbl (id INT PRIMARY KEY, k INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.left_tbl VALUES (1, 42), (2, 100)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.right_tbl (id INT PRIMARY KEY, k INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.right_tbl VALUES (1, 42), (3, 200)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_left_join_nullable AS SELECT l.id AS lid, r.c AS rc FROM definer_secret.left_tbl l LEFT JOIN definer_secret.base r ON l.k = r.c AND r.c = (SELECT MAX(c) FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_join_nullable AS SELECT l.c AS lc, r.id AS rid FROM definer_secret.base l RIGHT JOIN definer_secret.right_tbl r ON l.c = r.k AND r.k = (SELECT MAX(c) FROM definer_secret.base)`)
+	// Column references after an ON subquery in a RIGHT JOIN must still resolve.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON (SELECT 1) = l.id`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_right_on_exists_col AS SELECT r.id FROM definer_secret.base l RIGHT JOIN definer_secret.base r ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1) AND l.id = 1`)
+	// LATERAL JOIN ON subqueries inside DEFINER views pre-evaluate to constants
+	// and must keep the LATERAL ON condition valid.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON t2.c = (SELECT MAX(c) + 1 FROM definer_secret.base)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_lateral_on_exists AS SELECT t1.id, t2.c FROM definer_secret.base t1 LEFT JOIN LATERAL (SELECT t1.c + 1 AS c) t2 ON EXISTS(SELECT 1 FROM definer_secret.base WHERE id = 1)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.leak_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO definer_secret.leak_base VALUES (1, 'topsecret')`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.allowed_base (id INT PRIMARY KEY, secret VARCHAR(32))`)
+	rootTk.MustExec(`INSERT INTO definer_secret.allowed_base VALUES (1, 'oracle')`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.denied_base (id INT PRIMARY KEY)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.denied_base VALUES (1)`)
+	rootTk.MustExec(`CREATE USER 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'definer_noview'@'%'`)
+	// The definer has no SELECT on the base table, so the body is invalid.
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_bad_noview AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	// The definer can read the subquery table but not the FROM table; the body is
+	// invalid as a whole, so the subquery must not run before that is known.
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.allowed_base TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_partial_bad AS SELECT (SELECT SLEEP(3) FROM definer_secret.allowed_base WHERE id = 1) AS x FROM definer_secret.denied_base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_join TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_join TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_join_star TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_left_join_nullable TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_join_nullable TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_on_col TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_right_on_exists_col TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lateral_on TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_lateral_on_exists TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_partial_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv TO 'definer_low'@'%'`)
+	// An INVOKER view expanded inside a pre-evaluated subquery must still verify
+	// the view body's own table privileges before running a nested subquery.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_nested AS SELECT (SELECT SLEEP(3)) AS x FROM definer_secret.base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_nested TO 'definer_low'@'%'`)
+	// Top-level INVOKER views whose caller lacks SELECT on the view itself must
+	// not pre-evaluate body subqueries before the view privilege is checked.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_sleep AS SELECT (SELECT SLEEP(3)) AS x`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_ok AS SELECT (SELECT MAX(id) FROM definer_secret.allowed_base) AS x FROM definer_secret.allowed_base`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_inv_ok TO 'definer_low'@'%'`)
+	// Nested DEFINER views: the inner view is verified against the outer definer,
+	// so the caller needs SELECT on the outer view only.
+	rootTk.MustExec(`CREATE VIEW definer_secret.inner_v AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_v AS SELECT x FROM definer_secret.inner_v`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_outer_sub AS SELECT (SELECT x FROM definer_secret.inner_v) AS y`)
+	// Issue #75540: valid DEFINER views must keep normal subquery pre-evaluation
+	// and constant folding so their plans match the view body executed directly.
+	rootTk.MustExec(`CREATE TABLE definer_secret.corr_t (id INT PRIMARY KEY, a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.corr_t VALUES (1,10),(2,20)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.cfg (k INT PRIMARY KEY, offset_val INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.cfg VALUES (1,5)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_corr_agg AS SELECT (SELECT SUM(t.a + (SELECT offset_val FROM definer_secret.cfg WHERE k = 1))) AS total FROM definer_secret.corr_t t`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.dist_t (id INT PRIMARY KEY, a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.dist_t VALUES (1,10),(2,10),(3,20)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.dist_cfg (k INT PRIMARY KEY, c INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.dist_cfg VALUES (1,1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_dist AS SELECT DISTINCT a FROM definer_secret.dist_t ORDER BY a, (SELECT c FROM definer_secret.dist_cfg WHERE k = 1) LIMIT 10`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.win_t (a INT PRIMARY KEY)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.win_t VALUES (10),(20)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.win_cfg (k INT PRIMARY KEY, bkt INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.win_cfg VALUES (1,2)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_win_ntile AS SELECT a, NTILE((SELECT bkt FROM definer_secret.win_cfg WHERE k = 1)) OVER (ORDER BY a) AS bucket FROM definer_secret.win_t`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_win_lag AS SELECT a, LAG(a, 1, (SELECT bkt FROM definer_secret.win_cfg WHERE k = 1)) OVER (ORDER BY a) AS val FROM definer_secret.win_t`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_win_lead AS SELECT a, LEAD(a, 1, (SELECT bkt FROM definer_secret.win_cfg WHERE k = 1)) OVER (ORDER BY a) AS val FROM definer_secret.win_t`)
+	for _, v := range []string{"v_corr_agg", "v_dist", "v_win_ntile", "v_win_lag", "v_win_lead"} {
+		rootTk.MustExec(`GRANT SELECT ON definer_secret.` + v + ` TO 'definer_low'@'%'`)
+	}
+	// DEFINER views must also avoid pre-evaluating body subqueries before both
+	// the definer body verification and the caller's view SELECT check pass.
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_def_sleep AS SELECT (SELECT SLEEP(3)) AS x`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.v_def_leak AS SELECT (SELECT secret FROM definer_secret.leak_base WHERE id = 1) AS x`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_def_leak TO 'definer_low'@'%'`)
+	// An INVOKER view nested in a DEFINER view is verified with the enclosing
+	// view's definer privileges.
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.inv_inner AS SELECT (SELECT c FROM definer_secret.base WHERE id = 1) AS x`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_of_inv AS SELECT x FROM definer_secret.inv_inner`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_of_inv TO 'definer_low'@'%'`)
+	// The inner DEFINER view's definer lacks the inner FROM table privilege while
+	// having the subquery table privilege; the outer view definer has both.
+	// The inner body must be checked against the inner definer before its
+	// subquery is pre-evaluated, not against the outer definer.
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.denied_base TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE DEFINER='definer_low'@'%' VIEW definer_secret.inner_partial_bad AS SELECT (SELECT SLEEP(3) FROM definer_secret.allowed_base WHERE id = 1) AS x FROM definer_secret.denied_base`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.outer_of_partial_bad AS SELECT x FROM definer_secret.inner_partial_bad`)
+	rootTk.MustExec(`REVOKE SELECT ON definer_secret.denied_base FROM 'definer_low'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_of_partial_bad TO 'definer_low'@'%'`)
+	rootTk.MustExec(`CREATE USER 'definer_outeronly'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.outer_v TO 'definer_outeronly'@'%'`)
+	rootTk.MustExec(`GRANT SELECT ON definer_secret.v_outer_sub TO 'definer_outeronly'@'%'`)
+
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec(`CREATE USER 'testuser'@'localhost';`)
 	tk.MustExec(`CREATE TABLE test.t (a INT, b INT, KEY(b));`)
@@ -3135,10 +3261,30 @@ func TestColumnPrivilege4PreparePlanCache(t *testing.T) {
 	err := userTk.Session().Auth(&auth.UserIdentity{Username: "testuser", Hostname: "localhost"}, nil, nil, nil)
 	require.NoError(t, err)
 
+<<<<<<< HEAD
 	tk.MustExec("GRANT SELECT(a,b) ON test.t TO 'testuser'@'localhost';")
 	tk.MustExec("GRANT SELECT(a,b) ON test.t1 TO 'testuser'@'localhost';")
 	tk.MustQuery("EXPLAIN SELECT * FROM test.t WHERE a > 0").CheckNotContain("Point_Get")
 	tk.MustQuery("EXPLAIN SELECT * FROM test.t1 WHERE a = 0").CheckContain("Point_Get")
+=======
+	// The caller only needs SELECT on the view; the definer's privileges cover
+	// the base table. Body subqueries are checked against the definer's privileges
+	// and pre-evaluated as usual.
+	tk.MustQuery(`SELECT * FROM definer_secret.v`).Check(testkit.Rows("42"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v) AS y`).Check(testkit.Rows("42"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_join`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_left_join`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_on_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_left_on_exists`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_join_star`).Check(testkit.Rows("1 42 1 42"))
+	tk.MustQuery(`SELECT lid, rc FROM definer_secret.v_left_join_nullable WHERE rc IS NULL`).Check(testkit.Rows("2 <nil>"))
+	tk.MustQuery(`SELECT lc, rid FROM definer_secret.v_right_join_nullable WHERE lc IS NULL`).Check(testkit.Rows("<nil> 3"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_right_on_col`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_right_on_exists_col`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_lateral_on`).Check(testkit.Rows("1 43"))
+	tk.MustQuery(`SELECT * FROM definer_secret.v_lateral_on_exists`).Check(testkit.Rows("1 43"))
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 
 	// For non point get
 	userTk.MustExec("PREPARE stmt FROM 'SELECT * FROM test.t WHERE a > 0'")
@@ -3211,6 +3357,7 @@ func TestColumnPrivilege4PreparePlanCache(t *testing.T) {
 	tk.MustExec("ALTER TABLE test.ins ADD COLUMN c INT")
 	userTk.MustGetErrCode("EXECUTE stmt4", mysql.ErrColumnaccessDenied)
 
+<<<<<<< HEAD
 	// Issue #73300: derived tables must still collect newly added columns.
 	tk.MustExec("CREATE TABLE test.derived (a INT)")
 	tk.MustExec("INSERT INTO test.derived VALUES (1)")
@@ -3225,6 +3372,96 @@ func TestColumnPrivilege4PreparePlanCache(t *testing.T) {
 	userTk.MustQuery("EXECUTE derived").Check(testkit.Rows("1 2"))
 	tk.MustExec("REVOKE SELECT(b) ON test.derived FROM 'testuser'@'localhost'")
 	userTk.MustGetErrCode("EXECUTE derived", mysql.ErrTableaccessDenied)
+=======
+	// Regression tests for #75540: folding pre-evaluated subqueries in DEFINER
+	// views preserves aggregate, DISTINCT ORDER BY, and window function plans.
+	tk.MustQuery(`SELECT total FROM definer_secret.v_corr_agg ORDER BY total`).Check(testkit.Rows("40"))
+	tk.MustQuery(`SELECT a FROM definer_secret.v_dist`).Check(testkit.Rows("10", "20"))
+	tk.MustQuery(`SELECT a, bucket FROM definer_secret.v_win_ntile ORDER BY a`).Check(testkit.Rows("10 1", "20 2"))
+	tk.MustQuery(`SELECT a, val FROM definer_secret.v_win_lag ORDER BY a`).Check(testkit.Rows("10 2", "20 10"))
+	tk.MustQuery(`SELECT a, val FROM definer_secret.v_win_lead ORDER BY a`).Check(testkit.Rows("10 20", "20 2"))
+	tk.MustQuery(`SELECT * FROM definer_secret.outer_of_inv`).Check(testkit.Rows("42"))
+
+	// The caller has SELECT on the view and can query it normally, but cannot
+	// leak definer-inaccessible data by forcing pre-evaluation.
+	err = tk.ExecToErr(`SELECT UUID_TO_BIN(x) FROM definer_secret.v_def_leak`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	require.NotContains(t, err.Error(), "topsecret")
+
+	// Without SELECT on the view, a valid DEFINER view body subquery must not
+	// run before the caller's view privilege is checked.
+	start = time.Now()
+	err = noviewTk.ExecToErr(`SELECT * FROM definer_secret.v_def_sleep`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "DEFINER view body subquery should not run before caller view privilege check")
+
+	// The inner DEFINER view must be verified with its own definer (not the
+	// outer view's definer) before its SLEEP subquery is pre-evaluated.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.outer_of_partial_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "inner DEFINER view subquery should not run before inner definer body verification")
+
+	// An INVOKER view runs with the caller's privileges, so the missing base
+	// privilege is reported as access denied, not as an invalid view.
+	err = tk.ExecToErr(`SELECT * FROM definer_secret.v_inv`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+
+	// The view body owns no privilege on base, so the nested SLEEP subquery must
+	// not be pre-evaluated before SELECT command denied is returned.
+	start = time.Now()
+	err = tk.ExecToErr(`SELECT (SELECT x FROM definer_secret.v_inv_nested) FROM definer_secret.allowed_base`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrTableaccessDenied), "unexpected error: %v", err)
+	require.Less(t, time.Since(start), 1500*time.Millisecond, "nested subquery in INVOKER view should not run before privilege check")
+
+	// When the caller has the base table privilege, a top-level INVOKER view
+	// with an uncorrelated subquery in its body still resolves normally.
+	tk.MustQuery(`SELECT * FROM definer_secret.v_inv_ok`).Check(testkit.Rows("1"))
+	tk.MustQuery(`SELECT (SELECT x FROM definer_secret.v_inv_ok)`).Check(testkit.Rows("1"))
+
+	// An uncorrelated EXISTS in a DEFINER view body must keep the outer
+	// aggregation's functional dependencies so ONLY_FULL_GROUP_BY validation
+	// still runs on the view definition.
+	groupTk := testkit.NewTestKit(t, store)
+	groupTk.MustExec(`SET SESSION tidb_enable_new_only_full_group_by_check = ON`)
+	groupTk.MustExec(`SET SESSION sql_mode = ''`)
+	groupTk.MustExec(`CREATE TABLE definer_secret.group_t (a INT, b INT)`)
+	groupTk.MustExec(`INSERT INTO definer_secret.group_t VALUES (1, 10), (2, 10)`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_bad AS SELECT a, COUNT(*) AS cnt, EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_ok AS SELECT b, COUNT(*) AS cnt, EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_not_exists_bad AS SELECT a, COUNT(*) AS cnt, NOT EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_not_exists_ok AS SELECT b, COUNT(*) AS cnt, NOT EXISTS(SELECT 1) AS e FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`CREATE VIEW definer_secret.v_group_scalar_ok AS SELECT b, COUNT(*) AS cnt, (SELECT 1) AS s FROM definer_secret.group_t GROUP BY b`)
+	groupTk.MustExec(`SET SESSION sql_mode = 'ONLY_FULL_GROUP_BY'`)
+	err = groupTk.ExecToErr(`SELECT * FROM definer_secret.v_group_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrFieldNotInGroupBy), "unexpected error: %v", err)
+	err = groupTk.ExecToErr(`SELECT * FROM definer_secret.v_group_not_exists_bad`)
+	require.True(t, terror.ErrorEqual(err, plannererrors.ErrFieldNotInGroupBy), "unexpected error: %v", err)
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_ok`).Check(testkit.Rows("10 2 1"))
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_not_exists_ok`).Check(testkit.Rows("10 2 0"))
+	groupTk.MustQuery(`SELECT * FROM definer_secret.v_group_scalar_ok`).Check(testkit.Rows("10 2 1"))
+
+	// A 1242 produced during view body expansion is reported as ErrViewInvalid
+	// immediately, as in pre-#75263 master, rather than deferred into lazy
+	// ON DUPLICATE KEY UPDATE handling that leaves names unresolved.
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy1242_src (a INT)`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_src VALUES (1)`)
+	rootTk.MustExec(`CREATE VIEW definer_secret.v_def_lazy1242 AS SELECT (SELECT a FROM definer_secret.lazy1242_src) AS x`)
+	rootTk.MustExec(`CREATE SQL SECURITY INVOKER VIEW definer_secret.v_inv_lazy1242 AS SELECT (SELECT a FROM definer_secret.lazy1242_src) AS x`)
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_src VALUES (2)`)
+	rootTk.MustExec(`CREATE TABLE definer_secret.lazy1242_dst (id INT PRIMARY KEY, a INT)`)
+	for _, view := range []string{"v_def_lazy1242", "v_inv_lazy1242"} {
+		err = rootTk.ExecToErr(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT missing_col FROM definer_secret.` + view + `)`)
+		require.True(t, terror.ErrorEqual(err, plannererrors.ErrViewInvalid), "view %s: unexpected error: %v", view, err)
+	}
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows())
+
+	// Lazy 1242 outside views keeps its pre-existing ResolveOnDuplicate behavior.
+	rootTk.MustExec(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.lazy1242_src)`)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows("1 0"))
+	rootTk.MustGetErrCode(`INSERT INTO definer_secret.lazy1242_dst VALUES (1, 0) ON DUPLICATE KEY UPDATE a = (SELECT a FROM definer_secret.lazy1242_src)`, mysql.ErrSubqueryNo1Row)
+	rootTk.MustQuery(`SELECT * FROM definer_secret.lazy1242_dst`).Check(testkit.Rows("1 0"))
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 }
 
 func TestColumnPrivilege4Views(t *testing.T) {

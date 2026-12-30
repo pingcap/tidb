@@ -339,6 +339,20 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+<<<<<<< HEAD
+=======
+	// definerViewStack tracks enclosing SQL SECURITY DEFINER view bodies being
+	// built. Subqueries pre-evaluated inside them are checked against the view
+	// definer and enclosing caller privileges before running, so preprocessing
+	// can stay enabled without executing unauthorized subqueries.
+	definerViewStack []definerViewPrivilegeCtx
+
+	// rootStmt is the outermost statement accepted by Build. It lets
+	// checkSubQueryPrivilege apply the same statement-specific visitInfo
+	// transformation as the statement-level CheckPrivilege.
+	rootStmt ast.Node
+
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -442,6 +456,7 @@ func withAnyColumnSelect(vs, anyColumn []visitInfo) []visitInfo {
 	if len(anyColumn) == 0 {
 		return vs
 	}
+<<<<<<< HEAD
 	type dbTable struct{ db, table string }
 	selected := make(map[dbTable]struct{}, len(vs))
 	for _, v := range vs {
@@ -459,6 +474,72 @@ func withAnyColumnSelect(vs, anyColumn []visitInfo) []visitInfo {
 		result = append(result, v)
 	}
 	return result
+=======
+	return visits
+}
+
+type definerViewPrivilegeCtx struct {
+	definer        *auth.UserIdentity
+	outerVisitInfo []visitInfo
+	dbName         string
+	tableName      string
+}
+
+// checkSubQueryPrivilege checks the privileges collected so far before a
+// non-correlated subquery is pre-evaluated during plan building. The
+// statement-level CheckPrivilege runs only after the whole plan is built, so
+// this check narrows the window where a statement that is finally denied could
+// still observe the subquery result through error messages, warnings or timing.
+//
+// It is not a complete replacement for the statement-level check: it only
+// covers visitInfo entries collected before this point. Privileges discovered
+// later (for example outer clauses built after a FROM-list view expansion) are
+// still unchecked when the subquery runs, so a residual timing/error oracle can
+// remain. Closing that gap requires moving pre-evaluation after the
+// statement-level check.
+// Outside DEFINER views, all accumulated entries are checked through
+// VisitInfo4PrivCheck so outer FROM/DML target privileges are verified too and
+// local temporary table exemptions stay identical to the statement-level check.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	if len(b.definerViewStack) > 0 {
+		return b.checkDefinerViewSubQueryPrivilege(ctx, pm)
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.visitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
+// checkDefinerViewSubQueryPrivilege mirrors the post-build view privilege
+// checks before a subquery in a DEFINER view body is pre-evaluated: inner view
+// bodies are verified against their definers first, and only after every view
+// body is valid are the enclosing statement and outermost view SELECT privileges
+// checked against the caller.
+func (b *PlanBuilder) checkDefinerViewSubQueryPrivilege(ctx context.Context, pm privilege.Manager) error {
+	for i := len(b.definerViewStack) - 1; i >= 0; i-- {
+		bodyVisitInfo := b.visitInfo
+		if i < len(b.definerViewStack)-1 {
+			bodyVisitInfo = b.definerViewStack[i+1].outerVisitInfo
+		}
+		frame := b.definerViewStack[i]
+		for _, v := range bodyVisitInfo {
+			if !pm.RequestVerificationWithUser(ctx, v.db, v.table, v.column, v.privilege, frame.definer) {
+				return plannererrors.ErrViewInvalid.GenWithStackByArgs(frame.dbName, frame.tableName)
+			}
+		}
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.definerViewStack[0].outerVisitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
+// GetTableModeCheckTables returns tables resolved outside ResolveContext (such
+// as expanded views and REFRESH MATERIALIZED VIEW ... COMPLETE OUT OF PLACE
+// targets) that still need a table-mode check.
+func (b *PlanBuilder) GetTableModeCheckTables() []*model.TableInfo {
+	return b.tableModeCheckTables
+>>>>>>> e9e51d9e5eb (planner: keep subquery pre-evaluation in DEFINER views with privilege pre-checks (#75563))
 }
 
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
