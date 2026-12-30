@@ -33,13 +33,9 @@ use crate::rule_predicate_simplification::apply_predicate_simplification;
 // partitions by `.L`. `PARTITION(P1)` therefore raises no warning for a
 // partition named `p1`, yet does not apply to it.
 
-fn resolve_index_merge_hints_for_partition(source: &mut DataSource, partition_name: &str) {
-    source.index_merge_hints.retain(|hint| {
-        hint.partitions.is_empty()
-            || hint
-                .partitions
-                .iter()
-                .any(|partition| partition == partition_name)
+fn retain_partition_hints(hints: &mut Vec<tidb_hint::HintedIndex>, partition_name: &str) {
+    hints.retain(|hint| {
+        hint.partitions.is_empty() || hint.partitions.iter().any(|partition| partition == partition_name)
     });
 }
 
@@ -85,52 +81,58 @@ fn resolve_storage_hints_for_partition(
     }
 }
 
-/// Go `resolveOptimizeHint`'s index-hint half for one partition: the
-/// partition-scoped comment hints and the table-syntax hints, resolved
-/// through core's access-path hint resolution.
+/// Go `resolveOptimizeHint`: the hints that apply to one partition, and the
+/// access paths they leave it.
 ///
 /// # Errors
 ///
 /// Go's hint errors.
-pub fn resolve_index_hints_for_partition(
+pub fn resolve_optimize_hint(
     ctx: &RuleContext<'_>,
     source: &mut DataSource,
     partition_name: &str,
 ) -> Result<(), PlanError> {
-    source.index_hints.retain(|hint| {
-        hint.partitions.is_empty()
-            || hint
-                .partitions
-                .iter()
-                .any(|partition| partition == partition_name)
-    });
+    retain_partition_hints(&mut source.index_hints, partition_name);
+    retain_partition_hints(&mut source.index_merge_hints, partition_name);
+    resolve_storage_hints_for_partition(ctx, source, partition_name);
+    resolve_access_paths(ctx, source)
+}
+
+/// Go `resolveAccessPaths`.
+fn resolve_access_paths(ctx: &RuleContext<'_>, source: &mut DataSource) -> Result<(), PlanError> {
     let table = tidb_infoschema::table_source::SourceTable {
         // Go re-reads `ds.TableInfo` itself.
         table_info: source.table_info.clone(),
         ..Default::default()
     };
-    // Go `resolveOptimizeHint` re-runs `getPossibleAccessPaths` with the
-    // per-partition-filtered comment hints AND `ds.AstIndexHints`, the
-    // table-syntax `USE/FORCE/IGNORE INDEX` list, which has no partition
-    // scope. The two lists are disjoint (`index_hints` holds only comment
-    // hints), exactly as at the top-level resolution. Dropping the AST list
-    // put the table path back on every partition of `t USE INDEX (ia)`.
-    // The statement-level resolution already reported this table's hint
-    // warnings; a partition's rerun does not repeat them.
-    let mut paths = ctx.access_path_resolver.apply_table_index_hints(
+    // Go matches the hints again, by the table's own name: a hint naming the
+    // table's alias stops here. Its new `PlanHints` holds no
+    // `NoIndexLookUpPushDown`, so that hint stops here too. A hint that
+    // cannot apply warns once more for every partition.
+    let mut table_hints = tidb_hint::PlanHints {
+        index_hint_list: std::mem::take(&mut source.index_hints),
+        ..tidb_hint::PlanHints::default()
+    };
+    let paths = ctx.access_path_resolver.apply_table_index_hints(
         &table,
         &source.public_enumerated_paths,
         &source.ast_index_hints,
-        &source.index_hints,
+        Some(&mut table_hints),
+        &source.db_name,
         true,
-        source.force_no_index_lookup_push_down,
         ctx.index_lookup_push_down_session,
         ctx.isolation_read_engines
             .split(',')
             .any(|engine| engine.trim().eq_ignore_ascii_case("tikv")),
         ctx.isolation_read_engines,
-        &mut |_, _| {},
-    )?;
+        &mut |code, message| {
+            if let Some(sink) = ctx.hint_warning_sink {
+                sink.set_hint_warning_from_error(code, &message);
+            }
+        },
+    );
+    source.index_hints = table_hints.index_hint_list;
+    let mut paths = paths?;
     // Go `resolveAccessPaths`: `FilterPathByIsolationRead` over the hinted
     // paths, which still hold the TiKV table path the hints resolve against.
     ctx.access_path_resolver.filter_path_by_isolation_read(
@@ -148,20 +150,6 @@ pub fn resolve_index_hints_for_partition(
     Ok(())
 }
 
-fn warn_for_unknown_index_merge_partitions(
-    ctx: &RuleContext<'_>,
-    source: &DataSource,
-    used_partition_names: &std::collections::BTreeSet<String>,
-) {
-    let Some(sink) = ctx.hint_warning_sink else {
-        return;
-    };
-    for hint in &source.index_merge_hints {
-        let unknown = unknown_hint_partitions(&hint.partitions, used_partition_names);
-        append_warn_for_unknown_partitions(sink, &hint.restored, &unknown);
-    }
-}
-
 fn warn_for_unknown_index_partitions(
     ctx: &RuleContext<'_>,
     source: &DataSource,
@@ -170,9 +158,11 @@ fn warn_for_unknown_index_partitions(
     let Some(sink) = ctx.hint_warning_sink else {
         return;
     };
-    for hint in &source.index_hints {
+    let index_hints = source.index_hints.iter().map(|hint| (hint.hint_type_string(), hint));
+    let index_merge_hints = source.index_merge_hints.iter().map(|hint| ("use_index_merge", hint));
+    for (hint_type, hint) in index_hints.chain(index_merge_hints) {
         let unknown = unknown_hint_partitions(&hint.partitions, used_partition_names);
-        append_warn_for_unknown_partitions(sink, &hint.restored, &unknown);
+        append_warn_for_unknown_partitions(sink, &tidb_hint::restore_2_index_hint(hint_type, hint), &unknown);
     }
 }
 
@@ -255,9 +245,7 @@ fn make_children(
         child.partition_def_idx = Some(index);
         child.physical_table_id = physical_id;
         if let Some(partition_name) = source.partition_definition_names().get(index) {
-            resolve_index_hints_for_partition(ctx, &mut child, partition_name)?;
-            resolve_index_merge_hints_for_partition(&mut child, partition_name);
-            resolve_storage_hints_for_partition(ctx, &mut child, partition_name);
+            resolve_optimize_hint(ctx, &mut child, partition_name)?;
             used_partition_names.insert(tidb_mysql::to_lowercase(partition_name));
         }
         skip_scan_hint_unavailable |= child.skip_scan_hint != source.skip_scan_hint;
@@ -271,7 +259,6 @@ fn make_children(
         }
     }
     warn_for_unknown_index_partitions(ctx, &source, &used_partition_names);
-    warn_for_unknown_index_merge_partitions(ctx, &source, &used_partition_names);
     warn_for_unknown_storage_partitions(ctx, &source, &used_partition_names);
     Ok(match children.len() {
         0 => {
@@ -409,24 +396,23 @@ impl LogicalOptRule for PartitionProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint;
+    use tidb_hint::HintedIndex;
 
     #[test]
     fn index_merge_hints_are_resolved_per_static_partition() {
-        let global = DataSourceIndexMergeHint {
+        let global = HintedIndex {
             index_names: vec!["idx_global".to_owned()],
-            restored: "USE_INDEX_MERGE(`t`, `idx_global`)".to_owned(),
             ..Default::default()
         };
-        let p0 = DataSourceIndexMergeHint {
+        let p0 = HintedIndex {
             index_names: vec!["idx_p0".to_owned()],
             partitions: vec!["p0".to_owned()],
-            restored: "USE_INDEX_MERGE(`t` PARTITION(`p0`), `idx_p0`)".to_owned(),
+            ..Default::default()
         };
-        let p1 = DataSourceIndexMergeHint {
+        let p1 = HintedIndex {
             index_names: vec!["idx_p1".to_owned()],
             partitions: vec!["P1".to_owned()],
-            restored: "USE_INDEX_MERGE(`t` PARTITION(`P1`), `idx_p1`)".to_owned(),
+            ..Default::default()
         };
         let source = DataSource {
             index_merge_hints: vec![global.clone(), p0, p1.clone()],
@@ -436,10 +422,10 @@ mod tests {
         // Go `resolveOptimizeHint` compares `p.String() ==
         // partitionName.String()`: the written names, byte for byte.
         let mut exact = source.clone_shallow();
-        resolve_index_merge_hints_for_partition(&mut exact, "P1");
+        retain_partition_hints(&mut exact.index_merge_hints, "P1");
         assert_eq!(exact.index_merge_hints, vec![global.clone(), p1]);
         let mut folded = source.clone_shallow();
-        resolve_index_merge_hints_for_partition(&mut folded, "p1");
+        retain_partition_hints(&mut folded.index_merge_hints, "p1");
         assert_eq!(folded.index_merge_hints, vec![global]);
         assert_eq!(
             unknown_hint_partitions(

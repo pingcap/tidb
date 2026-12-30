@@ -564,9 +564,9 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
         table: &tidb_infoschema::table_source::SourceTable,
         public_paths: &[tidb_planner_util::path::SharedAccessPath],
         hints: &[tidb_ast::IndexHint],
-        comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
+        table_hints: Option<&mut tidb_hint::PlanHints>,
+        db_name: &str,
         remove_global_indexes: bool,
-        force_no_index_lookup_push_down: bool,
         session: IndexLookupPushDownSession,
         tikv_in_isolation_read: bool,
         isolation_read_engines_value: &str,
@@ -576,9 +576,9 @@ impl tidb_planner_core_operator_logicalop::plan_context::AccessPathResolver for 
             table,
             public_paths,
             hints,
-            comment_hints,
+            table_hints,
+            db_name,
             remove_global_indexes,
-            force_no_index_lookup_push_down,
             session,
             tikv_in_isolation_read,
             isolation_read_engines_value,
@@ -700,23 +700,43 @@ fn check_auto_force_index_look_up_push_down(
     is_own_row_index && check_index_look_up_push_down_supported(table, index, session).is_ok()
 }
 
-/// Applies Go `getPossibleAccessPaths`' table-syntax and already-matched
-/// comment-style index-hint tail to an enumerated public-path list, returning
-/// Go's `available` paths. The warnings Go appends to the statement context
+/// Applies Go `getPossibleAccessPaths`' index-hint tail to an enumerated
+/// public-path list, returning Go's `available` paths: the table-syntax
+/// `hints`, then those of `table_hints` that name `db_name` and the table. The warnings Go appends to the statement context
 /// go to `warnings` as (code, message), in Go's order.
 pub fn apply_table_index_hints(
     table: &tidb_infoschema::table_source::SourceTable,
     public_paths: &[tidb_planner_util::path::SharedAccessPath],
     hints: &[tidb_ast::IndexHint],
-    comment_hints: &[tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint],
+    table_hints: Option<&mut tidb_hint::PlanHints>,
+    db_name: &str,
     remove_global_indexes: bool,
-    force_no_index_lookup_push_down: bool,
     session: IndexLookupPushDownSession,
     tikv_in_isolation_read: bool,
     isolation_read_engines_value: &str,
     warnings: &mut dyn FnMut(u16, String),
 ) -> Result<Vec<tidb_planner_util::path::SharedAccessPath>, tidb_planner_core_base::PlanError> {
     use tidb_ast::{IndexHintType, IndexHintScope};
+
+    let table_name = table.table_name();
+    let (index_hint_list, no_index_lookup_push_down) = match table_hints {
+        Some(hints) => (hints.index_hint_list.as_mut_slice(), hints.no_index_lookup_pushdown.as_mut_slice()),
+        None => (&mut [][..], &mut [][..]),
+    };
+    // Go `forceNoIndexLookUpPushDown`: no other hint and no policy may push
+    // the lookup down.
+    let force_no_index_lookup_push_down = !no_index_lookup_push_down.is_empty() && {
+        let target = tidb_hint::HintedTable {
+            database_name: db_name.to_owned(),
+            table_name: table_name.to_string(),
+            ..tidb_hint::HintedTable::default()
+        };
+        no_index_lookup_push_down
+            .iter_mut()
+            .find(|hint| hint.matches(&target))
+            .map(|hint| hint.matched = true)
+            .is_some()
+    };
 
     // Go hands out pointers into `publicPaths`: a hint's flags land on the
     // shared path, and `available` lists those paths. Here `available` holds
@@ -754,32 +774,18 @@ pub fn apply_table_index_hints(
         }
     }
 
-    let table_hints = hints.iter().filter_map(|hint| {
-        if hint.scope != IndexHintScope::All {
-            return None;
-        }
-        Some((
-            hint.kind,
-            hint.indexes.as_slice(),
-            false,
-            false,
-            false,
-            false,
-        ))
-    });
-    let comment_hints = comment_hints.iter().map(|hint| {
-        (
-            hint.kind,
-            hint.index_names.as_slice(),
-            true,
-            hint.force_keep_order,
-            hint.force_no_keep_order,
-            hint.push_down_lookup,
-        )
-    });
-    for (kind, indexes, comment_style, force_keep_order, force_no_keep_order, push_down_lookup) in
-        table_hints.chain(comment_hints)
-    {
+    let table_syntax = hints
+        .iter()
+        .filter(|hint| hint.scope == IndexHintScope::All)
+        .map(|hint| (hint.kind, hint.indexes.as_slice(), false, false));
+    for hint in index_hint_list.iter_mut().filter(|hint| hint.matches(db_name, &table_name)) {
+        hint.matched = true;
+    }
+    let comment_style = index_hint_list
+        .iter()
+        .filter(|hint| hint.matches(db_name, &table_name))
+        .map(|hint| (hint.kind, hint.index_names.as_slice(), true, hint.should_push_down_index_look_up()));
+    for (kind, indexes, comment_style, push_down_lookup) in table_syntax.chain(comment_style) {
         has_scan_hint = true;
         // Go checks this before the ordinary empty-list handling. With TiKV
         // disabled, `USE INDEX ()` must leave the public TiFlash paths
@@ -831,10 +837,10 @@ pub fn apply_table_index_hints(
             }
             has_use_or_force = true;
             path.forced = true;
-            if force_keep_order {
+            if kind == IndexHintType::Order {
                 path.force_keep_order = true;
             }
-            if force_no_keep_order {
+            if kind == IndexHintType::NoOrder {
                 path.force_no_keep_order = true;
             }
             if push_down_lookup {

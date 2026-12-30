@@ -123,9 +123,10 @@ pub struct IndexHint {
 }
 
 /// Go `ast.IndexHintType`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum IndexHintType {
     /// Go `HintUse`: `USE INDEX` or `USE KEY`.
+    #[default]
     Use,
     /// Go `HintIgnore`: `IGNORE INDEX` or `IGNORE KEY`.
     Ignore,

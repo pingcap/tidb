@@ -597,12 +597,12 @@ mod tests {
 
     #[test]
     fn named_intersection_hint_does_not_make_other_merge_hints_wildcards() {
-        use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint;
+        use tidb_hint::HintedIndex;
 
         let ds = DataSource {
             index_merge_hints: vec![
-                DataSourceIndexMergeHint::default(),
-                DataSourceIndexMergeHint {
+                HintedIndex::default(),
+                HintedIndex {
                     index_names: vec!["idx_a".into()],
                     ..Default::default()
                 },
@@ -622,10 +622,10 @@ mod tests {
     /// is `idx`.
     #[test]
     fn index_merge_hint_names_compare_by_equal_fold() {
-        use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint;
+        use tidb_hint::HintedIndex;
 
         let hinted = |name: &str| DataSource {
-            index_merge_hints: vec![DataSourceIndexMergeHint {
+            index_merge_hints: vec![HintedIndex {
                 index_names: vec![name.into()],
                 ..Default::default()
             }],

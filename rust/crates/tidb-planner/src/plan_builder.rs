@@ -230,7 +230,7 @@ use crate::expression_rewriter::{
     SubQueryCtx,
 };
 use tidb_planner_core_operator_logicalop::data_source::{
-    DataSource, DataSourceIndexHint, DataSourceIndexMergeHint, EXTRA_HANDLE_ID,
+    DataSource, EXTRA_HANDLE_ID,
     PREFER_TIFLASH, PREFER_TIKV,
 };
 use tidb_planner_core_operator_logicalop::limit::LogicalLimit;
@@ -408,44 +408,6 @@ pub struct ProjectionField {
     pub auxiliary_col_in_order_by: bool,
 }
 
-/// One query-block-local Go `IndexMergeHint`, reduced to the fields used by
-/// `PruneIndexesByWhereAndOrder`.
-#[derive(Clone, Debug, Default)]
-struct IndexMergeHint {
-    /// Optional explicitly qualified database name.
-    db_name: Option<String>,
-    /// The table name or alias named by the hint.
-    table_name: String,
-    /// Optional index names; empty means general index-merge preference.
-    index_names: Vec<String>,
-    /// Go `HintedIndex.Partitions`.
-    partitions: Vec<String>,
-    /// Go `Restore2IndexHint(HintIndexMerge, hint)` warning text.
-    restored: String,
-    matched: bool,
-}
-
-#[derive(Clone, Debug)]
-struct IndexHint {
-    db_name: Option<String>,
-    table_name: String,
-    kind: tidb_ast::IndexHintType,
-    index_names: Vec<String>,
-    partitions: Vec<String>,
-    push_down_lookup: bool,
-    force_keep_order: bool,
-    force_no_keep_order: bool,
-    restored: String,
-    matched: bool,
-}
-
-#[derive(Clone, Debug)]
-struct NoIndexLookupPushDownHint {
-    db_name: Option<String>,
-    table_name: String,
-    matched: bool,
-}
-
 /// Whether a finished build reports its hints' warnings: Go does even for a
 /// failed one, but a table that does not exist fails in `Preprocess`, before
 /// the build.
@@ -458,84 +420,7 @@ struct QueryBlockHintFrame {
     hints: RewriterHints,
     join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
     plan_hints: Option<std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_hint::PlanHints>>>,
-    index_merge_hints: Vec<IndexMergeHint>,
-    index_hints: Vec<IndexHint>,
-    no_index_lookup_push_down_hints: Vec<NoIndexLookupPushDownHint>,
     in_straight_join: bool,
-}
-
-fn index_hints_from_plan(
-    plan: &tidb_hint::PlanHints,
-) -> (Vec<IndexHint>, Vec<NoIndexLookupPushDownHint>) {
-    let hints = plan
-        .index_hint_list
-        .iter()
-        .map(|hint| {
-            let (kind, force_keep_order, force_no_keep_order, hint_name) = match hint.kind {
-                tidb_ast::IndexHintType::Use => (
-                    tidb_ast::IndexHintType::Use,
-                    false,
-                    false,
-                    if hint.push_down_lookup {
-                        "INDEX_LOOKUP_PUSHDOWN"
-                    } else {
-                        "USE_INDEX"
-                    },
-                ),
-                tidb_ast::IndexHintType::Ignore => (
-                    tidb_ast::IndexHintType::Ignore,
-                    false,
-                    false,
-                    "IGNORE_INDEX",
-                ),
-                tidb_ast::IndexHintType::Force => {
-                    (tidb_ast::IndexHintType::Force, false, false, "FORCE_INDEX")
-                }
-                tidb_ast::IndexHintType::Order => {
-                    (tidb_ast::IndexHintType::Use, true, false, "ORDER_INDEX")
-                }
-                tidb_ast::IndexHintType::NoOrder => {
-                    (tidb_ast::IndexHintType::Use, false, true, "NO_ORDER_INDEX")
-                }
-            };
-            IndexHint {
-                db_name: Some(hint.database_name.clone()),
-                table_name: hint.table_name.clone(),
-                kind,
-                index_names: hint.index_names.clone(),
-                partitions: hint.partitions.clone(),
-                push_down_lookup: hint.push_down_lookup,
-                force_keep_order,
-                force_no_keep_order,
-                restored: tidb_hint::restore_2_index_hint(hint_name, hint),
-                matched: false,
-            }
-        })
-        .collect();
-    let no_lookup = plan
-        .no_index_lookup_pushdown
-        .iter()
-        .map(|hint| NoIndexLookupPushDownHint {
-            db_name: Some(hint.database_name.clone()),
-            table_name: hint.table_name.clone(),
-            matched: false,
-        })
-        .collect();
-    (hints, no_lookup)
-}
-
-fn index_merge_hints_from_plan(plan: &tidb_hint::PlanHints) -> Vec<IndexMergeHint> {
-    plan.index_merge_hint_list
-        .iter()
-        .map(|hint| IndexMergeHint {
-            db_name: Some(hint.database_name.clone()),
-            table_name: hint.table_name.clone(),
-            index_names: hint.index_names.clone(),
-            partitions: hint.partitions.clone(),
-            restored: tidb_hint::restore_2_index_hint("USE_INDEX_MERGE", hint),
-            matched: false,
-        })
-        .collect()
 }
 
 /// Go `schemaTableKey` (`planbuilder.go`), the recursion guard's key.
@@ -819,12 +704,6 @@ pub struct PlanBuilder<'a, S: TableSource> {
     pub join_hints: std::sync::Arc<tidb_planner_util::misc::JoinHints>,
     /// Canonical Go `PlanHints` for the current query block.
     plan_hints: Option<std::sync::Arc<tidb_goruntime::sync::RwLock<tidb_hint::PlanHints>>>,
-    /// Go `PlanHints.IndexMergeHintList` for the current query block.
-    index_merge_hints: Vec<IndexMergeHint>,
-    /// Go `PlanHints.IndexHintList` for the current query block.
-    index_hints: Vec<IndexHint>,
-    /// Go `PlanHints.NoIndexLookUpPushDown` for the current query block.
-    no_index_lookup_push_down_hints: Vec<NoIndexLookupPushDownHint>,
 
     /// Go `ignoreTruncateErrForViewPredicateFolding`: set while a view body
     /// is built, so folding its constant predicates ignores truncation.
@@ -2035,9 +1914,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             hints: RewriterHints::default(),
             join_hints: std::sync::Arc::new(tidb_planner_util::misc::JoinHints::default()),
             plan_hints: None,
-            index_merge_hints: Vec::new(),
-            index_hints: Vec::new(),
-            no_index_lookup_push_down_hints: Vec::new(),
             ignore_truncate_err_for_view_predicate_folding: false,
             can_expand_ast: false,
             is_create_view: false,
@@ -2330,24 +2206,11 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
             self.ctx.enable_advanced_join_hint(),
             std::sync::Arc::clone(&self.select_block_as_names),
         ));
-        let current_index_merge_hints =
-            index_merge_hints_from_plan(&current_plan_hints.read().unwrap());
-        let (current_index_hints, current_no_lookup_hints) =
-            index_hints_from_plan(&current_plan_hints.read().unwrap());
 
         let frame = QueryBlockHintFrame {
             hints: std::mem::replace(&mut self.hints, current_hints),
             join_hints: std::mem::replace(&mut self.join_hints, current_join_hints),
             plan_hints: self.plan_hints.replace(current_plan_hints),
-            index_merge_hints: std::mem::replace(
-                &mut self.index_merge_hints,
-                current_index_merge_hints,
-            ),
-            index_hints: std::mem::replace(&mut self.index_hints, current_index_hints),
-            no_index_lookup_push_down_hints: std::mem::replace(
-                &mut self.no_index_lookup_push_down_hints,
-                current_no_lookup_hints,
-            ),
             in_straight_join: self.in_straight_join,
         };
         if self
@@ -2363,24 +2226,7 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
 
     fn pop_query_block_hints(&mut self, frame: QueryBlockHintFrame, report: bool) {
         if let Some(plan) = self.plan_hints.as_ref().filter(|_| report) {
-            let mut plan = plan.write().unwrap();
-            for (canonical, applied) in plan.index_hint_list.iter_mut().zip(&self.index_hints) {
-                canonical.matched = applied.matched;
-            }
-            for (canonical, applied) in plan
-                .index_merge_hint_list
-                .iter_mut()
-                .zip(&self.index_merge_hints)
-            {
-                canonical.matched = applied.matched;
-            }
-            for (canonical, applied) in plan
-                .no_index_lookup_pushdown
-                .iter_mut()
-                .zip(&self.no_index_lookup_push_down_hints)
-            {
-                canonical.matched = applied.matched;
-            }
+            let plan = plan.read().unwrap();
             for warning in tidb_hint::collect_unmatched_hint_warnings(&plan) {
                 self.ctx.append_warning(1815, &warning);
             }
@@ -2388,9 +2234,6 @@ impl<'a, S: TableSource> PlanBuilder<'a, S> {
         self.hints = frame.hints;
         self.join_hints = frame.join_hints;
         self.plan_hints = frame.plan_hints;
-        self.index_merge_hints = frame.index_merge_hints;
-        self.index_hints = frame.index_hints;
-        self.no_index_lookup_push_down_hints = frame.no_index_lookup_push_down_hints;
         self.in_straight_join = frame.in_straight_join;
     }
 
@@ -3368,76 +3211,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         }
         let as_name = table_ref.alias.clone();
         let visible_table = as_name.as_deref().map(str::to_owned).unwrap_or_else(|| table.table_name().to_string());
-        let mut force_no_index_lookup_push_down = false;
-        for hint in &mut self.no_index_lookup_push_down_hints {
-            let hint_db = hint
-                .db_name
-                .as_deref()
-                .unwrap_or_else(|| self.source.current_database());
-            if lower_name_matches(&hint.table_name, &visible_table)
-                && (lower_name_matches(hint_db, &db_name) || hint_db == "*")
-            {
-                hint.matched = true;
-                force_no_index_lookup_push_down = true;
-                break;
-            }
-        }
-        let mut index_hints = Vec::new();
-        for hint in &mut self.index_hints {
-            let hint_db = hint
-                .db_name
-                .as_deref()
-                .unwrap_or_else(|| self.source.current_database());
-            if !lower_name_matches(&hint.table_name, &visible_table)
-                || !(lower_name_matches(hint_db, &db_name) || hint_db == "*")
-            {
-                continue;
-            }
-            hint.matched = true;
-            index_hints.push(DataSourceIndexHint {
-                kind: hint.kind,
-                index_names: hint.index_names.clone(),
-                partitions: hint.partitions.clone(),
-                push_down_lookup: hint.push_down_lookup,
-                force_keep_order: hint.force_keep_order,
-                force_no_keep_order: hint.force_no_keep_order,
-                restored: hint.restored.clone(),
-            });
-        }
-        let mut index_merge_hints = Vec::new();
-        // Go `HintedIndex.IndexString` of each matched hint, for the
-        // inapplicable-index warning below.
-        let mut index_merge_hint_strings = Vec::new();
-        for hint in &mut self.index_merge_hints {
-            let hint_db = hint
-                .db_name
-                .as_deref()
-                .unwrap_or_else(|| self.source.current_database());
-            if lower_name_matches(&hint.table_name, &visible_table)
-                && (lower_name_matches(hint_db, &db_name) || hint_db == "*")
-            {
-                hint.matched = true;
-                let mut index_string = format!("{hint_db}.{}", hint.table_name);
-                if !hint.index_names.is_empty() {
-                    index_string.push_str(", ");
-                    index_string.push_str(
-                        &hint
-                            .index_names
-                            .iter()
-                            .map(|name| tidb_mysql::to_lowercase(name))
-                            .collect::<Vec<_>>()
-                            .join(", "),
-                    );
-                }
-                index_merge_hint_strings.push(index_string);
-                index_merge_hints.push(DataSourceIndexMergeHint {
-                    index_names: hint.index_names.clone(),
-                    partitions: hint.partitions.clone(),
-                    restored: hint.restored.clone(),
-                });
-            }
-        }
-
         // The columns and names every read of this table starts from, kept
         // with the loaded table when this source lists exactly its public
         // columns.
@@ -3609,9 +3382,10 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             is_for_update_read: self.is_for_update_read,
             dml_reads_non_public_columns,
             ast_index_hints: table_ref.hints.clone(),
-            index_hints,
-            index_merge_hints,
-            force_no_index_lookup_push_down,
+            index_hints: self
+                .plan_hints
+                .as_ref()
+                .map_or_else(Vec::new, |hints| hints.read().unwrap().index_hint_list.clone()),
             ..DataSource::default()
         };
         // Go `getPossibleAccessPaths` (`:5042`): the ENUMERATION runs here,
@@ -3665,13 +3439,15 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             }
         }
         let ctx = self.ctx;
+        let plan_hints = self.plan_hints.clone();
+        let mut plan_hints = plan_hints.as_ref().map(|hints| hints.write().unwrap());
         let mut paths = crate::access_path::apply_table_index_hints(
             table,
             &public_paths,
             &table_ref.hints,
-            &data_source.index_hints,
+            plan_hints.as_deref_mut(),
+            &data_source.db_name,
             table.is_partitioned() && self.partition_processor_enabled,
-            data_source.force_no_index_lookup_push_down,
             self.ctx.index_lookup_push_down_session(),
             self.isolation_read.tikv,
             &self.isolation_read.value,
@@ -3679,11 +3455,11 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         )?;
         // Go `buildDataSource`: an index merge hint naming an index the
         // hinted paths no longer hold is dropped with a warning.
-        let mut kept_index_merge_hints = Vec::new();
-        for (hint, index_string) in std::mem::take(&mut data_source.index_merge_hints)
-            .into_iter()
-            .zip(index_merge_hint_strings)
-        {
+        for hint in plan_hints.iter_mut().flat_map(|hints| &mut hints.index_merge_hint_list) {
+            if !hint.matches(&data_source.db_name, &visible_table) {
+                continue;
+            }
+            hint.matched = true;
             let invalid = hint
                 .index_names
                 .iter()
@@ -3693,23 +3469,24 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                         Some(index) => lower_name_matches(index.read().name.original(), name),
                     })
                 })
-                .cloned()
+                .map(String::as_str)
                 .collect::<Vec<_>>();
             if invalid.is_empty() {
-                kept_index_merge_hints.push(hint);
+                data_source.index_merge_hints.push(hint.clone());
             } else {
                 self.ctx.append_warning(
                     1815,
                     &format!(
-                        "use_index_merge({index_string}) is inapplicable, check whether the \
-                         indexes ({}) exist, or the indexes are conflicted with \
+                        "use_index_merge({}) is inapplicable, check whether the indexes ({}) \
+                         exist, or the indexes are conflicted with \
                          use_index/ignore_index/force_index hints.",
+                        hint.index_string(),
                         invalid.join(", ")
                     ),
                 );
             }
         }
-        data_source.index_merge_hints = kept_index_merge_hints;
+        drop(plan_hints);
         // "remain tikv access path to generate point get acceess path if
         // existed", Go issue 39543.
         let is_for_update_read_in_explicit_txn = self.is_for_update_read && self.ctx.txn_is_explicit();

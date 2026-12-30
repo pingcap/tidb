@@ -1091,7 +1091,6 @@ fn test_no_index_lookup_pushdown_matches_and_overrides_positive_hint() {
     let LogicalPlan::DataSource(source) = &projection.base.children()[0] else {
         panic!("expected data source");
     };
-    assert!(source.force_no_index_lookup_push_down);
     assert!(source.all_possible_access_paths.iter().all(|path| path.index_lookup_push_down_by == tidb_planner_util::path::IndexLookUpPushDownByType::None));
     assert!(matches!(
         source.all_possible_access_paths.as_slice(),
@@ -1158,16 +1157,16 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
     use tidb_sessionctx::{IndexLookUpPushDownPolicy, IndexLookupPushDownSession};
     use crate::access_path::{apply_table_index_hints, get_possible_access_paths};
     use tidb_planner_util::path::{IndexLookUpPushDownByType};
-    use tidb_planner_core_operator_logicalop::data_source::DataSourceIndexHint;
 
-    let hint = DataSourceIndexHint {
-        kind: tidb_ast::IndexHintType::Use,
-        index_names: vec!["idx_b".to_owned()],
-        partitions: Vec::new(),
-        push_down_lookup: true,
-        force_keep_order: false,
-        force_no_keep_order: false,
-        restored: "INDEX_LOOKUP_PUSHDOWN(t, idx_b)".to_owned(),
+    let hints = tidb_hint::PlanHints {
+        index_hint_list: vec![tidb_hint::HintedIndex {
+            database_name: "test".to_owned(),
+            table_name: "t".to_owned(),
+            index_names: vec!["idx_b".to_owned()],
+            push_down_lookup: true,
+            ..Default::default()
+        }],
+        ..Default::default()
     };
     let resolve = |table: &SourceTable, session| {
         let paths = get_possible_access_paths(table, false, None, None, true, false, &[], false).unwrap();
@@ -1176,8 +1175,8 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
             table,
             &paths,
             &[],
-            std::slice::from_ref(&hint),
-            false,
+            Some(&mut hints.clone()),
+            "test",
             false,
             session,
             true,
@@ -1266,8 +1265,8 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &table,
         &paths,
         &[],
-        &[],
-        false,
+        None,
+        "test",
         false,
         IndexLookupPushDownSession {
             policy: IndexLookUpPushDownPolicy::Force,
@@ -1286,8 +1285,8 @@ fn test_lookup_pushdown_support_gates_and_auto_policy_match_go() {
         &table,
         &paths,
         &[],
-        &[],
-        false,
+        None,
+        "test",
         false,
         IndexLookupPushDownSession {
             policy: IndexLookUpPushDownPolicy::AffinityForce,
@@ -1684,7 +1683,7 @@ fn use_index_merge_keeps_its_partition_scope() {
             assert_eq!(source.index_merge_hints[0].index_names, ["idx_b"]);
             assert_eq!(source.index_merge_hints[0].partitions, ["p1"]);
             assert_eq!(
-                source.index_merge_hints[0].restored,
+                tidb_hint::restore_2_index_hint("use_index_merge", &source.index_merge_hints[0]),
                 "/*+ USE_INDEX_MERGE(x PARTITION(p1) idx_b) */"
             );
         }

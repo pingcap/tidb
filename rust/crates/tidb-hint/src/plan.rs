@@ -145,7 +145,7 @@ impl HintedTable {
 }
 
 /// Go `HintedIndex`.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct HintedIndex {
     /// Database name.
     pub database_name: String,

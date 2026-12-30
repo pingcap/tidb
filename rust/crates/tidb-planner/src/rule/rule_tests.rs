@@ -2056,18 +2056,15 @@ pub(crate) fn push_down_topn(
 mod partition_index_hints {
     use tidb_model::TableInfoHolder;
     use tidb_planner_util::path::AccessPath;
-    use tidb_planner_core_operator_logicalop::data_source::{DataSource, DataSourceIndexHint};
+    use tidb_planner_core_operator_logicalop::data_source::DataSource;
 
     #[test]
     fn ordinary_index_hints_are_resolved_per_static_partition() {
-        let hinted = |name: &str, partitions: &[&str]| DataSourceIndexHint {
-            kind: tidb_ast::IndexHintType::Use,
+        let hinted = |name: &str, partitions: &[&str]| tidb_hint::HintedIndex {
+            table_name: "t".to_owned(),
             index_names: vec![name.to_owned()],
             partitions: partitions.iter().map(|name| (*name).to_owned()).collect(),
-            push_down_lookup: false,
-            force_keep_order: false,
-            force_no_keep_order: false,
-            restored: format!("/*+ USE_INDEX(t, {name}) */"),
+            ..Default::default()
         };
         let mut source = { let mut fixture = DataSource {
             table_info: Some(tidb_model::GoShared::new(tidb_model::TableInfo { indices: tidb_model::GoSharedPointerSlice::from_handles((vec![
@@ -2107,9 +2104,9 @@ mod partition_index_hints {
 
         // `PARTITION(P1)` applies to the partition written `P1` only.
         let mut folded = source.clone_shallow();
-        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut folded, "p1").expect("paths resolve");
+        tidb_planner_core_rule::rule_partition_processor::resolve_optimize_hint(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut folded, "p1").expect("paths resolve");
         assert_eq!(folded.index_hints.len(), 1);
-        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "P1").expect("paths resolve");
+        tidb_planner_core_rule::rule_partition_processor::resolve_optimize_hint(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "P1").expect("paths resolve");
         assert_eq!(
             source.all_possible_access_paths,
             vec![
@@ -2147,7 +2144,7 @@ mod partition_index_hints {
             tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into(),
         ];
 
-        tidb_planner_core_rule::rule_partition_processor::resolve_index_hints_for_partition(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "p0").expect("paths resolve");
+        tidb_planner_core_rule::rule_partition_processor::resolve_optimize_hint(&crate::rule::rule_tests::test_context(&tidb_planner_core_base::PlanIdAllocator::new()), &mut source, "p0").expect("paths resolve");
         assert_eq!(
             source.all_possible_access_paths,
             vec![tidb_planner_util::path::AccessPath::index_path(source.table_indices()[0].clone()).into()]

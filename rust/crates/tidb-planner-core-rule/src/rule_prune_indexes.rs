@@ -537,7 +537,7 @@ mod tests {
     #[test]
     fn a_named_index_merge_path_survives_without_a_score() {
         let mut source = source();
-        source.index_merge_hints = vec![tidb_planner_core_operator_logicalop::data_source::DataSourceIndexMergeHint {
+        source.index_merge_hints = vec![tidb_hint::HintedIndex {
             index_names: vec!["IDX_B".to_owned()],
             ..Default::default()
         }];

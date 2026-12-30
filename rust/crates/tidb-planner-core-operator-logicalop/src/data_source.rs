@@ -67,38 +67,6 @@ pub use tidb_model::column::EXTRA_HANDLE_ID;
 /// Go `DataSource.Columns`' element: the table's shared `*model.ColumnInfo`.
 pub type DataSourceColumn = tidb_model::GoShared<tidb_model::ColumnInfo>;
 
-/// Go `h.HintedIndex` fields consumed by partition processing and index-merge
-/// path pruning.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct DataSourceIndexMergeHint {
-    /// Go `IndexHint.IndexNames`.
-    pub index_names: Vec<String>,
-    /// Go `HintedIndex.Partitions`.
-    pub partitions: Vec<String>,
-    /// Go `Restore2IndexHint(HintIndexMerge, hint)`, used in warnings.
-    pub restored: String,
-}
-
-/// Go `h.HintedIndex` fields used by ordinary path resolution and static
-/// partition processing.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct DataSourceIndexHint {
-    /// Go `IndexHint.HintType`.
-    pub kind: tidb_ast::IndexHintType,
-    /// Go `IndexHint.IndexNames`.
-    pub index_names: Vec<String>,
-    /// Go `HintedIndex.Partitions`.
-    pub partitions: Vec<String>,
-    /// Go `HintedIndex.PushDownLookUp`.
-    pub push_down_lookup: bool,
-    /// Whether the hint is `ORDER_INDEX`.
-    pub force_keep_order: bool,
-    /// Whether the hint is `NO_ORDER_INDEX`.
-    pub force_no_keep_order: bool,
-    /// Go `Restore2IndexHint(HintedIndex.HintTypeString(), hint)`.
-    pub restored: String,
-}
-
 /// One entry of Go's `PossibleAccessPaths` after derivation. Go's list holds
 /// pointers: an ordinary path is the same object `AllPossibleAccessPaths`
 /// holds, an index-merge path one only this list holds.
@@ -238,8 +206,9 @@ pub struct DataSource {
     pub public_enumerated_paths: Vec<tidb_planner_util::path::SharedAccessPath>,
     /// Go `AstIndexHints`: table-syntax hints, which apply to every child.
     pub ast_index_hints: Vec<tidb_ast::IndexHint>,
-    /// Go `IndexHints`: comment-style hints matched to this DataSource.
-    pub index_hints: Vec<DataSourceIndexHint>,
+    /// Go `IndexHints`: the query block's whole `PlanHints.IndexHintList`,
+    /// other tables' hints included.
+    pub index_hints: Vec<tidb_hint::HintedIndex>,
     /// The latest schema's public index ids, for a connected `FOR UPDATE`
     /// read when the domain schema changed: Go's `GetLatestIndexInfo` answer
     /// in `BuildKeyInfo` and `ExtractFD`.
@@ -283,12 +252,9 @@ pub struct DataSource {
     pub asked_column_group: Vec<Vec<Column>>,
     /// Go `InterestingColumns`.
     pub interesting_columns: Vec<Column>,
-    /// Go `forceNoIndexLookUpPushDown`, set by a matching
-    /// `NO_INDEX_LOOKUP_PUSHDOWN` hint before paths are enumerated.
-    pub force_no_index_lookup_push_down: bool,
     /// Go `IndexMergeHints`. An empty `index_names` list is a general
     /// `USE_INDEX_MERGE(table)` hint; `partitions` scopes it per static child.
-    pub index_merge_hints: Vec<DataSourceIndexMergeHint>,
+    pub index_merge_hints: Vec<tidb_hint::HintedIndex>,
     /// Go `SkipScanHint`: the lowercase index name of the bound `SKIP_SCAN`
     /// hint, or empty.
     pub skip_scan_hint: String,
@@ -1624,7 +1590,6 @@ impl DataSource {
             access_path_min_selectivity: self.access_path_min_selectivity,
             asked_column_group: self.asked_column_group.clone(),
             interesting_columns: self.interesting_columns.clone(),
-            force_no_index_lookup_push_down: self.force_no_index_lookup_push_down,
             index_merge_hints: self.index_merge_hints.clone(),
             skip_scan_hint: self.skip_scan_hint.clone(),
             no_skip_scan: self.no_skip_scan,
