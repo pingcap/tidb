@@ -15,9 +15,14 @@
 package join
 
 import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/executor/internal/exec"
 	"github.com/pingcap/tidb/pkg/executor/internal/testutil"
 	"github.com/pingcap/tidb/pkg/executor/internal/util"
 	"github.com/pingcap/tidb/pkg/expression"
@@ -483,4 +488,235 @@ func TestHashJoinV2HashStateAcrossRepeatedOpen(t *testing.T) {
 	joinedRows, found = ctx.GetSessionVars().StmtCtx.RuntimeStatsColl.GetRootJoinedRows(hashJoinExec.ID())
 	require.True(t, found)
 	require.Equal(t, int64(18), joinedRows)
+}
+
+func prepareCorruptedRestorePartitions(t *testing.T, e *HashJoinV2Exec, tmpDir, prefix string) {
+	t.Helper()
+	e.spillHelper.init()
+	payload := []byte(strings.Repeat("x", 1024))
+	newPartition := func(corrupt bool) *restorePartition {
+		buildDisks := make([]*chunk.DataInDiskByChunks, e.Concurrency)
+		probeDisks := make([]*chunk.DataInDiskByChunks, e.Concurrency)
+		filePrefix := prefix
+		if corrupt {
+			filePrefix = prefix + "_corrupt_"
+		} else {
+			filePrefix = prefix + "_extra_"
+		}
+		for i := range int(e.Concurrency) {
+			bd := chunk.NewDataInDiskByChunks(e.spillHelper.buildSpillChkFieldTypes, filePrefix)
+			bd.GetDiskTracker().AttachTo(e.diskTracker)
+			buildDisks[i] = bd
+
+			pd := chunk.NewDataInDiskByChunks(e.spillHelper.probeSpillFieldTypes, filePrefix)
+			pd.GetDiskTracker().AttachTo(e.diskTracker)
+			probeDisks[i] = pd
+		}
+		if corrupt {
+			chk := chunk.NewChunkWithCapacity(e.spillHelper.buildSpillChkFieldTypes, 32)
+			for rowIdx := range 32 {
+				chk.AppendUint64(0, uint64(rowIdx))
+				chk.AppendBytes(1, []byte{1})
+				chk.AppendBytes(2, payload)
+			}
+			require.NoError(t, buildDisks[0].Add(chk))
+
+			entries, err := os.ReadDir(tmpDir)
+			require.NoError(t, err)
+			truncated := 0
+			for _, entry := range entries {
+				if strings.HasPrefix(entry.Name(), filePrefix) {
+					require.NoError(t, os.Truncate(filepath.Join(tmpDir, entry.Name()), 0))
+					truncated++
+				}
+			}
+			require.Equal(t, 1, truncated)
+		}
+		return &restorePartition{
+			buildSideChunks: buildDisks,
+			probeSideChunks: probeDisks,
+			round:           1,
+		}
+	}
+
+	// Push an extra untouched partition underneath the corrupted top partition to
+	// verify Close() cleans up remaining stacked partitions after a restore error.
+	e.spillHelper.stack.push(newPartition(false))
+	e.spillHelper.stack.push(newPartition(true))
+}
+
+func TestHashJoinV2RestoreBuildError(t *testing.T) {
+	defer config.RestoreFunc()()
+	tmpDir := t.TempDir()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TempStoragePath = tmpDir
+	})
+	testFuncName := util.GetFunctionName()
+
+	intType := types.NewFieldType(mysql.TypeLonglong)
+	intType.AddFlag(mysql.NotNullFlag)
+	joinKey := &expression.Column{Index: 0, RetType: intType}
+	colSchema := expression.NewSchema(&expression.Column{Index: 0, RetType: intType})
+	joinSchema := expression.NewSchema(
+		&expression.Column{Index: 0, RetType: intType},
+		&expression.Column{Index: 1, RetType: intType},
+	)
+
+	newSource := func(ctx *mock.Context, rows int) *testutil.MockDataSource {
+		return testutil.BuildMockDataSource(testutil.MockDataSourceParameters{
+			Ctx:        ctx,
+			DataSchema: colSchema,
+			Rows:       rows,
+			GenDataFunc: func(row int, _ *types.FieldType) any {
+				return int64(row)
+			},
+		})
+	}
+
+	joinTypes := []struct {
+		name     string
+		joinType base.JoinType
+	}{
+		{name: "InnerJoin", joinType: base.InnerJoin},
+		{name: "LeftOuterJoin", joinType: base.LeftOuterJoin},
+	}
+	modes := []struct {
+		name       string
+		round0Rows int
+	}{
+		{name: "AllSpilledRound0", round0Rows: 0},
+		{name: "PartialSpilledRound0", round0Rows: 5},
+	}
+
+	caseIdx := 0
+	for _, jt := range joinTypes {
+		for _, mode := range modes {
+			caseIdx++
+			t.Run(jt.name+"_"+mode.name, func(t *testing.T) {
+				ctx := mock.NewContext()
+				ctx.GetSessionVars().InitChunkSize = 4
+				ctx.GetSessionVars().MaxChunkSize = 4
+
+				leftDS := newSource(ctx, mode.round0Rows)
+				rightDS := newSource(ctx, mode.round0Rows)
+				leftDS.PrepareChunks()
+				rightDS.PrepareChunks()
+
+				prefix := testFuncName + "_" + jt.name + "_" + mode.name
+				e := buildHashJoinV2Exec(&hashJoinInfo{
+					ctx:                   ctx,
+					schema:                joinSchema,
+					planID:                caseIdx,
+					leftExec:              leftDS,
+					rightExec:             rightDS,
+					joinType:              jt.joinType,
+					rightAsBuildSide:      true,
+					buildKeys:             []*expression.Column{joinKey},
+					probeKeys:             []*expression.Column{joinKey},
+					lUsed:                 []int{0},
+					rUsed:                 []int{0},
+					fileNamePrefixForTest: prefix,
+				})
+
+				runCtx := context.Background()
+				require.NoError(t, e.Open(runCtx))
+				closed := false
+				defer func() {
+					if !closed {
+						_ = e.Close()
+					}
+				}()
+				prepareCorruptedRestorePartitions(t, e, tmpDir, prefix)
+				if mode.round0Rows == 0 {
+					e.spillHelper.spillTriggered = true
+				}
+
+				chk := exec.NewFirstChunk(e)
+				round0Produced := 0
+				var gotErr error
+				for {
+					gotErr = exec.Next(runCtx, e, chk)
+					if gotErr != nil || chk.NumRows() == 0 {
+						break
+					}
+					round0Produced += chk.NumRows()
+				}
+
+				require.Error(t, gotErr)
+				require.True(t, e.inRestore)
+				require.Equal(t, mode.round0Rows, round0Produced)
+				closed = true
+				require.NoError(t, e.Close())
+				require.Equal(t, int64(0), e.diskTracker.BytesConsumed())
+			})
+		}
+	}
+	util.CheckNoLeakFiles(t, testFuncName)
+}
+
+func TestHashJoinV2RestoreBuildErrorOnEarlyClose(t *testing.T) {
+	defer config.RestoreFunc()()
+	tmpDir := t.TempDir()
+	config.UpdateGlobal(func(conf *config.Config) {
+		conf.TempStoragePath = tmpDir
+	})
+	testFuncName := util.GetFunctionName()
+
+	intType := types.NewFieldType(mysql.TypeLonglong)
+	intType.AddFlag(mysql.NotNullFlag)
+	joinKey := &expression.Column{Index: 0, RetType: intType}
+	colSchema := expression.NewSchema(&expression.Column{Index: 0, RetType: intType})
+	joinSchema := expression.NewSchema(
+		&expression.Column{Index: 0, RetType: intType},
+		&expression.Column{Index: 1, RetType: intType},
+	)
+
+	for iter := range 10 {
+		ctx := mock.NewContext()
+		ctx.GetSessionVars().InitChunkSize = 2
+		ctx.GetSessionVars().MaxChunkSize = 2
+
+		newSource := func() *testutil.MockDataSource {
+			return testutil.BuildMockDataSource(testutil.MockDataSourceParameters{
+				Ctx:        ctx,
+				DataSchema: colSchema,
+				Rows:       6,
+				GenDataFunc: func(row int, _ *types.FieldType) any {
+					return int64(row)
+				},
+			})
+		}
+		leftDS := newSource()
+		rightDS := newSource()
+		leftDS.PrepareChunks()
+		rightDS.PrepareChunks()
+
+		prefix := testFuncName
+		e := buildHashJoinV2Exec(&hashJoinInfo{
+			ctx:                   ctx,
+			schema:                joinSchema,
+			planID:                100 + iter,
+			leftExec:              leftDS,
+			rightExec:             rightDS,
+			joinType:              base.InnerJoin,
+			rightAsBuildSide:      true,
+			buildKeys:             []*expression.Column{joinKey},
+			probeKeys:             []*expression.Column{joinKey},
+			lUsed:                 []int{0},
+			rUsed:                 []int{0},
+			fileNamePrefixForTest: prefix,
+		})
+
+		runCtx := context.Background()
+		require.NoError(t, e.Open(runCtx))
+		prepareCorruptedRestorePartitions(t, e, tmpDir, prefix)
+
+		chk := exec.NewFirstChunk(e)
+		require.NoError(t, exec.Next(runCtx, e, chk))
+		require.Positive(t, chk.NumRows())
+		// Simulate an upstream Limit closing the executor before draining restore results.
+		require.NoError(t, e.Close())
+		require.Equal(t, int64(0), e.diskTracker.BytesConsumed())
+	}
+	util.CheckNoLeakFiles(t, testFuncName)
 }
