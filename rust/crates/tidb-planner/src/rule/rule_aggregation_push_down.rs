@@ -451,8 +451,7 @@ fn split_partial_agg(
         split.partial.agg_funcs,
         split.partial.group_by_items,
     );
-    pushed.prefer_agg_type = agg.prefer_agg_type;
-    pushed.prefer_agg_to_cop = agg.prefer_agg_to_cop;
+    pushed.copy_agg_hints(agg);
     pushed.base.base.set_schema(Some(split.partial.schema));
     Some(pushed)
 }
@@ -476,8 +475,7 @@ fn push_agg_cross_union(
         agg.base.base.query_block_offset(),
     );
     let mut new_agg = LogicalAggregation::new(base, Vec::new(), Vec::new());
-    new_agg.prefer_agg_type = agg.prefer_agg_type;
-    new_agg.prefer_agg_to_cop = agg.prefer_agg_to_cop;
+    new_agg.copy_agg_hints(agg);
     new_agg.base.base.set_schema(Some(
         agg.base
             .base

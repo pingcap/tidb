@@ -2102,11 +2102,7 @@ fn test_cast_const_as_decimal_field_type() {
 
     for kind in [TimeType::Timestamp, TimeType::DateTime] {
         for (fsp, flen, decimal) in [(0, 14, 0), (3, 17, 3), (6, 20, 6)] {
-            let mut source = FieldType::new(match kind {
-                TimeType::Timestamp => C::Timestamp,
-                TimeType::DateTime => C::Datetime,
-                TimeType::Date => unreachable!(),
-            });
+            let mut source = FieldType::new(kind.into());
             source.set_decimal(fsp);
             let time = Time::from_date_checked(2020, 10, 10, 10, 10, 10, 110, kind, 0)
                 .expect("Go source temporal fixture");

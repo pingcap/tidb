@@ -60,6 +60,16 @@ impl From<crate::FieldTypeCode> for TimeType {
     }
 }
 
+impl From<TimeType> for crate::FieldTypeCode {
+    fn from(kind: TimeType) -> Self {
+        match kind {
+            TimeType::Date => Self::Date,
+            TimeType::DateTime => Self::Datetime,
+            TimeType::Timestamp => Self::Timestamp,
+        }
+    }
+}
+
 /// TiDB date/datetime/timestamp value.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Time {

@@ -349,12 +349,6 @@ impl<S: PdClient> TikvTxn<S> {
     /// Sets Go's assertion level at transaction activation, before SQL staging.
     pub fn set_assertion_level(&mut self, level: tidb_proto::KvrpcAssertionLevel) {
         self.set_statement_assertion_level(level);
-        use tikv_client::proto::kvrpcpb::AssertionLevel;
-        let level = match level {
-            tidb_proto::KvrpcAssertionLevel::Off => AssertionLevel::Off,
-            tidb_proto::KvrpcAssertionLevel::Fast => AssertionLevel::Fast,
-            tidb_proto::KvrpcAssertionLevel::Strict => AssertionLevel::Strict,
-        };
         self.kv_txn
             .inner_mut()
             .set_assertion_level(level);

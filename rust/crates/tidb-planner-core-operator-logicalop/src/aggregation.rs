@@ -151,6 +151,13 @@ impl LogicalAggregation {
             .any(|func| !func.order_by_items.is_empty())
     }
 
+    /// Go's `PreferAggType` and `PreferAggToCop`, as the query block's hints
+    /// (`b.TableHints()`) ask for them.
+    pub fn set_hints(&mut self, hints: &tidb_hint::PlanHints) {
+        self.prefer_agg_type = hints.prefer_agg_type;
+        self.prefer_agg_to_cop = hints.prefer_agg_to_cop;
+    }
+
     /// Go `CopyAggHints(agg)` (`logical_aggregation.go:484`).
     pub fn copy_agg_hints(&mut self, other: &Self) {
         self.prefer_agg_type = other.prefer_agg_type;

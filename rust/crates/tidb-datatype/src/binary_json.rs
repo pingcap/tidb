@@ -1541,13 +1541,8 @@ impl BinaryJSON {
 
     /// Embeds a MySQL date, datetime, or timestamp.
     pub fn from_time(value: Time) -> Self {
-        let type_code = match value.kind() {
-            TimeType::Date => JSON_TYPE_CODE_DATE,
-            TimeType::DateTime => JSON_TYPE_CODE_DATETIME,
-            TimeType::Timestamp => JSON_TYPE_CODE_TIMESTAMP,
-        };
         Self {
-            type_code,
+            type_code: time_type_code(value.kind()),
             value: Bytes::from(value.core_time().raw().to_le_bytes().to_vec()),
             layout: OnceLock::new(),
         }
@@ -3570,17 +3565,22 @@ fn append_sized_typed_value(
         }
         Time(value) => {
             output.extend_from_slice(&value.core_time().raw().to_le_bytes());
-            Ok(match value.kind() {
-                TimeType::Date => JSON_TYPE_CODE_DATE,
-                TimeType::DateTime => JSON_TYPE_CODE_DATETIME,
-                TimeType::Timestamp => JSON_TYPE_CODE_TIMESTAMP,
-            })
+            Ok(time_type_code(value.kind()))
         }
         Duration(value) => {
             output.extend_from_slice(&value.nanoseconds().to_le_bytes());
             output.extend_from_slice(&(value.fsp() as u32).to_le_bytes());
             Ok(JSON_TYPE_CODE_DURATION)
         }
+    }
+}
+
+/// The type code a date, datetime or timestamp is embedded with.
+fn time_type_code(kind: TimeType) -> u8 {
+    match kind {
+        TimeType::Date => JSON_TYPE_CODE_DATE,
+        TimeType::DateTime => JSON_TYPE_CODE_DATETIME,
+        TimeType::Timestamp => JSON_TYPE_CODE_TIMESTAMP,
     }
 }
 

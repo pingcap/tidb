@@ -651,8 +651,7 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
             cte.contain_recursive_forbidden_operator.set(true);
         }
         let mut agg = build_distinct_for_schema(self.env.plan_ids, child, output, names, keys);
-        agg.prefer_agg_type = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
+        agg.set_hints(&self.env.table_hints.plan_hints.read().unwrap());
         LogicalPlan::Aggregation(Box::new(agg))
     }
 
@@ -1116,28 +1115,13 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     ) -> Result<LogicalPlan, RewriteError> {
         let func_name = if use_min { "min" } else { "max" };
         let func_max_or_min = self.new_agg_func(func_name, vec![rexpr.clone()], false)?;
-        let col_max_or_min = self.env.new_plan_column(func_max_or_min.ret_type().clone());
-        // Go `colMaxOrMin.SetCoercibility(rexpr.Coercibility())`.
-        col_max_or_min
-            .collation
-            .set_coercibility(tidb_expr::collation_derive::coercibility_of(rexpr));
-
-        let base = self.env.base(LogicalAggregation::TYPE);
-        let mut agg = LogicalAggregation::new(base, vec![func_max_or_min], Vec::new());
-        agg.prefer_agg_type = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
+        let (plan4_agg, columns) = self.build_subquery_agg(rexpr, vec![func_max_or_min], np);
+        let [col_max_or_min] = columns.try_into().expect("a column for each function");
         let cond = self.new_function_internal(
             cmp_func,
             tiny(),
-            vec![lexpr.clone(), Expression::Column(col_max_or_min.clone())],
+            vec![lexpr.clone(), Expression::Column(col_max_or_min)],
         )?;
-        let mut plan4_agg = LogicalPlan::Aggregation(Box::new(agg));
-        plan4_agg.set_children(vec![np]);
-        set_own_schema(
-            &mut plan4_agg,
-            Schema::new(vec![col_max_or_min]),
-            vec![FieldName::default()],
-        );
         self.build_quantifier_plan(
             outer,
             plan4_agg,
@@ -1353,6 +1337,22 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
         )
     }
 
+    /// The aggregation of `funcs` over the subquery `np`, and their columns.
+    /// The first is the max or min that is compared, which keeps the
+    /// collation of the subquery's operand (Go
+    /// `colMaxOrMin.SetCoercibility(rexpr.Coercibility())`).
+    fn build_subquery_agg(&self, rexpr: &Expression, funcs: Vec<AggFuncDesc>, np: LogicalPlan) -> (LogicalPlan, Vec<Column>) {
+        let columns: Vec<_> = funcs.iter().map(|func| self.env.new_plan_column(func.ret_type().clone())).collect();
+        columns[0].collation.set_coercibility(tidb_expr::collation_derive::coercibility_of(rexpr));
+        let mut agg = LogicalAggregation::new(self.env.base(LogicalAggregation::TYPE), funcs, Vec::new());
+        agg.set_hints(&self.env.table_hints.plan_hints.read().unwrap());
+        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
+        plan.set_children(vec![np]);
+        let names = vec![FieldName::default(); columns.len()];
+        set_own_schema(&mut plan, Schema::new(columns.clone()), names);
+        (plan, columns)
+    }
+
     /// The `max(rexpr), count(distinct rexpr)` aggregation both `!= ANY` and
     /// `= ALL` build over the inner plan.
     fn build_max_and_distinct_count_agg(
@@ -1362,24 +1362,8 @@ impl<'a, C: Columns> ExpressionRewriter<'a, C> {
     ) -> Result<(LogicalPlan, Column, Column), RewriteError> {
         let max_func = self.new_agg_func("max", vec![rexpr.clone()], false)?;
         let count_func = self.new_agg_func("count", vec![rexpr.clone()], true)?;
-        let max_col = self.env.new_plan_column(max_func.ret_type().clone());
-        // Go `maxResultCol.SetCoercibility(rexpr.Coercibility())`: the
-        // comparison against MAX keeps the subquery operand's collation.
-        max_col
-            .collation
-            .set_coercibility(tidb_expr::collation_derive::coercibility_of(rexpr));
-        let count_col = self.env.new_plan_column(count_func.ret_type().clone());
-        let base = self.env.base(LogicalAggregation::TYPE);
-        let mut agg = LogicalAggregation::new(base, vec![max_func, count_func], Vec::new());
-        agg.prefer_agg_type = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_type;
-        agg.prefer_agg_to_cop = self.env.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
-        let mut plan = LogicalPlan::Aggregation(Box::new(agg));
-        plan.set_children(vec![np]);
-        set_own_schema(
-            &mut plan,
-            Schema::new(vec![max_col.clone(), count_col.clone()]),
-            vec![FieldName::default(), FieldName::default()],
-        );
+        let (plan, columns) = self.build_subquery_agg(rexpr, vec![max_func, count_func], np);
+        let [max_col, count_col] = columns.try_into().expect("a column for each function");
         Ok((plan, max_col, count_col))
     }
 

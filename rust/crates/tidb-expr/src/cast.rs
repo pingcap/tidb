@@ -1933,11 +1933,7 @@ fn cast_json_as_time(
             cast_duration_as_time(&duration, ctx, kind, fsp, false)
         }
         _ => {
-            let label = match kind {
-                tidb_datatype::TimeType::Date => "date",
-                tidb_datatype::TimeType::DateTime => "datetime",
-                tidb_datatype::TimeType::Timestamp => "timestamp",
-            };
+            let label = tidb_datatype::type_str(kind.into());
             crate::expression_errors::handle_truncate(
                 ctx,
                 &tidb_datatype::types_errors::truncated_wrong_value_text(label, value),

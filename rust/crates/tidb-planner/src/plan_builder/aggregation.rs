@@ -1206,8 +1206,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
             descriptors,
             group_by_items,
         );
-        aggregation.prefer_agg_type = self.table_hints.plan_hints.read().unwrap().prefer_agg_type;
-        aggregation.prefer_agg_to_cop = self.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
+        aggregation.set_hints(&self.table_hints.plan_hints.read().unwrap());
         aggregation.base.set_children(vec![plan]);
         aggregation
             .base
@@ -1232,8 +1231,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         let names = child.output_names_shared().cloned();
         let keys = output.columns[..length.min(output.len())].to_vec();
         let mut aggregation = build_distinct_for_schema(self.plan_ids, child, output, names, keys);
-        aggregation.prefer_agg_type = self.table_hints.plan_hints.read().unwrap().prefer_agg_type;
-        aggregation.prefer_agg_to_cop = self.table_hints.plan_hints.read().unwrap().prefer_agg_to_cop;
+        aggregation.set_hints(&self.table_hints.plan_hints.read().unwrap());
         LogicalPlan::Aggregation(Box::new(aggregation))
     }
 }

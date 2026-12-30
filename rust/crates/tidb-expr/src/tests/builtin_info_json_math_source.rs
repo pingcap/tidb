@@ -80,11 +80,7 @@ fn const_arg(datum: Datum) -> Expression {
         Datum::String(_) | Datum::Bytes(_) => text_ft(),
         Datum::Decimal(_) => FieldType::new(FieldTypeCode::NewDecimal),
         Datum::Duration(_) => FieldType::new(FieldTypeCode::Duration),
-        Datum::Time(time) => match time.kind() {
-            TimeType::Date => FieldType::new(FieldTypeCode::Date),
-            TimeType::DateTime => FieldType::new(FieldTypeCode::Datetime),
-            TimeType::Timestamp => FieldType::new(FieldTypeCode::Timestamp),
-        },
+        Datum::Time(time) => FieldType::new(time.kind().into()),
         Datum::Json(_) => FieldType::new(FieldTypeCode::Json),
         other => panic!("no test mapping for {other:?}"),
     };
