@@ -162,19 +162,6 @@ fn key_of_index_values<'a>(
     .map_err(|error| KvTableError::Encode(format!("{error:?}")))
 }
 
-/// One index entry `ADMIN CHECK` reads back.
-pub struct IndexEntryForCheck {
-    /// The entry's key.
-    pub key: Vec<u8>,
-    /// The entry's value.
-    pub value: Vec<u8>,
-    /// The row the entry points to.
-    pub handle: TableHandle,
-    /// The physical table the entry's row is stored under: the partition a
-    /// local entry's key names, or the one a global entry's value records.
-    pub physical_id: i64,
-}
-
 /// Go `tables.BuildRowcodecColInfoForIndexColumns`: each key part's column at
 /// `GetIdxChangingFieldType`.
 pub fn build_rowcodec_col_info_for_index_columns(
@@ -356,11 +343,23 @@ impl TableCommon {
         store: &dyn TableStorage,
         index_id: i64,
     ) -> Result<Vec<(Vec<u8>, TableHandle)>, KvTableError> {
-        Ok(self
-            .index_entry_records_for_check(store, index_id)?
-            .into_iter()
-            .map(|entry| (entry.key, entry.handle))
-            .collect())
+        let index = self.index_by_id(index_id)?.clone();
+        let common = !self.common_handle_offsets().is_empty();
+        let mut entries = Vec::new();
+        for physical_id in self.index_physical_ids(&index) {
+            let (low, high) = crate::tables::index_key_bounds(physical_id, index_id);
+            let mut iterator = store
+                .iter(Some(&Key::from_bytes(low)), Some(&Key::from_bytes(high)))
+                .map_err(KvTableError::from)?;
+            while iterator.valid() {
+                let key = iterator.key().as_bytes().to_vec();
+                let handle = index_entry_handle(&index, &key, iterator.value(), common)?;
+                entries.push((key, handle));
+                iterator.next().map_err(KvTableError::from)?;
+            }
+            iterator.close();
+        }
+        Ok(entries)
     }
 
     /// The index `index_id` names.
@@ -378,46 +377,6 @@ impl TableCommon {
         } else {
             self.record_physical_ids()
         }
-    }
-
-    /// Every entry of index `index_id`, as `ADMIN CHECK` reads them.
-    pub fn index_entry_records_for_check(
-        &mut self,
-        store: &dyn TableStorage,
-        index_id: i64,
-    ) -> Result<Vec<IndexEntryForCheck>, KvTableError> {
-        let index = self.index_by_id(index_id)?.clone();
-        let common = !self.common_handle_offsets().is_empty();
-        let mut entries = Vec::new();
-        let physical_ids = self.index_physical_ids(&index);
-        for physical_id in physical_ids {
-            let (low, high) = crate::tables::index_key_bounds(physical_id, index_id);
-            let mut iterator = store
-                .iter(Some(&Key::from_bytes(low)), Some(&Key::from_bytes(high)))
-                .map_err(KvTableError::from)?;
-            while iterator.valid() {
-                let key = iterator.key().as_bytes().to_vec();
-                let value = iterator.value().to_vec();
-                let handle = index_entry_handle(&index, &key, &value, common)?;
-                let row_physical_id = if index.read().global {
-                    tidb_tablecodec::decode_index_handle(&key, &value, index.column_offsets.len())
-                        .map_err(|e| KvTableError::Decode(format!("{e:?}")))?
-                        .partition_id()
-                        .unwrap_or(physical_id)
-                } else {
-                    physical_id
-                };
-                entries.push(IndexEntryForCheck {
-                    key,
-                    value,
-                    handle,
-                    physical_id: row_physical_id,
-                });
-                iterator.next().map_err(KvTableError::from)?;
-            }
-            iterator.close();
-        }
-        Ok(entries)
     }
 
     /// Go `index.Exist(ec, loc, txn, indexedValues, h)`: every entry key the

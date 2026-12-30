@@ -58,12 +58,8 @@
 //!   only one `NewStmtRecord` can produce) and `backoff_types` / `auth_users`
 //!   render as `{}` when empty (Go's non-nil case, which is the only one
 //!   `NewStmtRecord` can produce).
-//! - [`marshal_stmt_record`] / [`marshal_evicted_stmt_record`] /
-//!   [`marshal_stmt_record_with_evicted`] and [`EvictedStmtRecord`] are carved
-//!   out of Go `v2/logger.go`, which is NOT otherwise ported here: `record.go`'s
-//!   own upstream test drives them, so they land beside the record they
-//!   marshal. They are SEED evidence for `logger.go`; that file's
-//!   `stmtLogEncoder` and its zap/lumberjack sink are absent.
+//! - [`marshal_stmt_record`] and [`marshal_evicted_stmt_record`] come from Go
+//!   `v2/logger.go`, whose storage is in [`crate::v2::stmtsummary`].
 //! - `config.GetGlobalConfig().GetKeyspaceObservabilityStmtLogFields()` is the
 //!   real `tidb_config::config_tree::get_global_config`.
 //! - `execdetails.LoadTiKVExecDetails` is already applied: v1's
@@ -1028,17 +1024,6 @@ pub fn max_sql_length() -> u32 {
 }
 
 /* Go `v2/logger.go`'s marshalling carve-out — see this file's module header. */
-
-/// Go `evictedStmtRecord`: embeds `*StmtRecord` and adds an `"evicted"` JSON
-/// tag. Keeping the embedded pointer means the JSON field order matches
-/// `StmtRecord` and parsers tolerant of the extra field work unchanged.
-#[derive(Clone, Copy, Debug)]
-pub struct EvictedStmtRecord<'a> {
-    /// Go's embedded `*StmtRecord`.
-    pub record: &'a StmtRecord,
-    /// Go `Evicted`.
-    pub evicted: bool,
-}
 
 /// Go `marshalStmtRecord`.
 ///

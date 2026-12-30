@@ -68,7 +68,6 @@ use tidb_goruntime::sync::{RwLock, RwLockReadGuard};
 use tidb_proto::{KvrpcLockInfo, KvrpcCheckTxnStatusRequest, KvrpcPessimisticLockRequest, KvrpcPrewriteRequest, KvrpcScanRequest, KvrpcMutation, KvrpcOp, KvrpcTxnAction};
 
 use tidb_unistore_lockstore::MemStore;
-use tidb_unistore_mvcc::db_writer::WriteBatch as _;
 use crate::kv_handler::convert_to_key_error;
 use crate::write::{DbWriter, WriteBatch};
 use tidb_unistore_mvcc::{decode_lock, encode_extra_txn_status_key, DbUserMeta, Lock, LockHdr};

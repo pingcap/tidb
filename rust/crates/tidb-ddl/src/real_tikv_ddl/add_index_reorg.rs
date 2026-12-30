@@ -34,7 +34,7 @@ use super::*;
 use crate::cluster_ddl::add_index::{
     AddIndexReorg, ReorgHandle, ReorgOutcome, ReorgResult, ReorgStageRequest,
 };
-use tidb_meta::element::{COLUMN_ELEMENT_KEY, INDEX_ELEMENT_KEY};
+use tidb_meta::element::{Element, COLUMN_ELEMENT_KEY, INDEX_ELEMENT_KEY};
 use tidb_tablecodec::table_key::TEMP_INDEX_PREFIX;
 use super::backfilling::{hex_field, write_physical_table_record, BackfillExecutor, BatchStep, TableRecordOutcome};
 
@@ -402,8 +402,7 @@ where
         let mut end = temp_index_seek_key(first_physical, last_index);
         end.push(255);
         ReorgHandle {
-            element_id: first_index,
-            element_type: INDEX_ELEMENT_KEY.to_vec(),
+            element: Element { id: first_index, type_key: INDEX_ELEMENT_KEY.to_vec() },
             start_key: temp_index_seek_key(first_physical, first_index),
             end_key: end,
             physical_id: first_physical,
@@ -438,8 +437,7 @@ where
         }
         let (start_key, end_key) = first_range.unwrap_or_default();
         ReorgHandle {
-            element_id: first_index,
-            element_type: element_type.to_vec(),
+            element: Element { id: first_index, type_key: element_type.to_vec() },
             start_key,
             end_key,
             physical_id: first_physical,
@@ -472,8 +470,8 @@ fn log_initialized_handle(reorg: &AddIndexReorg, handle: &ReorgHandle) {
         Some(phase @ (PartitionReorgPhase::AddingIndexes | PartitionReorgPhase::UntouchedGlobalIndexes)) => {
             let mut fields = vec![
                 id("jobID", reorg.job_id),
-                tidb_log::Field::string("elementType", String::from_utf8_lossy(&handle.element_type)),
-                id("elementID", handle.element_id),
+                tidb_log::Field::string("elementType", String::from_utf8_lossy(&handle.element.type_key)),
+                id("elementID", handle.element.id),
             ];
             if phase == PartitionReorgPhase::AddingIndexes {
                 fields.push(id("partitionTableId", handle.physical_id));
@@ -525,8 +523,8 @@ fn reorg_info_string(reorg: &AddIndexReorg, handle: &ReorgHandle) -> String {
         tidb_ddl_ingest::env::LIT_INITIALIZED.load(Ordering::Acquire) && reorg.metric.is_fast_reorg;
     format!(
         "CurrElementType:{},CurrElementID:{},StartKey:{},EndKey:{},First:false,PhysicalTableID:{},Ingest mode:{is_enabled}",
-        String::from_utf8_lossy(&handle.element_type),
-        handle.element_id,
+        String::from_utf8_lossy(&handle.element.type_key),
+        handle.element.id,
         hex::encode(&handle.start_key),
         hex::encode(&handle.end_key),
         handle.physical_id,
@@ -561,10 +559,9 @@ fn log_next_partition(reorg: &AddIndexReorg, next: &ReorgHandle, error: Option<t
     } else {
         ["partitionTableID", "startKey", "endKey"]
     };
-    let element = format!("ID:{},TypeKey:{}", next.element_id, String::from_utf8_lossy(&next.element_type));
     let mut fields = vec![
         tidb_log::Field::new("jobID", tidb_log::Value::I64(reorg.job_id)),
-        tidb_log::Field::string("element", element),
+        tidb_log::Field::string("element", next.element.to_string()),
         tidb_log::Field::new(names[0], tidb_log::Value::I64(next.physical_id)),
         hex_field(names[1], &next.start_key),
         hex_field(names[2], &next.end_key),
@@ -1151,7 +1148,8 @@ impl<S: StoreClient> LocalReorg<'_, S> {
         for physical_id in reorg.physical_ids.iter().copied().skip(first) {
             let resuming = physical_id == reorg.physical_ids[first];
             let handle = if resuming {
-                ReorgHandle { physical_id, element_type: self.element_type(), ..handle.clone() }
+                let element = Element { id: handle.element.id, type_key: self.element_type() };
+                ReorgHandle { physical_id, element, ..handle.clone() }
             } else {
                 match self.update_reorg_info(handle, physical_id)? {
                     Ok(handle) => handle,
@@ -1195,13 +1193,12 @@ impl<S: StoreClient> LocalReorg<'_, S> {
             Ok(range) => range,
             Err(error) => return Ok(Err(sql_failure(&error, self.total.load(Ordering::SeqCst)))),
         };
+        let first_merged = if self.reorg.merging { self.reorg.index_ids.first() } else { None };
         let handle = ReorgHandle {
-            element_id: if self.reorg.merging {
-                self.reorg.index_ids.first().copied().unwrap_or(previous.element_id)
-            } else {
-                previous.element_id
+            element: Element {
+                id: *first_merged.unwrap_or(&previous.element.id),
+                type_key: self.element_type(),
             },
-            element_type: self.element_type(),
             start_key,
             end_key,
             physical_id,
@@ -1246,12 +1243,12 @@ impl<S: StoreClient> LocalReorg<'_, S> {
             return self.write_physical_range(None, handle);
         }
         let index_ids = &self.reorg.index_ids;
-        let first = index_ids.iter().position(|id| *id == handle.element_id).unwrap_or(0);
+        let first = index_ids.iter().position(|id| *id == handle.element.id).unwrap_or(0);
         for (offset, index_id) in index_ids[first..].iter().enumerate() {
             let (start, end_key) = temp_index_range(handle.physical_id, *index_id);
             let start_key = if offset == 0 { handle.start_key.clone().max(start) } else { start };
             let range = ReorgHandle {
-                element_id: *index_id,
+                element: Element { id: *index_id, type_key: handle.element.type_key.clone() },
                 start_key,
                 end_key,
                 ..handle.clone()

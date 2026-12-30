@@ -48,8 +48,8 @@ pub fn init_ddl_reorg_handle(
     let ins = format!(
         "insert into mysql.tidb_ddl_reorg(job_id, ele_id, ele_type, start_key, end_key, physical_id, reorg_meta) values ({}, {}, {}, {}, {}, {}, {})",
         job_id,
-        handle.element_id,
-        wrap_key_2_string(&handle.element_type),
+        handle.element.id,
+        wrap_key_2_string(&handle.element.type_key),
         wrap_key_2_string(&handle.start_key),
         wrap_key_2_string(&handle.end_key),
         handle.physical_id,
@@ -89,8 +89,8 @@ pub fn update_reorg_meta(
     // Go `updateDDLReorgHandle`.
     let sql = format!(
         "update mysql.tidb_ddl_reorg set ele_id = {}, ele_type = {}, start_key = {}, end_key = {}, physical_id = {} where job_id = {}",
-        handle.element_id,
-        wrap_key_2_string(&handle.element_type),
+        handle.element.id,
+        wrap_key_2_string(&handle.element.type_key),
         wrap_key_2_string(&handle.start_key),
         wrap_key_2_string(&handle.end_key),
         handle.physical_id,

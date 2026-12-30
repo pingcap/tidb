@@ -33,8 +33,3 @@ pub trait Equals {
     /// Returns whether `other` has the same concrete type and value.
     fn equals(&self, other: &dyn Any) -> bool;
 }
-
-/// Combined hash/equality contract used by memo objects.
-pub trait HashEquals: Hash64 + Equals {}
-
-impl<T> HashEquals for T where T: Hash64 + Equals {}

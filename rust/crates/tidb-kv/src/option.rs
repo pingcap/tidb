@@ -14,15 +14,6 @@
 
 //! Complete option-key and replica-read contracts from `pkg/kv/option.go`.
 
-/// Mem-buffer entry and total-size limits.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct TxnSizeLimits {
-    /// Maximum one-entry size.
-    pub entry: u64,
-    /// Maximum total transaction size.
-    pub total: u64,
-}
-
 /// Replica selection for KV reads.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ReplicaReadType(u8);

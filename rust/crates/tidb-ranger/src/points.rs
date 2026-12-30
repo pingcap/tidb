@@ -27,17 +27,6 @@ use tidb_charset::Collation;
 
 use super::types::Ranges;
 
-/// Go `RangeType`.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum RangeType {
-    /// Go `IntRangeType`.
-    Int,
-    /// Go `ColumnRangeType`.
-    Column,
-    /// Go `IndexRangeType`.
-    Index,
-}
-
 /// Go `point`: one end of an interval.
 #[derive(Clone, Debug, Default)]
 pub struct Point {

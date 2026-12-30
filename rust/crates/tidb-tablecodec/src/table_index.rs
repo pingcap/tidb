@@ -1345,26 +1345,6 @@ impl PartialEq for TempIndexValueElem {
 
 impl Eq for TempIndexValueElem {}
 
-/// Temporary-index operation history.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TempIndexValue {
-    /// Operations in write order.
-    pub elements: Vec<TempIndexValueElem>,
-}
-
-impl TempIndexValue {
-    /// Reports whether the history has no operations.
-    pub fn is_empty(&self) -> bool {
-        self.elements.is_empty()
-    }
-
-    /// Returns the latest operation.
-    pub fn current(&self) -> Option<&TempIndexValueElem> {
-        self.elements.last()
-    }
-
-}
-
 impl<B: AsRef<[u8]>> TempIndexValueElem<B> {
     /// Encodes one history element and appends it to `output`.
     pub fn encode(&self, output: &mut Vec<u8>) -> Result<(), TableIndexError> {

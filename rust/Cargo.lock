@@ -11719,14 +11719,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tidb-nocopy"
-version = "0.0.0"
-dependencies = [
- "tidb-dev-unify",
- "tidb-jemalloc",
-]
-
-[[package]]
 name = "tidb-objstore"
 version = "0.0.0"
 dependencies = [
@@ -13458,26 +13450,6 @@ dependencies = [
  "tidb-traceevent",
  "tidb-tracing",
  "tidb-unistore",
-]
-
-[[package]]
-name = "tidb-ranger-context"
-version = "0.0.0"
-dependencies = [
- "tidb-cgroup",
- "tidb-config-kerneltype",
- "tidb-context",
- "tidb-datatype",
- "tidb-dev-unify",
- "tidb-errctx",
- "tidb-failpoint",
- "tidb-goruntime",
- "tidb-intest",
- "tidb-jemalloc",
- "tidb-logutil",
- "tidb-memory",
- "tidb-sqlkiller",
- "tidb-tracing",
 ]
 
 [[package]]

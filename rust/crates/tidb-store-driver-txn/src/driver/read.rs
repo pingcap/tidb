@@ -23,7 +23,7 @@
 use std::collections::HashMap;
 use std::marker::PhantomData;
 
-use crate::batch_getter::{batch_get_from_layers, BatchBufferGetter};
+use crate::batch_getter::{BatchBufferGetter, BufferBatchGetter};
 use crate::union_iter::UnionIter;
 use tidb_kv::{
     BatchGetError, BatchGetOptions, BatchGetter, GetOptions, Getter, Key, KvIterator,
@@ -344,13 +344,12 @@ where
             snapshot: &mut self.snapshot,
             interceptor: &mut self.interceptor,
         };
-        batch_get_from_layers(
-            &mut self.buffer,
-            None::<&mut NoMiddleCache<<B as Getter>::Error>>,
-            &mut snapshot,
-            keys,
-            options,
-        )
+        BufferBatchGetter {
+            buffer: &mut self.buffer,
+            middle_cache: None::<&mut NoMiddleCache<<B as Getter>::Error>>,
+            snapshot: &mut snapshot,
+        }
+        .batch_get(keys, options)
     }
 
     /// Stores one uncommitted value.

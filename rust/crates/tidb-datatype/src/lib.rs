@@ -58,7 +58,6 @@ mod mysql_time;
 mod numeric_helper;
 mod overflow;
 mod session_time_zone;
-mod source_string;
 mod str_to_date;
 mod time_parse;
 mod truncate;
@@ -214,7 +213,6 @@ pub use overflow::{
     sub_int_with_uint, sub_uint64, sub_uint_with_int, OverflowError,
 };
 pub use session_time_zone::{SessionTimeZone, SessionTimeZoneOffset};
-pub use source_string::{HackedStr, PlainStr, SourceString};
 pub use str_to_date::{get_format_type, is_go_punctuation};
 pub use time_parse::{
     adjust_year, extract_datetime_num, extract_duration_num, extract_duration_value, is_clock_unit,

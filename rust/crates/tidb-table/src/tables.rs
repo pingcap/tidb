@@ -88,7 +88,6 @@ use tidb_expr::expression::Expression;
 
 pub use index_entries::gen_index_key;
 pub use index_entries::index_entry_handle;
-pub use index_entries::IndexEntryForCheck;
 pub use index_entries::IndexExistence;
 use tidb_hack::GoToLower;
 use tidb_tablecodec::encode_table_row;

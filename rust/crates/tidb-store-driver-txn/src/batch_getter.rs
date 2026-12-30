@@ -44,34 +44,23 @@ pub trait BatchBufferGetter {
     }
 }
 
-/// Merges reads from a transaction buffer, optional middle cache, and snapshot.
-pub struct BufferBatchGetter<B, M, S> {
-    buffer: B,
-    middle_cache: Option<M>,
-    snapshot: S,
+/// Go `BufferBatchGetter`: merges reads from a transaction buffer, optional
+/// middle cache, and snapshot, which their transaction owns.
+pub struct BufferBatchGetter<'a, B, M, S> {
+    /// Go `buffer`.
+    pub buffer: &'a mut B,
+    /// Go `middle`.
+    pub middle_cache: Option<&'a mut M>,
+    /// Go `snapshot`.
+    pub snapshot: &'a mut S,
 }
 
-#[allow(clippy::len_without_is_empty)]
-impl<B, M, S> BufferBatchGetter<B, M, S>
+impl<B, M, S> BufferBatchGetter<'_, B, M, S>
 where
     B: BatchBufferGetter,
     M: Getter<Error = B::Error>,
     S: BatchGetter<Error = B::Error>,
 {
-    /// Creates the source three-layer batch getter.
-    pub fn new(buffer: B, middle_cache: Option<M>, snapshot: S) -> Self {
-        Self {
-            buffer,
-            middle_cache,
-            snapshot,
-        }
-    }
-
-    /// Returns the transaction buffer length through the source adapter.
-    pub fn len(&self) -> usize {
-        self.buffer.len()
-    }
-
     /// Merges a batch with buffer > middle-cache > snapshot precedence.
     ///
     /// Empty values found in the transaction buffer are deletion tombstones:
@@ -81,71 +70,43 @@ where
         keys: &[Key],
         options: BatchGetOptions,
     ) -> Result<HashMap<Key, ValueEntry>, B::Error> {
-        batch_get_from_layers(
-            &mut self.buffer,
-            self.middle_cache.as_mut(),
-            &mut self.snapshot,
-            keys,
-            options,
-        )
-    }
-}
-
-/// Executes the canonical buffer > middle cache > snapshot merge over borrowed
-/// layers.
-///
-/// [`BufferBatchGetter`] owns its layers for the standalone source contract.
-/// The transaction driver already owns those same layers, so this borrowed
-/// entry point lets that real consumer execute one implementation instead of
-/// copying the merge algorithm or wrapping it in a second authority.
-pub(crate) fn batch_get_from_layers<B, M, S>(
-    buffer: &mut B,
-    mut middle_cache: Option<&mut M>,
-    snapshot: &mut S,
-    keys: &[Key],
-    options: BatchGetOptions,
-) -> Result<HashMap<Key, ValueEntry>, B::Error>
-where
-    B: BatchBufferGetter,
-    M: Getter<Error = B::Error>,
-    S: BatchGetter<Error = B::Error>,
-{
-    let mut buffer_values = buffer.batch_get(keys, options)?;
-    if let Some(middle_cache) = middle_cache.as_mut() {
-        for key in keys {
-            if buffer_values.contains_key(key) {
-                continue;
-            }
-            match middle_cache.get(key, options.into()) {
-                Ok(value) => {
-                    buffer_values.insert(key.clone(), value);
+        let mut buffer_values = self.buffer.batch_get(keys, options)?;
+        if let Some(middle_cache) = self.middle_cache.as_mut() {
+            for key in keys {
+                if buffer_values.contains_key(key) {
+                    continue;
                 }
-                Err(error) if error.is_not_found() => {}
-                Err(error) => return Err(error),
+                match middle_cache.get(key, options.into()) {
+                    Ok(value) => {
+                        buffer_values.insert(key.clone(), value);
+                    }
+                    Err(error) if error.is_not_found() => {}
+                    Err(error) => return Err(error),
+                }
             }
         }
-    }
 
-    // This is client-go BufferBatchGetter's second merge stage. Keep it
-    // separate from middle-cache population so empty middle-cache values have
-    // exactly the same tombstone behavior as empty buffer values.
-    if buffer_values.is_empty() {
-        return snapshot.batch_get(keys, options);
-    }
-    let mut snapshot_keys = Vec::with_capacity(keys.len().saturating_sub(buffer_values.len()));
-    for key in keys {
-        match buffer_values.get(key).map(|value| value.value.is_empty()) {
-            None => snapshot_keys.push(key.clone()),
-            Some(true) => {
-                buffer_values.remove(key);
-            }
-            Some(false) => {}
+        // This is client-go BufferBatchGetter's second merge stage. Keep it
+        // separate from middle-cache population so empty middle-cache values have
+        // exactly the same tombstone behavior as empty buffer values.
+        if buffer_values.is_empty() {
+            return self.snapshot.batch_get(keys, options);
         }
-    }
+        let mut snapshot_keys = Vec::with_capacity(keys.len().saturating_sub(buffer_values.len()));
+        for key in keys {
+            match buffer_values.get(key).map(|value| value.value.is_empty()) {
+                None => snapshot_keys.push(key.clone()),
+                Some(true) => {
+                    buffer_values.remove(key);
+                }
+                Some(false) => {}
+            }
+        }
 
-    let snapshot_values = snapshot.batch_get(&snapshot_keys, options)?;
-    for (key, value) in snapshot_values {
-        buffer_values.insert(key, value);
+        let snapshot_values = self.snapshot.batch_get(&snapshot_keys, options)?;
+        for (key, value) in snapshot_values {
+            buffer_values.insert(key, value);
+        }
+        Ok(buffer_values)
     }
-    Ok(buffer_values)
 }

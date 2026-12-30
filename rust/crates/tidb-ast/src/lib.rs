@@ -403,30 +403,6 @@ pub use user::{
 pub use util::{back_quote, push_name_path, redact_url, INVALID_URL_PLACEHOLDER, REDACTED_VALUE};
 pub use visitor::{any_expr, any_node, Visitable, Visitor, VisitorRef};
 
-/// Parser payload for an optional `BINARY` modifier.
-///
-/// This is the direct Rust representation of Go `ast.OptBinary`. It remains a
-/// plain value rather than an AST node because Go uses it only while reducing
-/// field-type grammar productions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OptBinary {
-    /// Whether the `BINARY` modifier was present.
-    pub is_binary: bool,
-    /// The associated charset name, or an empty string when unspecified.
-    pub charset: String,
-}
-
-/// Element type selected by the vector-type grammar.
-///
-/// Go intentionally stores the lexer byte directly and validates that it is
-/// FLOAT or DOUBLE in the parser. Keeping `u8` preserves its zero value and
-/// avoids inventing an AST state that the source type cannot represent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VectorElementType {
-    /// Source token byte; only FLOAT and DOUBLE are accepted by the parser.
-    pub tp: u8,
-}
-
 /// A parsed statement. Each family uses [`NodeBox`] so Go's shared AST-node
 /// source metadata travels with the already heap-owned payload.
 #[derive(Debug, Clone, PartialEq)]

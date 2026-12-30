@@ -22,7 +22,7 @@ use tidb_codec::SerializeMode;
 use tidb_datatype::{FieldType, FieldTypeCode, FieldTypeFlags, RuntimeCollator};
 use tidb_serialization::{FLOAT64_LEN, UINT64_LEN};
 
-use crate::join_row_table::{SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR, USED_FLAG_MASK};
+use crate::join_row_table::{SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR};
 
 /// Physical key representation selected for a join table.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -121,14 +121,6 @@ impl JoinTableMeta {
     pub fn is_column_null(&self, row: &[u8], column_index: usize) -> bool {
         let bit = column_index + self.col_offset_in_null_map;
         row[SIZE_OF_NEXT_PTR + bit / 8] & (1_u8 << (7 - bit % 8)) != 0
-    }
-
-    /// Go `isCurrentRowUsed`.
-    #[must_use]
-    pub fn is_current_row_used(&self, row: &[u8]) -> bool {
-        let mut bytes = [0_u8; 4];
-        bytes.copy_from_slice(&row[SIZE_OF_NEXT_PTR..SIZE_OF_NEXT_PTR + 4]);
-        u32::from_ne_bytes(bytes) & USED_FLAG_MASK != 0
     }
 }
 

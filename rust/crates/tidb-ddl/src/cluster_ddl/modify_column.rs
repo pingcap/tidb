@@ -3157,9 +3157,9 @@ fn do_modify_column_type_with_data(
                     if active.job.snapshot_version != 0 && changing_indexes.len() == 1 {
                         // The current index worker builds all changing indexes together, so
                         // only a single index can resume from a legacy index checkpoint.
-                        if add_index::find_ddl_reorg_handle(txn, active)?.is_some_and(|element| {
-                            element.element_type == tidb_meta::element::INDEX_ELEMENT_KEY
-                                && element.element_id == changing_indexes[0].read().id
+                        if add_index::find_ddl_reorg_handle(txn, active)?.is_some_and(|handle| {
+                            handle.element.type_key == tidb_meta::element::INDEX_ELEMENT_KEY
+                                && handle.element.id == changing_indexes[0].read().id
                         }) {
                             stage = tidb_model::reorg::ReorgStage::MODIFY_COLUMN_RECREATE_INDEX;
                         }

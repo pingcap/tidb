@@ -3962,8 +3962,10 @@ mod schema_sync_tests {
                 &se,
                 job.id,
                 &crate::cluster_ddl::add_index::ReorgHandle {
-                    element_id: 1,
-                    element_type: b"_idx_".to_vec(),
+                    element: tidb_meta::element::Element {
+                        id: 1,
+                        type_key: tidb_meta::element::INDEX_ELEMENT_KEY.to_vec(),
+                    },
                     start_key: Vec::new(),
                     end_key: Vec::new(),
                     physical_id: 701,

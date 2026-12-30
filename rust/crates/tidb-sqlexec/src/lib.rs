@@ -252,17 +252,6 @@ pub trait SqlExecutor: Send + Sync {
     ) -> Result<Option<Box<dyn RecordSet>>>;
 }
 
-/// Go `SQLParser`.
-pub trait SqlParser {
-    /// Go `ParseSQL`.
-    fn parse_sql(
-        &self,
-        context: &dyn ExecutionContext,
-        sql: &str,
-        parameters: &[tidb_parser::ParseParam],
-    ) -> Result<(Vec<Stmt>, Vec<SqlExecError>)>;
-}
-
 /// The session-variable capability passed to Go `Statement.IsReadOnly`.
 pub trait SessionVariables: Any {}
 

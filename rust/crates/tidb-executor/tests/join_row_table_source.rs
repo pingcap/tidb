@@ -168,7 +168,6 @@ fn row_layout_reads_null_map_and_key_bytes() {
 
     assert_eq!(meta.get_serialized_key_length(&row), 3);
     assert_eq!(meta.get_key_bytes(&row), b"key");
-    assert!(meta.is_current_row_used(&row));
     assert!(!meta.is_column_null(&row, 0));
     assert!(meta.is_column_null(&row, 1));
     assert_eq!(&row[meta.advance_to_row_data(&row)..][..8], 7_i64.to_le_bytes());

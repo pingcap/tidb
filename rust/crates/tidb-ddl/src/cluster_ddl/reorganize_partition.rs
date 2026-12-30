@@ -1025,7 +1025,7 @@ fn do_partition_reorg_work(
     let run = run_reorg_job(snapshot, active, outcome, |active, stage| {
         // The handle names the phase it is in.
         let phase = match &stage {
-            ReorgStageRequest::Run(handle) if handle.element_type != COLUMN_ELEMENT_KEY => {
+            ReorgStageRequest::Run(handle) if handle.element.type_key != COLUMN_ELEMENT_KEY => {
                 if phase_scope(info, PartitionReorgPhase::AddingIndexes).0.contains(&handle.physical_id) {
                     PartitionReorgPhase::AddingIndexes
                 } else {

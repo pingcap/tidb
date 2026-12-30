@@ -14,11 +14,8 @@
 
 //! Shared hash/equality surface from Go `pkg/planner/cascades/base`.
 //!
-//! `base_traits` owns Hash64/Equals/HashEquals; `hash_equaler` owns the hasher
-//! and nil markers. Their source-backed tests below remain active. The unused
-//! task/scheduler/stack adapters were retired; those Go interfaces and their
-//! shared lifecycle remain integration obligations. This module is not a
-//! complete-package parity claim.
+//! `base_traits` owns `Hash64` and `Equals`, whose union is Go's `HashEquals`;
+//! `hash_equaler` owns the hasher and nil markers.
 
 // Every test binary runs on jemalloc, as the server binary does.
 #[cfg(test)]

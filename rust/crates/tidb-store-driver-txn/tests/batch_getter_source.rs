@@ -127,8 +127,7 @@ fn test_buffer_batch_getter_source_table_and_commit_ts() {
     buffer.delete("b");
 
     let keys = [key("a"), key("b"), key("c"), key("d")];
-    let mut getter = BufferBatchGetter::new(buffer, Some(middle), snapshot);
-    assert_eq!(getter.len(), 2);
+    let mut getter = BufferBatchGetter { buffer: &mut buffer, middle_cache: Some(&mut middle), snapshot: &mut snapshot };
     let result = getter.batch_get(&keys, BatchGetOptions::default()).unwrap();
     assert_eq!(result.len(), 3);
     assert_eq!(result[&key("a")], ValueEntry::new(b"a2".as_slice(), 0));
@@ -161,9 +160,9 @@ fn middle_cache_tombstone_suppresses_snapshot() {
     snapshot.set("c", "snapshot");
     let mut middle = MockStore::new(2000);
     middle.delete("c");
-    let buffer = MockStore::new(3000);
+    let mut buffer = MockStore::new(3000);
 
-    let mut getter = BufferBatchGetter::new(buffer, Some(middle), snapshot);
+    let mut getter = BufferBatchGetter { buffer: &mut buffer, middle_cache: Some(&mut middle), snapshot: &mut snapshot };
     let result = getter
         .batch_get(&[key("c")], BatchGetOptions::default())
         .unwrap();

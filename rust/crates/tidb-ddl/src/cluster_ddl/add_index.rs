@@ -23,6 +23,7 @@
 //! transactions, and the next plan reads its [`ReorgOutcome`] -- Go's
 //! `reorgCtx.doneCh` -- from the job's in-memory schema state.
 
+use tidb_meta::element::Element;
 use super::executor_alter::{Executor, ExecutorResult};
 use super::table::{job_args, update_version_and_table_info, update_version_and_table_info_with_check};
 use super::*;
@@ -178,10 +179,8 @@ pub enum ReorgStageRequest {
 /// One `mysql.tidb_ddl_reorg` row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReorgHandle {
-    /// `ele_id`.
-    pub element_id: i64,
-    /// `ele_type`.
-    pub element_type: Vec<u8>,
+    /// `ele_id` and `ele_type`.
+    pub element: Element,
     /// `start_key`.
     pub start_key: Vec<u8>,
     /// `end_key`.
@@ -2393,8 +2392,7 @@ pub(super) fn find_ddl_reorg_handle(
         .map_err(DdlPlanError::from_mysql_error)?
         .first()
         .map(|row| ReorgHandle {
-            element_id: row[0].get_int64(),
-            element_type: row[1].go_bytes().to_vec(),
+            element: Element { id: row[0].get_int64(), type_key: row[1].go_bytes().to_vec() },
             start_key: row[2].go_bytes().to_vec(),
             end_key: adjust_end_key_across_version(&active.job, row[3].go_bytes().to_vec()),
             physical_id: row[4].get_int64(),

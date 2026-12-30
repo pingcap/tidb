@@ -23,7 +23,7 @@ use tidb_jemalloc as _;
 
 use std::any::Any;
 
-use tidb_planner_cascades_base::{Equals, Hash64, HashEquals};
+use tidb_planner_cascades_base::{Equals, Hash64};
 use tidb_planner_cascades_base::{new_hash_equaler, Hasher};
 
 struct TmpStr {
@@ -80,8 +80,6 @@ impl Equals for StructB {
     }
 }
 
-fn assert_hash_equals<T: HashEquals>(_: &T) {}
-
 #[test]
 fn hash64_preserves_field_framing_from_source_string_test() {
     let first = TmpStr {
@@ -115,8 +113,6 @@ fn different_concrete_types_can_hash_equally_but_not_compare_equal() {
     second.hash64(&mut second_hasher);
     assert_eq!(first_hasher.sum64(), second_hasher.sum64());
     assert!(!first.equals(&second));
-    assert_hash_equals(&first);
-    assert_hash_equals(&second);
 }
 
 #[test]

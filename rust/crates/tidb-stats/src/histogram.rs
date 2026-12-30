@@ -273,19 +273,6 @@ pub struct Histogram {
     pub allocation: HistogramAllocation,
 }
 
-/// A TopN value reintroduced while partition histograms are merged.
-///
-/// This is the output boundary of Go `topNMetaToDatum`: column values are
-/// decoded, while index values remain encoded key bytes inside a `Datum`.
-/// Tablecodec framing itself remains outside this crate.
-#[derive(Debug, Clone, PartialEq)]
-pub struct TopNMergeEntry {
-    /// Value compared with histogram bounds.
-    pub value: Datum,
-    /// Number of rows represented by this value.
-    pub count: u64,
-}
-
 /// Failure from source-shaped histogram merging.
 #[derive(Debug, Clone, PartialEq)]
 pub enum HistogramMergeError {
@@ -680,45 +667,17 @@ impl Histogram {
         bucket.repeat = repeat;
     }
 
-    /// Removes sorted decoded TopN values from the histogram, Go
-    /// `RemoveVals` at the post-tablecodec boundary.
-    pub fn remove_values(
-        &mut self,
-        values: &[TopNMergeEntry],
-        collation: Collation,
-    ) -> Result<(), DatumValueError> {
-        self.remove_sorted_values(
-            values,
-            |bound, entry| bound.compare(&entry.value, collation),
-            |entry| entry.count,
-        )
-    }
-
-    /// Removes the already sorted, encoded index TopN keys from the buckets.
-    pub(crate) fn remove_index_topn(
-        &mut self,
-        values: &[TopNEntry],
-    ) -> Result<(), DatumValueError> {
-        self.remove_sorted_values(
-            values,
-            |bound, entry| match bound {
-                Datum::Bytes(bytes) => Ok(bytes.cmp(&entry.encoded)),
-                _ => bound.compare(&Datum::Bytes(entry.encoded.clone()), Collation::Binary),
-            },
-            |entry| entry.count,
-        )
-    }
-
-    fn remove_sorted_values<T>(
-        &mut self,
-        values: &[T],
-        compare: impl Fn(&Datum, &T) -> Result<Ordering, DatumValueError>,
-        count: impl Fn(&T) -> u64,
-    ) -> Result<(), DatumValueError> {
+    /// Go `RemoveVals`: removes the already sorted, encoded TopN values from
+    /// the buckets.
+    pub fn remove_vals(&mut self, val_cnt_pairs: &[TopNEntry]) -> Result<(), DatumValueError> {
+        let compare = |bound: &Datum, entry: &TopNEntry| match bound {
+            Datum::Bytes(bytes) => Ok(bytes.as_slice().cmp(&entry.encoded)),
+            _ => bound.compare(&Datum::Bytes(entry.encoded.clone()), Collation::Binary),
+        };
         let mut total_sub_count = 0_i64;
         let mut value_index = 0_usize;
         for bucket in &mut self.buckets {
-            while let Some(value) = values.get(value_index) {
+            while let Some(value) = val_cnt_pairs.get(value_index) {
                 if compare(&bucket.lower_bound, value)? == Ordering::Greater {
                     value_index += 1;
                     continue;
@@ -727,7 +686,7 @@ impl Histogram {
                 if upper_order == Ordering::Less {
                     break;
                 }
-                total_sub_count = total_sub_count.wrapping_add(count(value) as i64);
+                total_sub_count = total_sub_count.wrapping_add(value.count as i64);
                 if bucket.ndv > 0 {
                     bucket.ndv -= 1;
                 }

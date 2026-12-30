@@ -17,44 +17,8 @@
 //! [`crate::kv_storage`].
 
 use std::fmt;
-use std::sync::atomic::AtomicU32;
-use std::sync::Arc;
 
 use crate::{Getter, Key, KvIterator, QueryResponseError, QueryResultSubset, TransportRequest};
-use tidb_tiflash::ReplicaRead;
-use tidb_trxevents::EventCallback;
-
-/// Per-send client controls.
-pub struct ClientSendOption<W> {
-    /// Session memory tracker.
-    pub session_memory_tracker: Option<Arc<tidb_memory::Tracker>>,
-    /// Whether a rate-limit action is active.
-    pub rate_limit_action_enabled: bool,
-    /// Transaction event callback.
-    pub event_callback: Option<EventCallback>,
-    /// Whether execution information is collected.
-    pub collect_execution_info: bool,
-    /// TiFlash replica-read policy.
-    pub tiflash_replica_read: ReplicaRead,
-    /// Warning publisher.
-    pub append_warning: Option<Box<dyn FnMut(W) + Send>>,
-    /// Shared lite-worker selection state.
-    pub try_coprocessor_lite_worker: Option<Arc<AtomicU32>>,
-}
-
-impl<W> Default for ClientSendOption<W> {
-    fn default() -> Self {
-        Self {
-            session_memory_tracker: None,
-            rate_limit_action_enabled: false,
-            event_callback: None,
-            collect_execution_info: false,
-            tiflash_replica_read: ReplicaRead::default(),
-            append_warning: None,
-            try_coprocessor_lite_worker: None,
-        }
-    }
-}
 
 /// Go `kv.Client`: sends a built coprocessor request to the KV layer.
 ///

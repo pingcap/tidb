@@ -58,16 +58,14 @@ impl WriteBatch {
         self.db
             .push((key.to_vec(), version, Vec::new(), DbUserMeta::new(0, version)));
     }
-}
 
-impl tidb_unistore_mvcc::db_writer::WriteBatch for WriteBatch {
     /// Go `writeBatch.Prewrite`.
-    fn prewrite(&mut self, key: &[u8], lock: &Lock) {
+    pub(crate) fn prewrite(&mut self, key: &[u8], lock: &Lock) {
         self.locks.push((key.to_vec(), Some(lock.marshal_binary())));
     }
 
     /// Go `writeBatch.Commit`.
-    fn commit(&mut self, key: &[u8], lock: Lock) {
+    pub(crate) fn commit(&mut self, key: &[u8], lock: Lock) {
         let user_meta = DbUserMeta::new(self.start_ts, self.commit_ts);
         if lock.hdr.op == KvrpcOp::PessimisticLock as i32 as u8 {
             // "Write nothing as if PessimisticRollback is called."
@@ -81,7 +79,7 @@ impl tidb_unistore_mvcc::db_writer::WriteBatch for WriteBatch {
     }
 
     /// Go `writeBatch.Rollback`.
-    fn rollback(&mut self, key: &[u8], delete_lock: bool) {
+    pub(crate) fn rollback(&mut self, key: &[u8], delete_lock: bool) {
         let rollback_key = encode_extra_txn_status_key(key, self.start_ts);
         self.db.push((
             rollback_key,
@@ -95,12 +93,12 @@ impl tidb_unistore_mvcc::db_writer::WriteBatch for WriteBatch {
     }
 
     /// Go `writeBatch.PessimisticLock`.
-    fn pessimistic_lock(&mut self, key: &[u8], lock: &Lock) {
+    pub(crate) fn pessimistic_lock(&mut self, key: &[u8], lock: &Lock) {
         self.locks.push((key.to_vec(), Some(lock.marshal_binary())));
     }
 
     /// Go `writeBatch.PessimisticRollback`.
-    fn pessimistic_rollback(&mut self, key: &[u8]) {
+    pub(crate) fn pessimistic_rollback(&mut self, key: &[u8]) {
         self.locks.push((key.to_vec(), None));
     }
 }
