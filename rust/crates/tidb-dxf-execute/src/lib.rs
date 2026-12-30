@@ -44,6 +44,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// the first failure); then `cleanup`. As in Go, the framework calls
 /// `task_meta_modified`, `resource_modified` and the summary methods from
 /// other threads while `run_subtask` runs, so every method takes `&self`.
+///
+/// A method an executor does not define answers as Go's `BaseStepExecutor`,
+/// which every step executor embeds.
 pub trait StepExecutor: StepExecFrameworkInfo + Send + Sync {
     /// Go `Init`: prepares the environment. A retryable error (the task
     /// executor's `IsRetryableError`) is retried; any other fails a subtask,
@@ -51,33 +54,43 @@ pub trait StepExecutor: StepExecFrameworkInfo + Send + Sync {
     ///
     /// # Errors
     /// The environment could not be prepared.
-    fn init(&self, ctx: &Context) -> Result<()>;
+    fn init(&self, _ctx: &Context) -> Result<()> {
+        Ok(())
+    }
 
     /// Go `RunSubtask`: runs one subtask, whose meta it may update in place
     /// (stored on success).
     ///
     /// # Errors
     /// The subtask failed.
-    fn run_subtask(&self, ctx: &Context, subtask: &mut Subtask) -> Result<()>;
+    fn run_subtask(&self, _ctx: &Context, _subtask: &mut Subtask) -> Result<()> {
+        Ok(())
+    }
 
     /// Go `RealtimeSummary`: the running subtask's summary.
-    fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>>;
+    fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
+        None
+    }
 
     /// Go `ResetSummary`.
-    fn reset_summary(&self);
+    fn reset_summary(&self) {}
 
     /// Go `Cleanup`: its error is only logged.
     ///
     /// # Errors
     /// Cleaning up failed.
-    fn cleanup(&self, ctx: &Context) -> Result<()>;
+    fn cleanup(&self, _ctx: &Context) -> Result<()> {
+        Ok(())
+    }
 
     /// Go `TaskMetaModified`: the task's meta changed; on an error the
     /// framework may recreate the executor.
     ///
     /// # Errors
     /// The new meta could not be applied.
-    fn task_meta_modified(&self, ctx: &Context, new_meta: &[u8]) -> Result<()>;
+    fn task_meta_modified(&self, _ctx: &Context, _new_meta: &[u8]) -> Result<()> {
+        Err("not implemented".into())
+    }
 
     /// Go `ResourceModified`: the allowed resource changed while a subtask
     /// runs; the executor conforms before returning (a reduction must not
@@ -85,7 +98,9 @@ pub trait StepExecutor: StepExecFrameworkInfo + Send + Sync {
     ///
     /// # Errors
     /// The new resource could not be applied.
-    fn resource_modified(&self, ctx: &Context, new_resource: &StepResource) -> Result<()>;
+    fn resource_modified(&self, _ctx: &Context, _new_resource: &StepResource) -> Result<()> {
+        Err("not implemented".into())
+    }
 }
 
 /// Go `UpdateSubtaskSummaryInterval`: how often the subtask summary is

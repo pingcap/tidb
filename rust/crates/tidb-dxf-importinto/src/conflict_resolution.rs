@@ -5,7 +5,7 @@
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-use tidb_dxf::{StepResource, Subtask};
+use tidb_dxf::Subtask;
 use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
 use tidb_dxf_importinto_conflictedkv::Deleter;
 use tidb_executor_importer::kv_encode::TableKVEncoder;
@@ -171,14 +171,6 @@ impl StepExecutor for ConflictResolutionStepExecutor {
     /// Go `Cleanup`.
     fn cleanup(&self, _: &Context) -> StepResult<()> {
         self.table_importer.cleanup(&self.logger);
-        Ok(())
-    }
-
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> StepResult<()> {
-        Ok(())
-    }
-
-    fn resource_modified(&self, _: &Context, _: &StepResource) -> StepResult<()> {
         Ok(())
     }
 }

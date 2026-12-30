@@ -468,7 +468,7 @@ impl TaskManager {
             );
             for _ in workers.len()..count {
                 let w = factory();
-                w.start();
+                Arc::clone(&w).start();
                 workers.push(w);
             }
         }

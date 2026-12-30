@@ -557,52 +557,24 @@ impl tidb_domain_sqlsvrapi::Runtime<dyn SessionContext> for MockRuntime {
 /// answers.
 pub(crate) struct MockScheduler {
     pub(crate) task: Mutex<Task>,
-    pub(crate) ext: MockExtension,
+    pub(crate) ext: std::sync::Arc<MockExtension>,
     /// Go's `ScheduleTask().Do(fn)`.
     pub(crate) on_schedule_task: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl MockScheduler {
     pub(crate) fn new(task: Task) -> Self {
-        Self { task: Mutex::new(task), ext: MockExtension::default(), on_schedule_task: Mutex::new(None) }
-    }
-}
-
-impl crate::Extension for MockScheduler {
-    fn on_tick(&self, ctx: &tidb_gocontext::Context, task: &Task) {
-        self.ext.on_tick(ctx, task);
-    }
-    fn on_next_subtasks_batch(
-        &self,
-        ctx: &tidb_gocontext::Context,
-        h: &dyn tidb_dxf_storage::TaskHandle,
-        task: &mut Task,
-        node_cnt: usize,
-        next_step: Step,
-    ) -> std::result::Result<Vec<Vec<u8>>, crate::Error> {
-        self.ext.on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
-    }
-    fn on_done(&self, ctx: &tidb_gocontext::Context, h: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
-        self.ext.on_done(ctx, h, task)
-    }
-    fn get_eligible_instances(&self, ctx: &tidb_gocontext::Context, task: &Task) -> std::result::Result<Vec<String>, crate::Error> {
-        self.ext.get_eligible_instances(ctx, task)
-    }
-    fn is_retryable_err(&self, err: &(dyn Error + 'static)) -> bool {
-        self.ext.is_retryable_err(err)
-    }
-    fn get_next_step(&self, task: &TaskBase) -> Step {
-        self.ext.get_next_step(task)
-    }
-    fn on_prepare(&self, ctx: &tidb_gocontext::Context, h: &dyn tidb_dxf_storage::TaskHandle, task: &mut Task) -> std::result::Result<(), crate::Error> {
-        self.ext.on_prepare(ctx, h, task)
-    }
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[tidb_dxf::Modification]) -> std::result::Result<Vec<u8>, crate::Error> {
-        self.ext.modify_meta(old_meta, modifies)
+        Self { task: Mutex::new(task), ext: std::sync::Arc::default(), on_schedule_task: Mutex::new(None) }
     }
 }
 
 impl crate::Scheduler for MockScheduler {
+    fn base(&self) -> &crate::BaseScheduler {
+        unreachable!("the mock answers every method")
+    }
+    fn extension(&self) -> std::sync::Arc<dyn crate::Extension> {
+        std::sync::Arc::<MockExtension>::clone(&self.ext)
+    }
     fn init(&self) -> std::result::Result<(), crate::Error> {
         self.ext.answer("Init")
     }

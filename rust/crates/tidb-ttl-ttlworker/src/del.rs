@@ -424,9 +424,7 @@ impl TtlDelRetryBuffer {
 }
 
 /// Go `ttlDeleteWorker`.
-pub struct TtlDeleteWorker {
-    base: Arc<BaseWorker<(), ()>>,
-}
+pub type TtlDeleteWorker = BaseWorker<(), ()>;
 
 /// Go `newDeleteWorker`.
 pub fn new_delete_worker(del_ch: Receiver<TtlDeleteTask>, sess_pool: Arc<dyn SessionPool>) -> Arc<TtlDeleteWorker> {
@@ -438,7 +436,7 @@ pub fn new_delete_worker(del_ch: Receiver<TtlDeleteTask>, sess_pool: Arc<dyn Ses
         };
         delete_worker_loop(&base, &del_ch, sess_pool.as_ref())
     }));
-    Arc::new(TtlDeleteWorker { base })
+    base
 }
 
 /// Go `(*ttlDeleteWorker).loop`.
@@ -524,26 +522,4 @@ where
         retry_buffer.drain();
     }
     Ok(())
-}
-
-impl Worker for TtlDeleteWorker {
-    fn start(&self) {
-        self.base.start();
-    }
-
-    fn stop(&self) {
-        self.base.stop();
-    }
-
-    fn status(&self) -> WorkerStatus {
-        self.base.status()
-    }
-
-    fn error(&self) -> Option<String> {
-        self.base.error()
-    }
-
-    fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), tidb_ttl_client::CtxError> {
-        self.base.wait_stopped(ctx, timeout)
-    }
 }

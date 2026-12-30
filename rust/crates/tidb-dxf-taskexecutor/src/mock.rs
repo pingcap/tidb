@@ -25,7 +25,7 @@ use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
 
 use tidb_dxf::{Step, StepResource, Subtask, SubtaskBase, SubtaskState, Task, TaskBase};
-use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
+use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor};
 use tidb_dxf_storage::{Result, SessionContext, SessionExecutor, StorageError, TaskExecInfo};
 use tidb_gocontext::Context;
 
@@ -199,6 +199,9 @@ impl MockTaskExecutor {
 }
 
 impl TaskExecutor for MockTaskExecutor {
+    fn base(&self) -> &crate::BaseTaskExecutor {
+        unreachable!("the mock answers every method")
+    }
     fn init(&self, _: &Context) -> std::result::Result<(), Error> {
         self.ctrl.call(&self.key("Init"), &())
     }
@@ -281,10 +284,6 @@ impl StepExecutor for MockStepExecutor {
             .call::<std::result::Result<(), Error>>(&format!("step.RunSubtask|{}", subtask.base.id), ctx)
             .map_err(|err| Box::new(Wrapped(err)) as tidb_dxf_execute::Error)
     }
-    fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
-        None
-    }
-    fn reset_summary(&self) {}
     fn cleanup(&self, ctx: &Context) -> tidb_dxf_execute::Result<()> {
         self.ctrl.call::<std::result::Result<(), String>>("step.Cleanup", ctx).map_err(Into::into)
     }

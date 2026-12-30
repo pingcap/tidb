@@ -531,9 +531,7 @@ pub trait ScanWorker: Worker {
 }
 
 /// Go `ttlScanWorker`.
-pub struct TtlScanWorker {
-    base: Arc<BaseWorker<Arc<TtlScanTask>, ScanWorkerState>>,
-}
+pub type TtlScanWorker = BaseWorker<Arc<TtlScanTask>, ScanWorkerState>;
 
 /// Go `newScanWorker`.
 pub fn new_scan_worker(
@@ -549,7 +547,7 @@ pub fn new_scan_worker(
         };
         scan_worker_loop(&base, &del_ch, notify_state_ch.as_ref(), sess_pool.as_ref())
     }));
-    Arc::new(TtlScanWorker { base })
+    base
 }
 
 /// Go `(*ttlScanWorker).loop`.
@@ -604,38 +602,16 @@ fn handle_scan_task(
     }
 }
 
-impl Worker for TtlScanWorker {
-    fn start(&self) {
-        self.base.start();
-    }
-
-    fn stop(&self) {
-        self.base.stop();
-    }
-
-    fn status(&self) -> WorkerStatus {
-        self.base.status()
-    }
-
-    fn error(&self) -> Option<String> {
-        self.base.error()
-    }
-
-    fn wait_stopped(&self, ctx: &Context, timeout: Duration) -> std::result::Result<(), tidb_ttl_client::CtxError> {
-        self.base.wait_stopped(ctx, timeout)
-    }
-}
-
 impl ScanWorker for TtlScanWorker {
     fn could_schedule(&self) -> bool {
-        let state = self.base.lock();
+        let state = self.lock();
         // see `Schedule`. If a `worker.CouldSchedule()` is true, `worker.Schedule` must success
         state.status_is_running() && state.extra.cur_task.is_none() && state.extra.cur_task_result.is_none()
     }
 
     fn schedule(&self, task: Arc<TtlScanTask>) -> Result<()> {
         {
-            let mut state = self.base.lock();
+            let mut state = self.lock();
             if !state.status_is_running() {
                 return Err("worker is not running".to_owned());
             }
@@ -648,15 +624,15 @@ impl ScanWorker for TtlScanWorker {
             state.extra.cur_task = Some(Arc::clone(&task));
             state.extra.cur_task_result = None;
         }
-        self.base.ch.0.send(task).map_err(|_| "worker is not running".to_owned())
+        self.ch.0.send(task).map_err(|_| "worker is not running".to_owned())
     }
 
     fn current_task(&self) -> Option<Arc<TtlScanTask>> {
-        self.base.lock().extra.cur_task.clone()
+        self.lock().extra.cur_task.clone()
     }
 
     fn poll_task_result(&self) -> Option<TtlScanTaskExecResult> {
-        let mut state = self.base.lock();
+        let mut state = self.lock();
         let result = state.extra.cur_task_result.take()?;
         state.extra.cur_task = None;
         Some(result)

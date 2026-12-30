@@ -126,21 +126,15 @@ struct BackfillScheduler<S: StoreClient> {
     meta: RwLock<Option<BackfillTaskMeta>>,
 }
 impl<S: StoreClient> Scheduler for BackfillScheduler<S> {
+    fn base(&self) -> &BaseScheduler {
+        &self.base
+    }
     fn init(&self) -> Result<(), Error> {
         self.base.init()?;
         let meta =
             serde_json::from_slice(&self.base.get_task().meta).map_err(|e| Arc::new(e) as Error)?;
         *self.meta.write().unwrap() = Some(meta);
         Ok(())
-    }
-    fn schedule_task(&self) {
-        self.base.schedule_task();
-    }
-    fn close(&self) {
-        self.base.close();
-    }
-    fn get_task(&self) -> Arc<Task> {
-        self.base.get_task()
     }
 }
 impl<S: StoreClient> tidb_dxf_scheduler::Extension for BackfillScheduler<S> {
@@ -883,10 +877,6 @@ impl<S: StoreClient> StepExecutor for MergeSortExecutor<S> {
         Ok(())
     }
 
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> tidb_dxf_execute::Result<()> {
-        Ok(())
-    }
-
     /// Go `mergeSortExecutor.ResourceModified`: the running merge
     /// operator's pool takes the new CPU count.
     fn resource_modified(&self, _: &Context, new: &StepResource) -> tidb_dxf_execute::Result<()> {
@@ -1418,31 +1408,13 @@ struct BackfillDistExecutor<S: StoreClient> {
     meta: RwLock<Option<BackfillTaskMeta>>,
 }
 impl<S: StoreClient> TaskExecutor for BackfillDistExecutor<S> {
+    fn base(&self) -> &BaseTaskExecutor {
+        &self.base
+    }
     fn init(&self, ctx: &Context) -> Result<(), Error> {
         self.base.init(ctx)?;
         *self.meta.write().unwrap() = Some(execution_meta(&self.task.meta)?);
         Ok(())
-    }
-    fn run(&self) {
-        self.base.run();
-    }
-    fn get_task_base(&self) -> TaskBase {
-        self.base.get_task_base()
-    }
-    fn cancel_running_subtask(&self) {
-        self.base.cancel_running_subtask();
-    }
-    fn cancel(&self) {
-        self.base.cancel();
-    }
-    fn drain(&self) {
-        self.base.drain();
-    }
-    fn close(&self) {
-        self.base.close();
-    }
-    fn is_retryable_error(&self, e: &(dyn std::error::Error + 'static)) -> bool {
-        tidb_dxf_taskexecutor::Extension::is_retryable_error(self, e)
     }
 }
 impl<S: StoreClient> tidb_dxf_taskexecutor::Extension for BackfillDistExecutor<S> {

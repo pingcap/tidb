@@ -18,9 +18,11 @@ use std::error::Error as StdError;
 use std::sync::Arc;
 
 use tidb_dxf::{Step, Subtask, SubtaskBase, SubtaskState, Task, TaskBase};
-use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor, SubtaskSummary};
+use tidb_dxf_execute::{FrameworkInfoSlot, StepExecFrameworkInfo, StepExecutor};
 use tidb_dxf_storage::{Result, SessionExecutor, TaskExecInfo};
 use tidb_gocontext::Context;
+
+use crate::BaseTaskExecutor;
 
 /// Go's `error` across the package's interfaces.
 pub type Error = Arc<dyn StdError + Send + Sync>;
@@ -247,6 +249,9 @@ impl TaskTable for tidb_dxf_storage::TaskManager {
 ///    └── RunStep.ctx: CancelRunningSubtask cancels this one
 /// ```
 pub trait TaskExecutor: Send + Sync {
+    /// The [`BaseTaskExecutor`] every task type's executor embeds, which
+    /// answers what the type does not define.
+    fn base(&self) -> &BaseTaskExecutor;
     /// Go `Init`: its error is fatal and fails the task directly. `ctx` is
     /// the manager's, which the task's end does not cancel: no long-running
     /// routine may use it. The task meta must not be relied on here, as the
@@ -255,29 +260,45 @@ pub trait TaskExecutor: Send + Sync {
     ///
     /// # Errors
     /// The executor cannot run the task.
-    fn init(&self, ctx: &Context) -> std::result::Result<(), Error>;
+    fn init(&self, ctx: &Context) -> std::result::Result<(), Error> {
+        self.base().init(ctx)
+    }
     /// Go `Run`: runs the task step by step; with no subtask to run for a
     /// while (10s now) it exits, so the manager can reuse the resource. All
     /// steps are assumed to use the same resource for now.
-    fn run(&self);
+    fn run(&self) {
+        self.base().run();
+    }
     /// Go `GetTaskBase`: the task, read only.
-    fn get_task_base(&self) -> TaskBase;
+    fn get_task_base(&self) -> TaskBase {
+        self.base().get_task_base()
+    }
     /// Go `CancelRunningSubtask`: cancels the running subtask and changes
     /// its state to `cancelled`; the executor keeps running, to update the
     /// subtask's state or handle the revert.
-    fn cancel_running_subtask(&self);
+    fn cancel_running_subtask(&self) {
+        self.base().cancel_running_subtask();
+    }
     /// Go `Cancel`: cancels the executor and leaves the running subtask's
     /// state; unlike `Close` it does not wait for the resources.
-    fn cancel(&self);
+    fn cancel(&self) {
+        self.base().cancel();
+    }
     /// Go `Drain` (9439cca2440): asks the executor to exit and release its
     /// slots once the current running subtask finishes, without canceling
     /// the running subtask. It returns immediately without waiting for the
     /// executor to exit.
-    fn drain(&self);
+    fn drain(&self) {
+        self.base().drain();
+    }
     /// Go `Close`.
-    fn close(&self);
+    fn close(&self) {
+        self.base().close();
+    }
     /// Go `IsRetryableError`.
-    fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool;
+    fn is_retryable_error(&self, err: &(dyn StdError + 'static)) -> bool {
+        self.base().is_retryable_error(err)
+    }
 }
 
 /// Go `Extension`: what every task type adds to its executor.
@@ -310,23 +331,4 @@ impl StepExecFrameworkInfo for BaseStepExecutor {
 }
 
 impl StepExecutor for BaseStepExecutor {
-    fn init(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
-        Ok(())
-    }
-    fn run_subtask(&self, _: &Context, _: &mut Subtask) -> tidb_dxf_execute::Result<()> {
-        Ok(())
-    }
-    fn realtime_summary(&self) -> Option<Arc<SubtaskSummary>> {
-        None
-    }
-    fn reset_summary(&self) {}
-    fn cleanup(&self, _: &Context) -> tidb_dxf_execute::Result<()> {
-        Ok(())
-    }
-    fn task_meta_modified(&self, _: &Context, _: &[u8]) -> tidb_dxf_execute::Result<()> {
-        Err("not implemented".into())
-    }
-    fn resource_modified(&self, _: &Context, _: &tidb_dxf::StepResource) -> tidb_dxf_execute::Result<()> {
-        Err("not implemented".into())
-    }
 }

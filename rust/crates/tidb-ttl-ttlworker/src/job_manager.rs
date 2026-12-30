@@ -54,7 +54,7 @@ use crate::session::{eval_expire_time, with_session, SessionPool, SysSessionPool
 use crate::task_manager::{get_max_running_tasks_limit, new_task_manager, TaskManager};
 use crate::timer::{new_ttl_timer_runtime, within_ttl_job_schedule_window, TtlJobAdapter, TtlJobTrace, TtlTimerRuntime};
 use crate::timer_sync::{new_ttl_timer_syncer, TtlTimersSyncer};
-use crate::worker::{BaseWorker, WorkerStatus};
+use crate::worker::{BaseWorker, Worker as _, WorkerStatus};
 use crate::{
     go_time_to_mysql, int_field, session_now, uint_field, wrap_execute_sql, Result,
     Session, Store, SysSessionContext,
@@ -403,7 +403,7 @@ impl JobManager {
 
     /// Go `Start`.
     pub fn start(&self) {
-        self.base.start();
+        Arc::clone(&self.base).start();
     }
 
     /// Go `Stop`.

@@ -123,19 +123,34 @@ fn storage(error: StorageError) -> Error {
 
 /// Go `Scheduler`: manages the lifetime of a task, submitting its subtasks
 /// and updating its status.
-pub trait Scheduler: Extension {
+pub trait Scheduler: Send + Sync {
+    /// The [`BaseScheduler`] every task type's scheduler embeds, which
+    /// answers what the type does not define.
+    fn base(&self) -> &BaseScheduler;
+    /// Go's embedded `Extension`.
+    fn extension(&self) -> Arc<dyn Extension> {
+        self.base().ext()
+    }
     /// Go `Init`: called before `ScheduleTask`; an error is fatal, the
     /// manager fails the task.
     ///
     /// # Errors
     /// The scheduler cannot run the task.
-    fn init(&self) -> std::result::Result<(), Error>;
+    fn init(&self) -> std::result::Result<(), Error> {
+        self.base().init()
+    }
     /// Go `ScheduleTask`: schedules the task step by step.
-    fn schedule_task(&self);
+    fn schedule_task(&self) {
+        self.base().schedule_task();
+    }
     /// Go `Close`: called once `Init` succeeded.
-    fn close(&self);
+    fn close(&self) {
+        self.base().close();
+    }
     /// Go `GetTask`: the task, read only; other threads may read it too.
-    fn get_task(&self) -> Arc<Task>;
+    fn get_task(&self) -> Arc<Task> {
+        self.base().get_task()
+    }
 }
 
 /// The log fields that say where a task is.
@@ -890,54 +905,10 @@ impl BaseScheduler {
     }
 }
 
-/// Go's embedded `Extension`: the base scheduler answers for the task type.
-impl Extension for BaseScheduler {
-    fn on_tick(&self, ctx: &Context, task: &Task) {
-        self.ext().on_tick(ctx, task);
-    }
-    fn on_next_subtasks_batch(
-        &self,
-        ctx: &Context,
-        h: &dyn TaskHandle,
-        task: &mut Task,
-        node_cnt: usize,
-        next_step: Step,
-    ) -> std::result::Result<Vec<Vec<u8>>, Error> {
-        self.ext().on_next_subtasks_batch(ctx, h, task, node_cnt, next_step)
-    }
-    fn on_done(&self, ctx: &Context, h: &dyn TaskHandle, task: &mut Task) -> std::result::Result<(), Error> {
-        self.ext().on_done(ctx, h, task)
-    }
-    fn get_eligible_instances(&self, ctx: &Context, task: &Task) -> std::result::Result<Vec<String>, Error> {
-        self.ext().get_eligible_instances(ctx, task)
-    }
-    fn is_retryable_err(&self, err: &(dyn std::error::Error + 'static)) -> bool {
-        self.ext().is_retryable_err(err)
-    }
-    fn get_next_step(&self, task: &tidb_dxf::TaskBase) -> Step {
-        self.ext().get_next_step(task)
-    }
-    fn on_prepare(&self, ctx: &Context, h: &dyn TaskHandle, task: &mut Task) -> std::result::Result<(), Error> {
-        self.ext().on_prepare(ctx, h, task)
-    }
-    fn modify_meta(&self, old_meta: &[u8], modifies: &[Modification]) -> std::result::Result<Vec<u8>, Error> {
-        self.ext().modify_meta(old_meta, modifies)
-    }
-}
-
 /// Go's `BaseScheduler` is a `Scheduler`.
 impl Scheduler for BaseScheduler {
-    fn init(&self) -> std::result::Result<(), Error> {
-        BaseScheduler::init(self)
-    }
-    fn schedule_task(&self) {
-        BaseScheduler::schedule_task(self);
-    }
-    fn close(&self) {
-        BaseScheduler::close(self);
-    }
-    fn get_task(&self) -> Arc<Task> {
-        BaseScheduler::get_task(self)
+    fn base(&self) -> &BaseScheduler {
+        self
     }
 }
 

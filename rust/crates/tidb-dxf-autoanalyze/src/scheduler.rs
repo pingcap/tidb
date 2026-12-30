@@ -90,12 +90,12 @@ pub(crate) fn new_scheduler(ctx: &Context, task: Task, param: Param) -> Arc<Sche
 }
 
 impl Scheduler for SchedulerImpl {
+    fn base(&self) -> &BaseScheduler {
+        &self.base
+    }
     fn init(&self) -> Result<(), Error> {
         self.base.set_extension(self.this.clone());
         self.base.init()
-    }
-    fn schedule_task(&self) {
-        self.base.schedule_task();
     }
     /// Releases the place of the task when the scheduler stops before the
     /// task is done, e.g. when this node is no longer the DXF owner.
@@ -103,9 +103,6 @@ impl Scheduler for SchedulerImpl {
         self.closed.store(true, Ordering::SeqCst);
         PLACED.release(self.base.get_task().base.id);
         self.base.close();
-    }
-    fn get_task(&self) -> Arc<Task> {
-        self.base.get_task()
     }
 }
 
