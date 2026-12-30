@@ -1234,24 +1234,6 @@ func TestAssumedServerInfoSyncer(t *testing.T) {
 	require.Equal(t, info.AssumedKeyspace, decoded.AssumedKeyspace)
 	require.Equal(t, uint64(1), decoded.JSONServerID)
 }
-<<<<<<< HEAD
-=======
-
-func TestCanServeTiDBRPC(t *testing.T) {
-	var info StaticInfo
-	require.False(t, info.IsDisableRPC())
-
-	info.DisableRPC = false
-	require.False(t, info.IsDisableRPC())
-
-	info.DisableRPC = true
-	require.True(t, info.IsDisableRPC())
-
-	syncer := NewSyncer("br", func() uint64 { return 1 }, nil, nil, WithDisableRPC())
-	require.True(t, syncer.GetLocalServerInfo().IsDisableRPC())
-	plain := NewSyncer("tidb", func() uint64 { return 1 }, nil, nil)
-	require.False(t, plain.GetLocalServerInfo().IsDisableRPC())
-}
 
 func TestUpdateServerLabelTriggersTopologySync(t *testing.T) {
 	if runtime.GOOS == "windows" {
@@ -1335,4 +1317,3 @@ func TestUpdateServerLabelTriggersTopologySync(t *testing.T) {
 	require.NoError(t, syncerNoLoop.UpdateServerLabel(ctx, map[string]string{"k": "v1"}))
 	require.NoError(t, syncerNoLoop.UpdateServerLabel(ctx, map[string]string{"k": "v2"}))
 }
->>>>>>> ea42a651211 (domain: trigger topology sync immediately on server label update (#75555))

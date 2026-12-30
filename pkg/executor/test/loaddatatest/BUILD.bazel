@@ -9,11 +9,7 @@ go_test(
     ],
     flaky = True,
     race = "on",
-<<<<<<< HEAD
     shard_count = 15,
-=======
-    shard_count = 17,
->>>>>>> ea42a651211 (domain: trigger topology sync immediately on server label update (#75555))
     deps = [
         "//pkg/config",
         "//pkg/domain",
