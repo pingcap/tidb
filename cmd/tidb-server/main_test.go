@@ -103,6 +103,22 @@ func TestOverrideConfigKeyspaceActivateMode(t *testing.T) {
 	require.Equal(t, "pod-name=pod-1,pod-ip=10.0.0.1,pod-namespace=ns-1,enable-rg-fallback=true", *starterAdditionalParams)
 }
 
+func TestOverrideConfigEnableOnlyRunBootstrap(t *testing.T) {
+	originalArgs := os.Args
+	os.Args = []string{"tidb-server"}
+	t.Cleanup(func() {
+		os.Args = originalArgs
+	})
+
+	fset := initFlagSet()
+	require.NoError(t, fset.Parse([]string{"--enable-only-run-bootstrap=true"}))
+
+	cfg := config.NewConfig()
+	cfg.DeployMode = deploymode.Starter
+	overrideConfig(cfg, fset)
+	require.True(t, cfg.EnableOnlyRunBootstrap)
+}
+
 func TestDiagnosticModeFlag(t *testing.T) {
 	originalArgs := os.Args
 	originalDiagnosticMode := diagnosticMode

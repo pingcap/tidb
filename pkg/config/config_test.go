@@ -1936,6 +1936,27 @@ func TestKeyspaceActivateModeConfig(t *testing.T) {
 	require.ErrorContains(t, conf.Valid(), "keyspace-activate can only be configured for starter deploy mode")
 }
 
+func TestEnableOnlyRunBootstrapConfig(t *testing.T) {
+	if kerneltype.IsClassic() {
+		t.Skip("only for nextgen kernel")
+	}
+
+	conf := NewConfig()
+	conf.EnableOnlyRunBootstrap = true
+	require.ErrorContains(t, conf.Valid(), "enable-only-run-bootstrap can only be configured for starter deploy mode")
+
+	conf.DeployMode = deploymode.Starter
+	require.NoError(t, conf.Valid())
+
+	configFile := filepath.Join(t.TempDir(), "config.toml")
+	require.NoError(t, os.WriteFile(configFile, []byte(`deploy-mode = "starter"
+enable-only-run-bootstrap = true`), 0644))
+	conf = NewConfig()
+	require.NoError(t, conf.Load(configFile))
+	require.True(t, conf.EnableOnlyRunBootstrap)
+	require.NoError(t, conf.Valid())
+}
+
 func TestConflictInstanceConfig(t *testing.T) {
 	t.Cleanup(func() {
 		ConflictOptions = nil

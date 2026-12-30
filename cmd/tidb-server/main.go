@@ -161,6 +161,8 @@ const (
 	nmMaxIdleSeconds    = "max-idle-seconds"
 	nmKeyspaceActivate  = "keyspace-activate"
 	nmStarterParams     = "starter-additional-params"
+
+	nmEnableOnlyRunBootstrap = "enable-only-run-bootstrap"
 )
 
 const (
@@ -237,6 +239,8 @@ var (
 	maxIdleSeconds    *uint
 	// Keyspace activate
 	keyspaceActivateMode *bool
+	// Only run bootstrap/upgrade and exit
+	enableOnlyRunBootstrap *bool
 	// Starter additional params
 	starterAdditionalParams *string
 )
@@ -309,6 +313,7 @@ func initFlagSet() *flag.FlagSet {
 	maxIdleSeconds = fset.Uint(nmMaxIdleSeconds, 0, "max idle seconds for a connection, 0 means no limit")
 	keyspaceActivateMode = flagBoolean(fset, nmKeyspaceActivate, false, "exit after activating the keyspace")
 	starterAdditionalParams = fset.String(nmStarterParams, "", "starter additional params in k=v,k=v format")
+	enableOnlyRunBootstrap = flagBoolean(fset, nmEnableOnlyRunBootstrap, false, "run bootstrap/upgrade and exit")
 
 	session.RegisterMockUpgradeFlag(fset)
 	// Ignore errors; CommandLine is set for ExitOnError.
@@ -548,6 +553,14 @@ func main() {
 	resourcemanager.InstanceResourceManager.Start()
 	storage, dom, externalWorkloadManager, err := createStoreDDLOwnerMgrAndDomain(keyspaceName)
 	terror.MustNil(err)
+	if config.GetGlobalConfig().EnableOnlyRunBootstrap {
+		exitCode := cleanupAfterBootstrap(storage, dom, externalWorkloadManager)
+		// Returning normally lets deferred startup hooks such as EndStandby run.
+		if exitCode != exitCodeOK {
+			os.Exit(exitCode)
+		}
+		return
+	}
 	repository.SetupRepository(dom)
 	if externalWorkloadManager != nil {
 		defer closeExternalWorkloadManager(storage, externalWorkloadManager)
@@ -608,6 +621,25 @@ func exitAfterKeyspaceActivate(svr *server.Server, storage kv.Storage, dom *doma
 		exitCode = exitCodeErr
 	}
 	os.Exit(exitCode)
+}
+
+func cleanupAfterBootstrap(storage kv.Storage, dom *domain.Domain, externalWorkloadManager extworkload.Manager) int {
+	logutil.BgLogger().Info("bootstrap completed, exiting")
+	closeExternalWorkloadManager(storage, externalWorkloadManager)
+	resourcemanager.InstanceResourceManager.Stop()
+	dom.StopAutoAnalyze()
+	plugin.Shutdown(context.Background())
+	closeDDLOwnerMgrDomainAndStorage(storage, dom)
+	disk.CleanUp()
+	closeStmtSummary()
+	cgmon.StopCgroupMonitor()
+	cpuprofile.StopCPUProfiler()
+	executor.Stop()
+	exitCode := exitCodeOK
+	if err := syncLog(); err != nil {
+		exitCode = exitCodeErr
+	}
+	return exitCode
 }
 
 func syncLog() error {
@@ -1005,6 +1037,10 @@ func overrideConfig(cfg *config.Config, fset *flag.FlagSet) {
 
 	if actualFlags[nmKeyspaceActivate] {
 		cfg.KeyspaceActivateMode = *keyspaceActivateMode
+	}
+
+	if actualFlags[nmEnableOnlyRunBootstrap] {
+		cfg.EnableOnlyRunBootstrap = *enableOnlyRunBootstrap
 	}
 }
 

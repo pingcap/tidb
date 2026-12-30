@@ -340,6 +340,9 @@ type Config struct {
 	InitializeSQLFile string `toml:"initialize-sql-file" json:"initialize-sql-file"`
 	// KeyspaceActivateMode indicates whether TiDB should exit after activating the keyspace.
 	KeyspaceActivateMode bool `toml:"keyspace-activate" json:"keyspace-activate"`
+	// EnableOnlyRunBootstrap indicates whether TiDB should initialize or upgrade the storage and exit
+	// without starting the SQL server. It is only supported in Starter deployments.
+	EnableOnlyRunBootstrap bool `toml:"enable-only-run-bootstrap" json:"enable-only-run-bootstrap"`
 	// MaintenanceMode rejects new user DDL jobs and IMPORT INTO submissions in NextGen.
 	// Internal SQL and local temporary-table DDL remain allowed.
 	MaintenanceMode bool `toml:"maintenance-mode" json:"maintenance-mode"`
@@ -1814,6 +1817,9 @@ func (c *Config) Valid() error {
 	}
 	if c.KeyspaceActivateMode && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("keyspace-activate can only be configured for starter deploy mode")
+	}
+	if c.EnableOnlyRunBootstrap && c.DeployMode != deploymode.Starter {
+		return fmt.Errorf("enable-only-run-bootstrap can only be configured for starter deploy mode")
 	}
 	if c.StarterParams.EnableManagerNotifier && c.DeployMode != deploymode.Starter {
 		return fmt.Errorf("starter-params.enable-manager-notifier can only be configured for starter deploy mode")
