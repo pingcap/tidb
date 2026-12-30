@@ -13,7 +13,7 @@ use crate::interceptor::RpcInterceptorChain;
 use crate::kv::ReplicaReadConfig;
 use crate::pd::PdClient;
 use crate::request::plan::{InFlight, RegionRetryState, RetryableAllStores};
-use crate::request::plan::{SnapshotLockBackoff, SnapshotRegionBackoff};
+use crate::request::plan::{SnapshotLockBackoff, SnapshotRegionBackoff, WriteBackoff};
 use crate::request::Dispatch;
 use crate::request::ExtractError;
 use crate::request::KvRequest;
@@ -574,6 +574,20 @@ impl<PdC: PdClient, P: Plan> PlanBuilder<PdC, P, Targetted> {
 }
 
 impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
+    /// This builder with `wrap`'s plan around its own.
+    #[inline(always)]
+    fn wrap<Q: Plan, Next: PlanBuilderPhase>(self, wrap: impl FnOnce(P, &Arc<PdC>) -> Q) -> PlanBuilder<PdC, Q, Next> {
+        PlanBuilder {
+            plan: wrap(self.plan, &self.pd_client),
+            pd_client: self.pd_client,
+            keyspace_name: self.keyspace_name,
+            rpc_interceptor: self.rpc_interceptor,
+            resource_control: self.resource_control,
+            ru_details: self.ru_details,
+            phantom: PhantomData,
+        }
+    }
+
     /// The plan as configured so far, for a caller that runs it itself
     /// (client-go `KVSnapshot.get`'s own loop over its request).
     pub(crate) fn plan_mut(&mut self) -> &mut P {
@@ -593,18 +607,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         self,
         canceller: crate::RpcCanceller,
     ) -> PlanBuilder<PdC, RpcCancellable<P>, Ph> {
-        PlanBuilder {
-            pd_client: self.pd_client,
-            plan: RpcCancellable {
-                inner: self.plan,
-                canceller,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, _| RpcCancellable {
+            inner,
+            canceller,
+        })
     }
 
     /// If there is a lock error, then resolve the lock and retry the request.
@@ -628,53 +634,63 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         timestamp: Timestamp,
         backoff: Backoff,
         keyspace: Keyspace,
+        resolve_locks_context: ResolveLocksContext,
+    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+    where
+        P: Shardable,
+        P::Result: HasLocks,
+    {
+        self.make_resolve_lock(timestamp, backoff, keyspace, resolve_locks_context, None, None, None)
+    }
+
+    /// A [`ResolveLock`] around this plan, whose resolver sends its own
+    /// requests with what this builder was given.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn make_resolve_lock(
+        self,
+        timestamp: Timestamp,
+        backoff: Backoff,
+        keyspace: Keyspace,
         mut resolve_locks_context: ResolveLocksContext,
+        read_lock_context: Option<ReadLockContext>,
+        snapshot_lock_backoff: Option<SnapshotLockBackoff>,
+        snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
     ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
     where
         P: Shardable,
         P::Result: HasLocks,
     {
         resolve_locks_context.request_source = self.plan.request_source().to_owned();
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: ResolveLock {
-                inner: self.plan,
-                timestamp,
-                keyspace,
-                read_lock_context: None,
-                snapshot_lock_backoff: None,
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
-                record_async_batch_get_metric: false,
-                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
+        resolve_locks_context.trace_context = crate::trace::current_trace_context();
+        // client-go's resolver requests take their group from the ctx
+        // (`ResourceGroupNameFromCtx(bo.GetCtx())`), not from the request
+        // that met the lock.
+        resolve_locks_context.resource_group_name =
+            crate::util::resolver_resource_group_name(&resolve_locks_context.trace_context);
+        resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
+        resolve_locks_context.resource_control = self.resource_control.clone();
+        resolve_locks_context.ru_details = self.ru_details.clone();
+        let keyspace_name = self.keyspace_name.clone();
+        self.wrap(|inner, pd_client| ResolveLock {
+            inner,
+            timestamp,
+            keyspace,
+            read_lock_context,
+            snapshot_lock_backoff,
+            response_locks_only: false,
+            prewrite_lock_conflict: None,
+            max_timestamp_point_get: false,
+            record_async_batch_get_metric: false,
+            env: Arc::new(crate::request::plan::ResolveLockEnv {
                 backoff,
-                pd_client: self.pd_client,
-                keyspace_name: self.keyspace_name.clone(),
-                resolve_locks_context: {
-                    resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-                    resolve_locks_context.trace_context = crate::trace::current_trace_context();
-                    // client-go's resolver requests take their group from
-                    // the ctx (`ResourceGroupNameFromCtx(bo.GetCtx())`), not
-                    // from the request that met the lock.
-                    resolve_locks_context.resource_group_name =
-                        crate::util::resolver_resource_group_name(
-                            &resolve_locks_context.trace_context,
-                        );
-                    resolve_locks_context.resource_control = self.resource_control.clone();
-                    resolve_locks_context.ru_details = self.ru_details.clone();
-                    resolve_locks_context
-                },
-                snapshot_runtime_stats: None,
+                pd_client: Arc::clone(pd_client),
+                keyspace_name,
+                resolve_locks_context,
+                snapshot_runtime_stats,
                 pessimistic_lock_wait: None,
-                }),
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+            }),
+        })
     }
 
     /// Resolve pessimistic conflicts with client-go's region-wide rollback
@@ -710,7 +726,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         backoff: Backoff,
         keyspace: Keyspace,
         read_lock_context: ReadLockContext,
-        mut resolve_locks_context: ResolveLocksContext,
+        resolve_locks_context: ResolveLocksContext,
         snapshot_runtime_stats: Option<Arc<crate::SnapshotRuntimeStats>>,
         snapshot_variables: Arc<crate::Variables>,
     ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
@@ -718,47 +734,15 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P: Shardable,
         P::Result: HasLocks,
     {
-        resolve_locks_context.request_source = self.plan.request_source().to_owned();
-        resolve_locks_context.trace_context = crate::trace::current_trace_context();
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: ResolveLock {
-                inner: self.plan,
-                timestamp,
-                keyspace,
-                read_lock_context: Some(read_lock_context),
-                snapshot_lock_backoff: Some(SnapshotLockBackoff::new(
-                    snapshot_runtime_stats.clone(),
-                    snapshot_variables,
-                )),
-                response_locks_only: false,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
-                record_async_batch_get_metric: false,
-                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
-                backoff,
-                pd_client: self.pd_client,
-                keyspace_name: self.keyspace_name.clone(),
-                resolve_locks_context: {
-                    resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-                    resolve_locks_context.resource_group_name =
-                        crate::util::resolver_resource_group_name(
-                            &resolve_locks_context.trace_context,
-                        );
-                    resolve_locks_context.resource_control = self.resource_control.clone();
-                    resolve_locks_context.ru_details = self.ru_details.clone();
-                    resolve_locks_context
-                },
-                snapshot_runtime_stats,
-                pessimistic_lock_wait: None,
-                }),
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.make_resolve_lock(
+            timestamp,
+            backoff,
+            keyspace,
+            resolve_locks_context,
+            Some(read_lock_context),
+            Some(SnapshotLockBackoff::new(snapshot_runtime_stats.clone(), snapshot_variables)),
+            snapshot_runtime_stats,
+        )
     }
 
     /// Resolve only a response-level scanner lock with client-go's ordinary
@@ -769,47 +753,24 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         timestamp: Timestamp,
         backoff: Backoff,
         keyspace: Keyspace,
-        mut resolve_locks_context: ResolveLocksContext,
+        resolve_locks_context: ResolveLocksContext,
         snapshot_variables: Arc<crate::Variables>,
     ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
     where
         P: Shardable,
         P::Result: HasLocks,
     {
-        resolve_locks_context.request_source = self.plan.request_source().to_owned();
-        resolve_locks_context.trace_context = crate::trace::current_trace_context();
-        resolve_locks_context.rpc_interceptor = self.rpc_interceptor.clone();
-        resolve_locks_context.resource_group_name =
-            crate::util::resolver_resource_group_name(&resolve_locks_context.trace_context);
-        resolve_locks_context.resource_control = self.resource_control.clone();
-        resolve_locks_context.ru_details = self.ru_details.clone();
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: ResolveLock {
-                inner: self.plan,
-                timestamp,
-                keyspace,
-                read_lock_context: None,
-                snapshot_lock_backoff: Some(SnapshotLockBackoff::new(None, snapshot_variables)),
-                response_locks_only: true,
-                prewrite_lock_conflict: None,
-                max_timestamp_point_get: false,
-                record_async_batch_get_metric: false,
-                env: std::sync::Arc::new(crate::request::plan::ResolveLockEnv {
-                backoff,
-                pd_client: self.pd_client,
-                keyspace_name: self.keyspace_name.clone(),
-                resolve_locks_context,
-                snapshot_runtime_stats: None,
-                pessimistic_lock_wait: None,
-                }),
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        let mut builder = self.make_resolve_lock(
+            timestamp,
+            backoff,
+            keyspace,
+            resolve_locks_context,
+            None,
+            Some(SnapshotLockBackoff::new(None, snapshot_variables)),
+            None,
+        );
+        builder.plan.response_locks_only = true;
+        builder
     }
 
     /// Merge the results of a request. Usually used where a request is sent to multiple regions
@@ -819,19 +780,11 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         In: Clone + Send + Sync + 'static,
         P: Plan<Result = Vec<Result<In>>>,
     {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: MergeResponse {
-                inner: self.plan,
-                merge,
-                phantom: PhantomData,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
+        self.wrap(|inner, _| MergeResponse {
+            inner,
+            merge,
             phantom: PhantomData,
-        }
+        })
     }
 
     /// Apply the default processing step to a response (usually only needed if the request is sent
@@ -842,18 +795,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P: Plan,
         DefaultProcessor: Process<P::Result>,
     {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: ProcessResponse {
-                inner: self.plan,
-                processor: DefaultProcessor,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, _| ProcessResponse {
+            inner,
+            processor: DefaultProcessor,
+        })
     }
 
     /// Transform one plan response before a later routing/retry stage.
@@ -862,18 +807,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         P: Plan,
         Pr: Process<P::Result>,
     {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: ProcessResponse {
-                inner: self.plan,
-                processor,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, _| ProcessResponse {
+            inner,
+            processor,
+        })
     }
 
     pub(crate) fn count_lock_resolver_action(
@@ -883,18 +820,10 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
     where
         P: Plan,
     {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: CountLockResolverAction {
-                inner: self.plan,
-                action,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, _| CountLockResolverAction {
+            inner,
+            action,
+        })
     }
 }
 
@@ -909,10 +838,9 @@ where
     /// owner used by the enclosing region retries.
     pub(crate) fn source_retry_owner(
         mut self,
-        owner: Arc<tokio::sync::Mutex<RetryBackoffer>>,
+        owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Self {
-        self.plan.snapshot_lock_backoff =
-            Some(crate::request::plan::SnapshotLockBackoff::with_owner(owner));
+        self.plan.snapshot_lock_backoff = owner.map(SnapshotLockBackoff::with_owner);
         self
     }
 
@@ -963,25 +891,7 @@ where
         self,
         backoff: Backoff,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted> {
-        self.make_retry_multi_region(backoff, false, InFlight::Committer)
-    }
-
-    /// Preserve all results, even some of them are Err.
-    /// To pass all responses to merge, and handle partial successful results correctly.
-    pub fn retry_multi_region_preserve_results(
-        self,
-        backoff: Backoff,
-    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted> {
-        self.make_retry_multi_region(backoff, true, InFlight::Committer)
-    }
-
-    /// Split and retry a request with a caller-owned region concurrency cap.
-    pub(crate) fn retry_multi_region_with_concurrency(
-        self,
-        backoff: Backoff,
-        concurrency: usize,
-    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC>, Targetted> {
-        self.make_retry_multi_region(backoff, false, InFlight::AtMost(concurrency))
+        self.make_retry_multi_region(backoff, InFlight::Committer)
     }
 
     /// Retry a snapshot read with the ordinary schedule while optionally
@@ -999,7 +909,7 @@ where
         );
         let snapshot_backoff = SnapshotRegionBackoff::new(backoff, stats, variables);
         self.plan.set_snapshot_retry_owner(snapshot_backoff.owner());
-        self.make_retry_multi_region(snapshot_backoff, false, InFlight::All)
+        self.make_retry_multi_region(snapshot_backoff, InFlight::All)
     }
 
     /// Use client-go's cumulative retry accounting for a request path that
@@ -1008,7 +918,7 @@ where
         self,
         backoff: RetryBackoffer,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, RetryBackoffer>, Targetted> {
-        self.make_retry_multi_region(backoff, false, InFlight::All)
+        self.make_retry_multi_region(backoff, InFlight::All)
     }
 
     /// client-go `RegionRequestSender.SendReq`'s retry: the sender's own
@@ -1021,103 +931,50 @@ where
         RetryableMultiRegion<P, PdC, crate::request::plan::SenderBackoffer>,
         Targetted,
     > {
-        self.make_retry_multi_region(backoff, false, InFlight::All)
+        self.make_retry_multi_region(backoff, InFlight::All)
     }
 
-    /// Share one client-go cumulative Backoffer across mutation region retries
-    /// and the nested lock-resolution plan.
-    pub(crate) fn retry_multi_region_with_source_retry_owner(
+    /// Send a transaction's write to its regions. Its region retries and its
+    /// lock waits share client-go's one Backoffer, `owner`; `legacy_backoff`
+    /// is for a caller that set its own schedule.
+    pub(crate) fn retry_write(
         mut self,
         legacy_backoff: Backoff,
-        owner: Arc<tokio::sync::Mutex<RetryBackoffer>>,
-    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, SnapshotRegionBackoff>, Targetted> {
-        if owner
-            .try_lock()
-            .expect("source retry owner must be idle while building a request plan")
-            .total_sleep_ms()
-            > 0
-        {
-            self.plan.mark_retry_request();
-        }
-        self.plan.set_snapshot_retry_owner(Arc::clone(&owner));
-        self.make_retry_multi_region(
-            SnapshotRegionBackoff::with_owner(legacy_backoff, owner),
-            false,
-            InFlight::Committer,
-        )
-    }
-
-    /// Preserve per-shard pessimistic-lock results while sharing the source
-    /// cumulative retry owner across region retries and lock waits.
-    pub(crate) fn retry_multi_region_preserve_results_with_source_retry_owner(
-        mut self,
-        legacy_backoff: Backoff,
-        owner: Arc<tokio::sync::Mutex<RetryBackoffer>>,
-    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, SnapshotRegionBackoff>, Targetted> {
-        if owner
-            .try_lock()
-            .expect("source retry owner must be idle while building a request plan")
-            .total_sleep_ms()
-            > 0
-        {
-            self.plan.mark_retry_request();
-        }
-        self.plan.set_snapshot_retry_owner(Arc::clone(&owner));
-        self.make_retry_multi_region(
-            SnapshotRegionBackoff::with_owner(legacy_backoff, owner),
-            true,
-            InFlight::Committer,
-        )
-    }
-
-    /// Share one client-go cumulative Backoffer across mutation region and
-    /// lock retries while retaining the caller's source concurrency limit.
-    pub(crate) fn retry_multi_region_with_source_retry_owner_and_concurrency(
-        mut self,
-        legacy_backoff: Backoff,
-        owner: Arc<tokio::sync::Mutex<RetryBackoffer>>,
-        concurrency: usize,
-    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, SnapshotRegionBackoff>, Targetted> {
-        if owner
-            .try_lock()
-            .expect("source retry owner must be idle while building a request plan")
-            .total_sleep_ms()
-            > 0
-        {
-            self.plan.mark_retry_request();
-        }
-        self.plan.set_snapshot_retry_owner(Arc::clone(&owner));
-        self.make_retry_multi_region(
-            SnapshotRegionBackoff::with_owner(legacy_backoff, owner),
-            false,
-            InFlight::AtMost(concurrency),
-        )
+        owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
+    ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, WriteBackoff>, Targetted> {
+        let backoff = match owner {
+            Some(owner) => {
+                if owner
+                    .try_lock()
+                    .expect("source retry owner must be idle while building a request plan")
+                    .total_sleep_ms()
+                    > 0
+                {
+                    self.plan.mark_retry_request();
+                }
+                self.plan.set_snapshot_retry_owner(Arc::clone(&owner));
+                WriteBackoff::Source(SnapshotRegionBackoff::with_owner(legacy_backoff, owner))
+            }
+            None => WriteBackoff::Legacy(legacy_backoff),
+        };
+        self.make_retry_multi_region(backoff, InFlight::Committer)
     }
 
     fn make_retry_multi_region<R: RegionRetryState>(
         self,
         backoff: R,
-        preserve_region_results: bool,
         in_flight: InFlight,
     ) -> PlanBuilder<PdC, RetryableMultiRegion<P, PdC, R>, Targetted> {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: RetryableMultiRegion {
-                inner: self.plan,
-                pd_client: self.pd_client,
-                backoff,
-                preserve_region_results,
-                in_flight,
-                one_region: None,
-                snapshot_region_scope: None,
-                snapshot_async_batch_get: false,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, pd_client| RetryableMultiRegion {
+            inner,
+            pd_client: Arc::clone(pd_client),
+            backoff,
+            preserve_region_results: false,
+            in_flight,
+            one_region: None,
+            snapshot_region_scope: None,
+            snapshot_async_batch_get: false,
+        })
     }
 }
 
@@ -1130,6 +987,19 @@ where
     P::Result: HasKeyErrors + HasRegionError,
     R: RegionRetryState,
 {
+    /// Hand every region's result on, the failed ones too, for a merge that
+    /// handles a partial success.
+    pub(crate) fn preserve_region_results(mut self) -> Self {
+        self.plan.preserve_region_results = true;
+        self
+    }
+
+    /// Send at most `concurrency` batches at once.
+    pub(crate) fn concurrency(mut self, concurrency: usize) -> Self {
+        self.plan.in_flight = InFlight::AtMost(concurrency);
+        self
+    }
+
     /// Limit this retry owner to the current scanner boundary region.
     pub(crate) fn one_region(mut self, reverse: bool) -> Self {
         self.plan.one_region = Some(reverse);
@@ -1247,20 +1117,20 @@ where
         self,
         backoff: Backoff,
     ) -> PlanBuilder<PdC, RetryableAllStores<P, PdC>, Targetted> {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: RetryableAllStores {
-                inner: self.plan,
-                pd_client: self.pd_client,
-                backoff,
-                tikv_only: false,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.make_all_stores(backoff, false)
+    }
+
+    fn make_all_stores(
+        self,
+        backoff: Backoff,
+        tikv_only: bool,
+    ) -> PlanBuilder<PdC, RetryableAllStores<P, PdC>, Targetted> {
+        self.wrap(|inner, pd_client| RetryableAllStores {
+            inner,
+            pd_client: Arc::clone(pd_client),
+            backoff,
+            tikv_only,
+        })
     }
 
     /// client-go `broadcastToAllStores`: one attempt per TiKV store, each
@@ -1269,19 +1139,11 @@ where
         self,
         timeout: Duration,
     ) -> PlanBuilder<PdC, crate::request::plan::BroadcastTiKvStores<P, PdC>, Targetted> {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: crate::request::plan::BroadcastTiKvStores {
-                inner: self.plan,
-                pd_client: self.pd_client,
-                timeout,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, pd_client| crate::request::plan::BroadcastTiKvStores {
+            inner,
+            pd_client: Arc::clone(pd_client),
+            timeout,
+        })
     }
 
     /// Target every non-tombstone ordinary TiKV store, excluding TiFlash and
@@ -1290,20 +1152,7 @@ where
         self,
         backoff: Backoff,
     ) -> PlanBuilder<PdC, RetryableAllStores<P, PdC>, Targetted> {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: RetryableAllStores {
-                inner: self.plan,
-                pd_client: self.pd_client,
-                backoff,
-                tikv_only: true,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.make_all_stores(backoff, true)
     }
 }
 
@@ -1312,18 +1161,10 @@ where
     P::Result: HasKeyErrors,
 {
     pub fn preserve_shard(self) -> PlanBuilder<PdC, PreserveShard<P>, NoTarget> {
-        PlanBuilder {
-            pd_client: self.pd_client.clone(),
-            plan: PreserveShard {
-                inner: self.plan,
-                shard: None,
-            },
-            keyspace_name: self.keyspace_name,
-            rpc_interceptor: self.rpc_interceptor,
-            resource_control: self.resource_control,
-            ru_details: self.ru_details,
-            phantom: PhantomData,
-        }
+        self.wrap(|inner, _| PreserveShard {
+            inner,
+            shard: None,
+        })
     }
 }
 

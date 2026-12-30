@@ -2750,28 +2750,14 @@ impl LockResolver {
             .ru_details_option(self.ctx.ru_details.clone())
             .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)
             .count_lock_resolver_action("query_txn_status");
-        let result = if let Some(owner) = &self.ctx.retry_owner {
-            builder
-                .retry_multi_region_with_source_retry_owner(
-                    DEFAULT_REGION_BACKOFF,
-                    Arc::clone(owner),
-                )
-                .merge(CollectSingle)
-                .extract_error()
-                .post_process_default()
-                .plan()
-                .execute()
-                .await
-        } else {
-            builder
-                .retry_multi_region(DEFAULT_REGION_BACKOFF)
-                .merge(CollectSingle)
-                .extract_error()
-                .post_process_default()
-                .plan()
-                .execute()
-                .await
-        };
+        let result = builder
+            .retry_write(DEFAULT_REGION_BACKOFF, self.ctx.retry_owner.clone())
+            .merge(CollectSingle)
+            .extract_error()
+            .post_process_default()
+            .plan()
+            .execute()
+            .await;
         let status: TxnStatus = match result {
             Ok(status) => status,
             Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {

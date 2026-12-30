@@ -1852,6 +1852,81 @@ impl RegionRetryState for SnapshotRegionBackoff {
     }
 }
 
+/// What a transaction's write retries on: client-go's Backoffer, or a schedule
+/// that a Rust caller set in its place (`TransactionOptions::retry_options`).
+#[derive(Clone)]
+pub(crate) enum WriteBackoff {
+    Source(SnapshotRegionBackoff),
+    Legacy(Backoff),
+}
+
+macro_rules! either_backoff {
+    ($backoff:expr, $state:ident => $call:expr) => {
+        match $backoff {
+            WriteBackoff::Source($state) => $call,
+            WriteBackoff::Legacy($state) => $call,
+        }
+    };
+}
+
+impl RegionRetryState for WriteBackoff {
+    async fn backoff(&mut self, config: RetryConfig, reason: String) -> Result<bool> {
+        either_backoff!(self, state => state.backoff(config, reason).await)
+    }
+
+    fn fork(&self) -> (Self, Cancellation) {
+        match self {
+            Self::Source(state) => {
+                let (state, cancellation) = state.fork();
+                (Self::Source(state), cancellation)
+            }
+            Self::Legacy(state) => {
+                let (state, cancellation) = state.fork();
+                (Self::Legacy(state), cancellation)
+            }
+        }
+    }
+
+    fn clone_for_snapshot_sibling(&self) -> Self {
+        match self {
+            Self::Source(state) => Self::Source(state.clone_for_snapshot_sibling()),
+            Self::Legacy(state) => Self::Legacy(state.clone_for_snapshot_sibling()),
+        }
+    }
+
+    fn update_using_forked(&mut self, forked: &Self) {
+        match (self, forked) {
+            (Self::Source(state), Self::Source(forked)) => state.update_using_forked(forked),
+            (Self::Legacy(state), Self::Legacy(forked)) => state.update_using_forked(forked),
+            _ => unreachable!("a fork has its parent's kind"),
+        }
+    }
+
+    fn sleep_and_types(&self) -> Option<(u64, Vec<&'static str>)> {
+        either_backoff!(self, state => state.sleep_and_types())
+    }
+
+    fn is_cancelled(&self) -> bool {
+        either_backoff!(self, state => state.is_cancelled())
+    }
+
+    fn request_cancellation(&self) -> Option<Cancellation> {
+        either_backoff!(self, state => state.request_cancellation())
+    }
+
+    async fn check_killed(&self) -> Result<()> {
+        either_backoff!(self, state => state.check_killed().await)
+    }
+
+    fn snapshot_retry_owner(&self) -> Option<Arc<Mutex<RetryBackoffer>>> {
+        either_backoff!(self, state => state.snapshot_retry_owner())
+    }
+
+    async fn client_span_slot(&self) -> Option<crate::trace::BoSpanSlot> {
+        either_backoff!(self, state => state.client_span_slot().await)
+    }
+}
+
 /// Snapshot lock waits use a source-shaped cumulative backoffer. client-go
 /// caps each `txnLockFast` sleep at the remaining lock TTL. Mutations retain
 /// their legacy [`Backoff`] handling in [`ResolveLock`].

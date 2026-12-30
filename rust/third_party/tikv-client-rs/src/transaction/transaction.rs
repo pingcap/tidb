@@ -6861,27 +6861,16 @@ impl<PdC: PdClient> Transaction<PdC> {
                 plan.plan_mut().shard = Some(shard);
                 *first
             });
-            let result = if let Some(owner) = source_retry_owner.as_ref() {
-                let plan = plan.retry_multi_region_preserve_results_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    Arc::clone(owner),
-                );
-                match first {
-                    Some(first) => Box::pin(plan.plan().resume_once(first))
-                        .await
-                        .and_then(|responses| CollectPessimisticLock.merge(responses)),
-                    None => plan.merge(CollectPessimisticLock).plan().execute_once().await,
-                }
-            } else {
-                let plan = plan.retry_multi_region_preserve_results(
-                    self.options.retry_options.region_backoff.clone(),
-                );
-                match first {
-                    Some(first) => Box::pin(plan.plan().resume_once(first))
-                        .await
-                        .and_then(|responses| CollectPessimisticLock.merge(responses)),
-                    None => Box::pin(plan.merge(CollectPessimisticLock).plan().execute_once()).await,
-                }
+            let plan = plan.retry_write(
+                self.options.retry_options.region_backoff.clone(),
+                source_retry_owner.clone(),
+            )
+            .preserve_region_results();
+            let result = match first {
+                Some(first) => Box::pin(plan.plan().resume_once(first))
+                    .await
+                    .and_then(|responses| CollectPessimisticLock.merge(responses)),
+                None => Box::pin(plan.merge(CollectPessimisticLock).plan().execute_once()).await,
             };
             match result {
                 Err(Error::PessimisticLockRetry) => continue,
@@ -7692,20 +7681,14 @@ impl<PdC: PdClient> Transaction<PdC> {
                     _ => {},
                 }
             }
-            match source_retry_owner {
-                Some(owner) => crate::go::block_on(Box::pin(
-                    plan.source_retry_owner(Arc::clone(&owner))
-                        .retry_multi_region_with_source_retry_owner(region_backoff, owner)
-                        .extract_error()
-                        .plan()
-                        .execute_once(),
-                ))
-                .map(drop),
-                None => crate::go::block_on(Box::pin(
-                    plan.retry_multi_region(region_backoff).extract_error().plan().execute_once(),
-                ))
-                .map(drop),
-            }
+            crate::go::block_on(Box::pin(
+                plan.source_retry_owner(source_retry_owner.clone())
+                    .retry_write(region_backoff, source_retry_owner)
+                    .extract_error()
+                    .plan()
+                    .execute_once(),
+            ))
+            .map(drop)
         }
     }
 
@@ -8233,25 +8216,15 @@ impl<PdC: PdClient> KeepAlive<PdC> {
             ReplicaReadConfig::default(),
             request,
         );
-        let region_backoff = self.options.retry_options.region_backoff.clone();
-        match self.options.source_retry_owner(|| bo) {
-            Some(owner) => {
-                plan.retry_multi_region_with_source_retry_owner(region_backoff, owner)
-                    .extract_error()
-                    .merge(CollectSingle)
-                    .plan()
-                    .execute()
-                    .await?;
-            }
-            None => {
-                plan.retry_multi_region(region_backoff)
-                    .extract_error()
-                    .merge(CollectSingle)
-                    .plan()
-                    .execute()
-                    .await?;
-            }
-        }
+        plan.retry_write(
+            self.options.retry_options.region_backoff.clone(),
+            self.options.source_retry_owner(|| bo),
+        )
+        .extract_error()
+        .merge(CollectSingle)
+        .plan()
+        .execute()
+        .await?;
         Ok(())
     }
 }
@@ -9084,6 +9057,63 @@ impl<PdC: PdClient> Committer<PdC> {
         })
     }
 
+    /// `request` with the committer's keyspace, resource group and priority.
+    fn plan<Req: KvRequest>(
+        &self,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        provider: Option<&ResourceControlContextProvider>,
+        request: Req,
+    ) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+        plan_with_keyspace_name(
+            self.rpc.clone(),
+            self.keyspace,
+            self.keyspace_name.as_deref(),
+            rpc_interceptor,
+            ResourceGroup { name: self.resource_group_name.as_deref(), provider },
+            self.resource_control.clone(),
+            self.ru_details.clone(),
+            ReplicaReadConfig::default(),
+            request,
+        )
+        .priority(self.options.priority)
+    }
+
+    /// [`Self::plan`] of a request that is sent in batches: client-go calls
+    /// the resource group tagger on each batch's, unless the tag is set.
+    fn batch_plan<Req: KvRequest>(
+        &self,
+        rpc_interceptor: Option<RpcInterceptorChain>,
+        provider: Option<&ResourceControlContextProvider>,
+        request: Req,
+        keys: fn(&Req) -> Vec<Vec<u8>>,
+    ) -> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
+        let plan = self.plan(rpc_interceptor, provider, request);
+        match &self.settings.resource_group_tagger {
+            Some(tagger) if self.settings.resource_group_tag.is_none() => {
+                let tagger = tagger.clone();
+                plan.decorate_shard_request(keys, move |request| tagger(request))
+            }
+            _ => plan,
+        }
+    }
+
+    /// `plan` resolving the locks it meets with the transaction's resolver.
+    fn resolve_lock<Req: KvRequest>(
+        &self,
+        plan: PlanBuilder<PdC, Dispatch<Req>, NoTarget>,
+    ) -> PlanBuilder<PdC, crate::request::ResolveLock<Dispatch<Req>, PdC>, NoTarget>
+    where
+        Dispatch<Req>: Shardable,
+        Req::Response: crate::transaction::HasLocks,
+    {
+        plan.resolve_lock_with_context(
+            self.start_version.clone(),
+            self.options.retry_options.lock_backoff.clone(),
+            self.keyspace,
+            self.lock_resolver_context.clone(),
+        )
+    }
+
     fn txn_file_retry_backoff(&self, max_sleep_ms: u64) -> TxnFileRetryBackoff {
         TxnFileRetryBackoff(Arc::new(tokio::sync::Mutex::new(RetryBackoffer::with_variables(
             crate::async_util::background_rpc_cancellation().unwrap_or_default(),
@@ -9106,18 +9136,7 @@ impl<PdC: PdClient> Committer<PdC> {
         Req: KvRequest + crate::request::Shardable,
         Req::Response: crate::store::HasKeyErrors + crate::store::HasRegionError,
     {
-        plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            rpc_interceptor,
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: None },
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        )
-        .priority(self.options.priority)
+        self.plan(rpc_interceptor, None, request)
         .send_req(region, &retry_backoff.0, timeout)
         .await
     }
@@ -9964,45 +9983,10 @@ impl<PdC: PdClient> Committer<PdC> {
         } else {
             self.rpc_interceptor.clone()
         };
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let mut plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            rpc_interceptor,
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: None },
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
-                |request| {
-                    request
-                        .mutations
-                        .iter()
-                        .map(|mutation| mutation.key.clone())
-                        .collect()
-                },
-                move |request| {
-                    apply_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context(
-                self.start_version.clone(),
-                self.options.retry_options.lock_backoff.clone(),
-                self.keyspace,
-                self.lock_resolver_context.clone(),
-            )
+        let plan = self
+            .resolve_lock(self.batch_plan(rpc_interceptor, None, request, |request| {
+                request.mutations.iter().map(|mutation| mutation.key.clone()).collect()
+            }))
             .prewrite_lock_conflict(crate::request::plan::PrewriteLockConflict {
                 caller_start_ts: self.start_version.version(),
                 policy: PrewriteEncounterLockPolicy::TryResolve,
@@ -10010,32 +9994,20 @@ impl<PdC: PdClient> Committer<PdC> {
                 session: self.settings.session_id,
                 flush_generation: Some(generation),
             });
-        let flushed = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner_and_concurrency(
+        Box::pin(
+            plan.source_retry_owner(source_retry_owner.clone())
+                .retry_write(
                     self.options.retry_options.region_backoff.clone(),
-                    owner,
-                    self.settings.pipelined.flush_concurrency.max(1),
+                    source_retry_owner,
                 )
-                .merge(CollectError)
-                .extract_error()
-                .plan()
-                .execute_once()
-                .await
-        } else {
-            Box::pin(
-                plan.retry_multi_region_with_concurrency(
-                    self.options.retry_options.region_backoff.clone(),
-                    self.settings.pipelined.flush_concurrency.max(1),
-                )
+                .concurrency(self.settings.pipelined.flush_concurrency.max(1))
                 .merge(CollectError)
                 .extract_error()
                 .plan()
                 .execute_once(),
-            )
-            .await
-        };
-        flushed.inspect_err(log_disk_full)?;
+        )
+        .await
+        .inspect_err(log_disk_full)?;
         let logical_key = |key: Vec<u8>| {
             let key = Key::from(key).truncate_keyspace(self.keyspace);
             <&[u8]>::from(&key).to_vec()
@@ -10226,17 +10198,8 @@ impl<PdC: PdClient> Committer<PdC> {
         let cluster_id = self.rpc.cluster_id().await;
         self.settings
             .apply_broadcast_request(&mut request, cluster_id);
-        let plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor.clone(),
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: None },
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        )
+        let plan = self
+        .plan(self.rpc_interceptor.clone(), None, request)
         .broadcast_tikv_stores(BROADCAST_RPC_TIMEOUT)
         .plan();
         let task = self.begin_background_task();
@@ -11570,33 +11533,13 @@ impl<PdC: PdClient> Committer<PdC> {
         rpc_interceptor: Option<RpcInterceptorChain>,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Result<Vec<Box<kvrpcpb::PrewriteResponse>>> {
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let mut plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            rpc_interceptor,
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            TxnRequest::from(request),
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
+        let plan = self
+            .batch_plan(
+                rpc_interceptor,
+                self.settings.resource_context.as_ref(),
+                TxnRequest::from(request),
                 TxnRequest::keys,
-                move |request| {
-                    apply_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
+            )
             .resolve_lock_with_context_and_pessimistic_region(
                 self.start_version.clone(),
                 self.options.retry_options.lock_backoff.clone(),
@@ -11611,24 +11554,14 @@ impl<PdC: PdClient> Committer<PdC> {
                 session: self.settings.session_id,
                 flush_generation: None,
             });
-        let responses = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                    .retry_multi_region_with_source_retry_owner(
-                        self.options.retry_options.region_backoff.clone(),
-                        owner,
-                    )
-                    .merge(CollectError)
-                    .extract_error()
-                    .plan()
-                    .execute_once_blocking()
-        } else {
-            plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .merge(CollectError)
-                    .extract_error()
-                    .plan()
-                    .execute_once_blocking()
-        }
-        .inspect_err(log_disk_full)?;
+        let responses = plan
+            .source_retry_owner(source_retry_owner.clone())
+            .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+            .merge(CollectError)
+            .extract_error()
+            .plan()
+            .execute_once_blocking()
+            .inspect_err(log_disk_full)?;
         Ok(responses.into_iter().map(TxnResponse::into_prewrite).collect())
     }
 
@@ -11764,39 +11697,16 @@ impl<PdC: PdClient> Committer<PdC> {
         rpc_interceptor: RpcInterceptorChain,
         source_retry_owner: Option<Arc<tokio::sync::Mutex<RetryBackoffer>>>,
     ) -> Result<Vec<Result<TxnResponse>>> {
-        let plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
+        self.resolve_lock(self.plan(
             Some(rpc_interceptor),
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
+            self.settings.resource_context.as_ref(),
             TxnRequest::from(req),
-        )
-        .priority(self.options.priority)
-        .resolve_lock_with_context(
-            self.start_version.clone(),
-            self.options.retry_options.lock_backoff.clone(),
-            self.keyspace,
-            self.lock_resolver_context.clone(),
-        );
-        if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                    .retry_multi_region_with_source_retry_owner(
-                        self.options.retry_options.region_backoff.clone(),
-                        owner,
-                    )
-                    .extract_error()
-                    .plan()
-                    .execute_once_blocking()
-        } else {
-            plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .extract_error()
-                    .plan()
-                    .execute_once_blocking()
-        }
+        ))
+        .source_retry_owner(source_retry_owner.clone())
+        .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+        .extract_error()
+        .plan()
+        .execute_once_blocking()
     }
 
     /// client-go `appendBatchMutationsBySize` over the primary key's region
@@ -12050,11 +11960,9 @@ impl<PdC: PdClient> Committer<PdC> {
         let primary_only = mutations_len <= primary_batch.len().max(1);
         let primary_key = self.primary_key.clone().ok_or(Error::NoPrimaryKey)?;
         let source_retry_owner = self.source_retry_owner(COMMIT_SECONDARY_MAX_BACKOFF);
-        #[cfg(not(feature = "integration-tests"))]
-        let mutations = self.mutations.into_iter();
-
+        let mutations = std::mem::take(&mut self.mutations).into_iter();
         #[cfg(feature = "integration-tests")]
-        let mutations = self.mutations.into_iter().take({
+        let mutations = mutations.take({
             // Truncate mutation to a new length as `percent/100`.
             // Return error when truncate to zero.
             let fp = || -> Result<usize> {
@@ -12102,55 +12010,18 @@ impl<PdC: PdClient> Committer<PdC> {
         } as i32;
         self.settings
             .apply_request_context(&mut req, MAX_WRITE_EXECUTION_TIME);
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let lock_resolver_context = self.lock_resolver_context;
-        let mut plan = plan_with_keyspace_name(
-            self.rpc,
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor,
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
-            self.resource_control,
-            self.ru_details,
-            ReplicaReadConfig::default(),
-            TxnRequest::from(req),
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
+        let committed = self
+            .resolve_lock(self.batch_plan(
+                self.rpc_interceptor.clone(),
+                self.settings.resource_context.as_ref(),
+                TxnRequest::from(req),
                 TxnRequest::keys,
-                move |request| {
-                    apply_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context(
-                start_version,
-                self.options.retry_options.lock_backoff,
-                self.keyspace,
-                lock_resolver_context,
-            );
-        let committed = if let Some(owner) = source_retry_owner {
-            plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff,
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once_blocking()
-        } else {
-            plan.retry_multi_region(self.options.retry_options.region_backoff)
-                .extract_error()
-                .plan()
-                .execute_once_blocking()
-        };
+            ))
+            .source_retry_owner(source_retry_owner.clone())
+            .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+            .extract_error()
+            .plan()
+            .execute_once_blocking();
         if let Err(Error::ExtractedErrors(errors)) = &committed {
             if let Some(Error::CommitTsExpired(rejected)) = errors.last() {
                 check_commit_ts_rejection(start_ts, keyspace, &primary_key, false, rejected)?;
@@ -12177,57 +12048,18 @@ impl<PdC: PdClient> Committer<PdC> {
     ) -> Result<()> {
         self.settings
             .apply_cleanup_request_context(&mut request, MAX_WRITE_EXECUTION_TIME);
-        let has_static_resource_group_tag = self.settings.resource_group_tag.is_some();
-        let resource_group_tagger = self.settings.resource_group_tagger.clone();
-        let mut plan = plan_with_keyspace_name(
-            self.rpc.clone(),
-            self.keyspace,
-            self.keyspace_name.as_deref(),
-            self.rpc_interceptor.clone(),
-            ResourceGroup { name: self.resource_group_name.as_deref(), provider: self.settings.resource_context.as_ref() },
-            self.resource_control.clone(),
-            self.ru_details.clone(),
-            ReplicaReadConfig::default(),
-            request,
-        );
-        if !has_static_resource_group_tag && resource_group_tagger.is_some() {
-            plan = plan.decorate_shard_request(
+        let plan = self
+            .resolve_lock(self.batch_plan(
+                self.rpc_interceptor.clone(),
+                self.settings.resource_context.as_ref(),
+                request,
                 |request| request.keys.clone(),
-                move |request| {
-                    apply_resource_group_tagger(
-                        request,
-                        has_static_resource_group_tag,
-                        resource_group_tagger.as_ref(),
-                    );
-                },
-            );
-        }
-        let plan = plan
-            .priority(self.options.priority)
-            .resolve_lock_with_context(
-                self.start_version.clone(),
-                self.options.retry_options.lock_backoff.clone(),
-                self.keyspace,
-                self.lock_resolver_context.clone(),
-            );
-        if let Some(owner) = source_retry_owner {
-            crate::go::block_on(plan.source_retry_owner(Arc::clone(&owner))
-                .retry_multi_region_with_source_retry_owner(
-                    self.options.retry_options.region_backoff.clone(),
-                    owner,
-                )
-                .extract_error()
-                .plan()
-                .execute_once())?;
-        } else {
-            crate::go::block_on(Box::pin(
-                plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                    .extract_error()
-                    .plan()
-                    .execute_once(),
-            ))?;
-        }
-        Ok(())
+            ))
+            .source_retry_owner(source_retry_owner.clone())
+            .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+            .extract_error()
+            .plan();
+        crate::go::block_on(Box::pin(plan.execute_once())).map(drop)
     }
 
     #[cfg(test)]
@@ -12318,22 +12150,12 @@ impl<PdC: PdClient> Committer<PdC> {
                     self.options.retry_options.lock_backoff.clone(),
                     self.keyspace,
                     self.lock_resolver_context.clone(),
-                );
-                if let Some(owner) = source_retry_owner {
-                    crate::go::block_on(plan.source_retry_owner(Arc::clone(&owner))
-                        .retry_multi_region_with_source_retry_owner(
-                            self.options.retry_options.region_backoff.clone(),
-                            owner,
-                        )
-                        .extract_error()
-                        .plan()
-                        .execute_once())?;
-                } else {
-                    crate::go::block_on(plan.retry_multi_region(self.options.retry_options.region_backoff.clone())
-                        .extract_error()
-                        .plan()
-                        .execute_once())?;
-                }
+                )
+                .source_retry_owner(source_retry_owner.clone())
+                .retry_write(self.options.retry_options.region_backoff.clone(), source_retry_owner)
+                .extract_error()
+                .plan();
+                crate::go::block_on(Box::pin(plan.execute_once()))?;
             }
             // Optimistic, or pessimistic after prewrite: BatchRollback clears
             // both pessimistic and 2PC locks by start_ts.
