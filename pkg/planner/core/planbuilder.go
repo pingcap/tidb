@@ -342,6 +342,21 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	// definerViewStack tracks enclosing SQL SECURITY DEFINER view bodies being
+	// built. Subqueries pre-evaluated inside them are checked against the view
+	// definer and enclosing caller privileges before running, so preprocessing
+	// can stay enabled without executing unauthorized subqueries.
+	definerViewStack []definerViewPrivilegeCtx
+
+	// rootStmt is the outermost statement accepted by Build. It lets
+	// checkSubQueryPrivilege apply the same statement-specific visitInfo
+	// transformation as the statement-level CheckPrivilege.
+	rootStmt ast.Node
+
+	// buildDepth tracks recursive Build calls so rootStmt is only set for the
+	// outermost statement.
+	buildDepth int
+
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -508,6 +523,62 @@ func withAnyColumnSelect(vs, anyColumn []visitInfo) []visitInfo {
 	return result
 }
 
+type definerViewPrivilegeCtx struct {
+	definer        *auth.UserIdentity
+	outerVisitInfo []visitInfo
+	dbName         string
+	tableName      string
+}
+
+// checkSubQueryPrivilege checks the privileges collected so far before a
+// non-correlated subquery is pre-evaluated during plan building. The
+// statement-level CheckPrivilege runs only after the whole plan is built, so
+// this check narrows the window where a statement that is finally denied could
+// still observe the subquery result through error messages, warnings or timing.
+//
+// It is not a complete replacement for the statement-level check: it only
+// covers visitInfo entries collected before this point. Privileges discovered
+// later (for example outer clauses built after a FROM-list view expansion) are
+// still unchecked when the subquery runs, so a residual timing/error oracle can
+// remain. Closing that gap requires moving pre-evaluation after the
+// statement-level check.
+// Outside DEFINER views, all accumulated entries are checked through
+// VisitInfo4PrivCheck so outer FROM/DML target privileges are verified too and
+// local temporary table exemptions stay identical to the statement-level check.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	if len(b.definerViewStack) > 0 {
+		return b.checkDefinerViewSubQueryPrivilege(ctx, pm)
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.GetVisitInfo())
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
+// checkDefinerViewSubQueryPrivilege mirrors the post-build view privilege
+// checks before a subquery in a DEFINER view body is pre-evaluated: inner view
+// bodies are verified against their definers first, and only after every view
+// body is valid are the enclosing statement and outermost view SELECT privileges
+// checked against the caller.
+func (b *PlanBuilder) checkDefinerViewSubQueryPrivilege(ctx context.Context, pm privilege.Manager) error {
+	for i := len(b.definerViewStack) - 1; i >= 0; i-- {
+		bodyVisitInfo := b.GetVisitInfo()
+		if i < len(b.definerViewStack)-1 {
+			bodyVisitInfo = b.definerViewStack[i+1].outerVisitInfo
+		}
+		frame := b.definerViewStack[i]
+		for _, v := range bodyVisitInfo {
+			if !pm.RequestVerificationWithUser(ctx, v.db, v.table, v.column, v.privilege, frame.definer) {
+				return plannererrors.ErrViewInvalid.GenWithStackByArgs(frame.dbName, frame.tableName)
+			}
+		}
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.definerViewStack[0].outerVisitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
 func (b *PlanBuilder) GetIsForUpdateRead() bool {
 	return b.isForUpdateRead
@@ -615,6 +686,9 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 
 	b.ctx = sctx
 	b.is = is
+	b.rootStmt = nil
+	b.buildDepth = 0
+	b.definerViewStack = nil
 	b.hintProcessor = processor
 	if processor != nil {
 		b.hintState = processor.NewBuildState()
@@ -670,6 +744,11 @@ func (b *PlanBuilder) HandleUnusedViewHints() {
 
 // Build builds the ast node to a Plan.
 func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (base.Plan, error) {
+	if b.buildDepth == 0 {
+		b.rootStmt = node.Node
+	}
+	b.buildDepth++
+	defer func() { b.buildDepth-- }()
 	err := b.checkSEMStmt(node.Node)
 	if err != nil {
 		return nil, err
@@ -891,6 +970,9 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			}
 			// It's possible that the subquery of the SET_VAR is a complex one so we need to get the result by evaluating the plan.
 			if _, ok := possiblePlan.(*logicalop.LogicalTableDual); !ok {
+				if err := b.checkSubQueryPrivilege(ctx); err != nil {
+					return nil, err
+				}
 				physicalPlan, _, err := DoOptimize(ctx, b.ctx, b.optFlag, possiblePlan)
 				if err != nil {
 					return nil, err
