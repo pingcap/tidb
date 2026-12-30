@@ -133,19 +133,18 @@ func (p *PhysicalMergeJoin) tryToGetChildReqProp(prop *property.PhysicalProperty
 // ordered join given the parent's ExpectedCnt. It accounts for
 // OptOrderingIdxSelRatio to model extra rows that may need to be scanned
 // before enough matching rows are produced.
-func calcChildExpectedCnt(sctx base.PlanContext, prop *property.PhysicalProperty, childRowCount, estimatedRowCount float64) float64 {
-	hasOrder := !prop.IsSortItemEmpty()
+func calcChildExpectedCnt(sctx base.PlanContext, expectedCnt float64, hasOrder bool, childRowCount, estimatedRowCount float64) float64 {
 	var orderRatio float64
 	if hasOrder {
 		orderRatio = sctx.GetSessionVars().OptOrderingIdxSelRatio
 	}
-	if (prop.ExpectedCnt < estimatedRowCount) ||
-		(hasOrder && orderRatio > 0 && childRowCount > estimatedRowCount && prop.ExpectedCnt < childRowCount && estimatedRowCount > 0) {
+	if (expectedCnt < estimatedRowCount) ||
+		(hasOrder && orderRatio > 0 && childRowCount > estimatedRowCount && expectedCnt < childRowCount && estimatedRowCount > 0) {
 		var rowsToMeetFirst float64
 		if hasOrder && orderRatio > 0 {
 			rowsToMeetFirst = max(0.0, (childRowCount-estimatedRowCount)*orderRatio)
 		}
-		expCntScale := prop.ExpectedCnt / estimatedRowCount
+		expCntScale := expectedCnt / estimatedRowCount
 		return (childRowCount * expCntScale) + rowsToMeetFirst
 	}
 	return math.MaxFloat64
@@ -234,8 +233,10 @@ func GetMergeJoin(p *logicalop.LogicalJoin, prop *property.PhysicalProperty, sch
 		if reqProps, ok := mergeJoin.tryToGetChildReqProp(prop); ok {
 			// Adjust expected count for children nodes.
 			if prop.ExpectedCnt < statsInfo.RowCount {
-				reqProps[0].ExpectedCnt = calcChildExpectedCnt(p.SCtx(), prop, leftStatsInfo.RowCount, statsInfo.RowCount)
-				reqProps[1].ExpectedCnt = calcChildExpectedCnt(p.SCtx(), prop, rightStatsInfo.RowCount, statsInfo.RowCount)
+				// Semi and anti-semi merge joins read ordered inputs even for a bare LIMIT.
+				applyOrderingPenalty := !prop.IsSortItemEmpty() || p.JoinType == logicalop.SemiJoin || p.JoinType == logicalop.AntiSemiJoin
+				reqProps[0].ExpectedCnt = calcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, applyOrderingPenalty, leftStatsInfo.RowCount, statsInfo.RowCount)
+				reqProps[1].ExpectedCnt = calcChildExpectedCnt(p.SCtx(), prop.ExpectedCnt, applyOrderingPenalty, rightStatsInfo.RowCount, statsInfo.RowCount)
 			}
 			mergeJoin.SetChildrenReqProps(reqProps)
 			_, desc := prop.AllSameOrder()
