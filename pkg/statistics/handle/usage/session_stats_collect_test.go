@@ -497,6 +497,10 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 	default:
 	}
 
+	// Dumps of t1 and of all tables return before the first dump has written t1.
+	require.NoError(t, h.DumpStatsDeltaToKV(true, t1ID))
+	require.NoError(t, h.DumpStatsDeltaToKV(true))
+
 	// The second dump writes t2, which is in the same table ID bucket as t1.
 	tk.MustExec("insert into t2 values (2)")
 	dump2Err := make(chan error, 1)
@@ -533,4 +537,21 @@ func TestDumpStatsDeltaNextToBlockedDump(t *testing.T) {
 	require.NoError(t, <-verErr)
 	tk.MustQuery("select table_id, modify_count from mysql.stats_meta where table_id in (?, ?) order by table_id", t1ID, t2ID).
 		Check(testkit.Rows(fmt.Sprintf("%d 1", t1ID), fmt.Sprintf("%d 1", t2ID)))
+
+	// One sweep has taken the change of t1, but cannot merge it yet. The other one ends before that.
+	list := usage.NewSessionStatsList()
+	list.NewSessionStatsItem().Update(t1ID, 1, 1)
+	unlock := list.LockTableDeltaForTest()
+	ended := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			list.SweepSessionStatsList()
+			ended <- struct{}{}
+		}()
+	}
+	time.Sleep(100 * time.Millisecond)
+	require.Len(t, ended, 1)
+	unlock()
+	<-ended
+	<-ended
 }

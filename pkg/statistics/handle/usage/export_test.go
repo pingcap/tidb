@@ -26,6 +26,12 @@ func SetDumpStatsMaxDurationForTest(d time.Duration) {
 	dumpStatsMaxDuration = d
 }
 
+// LockTableDeltaForTest blocks the sweeps that have changes to merge, until unlock is called.
+func (sl *SessionStatsList) LockTableDeltaForTest() (unlock func()) {
+	sl.tableDelta.lock.Lock()
+	return sl.tableDelta.lock.Unlock
+}
+
 // UpdateStatsMetaVerForSlowDumpForTest runs the version update that follows a slow stats delta dump.
 func (s *Tracker) UpdateStatsMetaVerForSlowDumpForTest(tableIDs []int64) error {
 	_, err := s.updateStatsMetaVerForSlowDump(tableIDs)
