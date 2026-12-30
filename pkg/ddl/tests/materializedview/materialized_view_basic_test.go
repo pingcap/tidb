@@ -297,9 +297,28 @@ func TestCreateMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	require.ErrorContains(t, err, "REFRESH NEXT expression must return DATE/DATETIME/TIMESTAMP")
 	err = tk.ExecToErr("create materialized view mv_bad_start (a, s, cnt) refresh fast start with 1 next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
 	require.ErrorContains(t, err, "REFRESH START WITH expression must return DATE/DATETIME/TIMESTAMP")
+	err = tk.ExecToErr("create materialized view mv_bad_db (a, s, cnt) refresh fast next if(database() = 'test', now() + interval 1 hour, null) as select a, sum(b), count(1) from t group by a")
+	require.ErrorContains(t, err, "REFRESH NEXT expression cannot use session-dependent function DATABASE()")
+	tk.MustExec("create sequence test.s")
+	tk.MustQuery("select nextval(test.s)").Check(testkit.Rows("1"))
+	err = tk.ExecToErr("create materialized view mv_bad_seq (a, s, cnt) refresh fast start with if(lastval(test.s) is null, null, now()) next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
+	require.ErrorContains(t, err, "REFRESH START WITH expression cannot use session-dependent function LASTVAL()")
+	err = tk.ExecToErr("create materialized view mv_bad_owner (a, s, cnt) refresh fast start with if(tidb_is_ddl_owner(), now(), current_date) next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
+	require.ErrorContains(t, err, "REFRESH START WITH expression cannot use functions that require additional session or server state")
+	const badTime = "date_add(now(), interval json_length('invalid') second)"
+	for _, schedule := range []string{
+		"start with now() + interval 1 hour next " + badTime,
+		"start with cast(null as datetime) next " + badTime,
+		"next " + badTime,
+		"start with " + badTime + " next now()",
+	} {
+		err = tk.ExecToErr("create materialized view mv_bad_time (a, s, cnt) refresh fast " + schedule + " as select a, sum(b), count(1) from t group by a")
+		require.ErrorContains(t, err, "Invalid JSON text")
+	}
+	require.Empty(t, tk.MustQuery("admin show ddl jobs where JOB_TYPE='create materialized view'").Rows())
 	tk.MustExec("create materialized view mv_date_schedule (a, s, cnt) refresh fast next cast('2030-01-02' as date) as select a, sum(b), count(1) from t group by a")
 	tk.MustExec("create materialized view mv_current_date_schedule (a, s, cnt) refresh fast start with current_date next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
-	tk.MustExec("create materialized view mv_ok (a, s, cnt) refresh fast start with now() next date_add(now(), interval 1 hour) as select a, sum(b), count(1) from t group by a")
+	tk.MustExec("create materialized view mv_ok (a, s, cnt) refresh fast start with now() next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
 }
 
 func TestDropMaterializedViewWhenDisabled(t *testing.T) {
@@ -365,6 +384,27 @@ func TestAlterMaterializedViewRefreshExprTypeValidation(t *testing.T) {
 	err = tk.ExecToErr("alter materialized view mv refresh start with 1 next date_add(now(), interval 1 hour)")
 	require.ErrorContains(t, err, "REFRESH START WITH expression must return DATE/DATETIME/TIMESTAMP")
 
+	tk.MustExec("set @first = '2100-01-01'")
+	err = tk.ExecToErr("alter materialized view mv refresh start with cast(@first as datetime) next now() + interval 1 minute")
+	require.ErrorContains(t, err, "REFRESH START WITH expression cannot reference variables")
+	for _, call := range []string{
+		"current_user", "user()", "session_user()", "system_user()", "current_role()", "current_resource_group()",
+		"connection_id()", "last_insert_id()", "row_count()", "found_rows()", "setvar('first', 1)", "getparam(0)",
+		"release_all_locks()", "get_lock('mv', 0)", "release_lock('mv')", "is_free_lock('mv')", "is_used_lock('mv')",
+	} {
+		err = tk.ExecToErr(fmt.Sprintf("alter materialized view mv refresh next if(%s is null, current_date, now())", call))
+		require.ErrorContains(t, err, "REFRESH NEXT expression cannot use session-dependent function", "function %s", call)
+	}
+	err = tk.ExecToErr("alter materialized view mv refresh next if(sleep(0) = 0, now() + interval 1 hour, null)")
+	require.ErrorContains(t, err, "REFRESH NEXT expression cannot use function SLEEP()")
+	// Validation must inspect even branches that constant folding would discard.
+	for _, call := range []string{"tidb_mvcc_info(null)", "tidb_decode_sql_digests(null)", "embed_text(null, null)"} {
+		t.Run(call, func(t *testing.T) {
+			err := tk.ExecToErr(fmt.Sprintf("alter materialized view mv refresh next case when true then now() when %s is null then current_date end", call))
+			require.ErrorContains(t, err, "REFRESH NEXT expression cannot use functions that require additional session or server state")
+		})
+	}
+
 	tk.MustExec("alter materialized view mv refresh next cast('2030-01-02' as date)")
 	tk.MustExec("alter materialized view mv refresh start with current_date next date_add(now(), interval 1 hour)")
 	tk.MustExec("alter materialized view mv refresh start with now() next date_add(now(), interval 1 hour)")
@@ -426,14 +466,62 @@ func TestCreateMaterializedViewRejectsUnsupportedSelectClauses(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := newMViewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustExec("create table t (a int not null, b int not null)")
+	tk.MustExec("create table t (a int not null, b int not null default 1, v int default null)")
 	tk.MustExec("create materialized view log on t (a, b)")
+	tk.MustExec("insert into t (a) values (1)")
+	tk.MustQuery("select b, default(b) from t").Check(testkit.Rows("1 1"))
+
+	tk.MustExec(`create table t_gen (
+		k int not null, v int default 1,
+		g int as (default(v)) virtual,
+		x int as (coalesce(default(v), 0)) virtual, h int as (x + 1) virtual,
+		s int as (default(v)) stored, i int as (s + 1) virtual)`)
+	tk.MustExec("create materialized view log on t_gen (k, v, g, h, s, i)")
+	tk.MustExec("insert into t_gen (k) values (1)")
+	// Stored values stop the dependency chain. The unused virtual columns must not block this view.
+	tk.MustExec("create materialized view mv_stored (k, cnt) as select k, count(1) from t_gen where s = 1 and i = 2 group by k")
+	tk.MustQuery("select * from mv_stored").Check(testkit.Rows("1 1"))
 
 	tests := []struct {
 		name    string
 		sql     string
 		errPart string
 	}{
+		{
+			name:    "default comparison",
+			sql:     "create materialized view mv_default_cmp (a, cnt) as select a, count(1) from t where b <=> default(b) group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "nested default on unlogged column",
+			sql:     "create materialized view mv_default_nested (a, cnt) as select a, count(1) from t where coalesce(default(v), 0) = 0 group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default aggregate argument",
+			sql:     "create materialized view mv_default_agg (a, s, cnt) as select a, sum(default(b)), count(1) from t group by a",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default group key",
+			sql:     "create materialized view mv_default_key (a, cnt) as select default(b), count(1) from t group by default(b)",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual predicate column",
+			sql:     "create materialized view mv_gen_filter (k, cnt) as select k, count(1) from t_gen where v = 1 and g = 1 group by k",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default through an unlogged virtual column",
+			sql:     "create materialized view mv_gen_key (h, cnt) as select h, count(1) from t_gen group by h",
+			errPart: "does not support DEFAULT",
+		},
+		{
+			name:    "default in virtual aggregate input",
+			sql:     "create materialized view mv_gen_count (k, c, cnt) as select k, count(h), count(1) from t_gen group by k",
+			errPart: "does not support DEFAULT",
+		},
 		{
 			name:    "distinct",
 			sql:     "create materialized view mv_distinct (a, cnt) as select distinct a, count(1) from t group by a",
@@ -561,6 +649,9 @@ func TestCreateMaterializedViewRefreshInfoNextUnixSecondsDerivation(t *testing.T
 	tk.MustExec("create materialized view mv_no_schedule (a, s, cnt) refresh fast as select a, sum(b), count(1) from t group by a")
 	mvNoScheduleID := getMViewID("mv_no_schedule")
 	tk.MustQuery(fmt.Sprintf("select NEXT_REFRESH_UNIX_SECONDS is null from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", mvNoScheduleID)).Check(testkit.Rows("1"))
+
+	tk.MustExec("create materialized view mv_null_start (a, s, cnt) refresh fast start with cast(null as datetime) next now() + interval 1 hour as select a, sum(b), count(1) from t group by a")
+	tk.MustQuery(fmt.Sprintf("select NEXT_REFRESH_UNIX_SECONDS is null from mysql.tidb_mview_refresh_info where MVIEW_ID = %d", getMViewID("mv_null_start"))).Check(testkit.Rows("1"))
 
 	tk.MustExec("create materialized view mv_near_now (a, s, cnt) refresh fast start with now() next date_add(now(), interval 40 minute) as select a, sum(b), count(1) from t group by a")
 	mvNearNowID := getMViewID("mv_near_now")

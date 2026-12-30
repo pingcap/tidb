@@ -237,6 +237,16 @@ func testAPIWithKeyspace(t *testing.T, keyspaceMeta *keyspacepb.KeyspaceMeta) {
 	checkCurrValue(t, cli, to, -1, -1, reqKeyspaceID)
 	// rebase to max value, the next request should fail
 	autoIDRequest(t, cli, to, true, 1, reqKeyspaceID).checkErrmsg()
+
+	// invalid increment or offset is rejected without changing the current value
+	rebaseRequest(t, cli, to, false, 100, force).check("")
+	for _, unsigned := range []bool{false, true} {
+		for _, args := range [][2]int64{{0, 1}, {-1, 1}, {65536, 1}, {1, 0}, {1, -1}, {1, 65536}, {0, 0}} {
+			autoIDRequest(t, cli, to, unsigned, 1, reqKeyspaceID, args[0], args[1]).checkErrmsg()
+		}
+	}
+	checkCurrValue(t, cli, to, 100, 100, reqKeyspaceID)
+	autoIDRequest(t, cli, to, false, 1, reqKeyspaceID, 65535, 1).check(100, 65536)
 }
 
 func TestGRPC(t *testing.T) {

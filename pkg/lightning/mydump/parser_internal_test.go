@@ -15,8 +15,12 @@
 package mydump
 
 import (
+	"context"
+	"strings"
 	"testing"
+	"unsafe"
 
+	"github.com/pingcap/tidb/pkg/lightning/config"
 	"github.com/pingcap/tidb/pkg/lightning/log"
 	"github.com/stretchr/testify/require"
 )
@@ -45,4 +49,21 @@ func TestBlockParserReadBlockKeepsRemainder(t *testing.T) {
 	parser.buf = parser.buf[10:]
 	require.NoError(t, parser.readBlock())
 	require.Equal(t, content[10:], string(parser.buf))
+}
+
+func TestCSVParserBinaryFieldDoesNotRetainLargeRecord(t *testing.T) {
+	cc, err := NewCharsetConvertor("latin1", "")
+	require.NoError(t, err)
+	cfg := config.CSVConfig{FieldsTerminatedBy: "\t", FieldsEscapedBy: `\`}
+	input := "\xe9\t" + strings.Repeat("d", 1<<20) + "\n"
+	p, err := NewCSVParser(context.Background(), &cfg, NewStringReader(input), 4096, nil, false, cc)
+	require.NoError(t, err)
+	defer p.Close()
+
+	p.SetBinaryColumns([]bool{true})
+	require.NoError(t, p.ReadRow())
+	// LOAD DATA can keep only the first field and discard the large second field.
+	value := p.LastRow().Row[0].GetString()
+	require.Equal(t, "\xe9", value)
+	require.NotSame(t, unsafe.StringData(p.lastRecord[0].content), unsafe.StringData(value))
 }

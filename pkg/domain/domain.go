@@ -941,7 +941,7 @@ func (do *Domain) Start(startMode ddl.StartMode) error {
 	sysFac := func() (pools.Resource, error) {
 		return do.sysExecutorFactory(do)
 	}
-	sysCtxPool := pools.NewResourcePool(sysFac, 512, 512, resourceIdleTimeout)
+	sysCtxPool := pools.NewResourcePool(sysFac, 1024, 1024, resourceIdleTimeout)
 
 	// start the ddl after the domain reload, avoiding some internal sql running before infoSchema construction.
 	err := do.ddl.Start(startMode, sysCtxPool)
@@ -1049,6 +1049,15 @@ func (do *Domain) GetKSGlobalVarAccessor(targetKS string) (variable.GlobalVarAcc
 		return nil, errors.Trace(err)
 	}
 	return mgr.GlobalVarAccessor(), nil
+}
+
+// GetKSServerInfoSyncer returns the syncer of the server info in the given keyspace.
+func (do *Domain) GetKSServerInfoSyncer(targetKS string) (*serverinfo.Syncer, error) {
+	mgr, err := do.crossKSSessMgr.GetOrCreate(targetKS, do.crossKSSessFactoryGetter)
+	if err != nil {
+		return nil, errors.Trace(err)
+	}
+	return mgr.ServerInfoSyncer(), nil
 }
 
 // GetKSSessPool returns the session pool for the given keyspace.

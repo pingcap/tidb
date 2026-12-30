@@ -55,6 +55,8 @@ func TestTableRange(t *testing.T) {
 		accessConds string
 		filterConds string
 		resultStr   string
+		redacted    string
+		marked      string
 	}{
 		{
 			exprStr:     "a = 1",
@@ -73,6 +75,8 @@ func TestTableRange(t *testing.T) {
 			accessConds: "[ne(test.t.a, 1)]",
 			filterConds: "[]",
 			resultStr:   "[[-inf,1) (1,+inf]]",
+			redacted:    "[[-inf,?) (?,+inf]]",
+			marked:      "[[-inf,‹1›) (‹1›,+inf]]",
 		},
 		{
 			exprStr:     "1 != a",
@@ -247,6 +251,16 @@ func TestTableRange(t *testing.T) {
 			accessConds: "[ge(test.t.a, 9223372036854775807)]",
 			filterConds: "[]",
 			resultStr:   "[[9223372036854775807,+inf]]",
+			redacted:    "[[?,+inf]]",
+			marked:      "[[‹9223372036854775807›,+inf]]",
+		},
+		{
+			exprStr:     "a < 9223372036854775807",
+			accessConds: "[lt(test.t.a, 9223372036854775807)]",
+			filterConds: "[]",
+			resultStr:   "[[-inf,+inf)]",
+			redacted:    "[[-inf,?)]",
+			marked:      "[[-inf,‹9223372036854775807›)]",
 		},
 		{
 			exprStr:     "a < -9223372036854775807",
@@ -306,6 +320,13 @@ func TestTableRange(t *testing.T) {
 			require.NoError(t, err)
 			got := fmt.Sprintf("%v", result)
 			require.Equal(t, tt.resultStr, got)
+			if tt.redacted != "" {
+				cloned := result.CloneForPlanCache().Range()
+				for _, ranges := range []ranger.Ranges{result, cloned} {
+					require.Equal(t, tt.redacted, ranges.Redact("ON"))
+					require.Equal(t, tt.marked, ranges.Redact("MARKER"))
+				}
+			}
 		})
 	}
 }
@@ -2274,6 +2295,7 @@ func TestRangeFallbackForBuildTableRange(t *testing.T) {
 	ranges, access, remained, err = ranger.BuildTableRange(conds, rctx, col.RetType, quota)
 	require.NoError(t, err)
 	require.Equal(t, "[[-inf,+inf]]", fmt.Sprintf("%v", ranges))
+	require.Equal(t, "[[-inf,+inf]]", ranges.Redact("ON"))
 	require.Equal(t, "[]", expression.StringifyExpressionsWithCtx(ectx, access))
 	require.Equal(t, "[in(test.t.a, 10, 20, 30, 40, 50)]", expression.StringifyExpressionsWithCtx(ectx, remained))
 	checkRangeFallbackAndReset(t, sctx, true)

@@ -15,6 +15,7 @@ import (
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
 	backup "github.com/pingcap/kvproto/pkg/brpb"
+	"github.com/pingcap/kvproto/pkg/kvrpcpb"
 	logbackup "github.com/pingcap/kvproto/pkg/logbackuppb"
 	"github.com/pingcap/log"
 	"github.com/pingcap/tidb/br/pkg/logutil"
@@ -714,7 +715,7 @@ func TestResolveLockRetryWithLowerMaxVersionOnScanLockLocked(t *testing.T) {
 	firstMaxVersion := atomic.NewUint64(0)
 	secondMaxVersion := atomic.NewUint64(0)
 	thirdMaxVersion := atomic.NewUint64(0)
-	env.scanLocks = func(_ []byte, _ []byte, maxVersion uint64) ([]*txnlock.Lock, *tikv.KeyLocation, error) {
+	env.scanLocks = func(startKey []byte, _ []byte, maxVersion uint64) ([]*txnlock.Lock, *tikv.KeyLocation, error) {
 		switch scanLockCount.Inc() {
 		case 1:
 			firstMaxVersion.Store(maxVersion)
@@ -724,6 +725,17 @@ func TestResolveLockRetryWithLowerMaxVersionOnScanLockLocked(t *testing.T) {
 			return nil, nil, errors.New("unexpected scanlock error: error:<locked:<primary_lock:\"011\" lock_version:1>>")
 		case 3:
 			thirdMaxVersion.Store(maxVersion)
+			// ScanLock expands a shared wrapper into its members. A full
+			// page of those locks should be skipped without resolving them.
+			shared := make([]*txnlock.Lock, tikv.GCScanLockLimit)
+			for i := range shared {
+				shared[i] = &txnlock.Lock{Key: []byte("010"), TxnID: uint64(i + 1), LockType: kvrpcpb.Op_Lock}
+			}
+			return shared, &tikv.KeyLocation{Region: tikv.NewRegionVerID(lockRegion.ID, 0, 0)}, nil
+		case 4:
+			if string(startKey) != "010\x00" {
+				return nil, nil, errors.Errorf("unexpected cursor after shared key: %x", startKey)
+			}
 			return allLocks, &tikv.KeyLocation{Region: tikv.NewRegionVerID(lockRegion.ID, 0, 0)}, nil
 		default:
 			return nil, nil, errors.Errorf("unexpected scan lock retry count %d", scanLockCount.Load())
@@ -732,8 +744,10 @@ func TestResolveLockRetryWithLowerMaxVersionOnScanLockLocked(t *testing.T) {
 
 	resolveLockCount := atomic.NewInt32(0)
 	env.resolveLocks = func(locks []*txnlock.Lock, loc *tikv.KeyLocation) (*tikv.KeyLocation, error) {
+		if len(locks) != 1 || locks[0] != allLocks[0] {
+			return nil, errors.Errorf("expected only the data lock in progress repair, got %d locks", len(locks))
+		}
 		resolveLockCount.Inc()
-		require.ElementsMatch(t, locks, allLocks)
 		return loc, nil
 	}
 
@@ -758,7 +772,7 @@ func TestResolveLockRetryWithLowerMaxVersionOnScanLockLocked(t *testing.T) {
 		8*time.Second, 50*time.Microsecond)
 	require.Eventually(t, func() bool { return !adv.GetInResolvingLock() },
 		8*time.Second, 50*time.Microsecond)
-	require.Equal(t, int32(3), scanLockCount.Load())
+	require.Equal(t, int32(4), scanLockCount.Load())
 
 	expectedUpperBound := streamhelper.TESTResolveLockTargetUpperBound(
 		minCheckpoint, adv.Config().GetResolveLockInterval(), checkpointTime.Add(30*time.Second))
@@ -1581,14 +1595,22 @@ func TestGCCheckpoint(t *testing.T) {
 }
 
 func TestRedactBackend(t *testing.T) {
+	// kvproto also redacts String(), so compare the original message bytes.
+	render := func(t *testing.T, info *backup.StreamBackupTaskInfo) string {
+		t.Helper()
+		before, err := info.Marshal()
+		require.NoError(t, err)
+		output := (redact.TaskInfoRedacted{Info: info}).String()
+		after, err := info.Marshal()
+		require.NoError(t, err)
+		require.Equal(t, before, after, "logging must not change task credentials")
+		return output
+	}
+
 	t.Run("S3 session credentials", func(t *testing.T) {
 		storage := &backup.S3{AccessKey: "FAKE_STREAM_AK", SecretAccessKey: "FAKE_STREAM_SK", SessionToken: "FAKE_STREAM_STS"}
 		info := &backup.StreamBackupTaskInfo{Storage: &backup.StorageBackend{Backend: &backup.StorageBackend_S3{S3: storage}}}
-		original := info.String()
-
-		output := (redact.TaskInfoRedacted{Info: info}).String()
-
-		require.Equal(t, original, info.String(), "logging must not change task credentials")
+		output := render(t, info)
 		for _, secret := range []string{storage.AccessKey, storage.SecretAccessKey, storage.SessionToken} {
 			t.Run(secret, func(t *testing.T) {
 				require.NotContains(t, output, secret)
@@ -1610,9 +1632,7 @@ func TestRedactBackend(t *testing.T) {
 		},
 	}
 
-	redacted := redact.TaskInfoRedacted{Info: info}
-	require.Equal(t, redacted.String(), "storage:<s3:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" access_key:\"[REDACTED]\" secret_access_key:\"[REDACTED]\" sse_kms_key_id:\"[REDACTED]\" > > name:\"test\" ")
-	require.Equal(t, info.String(), "storage:<s3:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" access_key:\"12abCD!@#[]{}?/\\\\\" secret_access_key:\"12abCD!@#[]{}?/\\\\\" > > name:\"test\" ")
+	require.Equal(t, render(t, info), "storage:<s3:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" access_key:\"[REDACTED]\" secret_access_key:\"[REDACTED]\" sse_kms_key_id:\"[REDACTED]\" > > name:\"test\" ")
 
 	info.Storage = &backup.StorageBackend{
 		Backend: &backup.StorageBackend_Gcs{
@@ -1624,9 +1644,7 @@ func TestRedactBackend(t *testing.T) {
 			},
 		},
 	}
-	redacted = redact.TaskInfoRedacted{Info: info}
-	require.Equal(t, redacted.String(), "storage:<gcs:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" credentials_blob:\"[REDACTED]\" > > name:\"test\" ")
-	require.Equal(t, info.String(), "storage:<gcs:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" credentials_blob:\"12abCD!@#[]{}?/\\\\\" > > name:\"test\" ")
+	require.Equal(t, render(t, info), "storage:<gcs:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" credentials_blob:\"[REDACTED]\" > > name:\"test\" ")
 
 	info.Storage = &backup.StorageBackend{
 		Backend: &backup.StorageBackend_AzureBlobStorage{
@@ -1643,7 +1661,5 @@ func TestRedactBackend(t *testing.T) {
 			},
 		},
 	}
-	redacted = redact.TaskInfoRedacted{Info: info}
-	require.Equal(t, redacted.String(), "storage:<azure_blob_storage:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" shared_key:\"[REDACTED]\" access_sig:\"[REDACTED]\" encryption_key:<encryption_key:\"[REDACTED]\" > > > name:\"test\" ")
-	require.Equal(t, info.String(), "storage:<azure_blob_storage:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" shared_key:\"12abCD!@#[]{}?/\\\\\" access_sig:\"12abCD!@#[]{}?/\\\\\" encryption_key:<encryption_key:\"12abCD!@#[]{}?/\\\\\" encryption_key_sha256:\"12abCD!@#[]{}?/\\\\\" > > > name:\"test\" ")
+	require.Equal(t, render(t, info), "storage:<azure_blob_storage:<endpoint:\"http://localhost:9000\" bucket:\"test\" prefix:\"test\" shared_key:\"[REDACTED]\" access_sig:\"[REDACTED]\" encryption_key:<encryption_key:\"[REDACTED]\" > > > name:\"test\" ")
 }

@@ -4,6 +4,7 @@ go_library(
     name = "model",
     srcs = [
         "action_trait.go",
+        "affinity_table_group.go",
         "bdr.go",
         "column.go",
         "db.go",

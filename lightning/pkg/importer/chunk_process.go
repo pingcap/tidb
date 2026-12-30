@@ -40,6 +40,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/objstore/compressedio"
 	"github.com/pingcap/tidb/pkg/objstore/storeapi"
+	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/store/driver/txn"
 	"github.com/pingcap/tidb/pkg/table/tables"
 	"github.com/pingcap/tidb/pkg/tablecodec"
@@ -132,11 +133,68 @@ func openParser(
 		}
 		parser.SetRowID(chunk.Chunk.PrevRowIDMax)
 	}
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		if err := configureCSVBinaryColumns(csvParser, tblInfo, chunk.ColumnPermutation); err != nil {
+			_ = parser.Close()
+			return nil, err
+		}
+	}
 	if len(chunk.ColumnPermutation) > 0 {
 		parser.SetColumns(getColumnNames(tblInfo, chunk.ColumnPermutation))
 	}
 
 	return parser, nil
+}
+
+// Configure binary fields before reading data, since charset conversion can lose
+// bytes that the encoder cannot recover. Headers themselves are still decoded.
+func configureCSVBinaryColumns(parser *mydump.CSVParser, tableInfo *model.TableInfo, permutation []int) error {
+	if tableInfo == nil {
+		return nil
+	}
+	if len(permutation) > 0 && len(permutation) < len(tableInfo.Columns) {
+		return common.ErrInvalidCheckpoint.GenWithStack(
+			"incompatible checkpoint column permutation has %d entries for %d table columns",
+			len(permutation), len(tableInfo.Columns))
+	}
+	// Let the worker read the header on its first ReadRow. Opening chunks runs
+	// serially on the dispatcher and must not read the first block of each file.
+	parser.SetBinaryColumnResolver(func(columns []string) []bool {
+		return csvBinaryColumns(tableInfo, permutation, columns)
+	})
+	return nil
+}
+
+func csvBinaryColumns(tableInfo *model.TableInfo, permutation []int, columns []string) []bool {
+	binaryColumns := make([]bool, max(len(tableInfo.Columns), len(columns)))
+	var headerPositions map[string]int
+	for i, col := range tableInfo.Columns {
+		if !types.IsBinaryStr(&col.FieldType) && col.GetType() != mysql.TypeBit {
+			continue
+		}
+		pos := i
+		if len(permutation) > 0 {
+			// Checkpoint permutations preserve gaps for ignored source fields.
+			pos = permutation[i]
+		} else if len(columns) > 0 {
+			if headerPositions == nil {
+				headerPositions = sourceColumnPositions(columns)
+			}
+			var ok bool
+			if pos, ok = headerPositions[col.Name.L]; !ok {
+				continue
+			}
+		}
+		if pos >= 0 {
+			if pos >= len(binaryColumns) {
+				expanded := make([]bool, pos+1)
+				copy(expanded, binaryColumns)
+				binaryColumns = expanded
+			}
+			binaryColumns[pos] = true
+		}
+	}
+	return binaryColumns
 }
 
 func getColumnNames(tableInfo *model.TableInfo, permutation []int) []string {
