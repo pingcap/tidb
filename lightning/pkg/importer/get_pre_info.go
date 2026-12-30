@@ -680,6 +680,11 @@ func (p *PreImportInfoGetterImpl) sampleDataFromTable(
 	}
 	//nolint: errcheck
 	defer parser.Close()
+	if csvParser, ok := parser.(*mydump.CSVParser); ok {
+		if err := configureCSVBinaryColumns(csvParser, tableInfo, nil); err != nil {
+			return 0.0, false, errors.Trace(err)
+		}
+	}
 	logger.Begin(zap.InfoLevel, "sample file")
 	igCols, err := p.cfg.Mydumper.IgnoreColumns.GetIgnoreColumns(dbName, tableMeta.Name, p.cfg.Mydumper.CaseSensitive)
 	if err != nil {

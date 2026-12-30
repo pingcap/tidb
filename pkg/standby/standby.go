@@ -482,6 +482,20 @@ func (c *LoadKeyspaceController) getCloseConnWait() time.Duration {
 
 var httpServer *http.Server
 
+// listenStandbyHTTP listens on the status address before activation, with the same TLS settings as the status server
+// uses after activation.
+func listenStandbyHTTP(addr string, security *config.Security) (net.Listener, error) {
+	clusterSecurity := security.ClusterSecurity()
+	tlsConfig, err := clusterSecurity.ToTLSConfig()
+	if err != nil {
+		return nil, fmt.Errorf("invalid TLS config: %w", err)
+	}
+	if tlsConfig = server.SetClusterCNChecker(tlsConfig, security.ClusterVerifyCN); tlsConfig != nil {
+		return tls.Listen("tcp", addr, tlsConfig)
+	}
+	return net.Listen("tcp", addr)
+}
+
 // WaitForActivate starts a http server to listen and wait for activation signal.
 func (c *LoadKeyspaceController) WaitForActivate() {
 	host := config.GetGlobalConfig().Status.StatusHost
@@ -506,19 +520,10 @@ func (c *LoadKeyspaceController) WaitForActivate() {
 	logutil.BgLogger().Info("tidb-server is now running as standby, waiting for activation...", zap.String("addr", httpServer.Addr))
 	go func() {
 		addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-		l, err := net.Listen("tcp", addr)
+		l, err := listenStandbyHTTP(addr, &config.GetGlobalConfig().Security)
 		if err != nil {
 			logutil.BgLogger().Warn("failed to listen", zap.Error(err))
 			os.Exit(1)
-		}
-		clusterSecurity := config.GetGlobalConfig().Security.ClusterSecurity()
-		tlsConfig, err := clusterSecurity.ToTLSConfig()
-		if err != nil {
-			logutil.BgLogger().Warn("failed to get tls config", zap.Error(err))
-			os.Exit(1)
-		}
-		if tlsConfig != nil {
-			l = tls.NewListener(l, tlsConfig)
 		}
 		if err := httpServer.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logutil.BgLogger().Warn("failed to start tidb-server as standby", zap.Error(err))

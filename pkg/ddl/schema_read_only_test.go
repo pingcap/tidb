@@ -596,6 +596,16 @@ func TestSchemaReadOnlyReviewRegressions(t *testing.T) {
 		tk.MustGetErrCode("select a.id from rw.t a join ro.t b on a.id = b.id for update of b", 3989)
 		tk.MustExec("prepare lock_rw from 'select a.id from rw.t a join ro.t b on a.id = b.id for update of a'")
 		tk.MustQuery("execute lock_rw").Check(testkit.Rows("1"))
+		if !kerneltype.IsNextGen() {
+			tk.MustExec("set tidb_enable_shared_lock_promotion=off, tidb_enable_noop_functions=on")
+			tk.MustExec("prepare s from 'select * from ro.t where id=1 for share'")
+			tk.MustQuery("execute s").Check(testkit.Rows("1"))
+			tk.MustExec("set tidb_enable_select_for_share=on")
+			tk.MustGetErrCode("execute s", 3989)
+			tk.MustGetErrCode("select * from ro.t where id=1 for share", 3989)
+			tk.MustExec("set tidb_enable_select_for_share=off")
+			tk.MustQuery("execute s").Check(testkit.Rows("1"))
+		}
 	})
 	t.Run("PendingStateName", func(t *testing.T) {
 		require.Equal(t, "pending read only", model.StatePendingReadOnly.String())

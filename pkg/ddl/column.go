@@ -137,22 +137,31 @@ func checkDropColumnForStatePublic(colInfo *model.ColumnInfo) (err error) {
 	return nil
 }
 
+func handleDropIfExists(job *model.Job, ifExists bool, err error) (bool, error) {
+	if ifExists && dbterror.ErrCantDropFieldOrKey.Equal(err) {
+		job.Warning = toTError(err)
+		return true, nil
+	}
+	return false, errors.Trace(err)
+}
+
+func precheckDropColumn(_ *worker, jobCtx *jobContext, job *model.Job) (bool, error) {
+	_, col, _, ifExists, err := checkDropColumn(jobCtx, job)
+	if err != nil {
+		return handleDropIfExists(job, ifExists, err)
+	}
+	job.SchemaState = col.State
+	return false, nil
+}
+
 func (w *worker) onDropColumn(jobCtx *jobContext, job *model.Job) (ver int64, _ error) {
 	tblInfo, colInfo, idxInfos, ifExists, err := checkDropColumn(jobCtx, job)
 	if err != nil {
-		if ifExists && dbterror.ErrCantDropFieldOrKey.Equal(err) {
-			// Convert the "not exists" error to a warning.
-			job.Warning = toTError(err)
+		done, err := handleDropIfExists(job, ifExists, err)
+		if done {
 			job.State = model.JobStateDone
-			return ver, nil
 		}
-		return ver, errors.Trace(err)
-	}
-	if job.MultiSchemaInfo != nil && !job.IsRollingback() && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		job.SchemaState = colInfo.State
-		// Store the mark and enter the next DDL handling loop.
-		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, false)
+		return ver, err
 	}
 
 	originalState := colInfo.State
@@ -1166,12 +1175,6 @@ func updateColumnDefaultValue(jobCtx *jobContext, job *model.Job, newCol *model.
 	tblInfo, err := GetTableInfoAndCancelFaultJob(jobCtx.metaMut, job, job.SchemaID)
 	if err != nil {
 		return ver, errors.Trace(err)
-	}
-
-	if job.MultiSchemaInfo != nil && job.MultiSchemaInfo.Revertible {
-		job.MarkNonRevertible()
-		// Store the mark and enter the next DDL handling loop.
-		return updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, false)
 	}
 
 	oldCol := model.FindColumnInfo(tblInfo.Columns, oldColName.L)

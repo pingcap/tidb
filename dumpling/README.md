@@ -40,6 +40,18 @@ with `--password`/`-p` (including `--password=`) or
 `--dump-service`. Existing `-p <password>` behavior is unchanged; omitting both
 password options continues to use an empty password without prompting.
 
+TLS server verification
+-----------------------
+
+When connecting over TCP with `--ca` or a client certificate and key, Dumpling
+verifies that the server certificate is trusted and covers the host passed to
+`-h`. If you connect by IP address, the certificate must include that IP in
+its subject alternative names.
+
+Use `--ca` to trust a private CA. With only `--cert` and `--key`, Dumpling uses
+the system trust store to verify the server. The client certificate and key
+authenticate Dumpling to the server when requested.
+
 Building
 --------
 

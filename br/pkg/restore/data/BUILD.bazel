@@ -19,7 +19,7 @@ go_library(
         "//br/pkg/utils/storewatch",
         "//pkg/ddl",
         "//pkg/util",
-        "@com_github_emirpasic_gods//maps/treemap",
+        "@com_github_google_btree//:btree",
         "@com_github_pingcap_errors//:errors",
         "@com_github_pingcap_kvproto//pkg/metapb",
         "@com_github_pingcap_kvproto//pkg/recoverdatapb",

@@ -269,6 +269,10 @@ func (e *DDLExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 		err = e.executeDropResourceGroup(x)
 	case *ast.AlterResourceGroupStmt:
 		err = e.executeAlterResourceGroup(x)
+	case *ast.CreateAffinityTableGroupStmt:
+		err = e.ddlExecutor.CreateAffinityTableGroup(e.Ctx(), x)
+	case *ast.DropAffinityTableGroupStmt:
+		err = e.ddlExecutor.DropAffinityTableGroup(e.Ctx(), x)
 	}
 	if err != nil {
 		// If the owner return ErrTableNotExists error when running this DDL, it may be caused by schema changed,

@@ -1460,22 +1460,24 @@ func addHistoricalData(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, use
 	return nil
 }
 
-// checkPasswordsMatch used to compare whether the password encrypted with mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password is repeated.
-func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) (bool, error) {
+// checkPasswordsMatch checks whether oldPwd matches any valid password history entry
+// for mysql.AuthCachingSha2Password or mysql.AuthTiDBSM3Password.
+// Malformed legacy history rows are warned and skipped so they do not block password rotation.
+func checkPasswordsMatch(rows []chunk.Row, oldPwd, authPlugin string) bool {
 	for _, row := range rows {
 		if !row.IsNull(0) {
 			pwd := row.GetString(0)
 			authok, err := auth.CheckHashingPassword([]byte(pwd), oldPwd, authPlugin)
 			if err != nil {
-				logutil.BgLogger().Error("Failed to check caching_sha2_password", zap.Error(err))
-				return false, err
+				logutil.BgLogger().Warn("skip malformed password history entry", zap.String("plugin", authPlugin), zap.Error(err))
+				continue
 			}
 			if authok {
-				return false, nil
+				return false
 			}
 		}
 	}
-	return true, nil
+	return true
 }
 
 func getUserPasswordNum(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, userDetail *userInfo) (deleteNum int64, err error) {
@@ -1525,7 +1527,7 @@ func fullRecordCheck(ctx context.Context, sqlExecutor sqlexec.SQLExecutor, userD
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(rows, userDetail.authString, authPlugin), nil
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1565,7 +1567,7 @@ func checkPasswordHistoryRule(ctx context.Context, sqlExecutor sqlexec.SQLExecut
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(rows, userDetail.authString, authPlugin), nil
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -1601,7 +1603,7 @@ func checkPasswordTimeRule(ctx context.Context, sqlExecutor sqlexec.SQLExecutor,
 		if err != nil {
 			return false, err
 		}
-		return checkPasswordsMatch(rows, userDetail.authString, authPlugin)
+		return checkPasswordsMatch(rows, userDetail.authString, authPlugin), nil
 	default:
 		return false, exeerrors.ErrPluginIsNotLoaded.GenWithStackByArgs(authPlugin)
 	}
@@ -3351,7 +3353,7 @@ func (e *SimpleExec) executeFlushStatsDelta(ctx context.Context, s *ast.FlushStm
 		return err
 	}
 	if e.IsFromRemote {
-		if err := e.executeFlushStatsDeltaOnCurrentInstance(ctx, s); err != nil {
+		if err := flushStatsDeltaOnCurrentInstance(ctx, e.Ctx(), s); err != nil {
 			statslogutil.StatsErrVerboseLogger().Error("Failed to dump stats delta to KV from remote", zap.String("sql", sql), zap.Error(err))
 			return err
 		}
@@ -3369,7 +3371,7 @@ func (e *SimpleExec) executeFlushStatsDelta(ctx context.Context, s *ast.FlushStm
 	// This is the local, non-CLUSTER path: remote requests are handled above to
 	// avoid rebroadcasting, and without CLUSTER we flush only the current TiDB
 	// instance because pending stats deltas are buffered per instance.
-	if err := e.executeFlushStatsDeltaOnCurrentInstance(ctx, s); err != nil {
+	if err := flushStatsDeltaOnCurrentInstance(ctx, e.Ctx(), s); err != nil {
 		statslogutil.StatsErrVerboseLogger().Error("Failed to dump stats delta to KV on the current instance", zap.String("sql", sql), zap.Error(err))
 		return err
 	}
@@ -3377,7 +3379,7 @@ func (e *SimpleExec) executeFlushStatsDelta(ctx context.Context, s *ast.FlushStm
 	return nil
 }
 
-func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context, s *ast.FlushStmt) error {
+func flushStatsDeltaOnCurrentInstance(ctx context.Context, sctx sessionctx.Context, s *ast.FlushStmt) error {
 	intest.Assert(len(s.FlushObjects) > 0, "FlushObjects should not be empty")
 	intest.AssertFunc(func() bool {
 		origCount := len(s.FlushObjects)
@@ -3387,13 +3389,13 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 
 	targetIDs := make([]int64, 0, len(s.FlushObjects))
 	isGlobalScope := len(s.FlushObjects) == 1 && s.FlushObjects[0].StatsObjectScope == ast.StatsObjectScopeGlobal
-	is := sessiontxn.GetTxnManager(e.Ctx()).GetTxnInfoSchema()
+	is := sessiontxn.GetTxnManager(sctx).GetTxnInfoSchema()
 	if !isGlobalScope {
 		for _, flushObject := range s.FlushObjects {
 			switch flushObject.StatsObjectScope {
 			case ast.StatsObjectScopeDatabase:
 				if !is.SchemaExists(flushObject.DBName) {
-					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrDatabaseNotExists.FastGenByArgs(flushObject.DBName))
+					sctx.GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrDatabaseNotExists.FastGenByArgs(flushObject.DBName))
 					statslogutil.StatsLogger().Warn("Failed to find database when flushing stats delta", zap.String("db", flushObject.DBName.O))
 					continue
 				}
@@ -3412,7 +3414,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 				tableInfo, err := is.TableInfoByName(flushObject.DBName, flushObject.TableName)
 				if err != nil {
 					if infoschema.ErrTableNotExists.Equal(err) {
-						e.Ctx().GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
+						sctx.GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
 						statslogutil.StatsLogger().Warn("Failed to find table when flushing stats delta", zap.String("db", flushObject.DBName.O), zap.String("table", flushObject.TableName.O))
 						continue
 					}
@@ -3420,7 +3422,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 				}
 				if tableInfo == nil {
 					intest.Assert(false, "Table should not be nil here")
-					e.Ctx().GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
+					sctx.GetSessionVars().StmtCtx.AppendWarning(infoschema.ErrTableNotExists.FastGenByArgs(flushObject.DBName, flushObject.TableName))
 					statslogutil.StatsLogger().Warn("Failed to find table when flushing stats delta", zap.String("db", flushObject.DBName.O), zap.String("table", flushObject.TableName.O))
 					continue
 				}
@@ -3434,7 +3436,7 @@ func (e *SimpleExec) executeFlushStatsDeltaOnCurrentInstance(ctx context.Context
 			return nil
 		}
 	}
-	return domain.GetDomain(e.Ctx()).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
+	return domain.GetDomain(sctx).StatsHandle().Usage().DumpStatsDeltaToKV(true, targetIDs...)
 }
 
 func broadcast(ctx context.Context, sctx sessionctx.Context, sql string) error {
