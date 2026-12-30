@@ -342,13 +342,15 @@ func TestLastInsertIDUnfoldableAndNonVectorized(t *testing.T) {
 	ctx := createContext(t)
 	ctx.GetSessionVars().StmtCtx.PrevLastInsertID = 42
 
-	// 0-arg LAST_INSERT_ID() must not be constant-folded, keeps NotNullFlag, and remains vectorized.
+	// 0-arg LAST_INSERT_ID() only reads the session value, so it is still constant-folded
+	// (keeping predicates like id = LAST_INSERT_ID() usable for point get / index range), and remains vectorized.
 	f0, err := newFunctionForTest(ctx, ast.LastInsertId)
 	require.NoError(t, err)
 	folded0 := FoldConstant(ctx, f0)
-	_, isScalar0 := folded0.(*ScalarFunction)
-	require.True(t, isScalar0, "LAST_INSERT_ID() should not be folded to a constant")
-	require.True(t, mysql.HasNotNullFlag(f0.GetType(ctx).GetFlag()), "0-arg LAST_INSERT_ID() should have NotNullFlag")
+	c0, isConst0 := folded0.(*Constant)
+	require.True(t, isConst0, "LAST_INSERT_ID() should be folded to a constant")
+	require.Equal(t, uint64(42), c0.Value.GetUint64(), "folded LAST_INSERT_ID() should be the session value")
+	require.True(t, mysql.HasNotNullFlag(c0.RetType.GetFlag()), "folded LAST_INSERT_ID() constant should be not-null")
 	require.True(t, f0.Vectorized(), "0-arg LAST_INSERT_ID() should remain vectorized")
 
 	// 1-arg LAST_INSERT_ID(expr) must not be constant-folded, must not mutate LastInsertID during folding,

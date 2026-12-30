@@ -95,3 +95,29 @@ select last_insert_id();
 last_insert_id()
 456
 drop table if exists t_parent, t_cfg, t_empty;
+drop table if exists t_lii_lookup;
+create table t_lii_lookup (id bigint primary key, v int, key idx_v (v));
+insert into t_lii_lookup values (1, 10), (2, 20), (3, 30), (42, 420);
+select last_insert_id(42);
+last_insert_id(42)
+42
+explain format = 'brief' select * from t_lii_lookup where id = last_insert_id();
+id	estRows	task	access object	operator info
+Point_Get	1.00	root	table:t_lii_lookup	handle:42
+select * from t_lii_lookup where id = last_insert_id();
+id	v
+42	420
+explain format = 'brief' select * from t_lii_lookup where v = last_insert_id();
+id	estRows	task	access object	operator info
+IndexReader	10.00	root		index:IndexRangeScan
+└─IndexRangeScan	10.00	cop[tikv]	table:t_lii_lookup, index:idx_v(v)	range:[42,42], keep order:false, stats:pseudo
+select last_insert_id(3);
+last_insert_id(3)
+3
+select * from t_lii_lookup where id = last_insert_id();
+id	v
+3	30
+explain format = 'brief' select * from t_lii_lookup where id = last_insert_id();
+id	estRows	task	access object	operator info
+Point_Get	1.00	root	table:t_lii_lookup	handle:3
+drop table if exists t_lii_lookup;

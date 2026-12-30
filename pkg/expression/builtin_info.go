@@ -460,7 +460,6 @@ func (c *lastInsertIDFunctionClass) getFunction(ctx BuildContext, args []Express
 		sig = &builtinLastInsertIDWithIDSig{baseBuiltinFunc: bf}
 		sig.setPbCode(tipb.ScalarFuncSig_LastInsertIDWithID)
 	} else {
-		bf.tp.AddFlag(mysql.NotNullFlag)
 		sig = &builtinLastInsertIDSig{baseBuiltinFunc: bf}
 		sig.setPbCode(tipb.ScalarFuncSig_LastInsertID)
 	}

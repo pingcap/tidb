@@ -65,3 +65,17 @@ select if(flag = 0, last_insert_id(456), 0) as val from t_cfg where id = 1;
 select last_insert_id();
 
 drop table if exists t_parent, t_cfg, t_empty;
+
+# CodeRabbit review on #75843: the read-only 0-arg LAST_INSERT_ID() must stay foldable,
+# so predicates like id = LAST_INSERT_ID() keep point get / index range access.
+drop table if exists t_lii_lookup;
+create table t_lii_lookup (id bigint primary key, v int, key idx_v (v));
+insert into t_lii_lookup values (1, 10), (2, 20), (3, 30), (42, 420);
+select last_insert_id(42);
+explain format = 'brief' select * from t_lii_lookup where id = last_insert_id();
+select * from t_lii_lookup where id = last_insert_id();
+explain format = 'brief' select * from t_lii_lookup where v = last_insert_id();
+select last_insert_id(3);
+select * from t_lii_lookup where id = last_insert_id();
+explain format = 'brief' select * from t_lii_lookup where id = last_insert_id();
+drop table if exists t_lii_lookup;

@@ -210,7 +210,7 @@ func caseWhenHandler(ctx BuildContext, expr *ScalarFunction) (Expression, bool, 
 func foldConstant(ctx BuildContext, expr Expression) (Expression, bool, *types.FieldType) {
 	switch x := expr.(type) {
 	case *ScalarFunction:
-		if _, ok := unFoldableFunctions[x.FuncName.L]; ok {
+		if isUnFoldableFunction(x) {
 			return expr, false, nil
 		}
 		if _, ok := x.Function.(*extensionFuncSig); ok {
