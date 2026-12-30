@@ -268,7 +268,8 @@ func (c *hashRowContainer) GetMatchedRowsAndPtrs(probeKey uint64, probeRow chunk
 	for ; entry != nil; entry = entry.Next {
 		innerPtrs = append(innerPtrs, entry.Ptr)
 	}
-	if len(innerPtrs) == 0 {
+	numCandidates := len(innerPtrs)
+	if numCandidates == 0 {
 		return nil, nil, err
 	}
 	matched = matched[:0]
@@ -290,7 +291,9 @@ func (c *hashRowContainer) GetMatchedRowsAndPtrs(probeKey uint64, probeRow chunk
 	}
 	c.chkBufSizeForOneProbe = 0
 
-	for i, ptr := range innerPtrs {
+	// Range over the count to avoid a heap copy in Go 1.27.3 (see https://go.dev/issue/79909).
+	for i := range numCandidates {
+		ptr := innerPtrs[i]
 		matchedRow, c.chkBuf, err = c.rowContainer.GetRowAndAppendToChunkIfInDisk(ptr, c.chkBuf)
 		if err != nil {
 			return nil, nil, err

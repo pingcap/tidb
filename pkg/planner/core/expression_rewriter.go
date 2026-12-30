@@ -83,7 +83,8 @@ func evalAstExpr(ctx expression.BuildContext, expr ast.ExprNode) (types.Datum, e
 // rewriteAstExprWithPlanCtx rewrites ast expression directly.
 // Different with expression.BuildSimpleExpr, it uses planner context and is more powerful to build some special expressions
 // like subquery, window function, etc.
-func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema *expression.Schema, names types.NameSlice, allowCastArray bool) (expression.Expression, []visitInfo, error) {
+// implicitDefaults are bare DEFAULT keywords whose names the caller already filled.
+func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema *expression.Schema, names types.NameSlice, allowCastArray bool, implicitDefaults ...*ast.DefaultExpr) (expression.Expression, []visitInfo, error) {
 	var is infoschema.InfoSchema
 	// in tests, it may be null
 	if s, ok := sctx.GetInfoSchema().(infoschema.InfoSchema); ok {
@@ -91,6 +92,12 @@ func rewriteAstExprWithPlanCtx(sctx base.PlanContext, expr ast.ExprNode, schema 
 	}
 	b, savedBlockNames := NewPlanBuilder().Init(sctx, is, hint.NewQBHintHandler(nil))
 	b.allowBuildCastArray = allowCastArray
+	if len(implicitDefaults) > 0 {
+		b.implicitDefaultExprs = make(map[*ast.DefaultExpr]struct{}, len(implicitDefaults))
+		for _, d := range implicitDefaults {
+			b.implicitDefaultExprs[d] = struct{}{}
+		}
+	}
 	fakePlan := logicalop.LogicalTableDual{}.Init(sctx, 0)
 	if schema != nil {
 		fakePlan.SetSchema(schema)
@@ -202,7 +209,10 @@ func (b *PlanBuilder) rewriteInsertOnDuplicateUpdate(ctx context.Context, exprNo
 	rewriter.asScalar = true
 	rewriter.allowBuildCastArray = b.allowBuildCastArray
 
+	originColPriv := b.checkColPriv
+	b.checkColPriv = reportColumnErrOption
 	expr, _, err := rewriteExprNode(rewriter, exprNode, true)
+	b.checkColPriv = originColPriv
 	return expr, err
 }
 
@@ -255,9 +265,23 @@ func (b *PlanBuilder) rewriteWithPreprocess(
 }
 
 // rewriterSchemaAndNames returns the schema and names an expression rewriter
-// over p resolves column references against.
+// over p resolves column references against. Use the output columns for both
+// ON and WHERE so predicate simplification sees consistent column metadata.
+// findFieldNameFromNaturalUsingJoin handles redundant USING/NATURAL columns.
 func rewriterSchemaAndNames(p base.LogicalPlan) (*expression.Schema, types.NameSlice) {
 	return p.Schema(), p.OutputNames()
+}
+
+// onClauseJoinPlan returns the join whose ON condition is being rewritten when p
+// is a join or a LATERAL apply. Both reject ON rewrites that change the plan.
+func onClauseJoinPlan(p base.LogicalPlan) *logicalop.LogicalJoin {
+	switch x := p.(type) {
+	case *logicalop.LogicalJoin:
+		return x
+	case *logicalop.LogicalApply:
+		return &x.LogicalJoin
+	}
+	return nil
 }
 
 // rewriterNames returns the names an expression rewriter over p resolves column
@@ -1175,13 +1199,37 @@ func (er *expressionRewriter) handleExistSubquery(ctx context.Context, planCtx *
 		semiJoinRewrite = false
 	}
 
-	if b.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
+	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
+	hasCTE := hasCTEConsumerInSubPlan(np)
+	if b.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+		// When preprocessing is disabled, an uncorrelated EXISTS subquery in a
+		// JOIN ON condition cannot be folded into a constant nor turned into an
+		// Apply over the whole join: the ON handler rejects a changed plan.
+		// Attach it to the join's right child instead, so the ON condition can
+		// reference the resulting boolean column as an expression.
+		if planCtx.curClause == onClause && b.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
+				boolCol, err := b.attachExistsSubqueryToJoinRight(joinPlan, np, v.Not, semiJoinRewrite, noDecorrelate)
+				if err != nil {
+					er.err = err
+					return v, true
+				}
+				// Attaching the hidden column replaces the join's output names.
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
+				er.ctxStackAppend(boolCol, types.EmptyName)
+				return v, true
+			}
+		}
 		planCtx.plan, er.err = b.buildSemiApply(planCtx.plan, np, nil, er.asScalar, v.Not, semiJoinRewrite, noDecorrelate)
 		if er.err != nil || !er.asScalar {
 			return v, true
 		}
 		er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 	} else {
+		if err := b.checkSubQueryPrivilege(ctx); err != nil {
+			er.err = err
+			return v, true
+		}
 		// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
 		nthPlanBackup := b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan
 		b.ctx.GetSessionVars().StmtCtx.StmtHints.ForceNthPlan = -1
@@ -1539,7 +1587,32 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 	correlatedColumn := coreusage.ExtractCorColumnsBySchema4LogicalPlan(np, planCtx.plan.Schema())
 	noDecorrelate := isNoDecorrelate(planCtx, correlatedColumn, hintFlags, handlingScalarSubquery)
 
-	if planCtx.builder.disableSubQueryPreprocessing || len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0 || hasCTEConsumerInSubPlan(np) {
+	hasCorrelatedCols := len(coreusage.ExtractCorrelatedCols4LogicalPlan(np)) > 0
+	hasCTE := hasCTEConsumerInSubPlan(np)
+	if planCtx.builder.disableSubQueryPreprocessing || hasCorrelatedCols || hasCTE {
+		// See handleExistSubquery: attach an uncorrelated scalar subquery in a JOIN
+		// ON condition to the join's right child when preprocessing is disabled.
+		if planCtx.curClause == onClause && planCtx.builder.disableSubQueryPreprocessing && !hasCorrelatedCols && !hasCTE {
+			if joinPlan := onClauseJoinPlan(planCtx.plan); joinPlan != nil {
+				newCols := planCtx.builder.attachScalarSubqueryToJoinRight(joinPlan, np, noDecorrelate)
+				er.schema, er.names = rewriterSchemaAndNames(planCtx.plan)
+				if len(newCols) > 1 {
+					exprs := make([]expression.Expression, 0, len(newCols))
+					for _, col := range newCols {
+						exprs = append(exprs, col)
+					}
+					expr, err1 := er.newFunction(ast.RowFunc, newCols[0].GetType(er.sctx.GetEvalCtx()), exprs...)
+					if err1 != nil {
+						er.err = err1
+						return v, true
+					}
+					er.ctxStackAppend(expr, types.EmptyName)
+				} else {
+					er.ctxStackAppend(newCols[0], types.EmptyName)
+				}
+				return v, true
+			}
+		}
 		planCtx.plan = planCtx.builder.buildApplyWithJoinType(planCtx.plan, np, logicalop.LeftOuterJoin, noDecorrelate)
 		if np.Schema().Len() > 1 {
 			newCols := make([]expression.Expression, 0, np.Schema().Len())
@@ -1555,6 +1628,10 @@ func (er *expressionRewriter) handleScalarSubquery(ctx context.Context, planCtx 
 		} else {
 			er.ctxStackAppend(planCtx.plan.Schema().Columns[planCtx.plan.Schema().Len()-1], planCtx.plan.OutputNames()[planCtx.plan.Schema().Len()-1])
 		}
+		return v, true
+	}
+	if err := planCtx.builder.checkSubQueryPrivilege(ctx); err != nil {
+		er.err = err
 		return v, true
 	}
 	// We don't want nth_plan hint to affect separately executed subqueries here, so disable nth_plan temporarily.
@@ -3113,6 +3190,10 @@ func (er *expressionRewriter) evalDefaultExprWithPlanCtx(planCtx *exprRewriterPl
 			return
 		}
 		name = er.names[idx]
+	}
+	// Only an explicit DEFAULT(col) reads the named column's definition.
+	if _, implicit := planCtx.builder.implicitDefaultExprs[v]; !implicit {
+		er.precollectColNames(name)
 	}
 
 	dbName := name.DBName

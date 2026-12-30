@@ -2286,11 +2286,12 @@ func buildOrderedList(ctx base.PlanContext, pointPlan base.Plan, list []*ast.Ass
 			Col:     col,
 			ColName: pointPlan.OutputNames()[idx].ColName,
 		}
-		defaultExpr := extractDefaultExpr(assign.Expr)
-		if defaultExpr != nil {
+		var implicitDefaults []*ast.DefaultExpr
+		if defaultExpr := implicitDefaultOf(assign.Expr, assign.Column); defaultExpr != nil {
 			defaultExpr.Name = assign.Column
+			implicitDefaults = append(implicitDefaults, defaultExpr)
 		}
-		expr, vs, err := rewriteAstExprWithPlanCtx(ctx, assign.Expr, pointPlan.Schema(), pointPlan.OutputNames(), false)
+		expr, vs, err := rewriteAstExprWithPlanCtx(ctx, assign.Expr, pointPlan.Schema(), pointPlan.OutputNames(), false, implicitDefaults...)
 		if err != nil {
 			return nil, nil, true
 		}

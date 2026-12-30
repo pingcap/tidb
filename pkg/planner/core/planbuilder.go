@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -233,6 +234,9 @@ type PlanBuilder struct {
 	visitInfo     []visitInfo
 	checkColPriv  checkSelectColumnPrivOption
 	tableHintInfo []*hint.PlanHints
+	// implicitDefaultExprs tracks bare DEFAULT keywords whose Name was filled
+	// with the assignment target. They do not require SELECT on that column.
+	implicitDefaultExprs map[*ast.DefaultExpr]struct{}
 	// optFlag indicates the flags of the optimizer rules.
 	optFlag uint64
 	// capFlag indicates the capability flags.
@@ -361,6 +365,17 @@ type PlanBuilder struct {
 	// disableSubQueryPreprocessing indicates whether to pre-process uncorrelated sub-queries in rewriting stage.
 	disableSubQueryPreprocessing bool
 
+	// definerViewStack tracks enclosing SQL SECURITY DEFINER view bodies being
+	// built. Subqueries pre-evaluated inside them are checked against the view
+	// definer and enclosing caller privileges before running, so preprocessing
+	// can stay enabled without executing unauthorized subqueries.
+	definerViewStack []definerViewPrivilegeCtx
+
+	// rootStmt is the outermost statement accepted by Build. It lets
+	// checkSubQueryPrivilege apply the same statement-specific visitInfo
+	// transformation as the statement-level CheckPrivilege.
+	rootStmt ast.Node
+
 	// noDecorrelate indicates whether decorrelation should be disabled for correlated aggregates in subqueries
 	noDecorrelate bool
 
@@ -431,6 +446,62 @@ func (hch *handleColHelper) tailMap() map[int64][]util.HandleCols {
 // GetVisitInfo gets the visitInfo of the PlanBuilder.
 func (b *PlanBuilder) GetVisitInfo() []visitInfo {
 	return b.visitInfo
+}
+
+type definerViewPrivilegeCtx struct {
+	definer        *auth.UserIdentity
+	outerVisitInfo []visitInfo
+	dbName         string
+	tableName      string
+}
+
+// checkSubQueryPrivilege checks the privileges collected so far before a
+// non-correlated subquery is pre-evaluated during plan building. The
+// statement-level CheckPrivilege runs only after the whole plan is built, so
+// this check narrows the window where a statement that is finally denied could
+// still observe the subquery result through error messages, warnings or timing.
+//
+// It is not a complete replacement for the statement-level check: it only
+// covers visitInfo entries collected before this point. Privileges discovered
+// later (for example outer clauses built after a FROM-list view expansion) are
+// still unchecked when the subquery runs, so a residual timing/error oracle can
+// remain. Closing that gap requires moving pre-evaluation after the
+// statement-level check.
+// Outside DEFINER views, all accumulated entries are checked through
+// VisitInfo4PrivCheck so outer FROM/DML target privileges are verified too and
+// local temporary table exemptions stay identical to the statement-level check.
+func (b *PlanBuilder) checkSubQueryPrivilege(ctx context.Context) error {
+	pm := privilege.GetPrivilegeManager(b.ctx)
+	if pm == nil {
+		return nil
+	}
+	if len(b.definerViewStack) > 0 {
+		return b.checkDefinerViewSubQueryPrivilege(ctx, pm)
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.visitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
+}
+
+// checkDefinerViewSubQueryPrivilege mirrors the post-build view privilege
+// checks before a subquery in a DEFINER view body is pre-evaluated: inner view
+// bodies are verified against their definers first, and only after every view
+// body is valid are the enclosing statement and outermost view SELECT privileges
+// checked against the caller.
+func (b *PlanBuilder) checkDefinerViewSubQueryPrivilege(ctx context.Context, pm privilege.Manager) error {
+	for i := len(b.definerViewStack) - 1; i >= 0; i-- {
+		bodyVisitInfo := b.visitInfo
+		if i < len(b.definerViewStack)-1 {
+			bodyVisitInfo = b.definerViewStack[i+1].outerVisitInfo
+		}
+		frame := b.definerViewStack[i]
+		for _, v := range bodyVisitInfo {
+			if !pm.RequestVerificationWithUser(v.db, v.table, v.column, v.privilege, frame.definer) {
+				return plannererrors.ErrViewInvalid.GenWithStackByArgs(frame.dbName, frame.tableName)
+			}
+		}
+	}
+	vs := VisitInfo4PrivCheck(ctx, b.is, b.rootStmt, b.definerViewStack[0].outerVisitInfo)
+	return CheckPrivilege(b.ctx.GetSessionVars().ActiveRoles, pm, vs)
 }
 
 // GetIsForUpdateRead gets if the PlanBuilder use forUpdateRead
@@ -545,6 +616,7 @@ func (b *PlanBuilder) Init(sctx base.PlanContext, is infoschema.InfoSchema, proc
 
 	b.ctx = sctx
 	b.is = is
+	b.rootStmt = nil
 	b.maskingPolicyTables = nil
 	b.hintProcessor = processor
 	if processor != nil {
@@ -601,6 +673,9 @@ func (b *PlanBuilder) HandleUnusedViewHints() {
 
 // Build builds the ast node to a Plan.
 func (b *PlanBuilder) Build(ctx context.Context, node *resolve.NodeW) (p base.Plan, err error) {
+	if b.buildDepth == 0 {
+		b.rootStmt = node.Node
+	}
 	// Every masking projection of the statement is built when the outermost
 	// call returns: an outer query block substitutes into the expressions of
 	// its derived tables. Their sources must not stay in the plan after that.
@@ -847,6 +922,9 @@ func (b *PlanBuilder) buildSet(ctx context.Context, v *ast.SetStmt) (base.Plan, 
 			}
 			// It's possible that the subquery of the SET_VAR is a complex one so we need to get the result by evaluating the plan.
 			if _, ok := possiblePlan.(*logicalop.LogicalTableDual); !ok {
+				if err := b.checkSubQueryPrivilege(ctx); err != nil {
+					return nil, err
+				}
 				physicalPlan, _, err := DoOptimize(ctx, b.ctx, b.optFlag, possiblePlan)
 				if err != nil {
 					return nil, err
@@ -4326,8 +4404,9 @@ func (b *PlanBuilder) getDefaultValueForInsert(col *table.Column) (*expression.C
 // resolveGeneratedColumns resolves generated columns with their generation expressions respectively.
 // If not-nil onDups is passed in, it will be **modified in place** and record columns in on-duplicate list
 func (b *PlanBuilder) resolveGeneratedColumns(ctx context.Context, columns []*table.Column, onDups map[string]struct{}, mockPlan base.LogicalPlan) (igc InsertGeneratedColumns, err error) {
+	// Computing generated columns from the incoming row requires no SELECT on their inputs.
 	originColPriv := b.checkColPriv
-	b.checkColPriv = reportColumnErrOption
+	b.checkColPriv = noCheckOption
 	defer func() {
 		b.checkColPriv = originColPriv
 	}()
@@ -4575,10 +4654,7 @@ func (p *Insert) resolveOnDuplicate(onDup []*ast.Assignment, tblInfo *model.Tabl
 			}
 			return nil, plannererrors.ErrBadGeneratedColumn.GenWithStackByArgs(assign.Column.Name.O, tblInfo.Name.O)
 		}
-		defaultExpr := extractDefaultExpr(assign.Expr)
-		if defaultExpr != nil {
-			defaultExpr.Name = assign.Column
-		}
+		b.fillImplicitDefault(assign.Expr, assign.Column)
 
 		onDupColSet[column.Name.L] = struct{}{}
 
@@ -4626,7 +4702,7 @@ func (*PlanBuilder) getAffectCols(insertStmt *ast.InsertStmt, insertPlan *Insert
 	return affectedValuesCols, nil
 }
 
-func (b PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *Insert, mockTablePlan *logicalop.LogicalTableDual, col *table.Column, expr ast.ExprNode, checkRefColumn func(n ast.Node) ast.Node) (outExpr expression.Expression, err error) {
+func (b *PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *Insert, mockTablePlan *logicalop.LogicalTableDual, col *table.Column, expr ast.ExprNode, checkRefColumn func(n ast.Node) ast.Node) (outExpr expression.Expression, err error) {
 	if col.Hidden {
 		return nil, plannererrors.ErrUnknownColumn.GenWithStackByArgs(col.Name, clauseMsg[fieldList])
 	}
@@ -4638,6 +4714,15 @@ func (b PlanBuilder) getInsertColExpr(ctx context.Context, insertPlan *Insert, m
 			if refCol == nil {
 				return nil, plannererrors.ErrUnknownColumn.GenWithStackByArgs(x.Name.OrigColName(), clauseMsg[fieldList])
 			}
+			// DEFAULT(col) reads the named column's definition and requires SELECT on it.
+			tblInfo := insertPlan.Table.Meta()
+			db, ok := b.is.SchemaByID(tblInfo.DBID)
+			if !ok {
+				return nil, infoschema.ErrDatabaseNotExists.GenWithStackByArgs(tblInfo.DBID)
+			}
+			user, host := auth.GetUserAndHostName(b.ctx.GetSessionVars().User)
+			b.visitInfo = appendVisitInfo(b.visitInfo, mysql.SelectPriv, db.Name.L, tblInfo.Name.L, refCol.Name.L,
+				plannererrors.ErrColumnaccessDenied.FastGenByArgs("SELECT", user, host, refCol.Name.L, tblInfo.Name.L))
 			// Cannot use DEFAULT(generated column) except for the same column
 			if col != refCol && (col.IsGenerated() || refCol.IsGenerated()) {
 				return nil, plannererrors.ErrBadGeneratedColumn.GenWithStackByArgs(col.Name.O, insertPlan.Table.Meta().Name.O)
@@ -4888,7 +4973,31 @@ func (b *PlanBuilder) buildSelectPlanOfInsert(ctx context.Context, insert *ast.I
 	return nil
 }
 
+func (b *PlanBuilder) parseImportSource(path string) (*url.URL, error) {
+	u, err := storage.ParseRawURL(path)
+	if err != nil {
+		return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "invalid storage URL")
+	}
+	if !storage.IsLocal(u) {
+		allowed, err := storage.IsAllowedEndpoint(u, b.ctx.GetSessionVars().GlobalVarsAccessor)
+		if err != nil {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "invalid storage URL query")
+		}
+		if !allowed {
+			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, "storage endpoint is not allowed by "+variable.TiDBCloudStorageAllowedEndpoints)
+		}
+	}
+	return u, nil
+}
+
 func (b *PlanBuilder) buildLoadData(ctx context.Context, ld *ast.LoadDataStmt) (base.Plan, error) {
+	// LOCAL paths name client files and must not be interpreted as storage URLs.
+	if ld.FileLocRef == ast.FileLocServerOrRemote {
+		if _, err := b.parseImportSource(ld.Path); err != nil {
+			return nil, err
+		}
+	}
+
 	mockTablePlan := logicalop.LogicalTableDual{}.Init(b.ctx, b.getSelectOffset())
 	var (
 		err     error
@@ -5077,10 +5186,11 @@ func (b *PlanBuilder) buildImportInto(ctx context.Context, ld *ast.ImportIntoStm
 	)
 
 	if ld.Select == nil {
-		importFromServer, err = storage.IsLocalPath(ld.Path)
+		u, err := b.parseImportSource(ld.Path)
 		if err != nil {
-			return nil, exeerrors.ErrLoadDataInvalidURI.FastGenByArgs(ImportIntoDataSource, err.Error())
+			return nil, err
 		}
+		importFromServer = storage.IsLocal(u)
 	}
 
 	if importFromServer && sem.IsEnabled() {
@@ -6161,7 +6271,14 @@ func (b *PlanBuilder) buildSelectInto(ctx context.Context, sel *ast.SelectStmt) 
 		return nil, err
 	}
 	nodeW := resolve.NewNodeWWithCtx(sel, b.resolveCtx)
-	targetPlan, _, err := OptimizeAstNode(ctx, sctx, nodeW, b.is)
+	var targetPlan base.Plan
+	if b.disableSubQueryPreprocessing {
+		// Keep the SELECT privileges on this builder. A nested optimization
+		// would use a fresh builder that can evaluate subqueries.
+		targetPlan, err = b.Build(ctx, nodeW)
+	} else {
+		targetPlan, _, err = OptimizeAstNode(ctx, sctx, nodeW, b.is)
+	}
 	if err != nil {
 		return nil, err
 	}

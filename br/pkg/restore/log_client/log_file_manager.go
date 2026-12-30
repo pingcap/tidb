@@ -387,7 +387,7 @@ func (lm *LogFileManager) GetCompactionIter(ctx context.Context) iter.TryNextor[
 }
 
 func (lm *LogFileManager) GetIngestedSSTs(ctx context.Context) iter.TryNextor[SSTs] {
-	return iter.FlatMap(lm.withMigrations.IngestedSSTs(ctx, lm.storage), func(c *backuppb.IngestedSSTs) iter.TryNextor[SSTs] {
+	return iter.FlatMap(lm.withMigrations.IngestedSSTs(ctx, lm.storage, lm.metadataDownloadBatchSize), func(c *backuppb.IngestedSSTs) iter.TryNextor[SSTs] {
 		remap := map[int64]int64{}
 		for _, r := range c.RewrittenTables {
 			remap[r.AncestorUpstream] = r.Upstream
@@ -403,20 +403,6 @@ func (lm *LogFileManager) GetIngestedSSTs(ctx context.Context) iter.TryNextor[SS
 			return sst, nil
 		})
 	})
-}
-
-func (lm *LogFileManager) CountExtraSSTTotalKVs(ctx context.Context) (int64, error) {
-	count := int64(0)
-	ssts := iter.ConcatAll(lm.GetCompactionIter(ctx), lm.GetIngestedSSTs(ctx))
-	for err, ssts := range iter.AsSeq(ctx, ssts) {
-		if err != nil {
-			return 0, errors.Trace(err)
-		}
-		for _, sst := range ssts.GetSSTs() {
-			count += int64(sst.TotalKvs)
-		}
-	}
-	return count, nil
 }
 
 // KvEntryWithTS is kv entry with ts, the ts is decoded from entry.

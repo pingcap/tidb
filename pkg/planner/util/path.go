@@ -153,6 +153,9 @@ type AccessPath struct {
 	// This field is used to rebuild GroupedRanges from ranges using GroupRangesByCols().
 	// It's used in plan cache or Apply.
 	GroupByColIdxs []int
+	// NullsHighColIdxs stores the index columns whose NULL ranges are split into separate groups, so the merge
+	// sort can order NULLs high (NULLS LAST for ASC, NULLS FIRST for DESC). See GroupRangesByCols().
+	NullsHighColIdxs []int
 
 	// PartIdxCondNotAlwaysValid indicates that this index path is not guaranteed to be valid
 	// for all parameter values when a partial index condition is involved.
@@ -204,6 +207,7 @@ func (path *AccessPath) Clone() *AccessPath {
 		GroupedRanges:                make([][]*ranger.Range, 0, len(path.GroupedRanges)),
 		GroupByColIdxs:               slices.Clone(path.GroupByColIdxs),
 		PartIdxCondNotAlwaysValid:    path.PartIdxCondNotAlwaysValid,
+		NullsHighColIdxs:             slices.Clone(path.NullsHighColIdxs),
 	}
 	if path.NotNullPredicate != nil {
 		ret.NotNullPredicate = path.NotNullPredicate.Clone()

@@ -64,7 +64,13 @@ var PlanCounterDisabled base.PlanCounterTp = -1
 // consider the case that all expression are columns.
 func GetPropByOrderByItems(items []*util.ByItems) (*property.PhysicalProperty, bool) {
 	propItems := make([]property.SortItem, 0, len(items))
-	for _, item := range items {
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		if col, nullsHigh, ok := matchIsNullPair(items, i); ok {
+			propItems = append(propItems, property.SortItem{Col: col, Desc: items[i+1].Desc, NullsHigh: nullsHigh})
+			i++
+			continue
+		}
 		col, ok := item.Expr.(*expression.Column)
 		if !ok {
 			return nil, false
@@ -79,7 +85,13 @@ func GetPropByOrderByItems(items []*util.ByItems) (*property.PhysicalProperty, b
 func GetPropByOrderByItemsContainScalarFunc(items []*util.ByItems) (*property.PhysicalProperty, bool, bool) {
 	propItems := make([]property.SortItem, 0, len(items))
 	onlyColumn := true
-	for _, item := range items {
+	for i := 0; i < len(items); i++ {
+		item := items[i]
+		if col, nullsHigh, ok := matchIsNullPair(items, i); ok {
+			propItems = append(propItems, property.SortItem{Col: col, Desc: items[i+1].Desc, NullsHigh: nullsHigh})
+			i++
+			continue
+		}
 		switch expr := item.Expr.(type) {
 		case *expression.Column:
 			propItems = append(propItems, property.SortItem{Col: expr, Desc: item.Desc})
@@ -88,18 +100,169 @@ func GetPropByOrderByItemsContainScalarFunc(items []*util.ByItems) (*property.Ph
 			if col == nil {
 				return nil, false, false
 			}
-			// Reversing value order does not reverse NULL order: -NULL is still
-			// NULL. An opposite index scan cannot satisfy this sort for nullable columns.
-			if desc != item.Desc && !mysql.HasNotNullFlag(col.RetType.GetFlag()) {
+			// The order of col decides ties of expr only when expr never maps
+			// distinct values of col to the same value. Otherwise the later items
+			// must break those ties, which the order of col does not do.
+			if i+1 < len(items) && mayTieDistinctValues(expr) {
 				return nil, false, false
 			}
-			propItems = append(propItems, property.SortItem{Col: col, Desc: desc})
+			// Reversing value order does not reverse NULL order: -NULL is still
+			// NULL. So `-c DESC` on a nullable column is `c ASC NULLS LAST`, which
+			// is the NULLs-high order of c rather than its plain opposite order.
+			nullsHigh := desc != item.Desc && !mysql.HasNotNullFlag(col.RetType.GetFlag())
+			propItems = append(propItems, property.SortItem{Col: col, Desc: desc, NullsHigh: nullsHigh})
 			onlyColumn = false
 		default:
 			return nil, false, false
 		}
 	}
 	return &property.PhysicalProperty{SortItems: propItems}, true, onlyColumn
+}
+
+// mayTieDistinctValues reports whether sf, which GetSingleColumn maps to a
+// single column, can map distinct values of that column to the same result.
+// Floating-point addition or subtraction of a constant can round distinct
+// values together (1+1e20 = 2+1e20). Negation, and integer or decimal
+// arithmetic, which is exact or fails with an overflow error, cannot.
+func mayTieDistinctValues(sf *expression.ScalarFunction) bool {
+	switch sf.FuncName.L {
+	case ast.Plus, ast.Minus:
+		if sf.RetType.EvalType() == types.ETReal {
+			return true
+		}
+	}
+	for _, arg := range sf.GetArgs() {
+		if f, ok := arg.(*expression.ScalarFunction); ok && mayTieDistinctValues(f) {
+			return true
+		}
+	}
+	return false
+}
+
+// matchIsNullPair checks whether items[i] and items[i+1] are a NULL indicator
+// of col followed by col, such as `ISNULL(col), col` or
+// `CASE WHEN col IS NULL THEN 1 ELSE 0 END, col`, the usual ways to write
+// NULLS LAST in MySQL (see nullIndicator). The pair
+// orders exactly like col alone, except that NULLs sort high when the indicator
+// puts NULLs in the same place as a NULLs-high order of col would.
+func matchIsNullPair(items []*util.ByItems, i int) (col *expression.Column, nullsHigh, ok bool) {
+	if i+1 >= len(items) {
+		return nil, false, false
+	}
+	col, highForNull, ok := nullIndicator(items[i].Expr)
+	if !ok || !col.EqualColumn(items[i+1].Expr) {
+		return nil, false, false
+	}
+	// NULLs come last iff the indicator gives them the higher key in an ASC item,
+	// or the lower key in a DESC item. A NULLs-high order of col puts NULLs last
+	// iff col is ASC.
+	nullsLast := highForNull != items[i].Desc
+	return col, nullsLast != items[i+1].Desc, true
+}
+
+// nullIndicator checks whether expr takes exactly two distinct values, one for
+// the rows where col is NULL and another for the rest. highForNull reports
+// whether the value for NULL rows is the higher one in sort order. It accepts:
+//   - ISNULL(col) and NOT(ISNULL(col)), that is col IS [NOT] NULL;
+//   - CASE WHEN c THEN x [ELSE y] END and IF(c, x, y), where c is one of the
+//     above and x, y are distinct literals. A missing ELSE is NULL, which sorts
+//     lowest.
+func nullIndicator(expr expression.Expression) (col *expression.Column, highForNull, ok bool) {
+	if col, trueForNull, ok := nullTest(expr); ok {
+		// TRUE (1) sorts higher than FALSE (0).
+		return col, trueForNull, true
+	}
+	sf, isFunc := expr.(*expression.ScalarFunction)
+	if !isFunc || (sf.FuncName.L != ast.Case && sf.FuncName.L != ast.If) {
+		return nil, false, false
+	}
+	args := sf.GetArgs()
+	if len(args) != 3 && (sf.FuncName.L == ast.If || len(args) != 2) {
+		return nil, false, false
+	}
+	col, condTrueForNull, ok := nullTest(args[0])
+	if !ok {
+		return nil, false, false
+	}
+	thenVal, ok := literalForOrder(args[1], sf.RetType)
+	if !ok {
+		return nil, false, false
+	}
+	var elseVal types.Datum // NULL when there is no ELSE.
+	if len(args) == 3 {
+		if elseVal, ok = literalForOrder(args[2], sf.RetType); !ok {
+			return nil, false, false
+		}
+	}
+	cmp, err := thenVal.Compare(types.DefaultStmtNoWarningContext, &elseVal, collate.GetCollator(sf.RetType.GetCollate()))
+	if err != nil || cmp == 0 {
+		return nil, false, false
+	}
+	// The NULL rows get the THEN value when the condition is true for them.
+	return col, (cmp > 0) == condTrueForNull, true
+}
+
+// nullTest checks whether expr is `col IS NULL` or `col IS NOT NULL`, and
+// reports whether it is true for the rows where col is NULL.
+func nullTest(expr expression.Expression) (col *expression.Column, trueForNull, ok bool) {
+	sf, isFunc := expr.(*expression.ScalarFunction)
+	if !isFunc {
+		return nil, false, false
+	}
+	trueForNull = true
+	if sf.FuncName.L == ast.UnaryNot {
+		if sf, isFunc = sf.GetArgs()[0].(*expression.ScalarFunction); !isFunc {
+			return nil, false, false
+		}
+		trueForNull = false
+	}
+	if sf.FuncName.L != ast.IsNull {
+		return nil, false, false
+	}
+	col, ok = sf.GetArgs()[0].(*expression.Column)
+	return col, trueForNull, ok
+}
+
+// literalForOrder returns the value of expr when it is a literal of the same
+// evaluation type as the CASE/IF result, so that comparing the two branch
+// values gives the order the result is sorted in. Parameters of prepared
+// statements are rejected, so a cached plan does not depend on their values.
+func literalForOrder(expr expression.Expression, retType *types.FieldType) (types.Datum, bool) {
+	c, ok := expr.(*expression.Constant)
+	if !ok || c.ParamMarker != nil || c.DeferredExpr != nil {
+		return types.Datum{}, false
+	}
+	if c.Value.IsNull() {
+		return c.Value, true
+	}
+	switch et := retType.EvalType(); et {
+	case types.ETInt, types.ETDecimal:
+		return c.Value, c.RetType.EvalType() == et
+	case types.ETString:
+		if c.RetType.EvalType() != et {
+			return types.Datum{}, false
+		}
+		if k := c.Value.Kind(); k == types.KindBinaryLiteral || k == types.KindMysqlBit {
+			// Hex and bit literals compare as numbers, ignoring leading zero bytes,
+			// but CASE/IF evaluates them as strings that keep those bytes.
+			return types.NewBytesDatum(c.Value.GetBytes()), true
+		}
+		return c.Value, true
+	case types.ETReal:
+		if c.RetType.EvalType() != et {
+			return types.Datum{}, false
+		}
+		if retType.GetType() == mysql.TypeFloat {
+			// A FLOAT result is materialized as float32, which can make distinct
+			// float64 literals equal. Rounding preserves order, so comparing the
+			// rounded values is conservative.
+			var d types.Datum
+			d.SetFloat64(float64(float32(c.Value.GetFloat64())))
+			return d, true
+		}
+		return c.Value, true
+	}
+	return types.Datum{}, false
 }
 
 func findBestTask4LogicalTableDual(lp base.LogicalPlan, prop *property.PhysicalProperty, planCounter *base.PlanCounterTp, opt *optimizetrace.PhysicalOptimizeOp) (base.Task, int64, error) {
@@ -541,9 +704,15 @@ func findBestTask(lp base.LogicalPlan, prop *property.PhysicalProperty, planCoun
 	var hintWorksWithProp bool
 	// Maybe the plan can satisfy the required property,
 	// so we try to get the task without the enforced sort first.
-	plansFitsProp, hintWorksWithProp, err = p.Self().ExhaustPhysicalPlans(newProp)
-	if err != nil {
-		return nil, 0, err
+	if newProp.HasNullsHigh() && !canPassNullsHighProp(p.Self()) {
+		// Only a DataSource can provide NULLs-high order without a Sort, through
+		// the operators that canPassNullsHighProp allows in between.
+		hintWorksWithProp = true
+	} else {
+		plansFitsProp, hintWorksWithProp, err = p.Self().ExhaustPhysicalPlans(newProp)
+		if err != nil {
+			return nil, 0, err
+		}
 	}
 	if !hintWorksWithProp && !newProp.IsSortItemEmpty() {
 		// If there is a hint in the plan and the hint cannot satisfy the property,
@@ -662,6 +831,18 @@ func findBestTask4LogicalMemTable(lp base.LogicalPlan, prop *property.PhysicalPr
 	rt := &RootTask{}
 	rt.SetPlan(memTable)
 	return rt, 1, nil
+}
+
+// canPassNullsHighProp reports whether p passes a NULLs-high sort property (see
+// property.SortItem.NullsHigh) to its child unchanged. Operators that order or
+// merge rows themselves (merge join, stream agg, union scan...) only know the
+// default NULL order, so they must not receive such a property.
+func canPassNullsHighProp(p base.LogicalPlan) bool {
+	switch p.(type) {
+	case *logicalop.LogicalSelection, *logicalop.LogicalProjection:
+		return true
+	}
+	return false
 }
 
 // tryToGetDualTask will check if the push down predicate has false constant. If so, it will return table dual.
@@ -975,6 +1156,7 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// different properties.
 	path.GroupedRanges = nil
 	path.GroupByColIdxs = nil
+	path.NullsHighColIdxs = nil
 
 	if ds.Table.Type().IsClusterTable() && !prop.IsSortItemEmpty() {
 		// TableScan with cluster table can't keep order.
@@ -1075,11 +1257,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 	// Moreover, we also need to consider the situation when some columns of `path.IdxCols` are a list of constant
 	// values. For example, for query `SELECT * FROM t WHERE a IN (1,2,3) ORDER BY b, c`, we can use `idx_a_b_c` to
 	// access 3 ranges and use a merge sort to satisfy `ORDER BY b, c`. This corresponds to Case 3 in the code below.
+	//
+	// A sort item with NullsHigh on a nullable column is special: the index returns NULLs first. For the first
+	// matched sort item, we split the ranges into a NULL part and a non-NULL part and merge sort them, which puts
+	// the NULLs last. See GroupRangesByCols.
 	matchedCols := make([]*expression.Column, 0, len(prop.SortItems))
 	groupByColIdxs := make([]int, 0)
+	var nullsHighColIdxs []int
 	colIdx := 0
 	evalCtx := ds.SCtx().GetExprCtx().GetEvalCtx()
-	for _, sortItem := range prop.SortItems {
+	for i, sortItem := range prop.SortItems {
 		found := false
 		for ; colIdx < len(idxCols); colIdx++ {
 			// Case 1: this sort item is satisfied by the index column, go to match the next sort item.
@@ -1095,7 +1282,16 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 					mysql.HasNotNullFlag(sortItem.Col.RetType.GetFlag()) == mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) &&
 						sortItem.Col.EqualByExprAndID(evalCtx, idxCol)) {
 				found = true
-				matchedCols = append(matchedCols, idxCols[colIdx])
+				if sortItem.NullsHigh && !mysql.HasNotNullFlag(idxCol.RetType.GetFlag()) {
+					// Splitting only works when the index columns before this one are constant in each range,
+					// and the merge sort only supports index scans.
+					if i > 0 || path.Index == nil || path.IsCommonHandlePath {
+						found = false
+						break
+					}
+					nullsHighColIdxs = append(nullsHighColIdxs, colIdx)
+				}
+				matchedCols = append(matchedCols, idxCol)
 				colIdx++
 				break
 			}
@@ -1140,8 +1336,29 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 			return property.PropNotMatched, nil
 		}
 	}
-	if len(groupByColIdxs) > 0 {
-		groups, err := GroupRangesByCols(path.Ranges, groupByColIdxs)
+	if len(groupByColIdxs) > 0 || len(nullsHighColIdxs) > 0 {
+		// Ranges on correlated columns are placeholders here and are not single values yet. They are rebuilt
+		// from the outer row, and checked by GroupRangesByCols, when the executor opens the scan.
+		checkPoints := true
+		for _, cond := range path.AccessConds {
+			if len(expression.ExtractCorColumns(cond)) == 0 {
+				continue
+			}
+			checkPoints = false
+			// A correlated TIMESTAMP bound can be calendar-invalid for some outer rows. The rebuilt range then
+			// falls back to a wider one with the predicate kept as a filter (see
+			// SplitCorColAccessCondFromFilters), so the columns before a NULLs-high column are no longer
+			// single values and the NULLs cannot be split off.
+			condCols := expression.ExtractColumns(cond)
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for _, idxCol := range idxCols[:nullsHighColIdx] {
+					if idxCol.RetType.GetType() == mysql.TypeTimestamp && slices.ContainsFunc(condCols, func(c *expression.Column) bool { return c.EqualColumn(idxCol) }) {
+						return property.PropNotMatched, nil
+					}
+				}
+			}
+		}
+		groups, err := groupRangesByCols(path.Ranges, groupByColIdxs, nullsHighColIdxs, checkPoints)
 		if err != nil {
 			return property.PropNotMatched, nil
 		}
@@ -1153,9 +1370,12 @@ func matchProperty(ds *logicalop.DataSource, path *util.AccessPath, prop *proper
 		if len(groups) > maxGroupCount {
 			return property.PropNotMatched, nil
 		}
-		if len(groups) > 0 {
+		// With nullsHighColIdxs we always merge sort, even when the ranges contain no NULLs, because rebuilt
+		// ranges (plan cache, correlated columns) may contain them.
+		if len(groups) > 0 || len(nullsHighColIdxs) > 0 {
 			path.GroupedRanges = groups
 			path.GroupByColIdxs = groupByColIdxs
+			path.NullsHighColIdxs = nullsHighColIdxs
 			return property.PropMatchedNeedMergeSort, matchedCols
 		}
 	}
@@ -1218,8 +1438,121 @@ func matchPartialOrderProperty(path *util.AccessPath, partialOrderInfo *property
 	return emptyResult
 }
 
-// GroupRangesByCols groups the ranges by the values of the columns specified by groupByColIdxs.
-func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs []int) ([][]*ranger.Range, error) {
+// GroupRangesByCols groups the ranges by the values of the columns specified by groupByColIdxs. Then, for each
+// column in nullsHighColIdxs, every group is split into the ranges where that column is NULL and the ranges where
+// it is not. A keep-order scan returns NULLs first, so a merge sort that orders NULLs high needs them in separate
+// groups. The index columns before a nullsHighColIdxs column must be constant within each range.
+//
+// The grouping is only valid when those columns hold a single value in each range. That is checked when the plan is
+// built, but ranges rebuilt later (plan cache parameters, correlated columns) can lose it: `c = ? OR c = ?` gives
+// two point ranges for (1, 3) and one range [1,2] for (1, 2). An error is returned then, so a cached plan is
+// abandoned and the statement is optimized again.
+func GroupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int) ([][]*ranger.Range, error) {
+	return groupRangesByCols(ranges, groupByColIdxs, nullsHighColIdxs, true)
+}
+
+// groupRangesByCols is GroupRangesByCols with the single-value check made optional. Only matchProperty turns it
+// off, for the placeholder ranges of correlated columns.
+func groupRangesByCols(ranges []*ranger.Range, groupByColIdxs, nullsHighColIdxs []int, checkPoints bool) ([][]*ranger.Range, error) {
+	if checkPoints {
+		for _, ran := range ranges {
+			for _, colIdx := range groupByColIdxs {
+				if !rangeColIsPoint(ran, colIdx) {
+					return nil, errors.Errorf("unexpected range %v when grouping by index column %d", ran, colIdx)
+				}
+			}
+			for _, nullsHighColIdx := range nullsHighColIdxs {
+				for colIdx := range nullsHighColIdx {
+					if !rangeColIsPoint(ran, colIdx) {
+						return nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, nullsHighColIdx)
+					}
+				}
+			}
+		}
+	}
+	groups := [][]*ranger.Range{ranges}
+	if len(groupByColIdxs) > 0 {
+		var err error
+		groups, err = groupRangesByColValues(ranges, groupByColIdxs)
+		if err != nil {
+			return nil, err
+		}
+	}
+	for _, colIdx := range nullsHighColIdxs {
+		split := make([][]*ranger.Range, 0, 2*len(groups))
+		for _, group := range groups {
+			nonNull, null, err := splitRangesByNull(group, colIdx)
+			if err != nil {
+				return nil, err
+			}
+			if len(nonNull) > 0 {
+				split = append(split, nonNull)
+			}
+			if len(null) > 0 {
+				split = append(split, null)
+			}
+		}
+		groups = split
+	}
+	return groups, nil
+}
+
+// rangeColIsPoint reports whether the range restricts the index column colIdx to a single value.
+func rangeColIsPoint(ran *ranger.Range, colIdx int) bool {
+	if len(ran.LowVal) <= colIdx || len(ran.HighVal) <= colIdx {
+		return false
+	}
+	cmpResult, err := ran.LowVal[colIdx].Compare(types.DefaultStmtNoWarningContext, &ran.HighVal[colIdx], ran.Collators[colIdx])
+	return err == nil && cmpResult == 0
+}
+
+// splitRangesByNull splits the ranges into the parts where the index column colIdx is NULL and is not NULL. The
+// columns before colIdx must be constant within each range.
+func splitRangesByNull(ranges []*ranger.Range, colIdx int) (nonNull, null []*ranger.Range, _ error) {
+	for _, ran := range ranges {
+		width := len(ran.LowVal)
+		if len(ran.HighVal) != width || width < colIdx {
+			return nil, nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, colIdx)
+		}
+		switch {
+		case width > colIdx && !ran.LowVal[colIdx].IsNull():
+			nonNull = append(nonNull, ran)
+		case width > colIdx && ran.HighVal[colIdx].IsNull():
+			null = append(null, ran)
+		default:
+			// The range spans NULL and non-NULL values of the column: either the column is not constrained
+			// (width == colIdx), or the range is [NULL, x] on the last column.
+			if width > colIdx+1 || (width == colIdx && (ran.LowExclude || ran.HighExclude)) {
+				return nil, nil, errors.Errorf("unexpected range %v when splitting NULLs of index column %d", ran, colIdx)
+			}
+			prefix := ran.LowVal[:colIdx]
+			collators := slices.Clone(ran.Collators[:colIdx])
+			collators = append(collators, collate.GetBinaryCollator())
+			if !ran.LowExclude {
+				null = append(null, &ranger.Range{
+					LowVal:    append(slices.Clone(prefix), types.Datum{}),
+					HighVal:   append(slices.Clone(prefix), types.Datum{}),
+					Collators: collators,
+				})
+			}
+			nonNullRange := &ranger.Range{
+				LowVal:    append(slices.Clone(prefix), types.MinNotNullDatum()),
+				HighVal:   append(slices.Clone(prefix), types.MaxValueDatum()),
+				Collators: slices.Clone(collators),
+			}
+			if width > colIdx {
+				nonNullRange.HighVal[colIdx] = ran.HighVal[colIdx]
+				nonNullRange.HighExclude = ran.HighExclude
+				nonNullRange.Collators[colIdx] = ran.Collators[colIdx]
+			}
+			nonNull = append(nonNull, nonNullRange)
+		}
+	}
+	return nonNull, null, nil
+}
+
+// groupRangesByColValues groups the ranges by the values of the columns specified by groupByColIdxs.
+func groupRangesByColValues(ranges []*ranger.Range, groupByColIdxs []int) ([][]*ranger.Range, error) {
 	groups := make(map[string][]*ranger.Range)
 	for _, ran := range ranges {
 		var datums []types.Datum
@@ -1305,7 +1638,8 @@ func matchPropForIndexMergeAlternatives(ds *logicalop.DataSource, path *util.Acc
 	//	3: If neither, generate a random index partial combination path from all alternatives.
 
 	// Execution part doesn't support the merge operation for intersection case yet.
-	if path.IndexMergeIsIntersection {
+	// The index merge reader's merge sort does not support NULLs-high order either.
+	if path.IndexMergeIsIntersection || prop.HasNullsHigh() {
 		return nil, nil, false, property.PropNotMatched
 	}
 
@@ -1536,7 +1870,8 @@ func expressionContainsHash(exprs []expression.Expression, hash []byte) bool {
 
 func isMatchPropForIndexMerge(ds *logicalop.DataSource, path *util.AccessPath, prop *property.PhysicalProperty) ([]indexMergePathMatch, property.PhysicalPropMatchResult) {
 	// Execution part doesn't support the merge operation for intersection case yet.
-	if path.IndexMergeIsIntersection {
+	// The index merge reader's merge sort does not support NULLs-high order either.
+	if path.IndexMergeIsIntersection || prop.HasNullsHigh() {
 		return nil, property.PropNotMatched
 	}
 	allSame, _ := prop.AllSameOrder()
@@ -3040,8 +3375,9 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 					col = candidate.matchedSortCols[i]
 				}
 				byItems = append(byItems, &util.ByItems{
-					Expr: col,
-					Desc: si.Desc,
+					Expr:      col,
+					Desc:      si.Desc,
+					NullsHigh: si.NullsHigh,
 				})
 			}
 			cop.indexPlan.(*PhysicalIndexScan).ByItems = byItems
@@ -3049,6 +3385,7 @@ func convertToIndexScan(ds *logicalop.DataSource, prop *property.PhysicalPropert
 		if candidate.matchPropResult == property.PropMatchedNeedMergeSort {
 			is.GroupedRanges = candidate.path.GroupedRanges
 			is.GroupByColIdxs = candidate.path.GroupByColIdxs
+			is.NullsHighColIdxs = candidate.path.NullsHighColIdxs
 		}
 		if ds.TableInfo.GetPartitionInfo() != nil {
 			if cop.tablePlan != nil && ds.SCtx().GetSessionVars().StmtCtx.UseDynamicPartitionPrune() {

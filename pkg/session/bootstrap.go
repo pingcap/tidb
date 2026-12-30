@@ -56,6 +56,7 @@ import (
 	"github.com/pingcap/tidb/pkg/util/intest"
 	"github.com/pingcap/tidb/pkg/util/logutil"
 	utilparser "github.com/pingcap/tidb/pkg/util/parser"
+	"github.com/pingcap/tidb/pkg/util/sem"
 	"github.com/pingcap/tidb/pkg/util/sqlescape"
 	"github.com/pingcap/tidb/pkg/util/sqlexec"
 	"github.com/pingcap/tidb/pkg/util/timeutil"
@@ -1349,7 +1350,7 @@ const (
 	// version234 creates the column masking policy system table.
 	version234 = 234
 
-	// version235 initializes tidb_opt_range_max_count on upgrade.
+	// version235 initializes tidb_opt_range_max_count and preserves custom storage endpoints without SEM.
 	version235 = 235
 
 	// ...
@@ -3932,4 +3933,8 @@ func upgradeToVer235(s sessiontypes.Session, ver int64) {
 		return
 	}
 	initGlobalVariableIfNotExists(s, variable.TiDBOptRangeMaxCount, variable.DefTiDBOptRangeMaxCount)
+	if !sem.IsEnabled() {
+		// Existing IMPORT INTO and LOAD DATA jobs may use private storage endpoints.
+		initGlobalVariableIfNotExists(s, variable.TiDBCloudStorageAllowedEndpoints, "*")
+	}
 }

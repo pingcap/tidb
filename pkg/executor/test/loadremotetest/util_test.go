@@ -57,6 +57,7 @@ func (s *mockGCSSuite) SetupSuite() {
 	s.Require().NoError(err)
 	s.store = testkit.CreateMockStore(s.T())
 	s.tk = testkit.NewTestKit(s.T(), s.store)
+	s.tk.MustExec("set global tidb_cloud_storage_allowed_endpoints = '127.0.0.1'")
 }
 
 func (s *mockGCSSuite) TearDownSuite() {

@@ -248,6 +248,7 @@ go_test(
         "masking_policy_expr_cache_test.go",
         "masking_policy_projection_test.go",
         "masking_policy_restrict_test.go",
+        "nulls_order_test.go",
         "optimizer_test.go",
         "partition_pruning_test.go",
         "physical_plan_test.go",

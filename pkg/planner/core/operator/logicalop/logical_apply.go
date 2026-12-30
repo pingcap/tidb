@@ -30,6 +30,7 @@ import (
 	"github.com/pingcap/tidb/pkg/planner/util/optimizetrace/logicaltrace"
 	"github.com/pingcap/tidb/pkg/planner/util/utilfuncp"
 	"github.com/pingcap/tidb/pkg/types"
+	"github.com/pingcap/tidb/pkg/util/intset"
 	"github.com/pingcap/tidb/pkg/util/plancodec"
 )
 
@@ -350,6 +351,26 @@ func (la *LogicalApply) ExtractFD() *fd.FDSet {
 		return la.ExtractFDForOuterJoin(eqCond)
 	case SemiJoin:
 		return la.ExtractFDForSemiJoin(eqCond)
+	case LeftOuterSemiJoin, AntiLeftOuterSemiJoin:
+		// Only an uncorrelated, condition-free outer semi apply (i.e. an
+		// uncorrelated EXISTS/NOT EXISTS) appends a boolean column whose value is
+		// constant for the whole statement. Conditional outer semi applies (for
+		// example scalarized IN/NOT IN) depend on the current outer row, and an
+		// outer semi join preserves unmatched outer rows, so
+		// ExtractFDForSemiJoin's filtering FD is not applicable either.
+		if len(la.CorCols) == 0 &&
+			len(coreusage.ExtractCorrelatedCols4LogicalPlan(innerPlan)) == 0 &&
+			len(la.EqualConditions) == 0 &&
+			len(la.NAEQConditions) == 0 &&
+			len(la.LeftConditions) == 0 &&
+			len(la.RightConditions) == 0 &&
+			len(la.OtherConditions) == 0 {
+			fds := la.Children()[0].ExtractFD()
+			cols := la.Schema().Columns
+			fds.AddConstants(intset.NewFastIntSet(int(cols[len(cols)-1].UniqueID)))
+			return fds
+		}
+		return &fd.FDSet{HashCodeToUniqueID: make(map[string]int)}
 	default:
 		return &fd.FDSet{HashCodeToUniqueID: make(map[string]int)}
 	}

@@ -1259,6 +1259,30 @@ func (cc *clientConn) handleDispatchError(ctx context.Context, cmdType byte, sta
 	}
 	err1 := cc.writeError(ctx, err)
 	terror.Log(err1)
+	if cmdType == mysql.ComResetConnection {
+		cc.addMetrics(cmdType, startTime, err)
+		server_metrics.DisconnectByClientWithError.Inc()
+		// Connection pools send COM_RESET_CONNECTION to clear session state
+		// before reuse—on return (mysql-connector-python, node-mysql2 with
+		// resetOnRelease, Rust mysql_async, MariaDB Connector/J with
+		// useResetConnection) or on checkout (.NET MySqlConnector). Unlike
+		// MySQL's in-place reset, TiDB creates a replacement session that
+		// re-verifies the account and re-runs USE <db> after resetting roles to
+		// defaults, so reset can fail with account errors or error 1044/1049.
+		//
+		// Close the connection after sending the ERR packet so defer cc.Close()
+		// runs the canonical oldCtx.Close() cleanup (releasing active
+		// transactions, row/table/advisory locks, prepared statements, temp
+		// tables, and other state) instead of leaving them on a reused socket
+		// or maintaining a parallel in-place copy of session.Close().
+		//
+		// This is safe for pools while keeping the real error visible to
+		// clients: node-mysql2, mysql_async, MariaDB Connector/J, and .NET
+		// MySqlConnector discard the connection on reset error anyway, and
+		// mysql-connector-python detects the closed socket via is_connected()
+		// ping on the next get_connection() and reconnects.
+		return true
+	}
 	return false
 }
 
@@ -2675,9 +2699,7 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 	restoreOldSession := func() {
 		newResourceGroup := cc.currentResourceGroupName()
 		if newCtx := cc.getCtx(); newCtx != nil && newCtx != oldCtx {
-			if err := newCtx.Close(); err != nil {
-				logutil.Logger(ctx).Debug("close new context failed", zap.Error(err))
-			}
+			newCtx.CloseForReset()
 		}
 		cc.SetCtx(oldCtx)
 		cc.moveResourceGroupCounter(newResourceGroup)
@@ -2724,19 +2746,16 @@ func (cc *clientConn) handleChangeUser(ctx context.Context, data []byte) error {
 		return err
 	}
 	if oldCtx != nil {
-		if err := oldCtx.Close(); err != nil {
-			logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
-		}
+		oldCtx.CloseForReset()
 	}
 	return cc.handleCommonConnectionReset(ctx)
 }
 
 func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	oldResourceGroup := cc.currentResourceGroupName()
-	user := cc.ctx.GetSessionVars().User
-	err := cc.ctx.Close()
-	if err != nil {
-		logutil.Logger(ctx).Debug("close old context failed", zap.Error(err))
+	oldCtx := cc.getCtx()
+	if oldCtx == nil || oldCtx.GetSessionVars().User == nil {
+		return errors.New("Could not reset connection")
 	}
 	var tlsStatePtr *tls.ConnectionState
 	if cc.tlsConn != nil {
@@ -2747,19 +2766,18 @@ func (cc *clientConn) handleResetConnection(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	// Keep the old session until the new one is fully initialized so handleDispatchError
+	// can still log, record metrics, and send the error before closing the connection
+	// (and defer cc.Close() cleans up the old session).
+	if err := tidbCtx.ResetConnection(ctx, oldCtx.Session, cc.dbname); err != nil {
+		tidbCtx.CloseForReset()
+		return err
+	}
+
+	tidbCtx.SetSessionManager(cc.server)
 	cc.SetCtx(tidbCtx)
 	cc.moveResourceGroupCounter(oldResourceGroup)
-	if !cc.ctx.AuthWithoutVerification(user) {
-		return errors.New("Could not reset connection")
-	}
-	if cc.dbname != "" { // Restore the current DB
-		_, err = cc.useDB(context.Background(), cc.dbname)
-		if err != nil {
-			return err
-		}
-	}
-	cc.ctx.SetSessionManager(cc.server)
-
+	oldCtx.CloseForReset()
 	return cc.handleCommonConnectionReset(ctx)
 }
 
