@@ -430,6 +430,11 @@ func estimateRowCountWithUniformDistribution(
 		}
 		worstCase = min(worstCase, bucketRows)
 	}
+	if histNDV <= 0 && modifyCount == 0 {
+		// The TopN holds every value and the table has not changed since it was collected, so a
+		// value that is not in the TopN has no rows to spread: there is no worst case to report.
+		return result
+	}
 	// Assign rather than max with the skew-ratio MaxEst, which is not bounded by the bucket.
 	// Floor at Est so the worst case never falls below the estimate.
 	result.MaxEst = max(result.Est, worstCase)

@@ -299,6 +299,30 @@ func TestUniformEqualityReportsWorstCase(t *testing.T) {
 			require.InDelta(t, est.Est, est.MaxEst, 1e-6, "value %d", v)
 		}
 	})
+
+	t.Run("value absent from a complete TopN", func(t *testing.T) {
+		// One distinct value, held by the TopN, and an empty histogram.
+		tp := types.NewFieldType(mysql.TypeLonglong)
+		key, err := codec.EncodeKey(time.UTC, nil, types.NewIntDatum(1))
+		require.NoError(t, err)
+		topN := statistics.NewTopN(1)
+		topN.AppendTopN(key, 10000)
+		col := &statistics.Column{
+			Histogram:         *statistics.NewHistogram(1, 1, 0, 0, tp, 1, 0),
+			TopN:              topN,
+			Info:              &model.ColumnInfo{ID: 1, FieldType: *tp, State: model.StatePublic},
+			StatsLoadedStatus: statistics.NewStatsFullLoadStatus(),
+			StatsVer:          statistics.Version2,
+		}
+		// Not modified since the statistics were collected: the value has no rows to spread.
+		est, err := getColumnRowCount(sctx, col, intRange(2, 2, false), 10000, 0, false)
+		require.NoError(t, err)
+		require.InDelta(t, est.Est, est.MaxEst, 1e-6)
+		// Modified: new rows may hold the value, so the worst case is still reported.
+		est, err = getColumnRowCount(sctx, col, intRange(2, 2, false), 12000, 2000, false)
+		require.NoError(t, err)
+		require.Greater(t, est.MaxEst, est.Est)
+	})
 }
 
 // TestMultiBucketRangeReportsWorstCase: when the ends of a range fall strictly inside
