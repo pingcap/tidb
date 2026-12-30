@@ -1574,7 +1574,7 @@ impl TableCommon {
         // (`point_get_plan.go`'s `idxInfo.HasPrefixIndex()`); declining the
         // LOOKUP as well means no caller can reach a wrong row through this
         // door even if a future planner forgets the rule.
-        if index.has_prefix_index() {
+        if index.read().has_prefix_index() {
             return Ok(None);
         }
         let encoded = Encoder::new(self.use_new_collation)
@@ -1624,7 +1624,7 @@ impl TableCommon {
         route_ctx: Option<&dyn tidb_exprctx::Columns>,
     ) -> Result<Vec<Option<(Key, Option<i64>)>>, KvTableError> {
         let index = self.index_by_id(index_id)?.clone();
-        if !index.read().unique || index.has_prefix_index() {
+        if !index.read().unique || index.read().has_prefix_index() {
             return Err(KvTableError::Decode(
                 "batch point lookup requires a non-prefix unique index".to_owned(),
             ));

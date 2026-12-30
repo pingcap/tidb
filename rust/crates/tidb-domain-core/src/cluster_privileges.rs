@@ -608,9 +608,7 @@ mod tests {
             "unexpected skips: {:?}",
             built.skipped
         );
-        assert!(built
-            .registry
-            .table_user_exists("bridge", "%", "test", "rows"));
+        assert!(built.registry.has_table_priv("bridge", "%", "test", "rows", tidb_mysql::SelectPriv));
     }
 
     #[test]
@@ -626,7 +624,7 @@ mod tests {
             ..ClusterPrivileges::default()
         };
         let built = registry_from_cluster(&loaded);
-        assert!(built.registry.db_user_exists("bridge", "%", "test"));
+        assert!(built.registry.has_table_priv("bridge", "%", "test", "any", tidb_mysql::SelectPriv));
         assert!(!built
             .registry
             .has_global_priv("bridge", "%", tidb_mysql::SelectPriv));

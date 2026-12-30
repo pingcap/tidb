@@ -842,7 +842,7 @@ pub(crate) fn unique_index_point_values(
         .plan_indexes()
         .find(|index| index.read().id == index_id)
         .ok_or_else(|| DriverError::unsupported("physical point-get index ID is absent"))?;
-    if !index.read().unique || index.has_prefix_index() {
+    if !index.read().unique || index.read().has_prefix_index() {
         return Err(DriverError::unsupported(
             "a retained index point-get requires a non-prefix unique index",
         ));

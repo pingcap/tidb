@@ -1327,18 +1327,9 @@ impl PrivilegeRegistry {
         *rows.entry(key).or_insert(0) |= mask;
     }
 
-    /// Go's `dbUserExists`: whether this account has a `mysql.DB` row for
-    /// `database` at all (any privilege, even zero after later revokes).
-    #[must_use]
-    pub fn db_user_exists(&self, user: &str, host: &str, database: &str) -> bool {
-        let rows = self.lock_db();
-        rows.contains_key(&Self::db_row_key(&rows, user, host, database))
-    }
-
-    /// Clears every bit in `mask` on the account's `(database)` row. Go's
-    /// `revokeOneUser` requires the row to already exist (checked by the
-    /// caller via [`Self::db_grant_row_exists`]); clearing a bit the row
-    /// never had is a silent no-op, matching global-scope `revoke`. Go's
+    /// Clears every bit in `mask` on the account's `(database)` row. Clearing a
+    /// bit the row never had is a silent no-op, matching global-scope
+    /// `revoke`. Go's
     /// `revokeDBPriv` then deletes the row once every privilege and the
     /// grant option are `'N'`, so a later REVOKE finds no grant. `USAGE`
     /// (an empty mask) changes nothing: Go's `revokePriv` returns before
@@ -1365,20 +1356,6 @@ impl PrivilegeRegistry {
         let mut rows = self.lock_table();
         let key = Self::table_row_key(&rows, user, host, database, table);
         *rows.entry(key).or_insert(0) |= mask;
-    }
-
-    /// Go's `tableUserExists`: whether this account has a
-    /// `mysql.Tables_priv` row for `(database, table)` at all.
-    #[must_use]
-    pub fn table_user_exists(
-        &self,
-        user: &str,
-        host: &str,
-        database: &str,
-        table: &str,
-    ) -> bool {
-        let rows = self.lock_table();
-        rows.contains_key(&Self::table_row_key(&rows, user, host, database, table))
     }
 
     /// Go `MySQLPrivilege.RequestVerification` for a statement that names one
