@@ -607,7 +607,7 @@ impl MemIndexReader {
         } else {
             tidb_tablecodec::HandleStatus::Default
         };
-        let values = tidb_tablecodec::decode_index_kv_refs(
+        let values = tidb_tablecodec::decode_index_kv(
             self.meta.use_new_collation,
             key,
             value,

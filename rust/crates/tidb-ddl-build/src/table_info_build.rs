@@ -309,7 +309,7 @@ pub fn build_table_info_with_like(
 }
 
 /// Go `clonePartitionDefinitions`: the definitions with their own LIST values.
-fn clone_partition_definitions(
+pub(crate) fn clone_partition_definitions(
     definitions: &GoSharedSlice<tidb_model::PartitionDefinition>,
 ) -> GoSharedSlice<tidb_model::PartitionDefinition> {
     GoSharedSlice::from_vec(definitions.map_visible(|definition| {

@@ -1438,7 +1438,7 @@ impl RangeDetacher<'_> {
         let mut best: Option<CnfItemRangeResult<'c>> = None;
         let mut column_values: Vec<Option<ValueInfo>> = vec![None; self.cols.len()];
         for (i, cond) in conds.iter().enumerate() {
-            if !tidb_expr::simple_expr::has_any_column(&cond.expr()) {
+            if !tidb_expr::expr_util::has_column_with_condition(&cond.expr(), &|_| true) {
                 continue;
             }
             // Consecutive-merge OFF here: point ranges must stay points so
@@ -2735,25 +2735,12 @@ pub fn extract_columns_from_expr(
     virtual_expr: Option<&tidb_expr::scalar_function::ScalarFunction>,
 ) -> Vec<tidb_expr::column::Column> {
     let mut fields: Vec<tidb_expr::column::Column> = Vec::new();
-    fn walk(
-        function: &tidb_expr::scalar_function::ScalarFunction,
-        fields: &mut Vec<tidb_expr::column::Column>,
-    ) {
-        for arg in &function.args {
-            match arg {
-                Expression::ScalarFunction(inner) => walk(inner, fields),
-                Expression::Column(column) => {
-                    if !column.in_column_array(&fields)
-                    {
-                        fields.push(column.clone());
-                    }
-                }
-                _ => {}
+    for arg in virtual_expr.into_iter().flat_map(|function| &function.args) {
+        tidb_expr::simple_expr::extract_columns_into(arg, None, &mut |column| {
+            if !column.in_column_array(&fields) {
+                fields.push(column.clone());
             }
-        }
-    }
-    if let Some(function) = virtual_expr {
-        walk(function, &mut fields);
+        });
     }
     fields
 }

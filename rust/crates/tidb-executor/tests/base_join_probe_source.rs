@@ -29,7 +29,7 @@ use tidb_codec::{JoinKeyColumns, SerializeMode};
 use tidb_datatype::{FieldType, FieldTypeCode};
 
 use tidb_executor_join::base_join_probe::{
-    common_init_for_scan_row_table, is_key_matched, new_join_probe, BaseJoinProbe, BuildRowSource,
+    common_init_for_scan_row_table, is_key_matched, new_join_probe, BuildRowSource,
     MatchedRowInfo, OffsetAndLength, ProbeContext, ProbeError, RowBytesMap, BATCH_BUILD_ROW_SIZE,
 };
 use tidb_executor_join::hash_table_v2::HashTableV2;
@@ -596,7 +596,7 @@ fn a_bucket_chain_walks_every_row_that_shares_a_hash_bucket() {
         } else {
             probe.record_probe_collision();
         }
-        current = BaseJoinProbe::get_next_row_address(row, &fixture.tag_helper, hash_value);
+        current = next_row_of(row, &fixture.tag_helper, hash_value);
     }
     assert_eq!(matched, 3, "every duplicate key is reachable from the head");
     assert_eq!(probe.get_probe_collision(), 0);
@@ -689,7 +689,7 @@ fn reconstruction_reads_rows_from_any_build_row_source() {
 
     let mut out = Chunk::new(&int_fields(2), 8, 1024);
     for index in 0..2 {
-        probe.append_build_row_to_cached_build_rows_v_2(
+        probe.append_build_row_to_cached_build_rows_v2(
             &ctx,
             &rows,
             MatchedRowInfo {
@@ -697,6 +697,7 @@ fn reconstruction_reads_rows_from_any_build_row_source() {
                 build_row_start: 0x2000 + index,
                 build_row_offset: 0,
             },
+            None,
             &mut out,
             0,
             false,
@@ -760,4 +761,10 @@ fn key_columns(code: FieldTypeCode) -> JoinKeyColumns {
         types: vec![FieldType::new(code)],
         modes: vec![SerializeMode::Normal],
     }
+}
+
+/// Go `getNextRowAddress`, reading the link at the row's start.
+fn next_row_of(row: &[u8], tag_helper: &TagPtrHelper, hash_value: u64) -> usize {
+    let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
+    tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
 }

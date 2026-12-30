@@ -822,7 +822,7 @@ fn field_is_column(field: &ProjectionField, source: &FieldName) -> bool {
 /// Go's `parseByItems` makes one of every literal it holds as an int64
 /// (`TRUE` and `FALSE` are 1 and 0; a larger integer is a value), and
 /// `itemTransformer` of a parameter marker that is the whole item. The
-/// marker's value is read by `GetIntFromConstant`, through its string form:
+/// marker's value is read (Go `PosFromPositionExpr`) through its string form:
 /// one that is no integer there, NULL included, is a value.
 pub(crate) fn item_position(expr: &Expr) -> Option<(usize, String)> {
     let position = |value: i64| usize::try_from(value).unwrap_or(usize::MAX);
@@ -830,10 +830,12 @@ pub(crate) fn item_position(expr: &Expr) -> Option<(usize, String)> {
         Expr::Int(digits) => digits.parse().ok().map(|value| (position(value), digits.to_string())),
         Expr::Bool(value) => Some((usize::from(*value), i32::from(*value).to_string())),
         Expr::ParamMarker { state, .. } => state.read(|state| {
-            let value = state.value.as_ref()?.downcast_ref::<tidb_datatype::Datum>()?;
-            // `GetStringFromConstant`: NULL is no position.
-            let text = value.sql_string().ok()?;
-            Some((position(text.parse().ok()?), "?".to_owned()))
+            let datum = state.value.as_ref()?.downcast_ref::<tidb_datatype::Datum>()?.clone();
+            let marker = tidb_expr::expr_util::ParamMarkerValue { datum, order: 0 };
+            let value = tidb_expr::expr_util::param_marker_expression(&marker, false, false, None);
+            let value = Expression::Constant(value);
+            let value = tidb_expr::expr_util::get_int_from_constant(&value, &tidb_exprctx::NoColumns).ok()??;
+            Some((position(value), "?".to_owned()))
         }),
         _ => None,
     }
@@ -899,6 +901,61 @@ pub fn snapshot_schema_and_names(
         plan.schema_shared().cloned().unwrap_or_default(),
         plan.output_names_shared().cloned().unwrap_or_default(),
     )
+}
+
+/// Go `unfoldWildStar(field, outputName, column)`
+/// of one wildcard: its columns as select fields.
+///
+/// A hidden column, and any of the three EXTRA columns, is skipped by ID —
+/// which is why [`PlanBuilder::build_data_source`] may append them without
+/// widening `SELECT *`.
+fn unfold_wild_star(
+    wildcard: &[String],
+    schema: &Schema,
+    names: &[FieldName],
+) -> Vec<ProjectionField> {
+    let (db, table) = match wildcard {
+        [table] => (None, Some(table.as_str())),
+        [db, table] => (Some(db.as_str()), Some(table.as_str())),
+        _ => (None, None),
+    };
+    let mut fields = Vec::new();
+    for (index, name) in names.iter().enumerate() {
+        let Some(column) = schema.columns.get(index) else {
+            continue;
+        };
+        if column.is_hidden
+            || column.id == EXTRA_HANDLE_ID
+            || column.id == EXTRA_PHYS_TBL_ID
+            || column.id == EXTRA_COMMIT_TS_ID
+        {
+            continue;
+        }
+        if db.is_some_and(|d| !lower_name_matches(&name.names.database.lower, d))
+            || table.is_some_and(|t| !lower_name_matches(&name.names.table.lower, t))
+        {
+            continue;
+        }
+        let mut path = tidb_ast::NamePath::new();
+        if !name.names.table.original.is_empty() {
+            if !name.names.database.original.is_empty() {
+                path.push(name.names.database.original.as_str());
+            }
+            path.push(name.names.table.original.as_str());
+        }
+        path.push(name.names.column.original.as_str());
+        fields.push(ProjectionField {
+            default_name: None,
+            auxiliary_col_in_agg: false,
+            auxiliary_col_in_order_by: false,
+            expr: Expr::Column(path),
+            column_reference: true,
+            alias: None,
+            text: Some(name.names.column.original.to_string()),
+            hidden: false,
+        });
+    }
+    fields
 }
 
 /// Go `rewriteExprNode`'s deferred output-name reset
@@ -4184,63 +4241,6 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         Ok(LogicalPlan::Selection(Box::new(selection)))
     }
 
-    /// Go `unfoldWildStar(field, outputName, column)`
-    /// (`logical_plan_builder.go:4115`), harvested from `tidb-executor`'s
-    /// `driver.rs:2023-2050`.
-    ///
-    /// A hidden column, and any of the three EXTRA columns, is skipped by ID —
-    /// which is why [`Self::build_data_source`] may append them without
-    /// widening `SELECT *`.
-    #[must_use]
-    pub fn unfold_wild_star(
-        wildcard: &[String],
-        schema: &Schema,
-        names: &[FieldName],
-    ) -> Vec<ProjectionField> {
-        let (db, table) = match wildcard {
-            [table] => (None, Some(table.as_str())),
-            [db, table] => (Some(db.as_str()), Some(table.as_str())),
-            _ => (None, None),
-        };
-        let mut fields = Vec::new();
-        for (index, name) in names.iter().enumerate() {
-            let Some(column) = schema.columns.get(index) else {
-                continue;
-            };
-            if column.is_hidden
-                || column.id == EXTRA_HANDLE_ID
-                || column.id == EXTRA_PHYS_TBL_ID
-                || column.id == EXTRA_COMMIT_TS_ID
-            {
-                continue;
-            }
-            if db.is_some_and(|d| !lower_name_matches(&name.names.database.lower, d))
-                || table.is_some_and(|t| !lower_name_matches(&name.names.table.lower, t))
-            {
-                continue;
-            }
-            let mut path = tidb_ast::NamePath::new();
-            if !name.names.table.original.is_empty() {
-                if !name.names.database.original.is_empty() {
-                    path.push(name.names.database.original.as_str());
-                }
-                path.push(name.names.table.original.as_str());
-            }
-            path.push(name.names.column.original.as_str());
-            fields.push(ProjectionField {
-                default_name: None,
-                auxiliary_col_in_agg: false,
-                auxiliary_col_in_order_by: false,
-                expr: Expr::Column(path),
-                column_reference: true,
-                alias: None,
-                text: Some(name.names.column.original.to_string()),
-                hidden: false,
-            });
-        }
-        fields
-    }
-
     /// Go `buildProjectionField(ctx, p, field, expr)`
     /// (`logical_plan_builder.go:1689`): the output NAME one select field
     /// produces, `built` being its expression over `plan`.
@@ -4287,45 +4287,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         })
     }
 
-    /// Go `buildProjection`'s wildcard pass (`:1790`), plus the per-field
-    /// source text `buildProjectionFieldNameFromExpressions` reads.
-    #[must_use]
-    pub fn expand_fields(
-        fields: &tidb_ast::SelectFieldList,
-        schema: &Schema,
-        names: &[FieldName],
-    ) -> Vec<ProjectionField> {
-        let mut expanded = Vec::with_capacity(fields.fields().len());
-        for (index, field) in fields.fields().iter().enumerate() {
-            match field {
-                SelectField::Wildcard(path) => {
-                    expanded.extend(Self::unfold_wild_star(path, schema, names));
-                }
-                SelectField::Expr { expr, alias } => expanded.push(ProjectionField {
-                    default_name: Some(field_name::default_field_display_name(
-                        fields, index, expr,
-                    )),
-                    auxiliary_col_in_agg: false,
-                    auxiliary_col_in_order_by: false,
-                    expr: expr.clone(),
-                    column_reference: matches!(
-                        get_inner_from_parentheses_and_unary_plus(expr),
-                        Expr::Column(_)
-                    ),
-                    alias: alias.as_deref().map(str::to_owned),
-                    text: fields
-                        .text(index)
-                        .map(|bytes| tidb_hack::raw_bytes::bytes_to_str(bytes).into_owned())
-                        .filter(|text| !text.is_empty()),
-                    hidden: false,
-                }),
-            }
-        }
-        expanded
-    }
-
-    /// Wildcard expansion with the direct join node's `FullSchema` rule.
-    /// Go's `unfoldWildStar` reads redundant qualified columns only when the
+    /// Go `PlanBuilder.unfoldWildStar(p, selectFields)`. It reads redundant qualified columns only when the
     /// current FROM plan is itself a `LogicalJoin`/`LogicalApply`; an inner
     /// join with an `ON` clause is wrapped in a `LogicalSelection`, which is a
     /// deliberate boundary and therefore exposes only the visible schema.
@@ -4333,7 +4295,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
     /// Go `unfoldWildStar`'s error half: a wildcard that expands to no
     /// column is `ErrBadTable` (1051) naming the wildcard's table portion
     /// (`SELECT * FROM DUAL` answers "Unknown table ''").
-    pub fn expand_fields_for_plan_checked(
+    fn unfold_wild_star(
         fields: &tidb_ast::SelectFieldList,
         plan: &LogicalPlan,
     ) -> Result<Vec<ProjectionField>, PlanError> {
@@ -4355,7 +4317,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
                     } else {
                         (&*schema, names.as_slice())
                     };
-                    let list = Self::unfold_wild_star(path, wildcard_schema, wildcard_names);
+                    let list = unfold_wild_star(path, wildcard_schema, wildcard_names);
                     if list.is_empty() {
                         return Err(PlanError::from(
                             tidb_plannererrors::ERR_BAD_TABLE.gen_with_stack_by_args(
@@ -5140,7 +5102,7 @@ impl<S: TableSource> PlanBuilder<'_, S> {
         // `:4348` `unfoldWildStar`, then `:4360` `resolveGbyExprs` — GROUP BY
         // is resolved against the SOURCE scope and the written select list,
         // both of which exist before any operator above the FROM.
-        let mut fields = Self::expand_fields_for_plan_checked(&select.fields, &plan)?;
+        let mut fields = Self::unfold_wild_star(&select.fields, &plan)?;
         // `:4358` "To be compatible with MySQL, we add alias name for each
         // select field when creating view."
         if self.can_expand_ast {

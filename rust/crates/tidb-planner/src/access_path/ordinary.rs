@@ -365,17 +365,13 @@ pub(crate) fn derive_index_path_stats(
 /// Go `GetPKIsHandleCol` (or the `_tidb_rowid` handle) and the type the
 /// integer ranger converts handle ranges to.
 pub(crate) fn table_path_handle(source: &DataSource) -> (Option<&Column>, tidb_datatype::SharedFieldType) {
-    let handle_column = source
-        .base
-        .base
-        .schema()
-        .and_then(|schema| source.get_pk_is_handle_col(schema))
-        .or_else(|| {
-            source
-                .handle_cols
-                .first()
-                .filter(|column| column.id == tidb_model::column::EXTRA_HANDLE_ID)
-        });
+    let handle_column = source.base.base.schema().and_then(|schema| {
+        if source.pk_is_handle() {
+            source.get_pk_is_handle_col(schema)
+        } else {
+            schema.get_extra_handle_column()
+        }
+    });
     let handle_type = handle_column
         .and_then(|column| column.ret_type.clone())
         .unwrap_or_else(|| tidb_datatype::SharedFieldType::new(tidb_datatype::FieldType::new(tidb_datatype::FieldTypeCode::LongLong)));

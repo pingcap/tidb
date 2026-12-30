@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tidb_expr::column::Column;
 use tidb_expr::expr_util::normal_form::expr_from_schema;
 use tidb_expr::expr_util::predicates::{check_non_deterministic, is_mutable_effects_expr};
+use tidb_expr::expr_util::filter_out_in_place;
 use tidb_expr::expr_util::substitute::{column_substitute, SubstituteOptions};
 use tidb_expr::expression::Expression;
 use tidb_expr::schema::{merge_schema, Schema};
@@ -1305,40 +1306,21 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
             .cloned()
             .ok_or_else(|| PlanError::internal("join right child has no schema"))?;
         let merged = merge_schema(Some(&left_schema), Some(&right_schema)).unwrap_or_default();
-        let mut remaining = Vec::new();
-        let mut left_conditions = Vec::new();
-        let mut right_conditions = Vec::new();
-        let mut other_conditions = Vec::new();
-        classify_conditions(
-            input_conditions,
-            &left_schema,
-            &right_schema,
-            &merged,
-            &mut remaining,
-            &mut left_conditions,
-            &mut right_conditions,
-            &mut other_conditions,
-        );
+        let mut remaining = input_conditions;
+        let (mut left_conditions, mut right_conditions, mut other_conditions) =
+            filter_out_conditions(&mut remaining, &left_schema, &right_schema, &merged);
         if join_type.join_type != LogicalJoinType::Inner {
             remaining.append(&mut other_conditions);
             remaining.append(&mut left_conditions);
             remaining.append(&mut right_conditions);
         }
-        let mut bind_remaining = Vec::new();
-        let mut bind_left = Vec::new();
-        let mut bind_right = Vec::new();
-        let mut bind_other = Vec::new();
-        classify_conditions(
-            join_type.outer_bind_conditions,
+        let mut outer_bind_conditions = join_type.outer_bind_conditions;
+        let (bind_left, bind_right, bind_other) = filter_out_conditions(
+            &mut outer_bind_conditions,
             &left_schema,
             &right_schema,
             &merged,
-            &mut bind_remaining,
-            &mut bind_left,
-            &mut bind_right,
-            &mut bind_other,
         );
-        let _ = bind_remaining;
         let plan = self.new_join(
             left,
             right,
@@ -1478,33 +1460,22 @@ impl<'a, 'ctx> LegacyGroupSolver<'a, 'ctx> {
     }
 }
 
-fn classify_conditions(
-    conditions: Vec<Expression>,
+/// Go `makeJoin`'s three `FilterOutInPlace` passes: the conditions over the
+/// left side alone, over the right side alone, and over both. `conditions`
+/// keeps the ones that read other nodes.
+fn filter_out_conditions(
+    conditions: &mut Vec<Expression>,
     left_schema: &Schema,
     right_schema: &Schema,
     merged_schema: &Schema,
-    remaining: &mut Vec<Expression>,
-    left: &mut Vec<Expression>,
-    right: &mut Vec<Expression>,
-    other: &mut Vec<Expression>,
-) {
-    for condition in conditions {
-        if !is_mutable_effects_expr(&condition)
-            && expr_from_schema(&condition, left_schema)
-            && !expr_from_schema(&condition, right_schema)
-        {
-            left.push(condition);
-        } else if !is_mutable_effects_expr(&condition)
-            && expr_from_schema(&condition, right_schema)
-            && !expr_from_schema(&condition, left_schema)
-        {
-            right.push(condition);
-        } else if expr_from_schema(&condition, merged_schema) {
-            other.push(condition);
-        } else {
-            remaining.push(condition);
-        }
-    }
+) -> (Vec<Expression>, Vec<Expression>, Vec<Expression>) {
+    let only_from = |own: &Schema, other: &Schema, expr: &Expression| {
+        !is_mutable_effects_expr(expr) && expr_from_schema(expr, own) && !expr_from_schema(expr, other)
+    };
+    let left = filter_out_in_place(conditions, |expr| only_from(left_schema, right_schema, expr));
+    let right = filter_out_in_place(conditions, |expr| only_from(right_schema, left_schema, expr));
+    let other = filter_out_in_place(conditions, |expr| expr_from_schema(expr, merged_schema));
+    (left, right, other)
 }
 
 /// Go `canReuseInjectedJoinExpr`.

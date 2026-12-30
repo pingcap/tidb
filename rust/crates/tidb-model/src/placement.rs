@@ -220,59 +220,55 @@ impl std::fmt::Display for PlacementSettings {
         // Reproduces Go's PlacementSettings.String() field order and format.
         let mut sb = String::new();
         if !self.primary_region.is_empty() {
-            write_setting_string_to_builder(&mut sb, "PRIMARY_REGION", &self.primary_region, None);
+            write_setting_string_to_builder(&mut sb, "PRIMARY_REGION", &self.primary_region, " ");
         }
         if !self.regions.is_empty() {
-            write_setting_string_to_builder(&mut sb, "REGIONS", &self.regions, None);
+            write_setting_string_to_builder(&mut sb, "REGIONS", &self.regions, " ");
         }
         if !self.schedule.is_empty() {
-            write_setting_string_to_builder(&mut sb, "SCHEDULE", &self.schedule, None);
+            write_setting_string_to_builder(&mut sb, "SCHEDULE", &self.schedule, " ");
         }
         if !self.constraints.is_empty() {
-            write_setting_string_to_builder(&mut sb, "CONSTRAINTS", &self.constraints, None);
+            write_setting_string_to_builder(&mut sb, "CONSTRAINTS", &self.constraints, " ");
         }
         if !self.leader_constraints.is_empty() {
             write_setting_string_to_builder(
                 &mut sb,
                 "LEADER_CONSTRAINTS",
-                &self.leader_constraints,
-                None,
+                &self.leader_constraints, " ",
             );
         }
         if self.voters > 0 {
-            write_setting_integer_to_builder(&mut sb, "VOTERS", self.voters, None);
+            write_setting_integer_to_builder(&mut sb, "VOTERS", self.voters, " ");
         }
         if !self.voter_constraints.is_empty() {
-            write_setting_string_to_builder(&mut sb, "VOTER_CONSTRAINTS", &self.voter_constraints, None);
+            write_setting_string_to_builder(&mut sb, "VOTER_CONSTRAINTS", &self.voter_constraints, " ");
         }
         if self.followers > 0 {
-            write_setting_integer_to_builder(&mut sb, "FOLLOWERS", self.followers, None);
+            write_setting_integer_to_builder(&mut sb, "FOLLOWERS", self.followers, " ");
         }
         if !self.follower_constraints.is_empty() {
             write_setting_string_to_builder(
                 &mut sb,
                 "FOLLOWER_CONSTRAINTS",
-                &self.follower_constraints,
-                None,
+                &self.follower_constraints, " ",
             );
         }
         if self.learners > 0 {
-            write_setting_integer_to_builder(&mut sb, "LEARNERS", self.learners, None);
+            write_setting_integer_to_builder(&mut sb, "LEARNERS", self.learners, " ");
         }
         if !self.learner_constraints.is_empty() {
             write_setting_string_to_builder(
                 &mut sb,
                 "LEARNER_CONSTRAINTS",
-                &self.learner_constraints,
-                None,
+                &self.learner_constraints, " ",
             );
         }
         if !self.survival_preferences.is_empty() {
             write_setting_string_to_builder(
                 &mut sb,
                 "SURVIVAL_PREFERENCES",
-                &self.survival_preferences,
-                None,
+                &self.survival_preferences, " ",
             );
         }
         f.write_str(&sb)

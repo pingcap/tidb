@@ -231,7 +231,7 @@ mod tests {
         let target =
             FieldType::new(FieldTypeCode::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED);
         let ctx = crate::builtin::UnfoldedBuildContext;
-        let ordinary = crate::wrap_cast::build_cast_to(&ctx, source(), target.clone()).unwrap();
+        let ordinary = crate::builtin_cast::build_cast_function(&ctx, source(), target.clone()).unwrap();
         let in_union =
             crate::wrap_cast::build_cast_function_4_union(&ctx, source(), target).unwrap();
         let val = |cast| {
@@ -255,7 +255,7 @@ mod tests {
         let target =
             FieldType::new(FieldTypeCode::LongLong).with_added_flags(FieldTypeFlags::UNSIGNED);
 
-        let ordinary = crate::wrap_cast::build_cast_to(&crate::builtin::UnfoldedBuildContext, source.clone(), target.clone())
+        let ordinary = crate::builtin_cast::build_cast_function(&crate::builtin::UnfoldedBuildContext, source.clone(), target.clone())
             .expect("ordinary cast builds");
         let crate::expression::Expression::ScalarFunction(ordinary) = ordinary else {
             panic!("ordinary cast should be a scalar function");

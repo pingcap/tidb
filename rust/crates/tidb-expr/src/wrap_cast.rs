@@ -344,15 +344,6 @@ pub fn wrap_with_cast_as_vector_float32(
     build_cast_function(ctx, expr, FieldType::new(FieldTypeCode::VectorFloat32))
 }
 
-/// Go `BuildCastFunction` (`builtin_cast.go:2579`).
-pub fn build_cast_to(
-    ctx: &dyn BuildContext,
-    expr: Expression,
-    target: FieldType,
-) -> Result<Expression, EvalError> {
-    build_cast_function(ctx, expr, target)
-}
-
 /// Go `BuildCastFunction4Union` (`builtin_cast.go:2568`): the union
 /// derivation's cast, whose `inUnion = true` signature CLAMPS a negative
 /// result to 0 for unsigned targets instead of the unsigned wrap

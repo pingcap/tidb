@@ -129,9 +129,7 @@ fn optimize_recursive(
                             &filters,
                         )?;
                         if child_ordered
-                            && tidb_planner_core_joinorder::try_annotate_ordered_leading_on_selection(
-                                context, selection, &choice,
-                            )
+                            && tidb_planner_core_joinorder::try_annotate_ordered_leading(context, plan, &choice)
                         {
                             return Ok((true, true));
                         }
@@ -165,9 +163,7 @@ fn optimize_recursive(
                         middle_filters,
                     )?;
                     if child_ordered
-                        && tidb_planner_core_joinorder::try_annotate_ordered_leading_on_join(
-                            context, join, &choice,
-                        )
+                        && tidb_planner_core_joinorder::try_annotate_ordered_leading(context, plan, &choice)
                     {
                         return Ok((true, true));
                     }

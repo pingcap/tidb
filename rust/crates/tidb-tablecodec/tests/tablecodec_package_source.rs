@@ -901,7 +901,7 @@ fn test_decode_index_handle_with_partition_id_in_key_and_value() {
 #[test]
 fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field() {
     use std::borrow::Cow;
-    use tidb_tablecodec::{decode_index_kv_refs, TableIndexError};
+    use tidb_tablecodec::{decode_index_kv, TableIndexError};
 
     let index_field = encode_key(&[Datum::Int(11)]).unwrap();
     let handle = encode_key(&[Datum::Bytes(vec![b'k'; 25]), Datum::Int(-7)]).unwrap();
@@ -926,7 +926,7 @@ fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field()
     ] {
         let (first, second) = cut_one(source).unwrap();
         let decoded =
-            decode_index_kv_refs(true, key, value, 1, HandleStatus::Default, &[]).unwrap();
+            decode_index_kv(true, key, value, 1, HandleStatus::Default, &[]).unwrap();
         assert_eq!(
             decoded,
             [
@@ -942,7 +942,7 @@ fn index_key_decode_borrows_common_handle_fields_and_validates_the_first_field()
     let first_len = cut_one(&handle).unwrap().0.len();
     key_with_handle[index_key.len() + first_len - 2] = b'x';
     assert!(matches!(
-        decode_index_kv_refs(true, &key_with_handle, &[0], 1, HandleStatus::Default, &[]),
+        decode_index_kv(true, &key_with_handle, &[0], 1, HandleStatus::Default, &[]),
         Err(TableIndexError::Codec(
             tidb_codec::CodecError::InvalidPaddingByte(_)
         ))
@@ -1275,7 +1275,7 @@ fn clustered_v1_bin_padding_restores_memcomparable_bytes() {
 
 #[test]
 fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
-    use tidb_tablecodec::{decode_index_kv_refs, TableIndexError, TableRowError};
+    use tidb_tablecodec::{decode_index_kv, TableIndexError, TableRowError};
 
     let columns = [ColumnInfo {
         id: 1,
@@ -1292,7 +1292,7 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
 
     let key = encode_index_seek_key(1, 1, &encoded);
     let values =
-        decode_index_kv_refs(true, &key, &value, 1, HandleStatus::NotNeeded, &columns).unwrap();
+        decode_index_kv(true, &key, &value, 1, HandleStatus::NotNeeded, &columns).unwrap();
     assert_eq!(values[0].as_ref(), encoded);
     assert_eq!(values[0].as_ptr(), key[key.len() - encoded.len()..].as_ptr());
 
@@ -1305,7 +1305,7 @@ fn clustered_v1_zero_bin_padding_still_validates_the_terminal_group() {
         malformed[offset] = byte;
         let key = encode_index_seek_key(1, 1, &malformed);
         assert!(matches!(
-            decode_index_kv_refs(true, &key, &value, 1, HandleStatus::NotNeeded, &columns),
+            decode_index_kv(true, &key, &value, 1, HandleStatus::NotNeeded, &columns),
             Err(TableIndexError::Row(TableRowError::Codec(error))) if error.to_string().starts_with(message)
         ));
     }

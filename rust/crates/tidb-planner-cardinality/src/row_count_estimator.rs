@@ -1168,17 +1168,7 @@ pub fn get_index_row_count(
     record_column: &dyn Fn(usize),
 ) -> Result<RowEstimate, EstimationError> {
     if stats.index.is_some()
-        && super::index_range_policy::can_skip_datum_index_estimation(
-            stats.policy,
-            ranges.iter().map(|range| {
-                (
-                    range.low_val.as_slice(),
-                    range.high_val.as_slice(),
-                    range.low_exclude,
-                    range.high_exclude,
-                )
-            }),
-        )
+        && super::index_range_policy::can_skip_index_estimation(stats.policy, ranges)
     {
         return Ok(tidb_stats::default_row_est(
             stats.row_counts.index_realtime as f64,

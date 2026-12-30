@@ -46,7 +46,7 @@ use tidb_executor_join::hash_table_v2::{
     get_hash_table_memory_usage, next_power_of_two, row_address_of, HashTableV2, SubTable,
     MINIMAL_HASH_TABLE_LEN, TAGGED_POINTER_LEN,
 };
-use tidb_executor_join::join_row_table::{next_row_address, RowLayoutMeta, RowTable, RowTableSegment};
+use tidb_executor_join::join_row_table::{get_next_row_address, RowLayoutMeta, RowTable, RowTableSegment};
 use tidb_executor_join::join_table_meta::{ColumnType, JoinTableMeta};
 use tidb_executor_join::row_table_builder::{BuildContext, PartitionInfo, RowTableBuilder};
 use tidb_executor_join::tagged_ptr::TagPtrHelper;
@@ -184,7 +184,7 @@ fn next_in_chain(
     hash_value: u64,
 ) -> usize {
     let (segment_index, offset) = location;
-    next_row_address(
+    get_next_row_address(
         table.segments[segment_index].raw_next_row_address(offset),
         tag_helper,
         hash_value,

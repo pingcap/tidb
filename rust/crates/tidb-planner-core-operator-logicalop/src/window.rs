@@ -136,7 +136,7 @@ impl FrameBound {
         if let (Some(calc_type), Some(column_type)) = (calc.static_type(), first.get_static_type())
         {
             if calc_type.eval_type() != column_type.eval_type() {
-                self.compare_cols[0] = tidb_expr::wrap_cast::build_cast_to(
+                self.compare_cols[0] = tidb_expr::builtin_cast::build_cast_function(
                     &tidb_expr::wrap_cast::ColumnsBuildContext(ctx),
                     Expression::Column(first.clone()),
                     calc_type.clone(),

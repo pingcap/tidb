@@ -26,7 +26,7 @@ use tidb_stats::cmsketch::{
 };
 use tidb_stats::histogram::Histogram;
 use tidb_stats::{
-    Column, ColumnInfo, Index, StatsLoadedStatus,
+    Column, Index, StatsLoadedStatus,
 };
 
 /// One column's or one index's statistics, as one cluster snapshot holds them.
@@ -73,18 +73,14 @@ impl ClusterStatsItem {
     /// The loaded item as column statistics of `table_info`, when it is a column.
     pub fn to_column(&self, table_id: i64, table_info: &TableInfo) -> Option<Column> {
         let metadata = table_info.find_column_by_id(self.id)?;
-        let is_handle = is_handle_column(table_info, &metadata);
         Some(Column {
             cmsketch: self.cms.clone(),
             fm_sketch: self.fm_sketch.clone(),
             top_n: self.topn.clone(),
-            info: Some(metadata),
             histogram: self.histogram.clone(),
             stats_loaded_status: self.load_status,
-            physical_id: table_id,
             stats_version: self.stats_ver,
-            is_handle,
-            ..Column::default()
+            ..tidb_stats::empty_column(table_id, table_info.pk_is_handle, metadata)
         })
     }
 
@@ -103,15 +99,6 @@ impl ClusterStatsItem {
             ..Index::default()
         })
     }
-}
-
-/// Go `tblInfo.PKIsHandle && mysql.HasPriKeyFlag(colInfo.GetFlag())`.
-fn is_handle_column(table_info: &TableInfo, column: &ColumnInfo) -> bool {
-    table_info.pk_is_handle
-        && column
-            .read()
-            .field_type
-            .has_flag(tidb_datatype::FieldTypeFlags::PRI_KEY)
 }
 
 /// The declared type of each column a table's column histograms are keyed by.

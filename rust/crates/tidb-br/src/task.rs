@@ -20,8 +20,7 @@ pub mod common;
 pub mod restore;
 pub mod show;
 
-use prost::Message;
-use tidb_proto::backup::{BackupMeta, CipherInfo};
+use tidb_proto::backup::CipherInfo;
 
 /// Go `taskcommon.GetStorage`: the backend of `storage_name` and its
 /// storage.
@@ -99,18 +98,3 @@ pub(crate) fn read_backup_meta_file(
     Ok((data, s))
 }
 
-/// Go `task.ReadBackupMeta` for `SHOW BACKUP METADATA`'s task config
-/// (`show.Config.lameTaskConfig`: default backend options and
-/// `CheckRequirements` off).
-pub fn read_backup_meta(
-    storage: &str,
-    cipher: &CipherInfo,
-) -> Result<crate::metautil::MetaReader, String> {
-    let ctx = tidb_gocontext::Context::background();
-    let (u, storage) = get_storage(&ctx, storage, &tidb_objstore::BackendOptions::default(), false, false)?;
-    let (data, storage) = read_backup_meta_file(&ctx, &u, storage, false, false)?;
-    let data = decrypt_full_backup_meta_if_needed(&data, cipher)?;
-    let meta = BackupMeta::decode(data.as_slice())
-        .map_err(|err| format!("parse backupmeta failed because of wrong aes cipher: {err}"))?;
-    Ok(crate::metautil::MetaReader::new(meta, storage, cipher.clone()))
-}

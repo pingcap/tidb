@@ -441,43 +441,59 @@ impl SharedStats {
         *guard = Arc::new(self.snapshot_with_cache_objects(next));
     }
 
-    /// Go sync-load's `updateCachedItem`: copy the cached table, replace only
-    /// the requested column/index, and atomically publish a new cache image.
-    /// Applies Go sync-load's cache update with the current schema metadata.
-    /// A fully loaded item is never downgraded, and a metadata-only request
-    /// does not replace an item already present.
-    /// Go `statsSyncLoad.handleOneItemTask` for a column storage never
-    /// analyzed: publish Go's `statistics.EmptyColumn` so planning estimates
-    /// the column as pseudo instead of asking to load it again.
-    pub fn publish_empty_column(
-        &self,
-        table_id: i64,
-        column_id: i64,
-        table_info: &tidb_model::table_info::TableInfo,
-    ) -> bool {
-        let empty = ClusterStatsItem {
-            id: column_id,
-            is_index: false,
-            stats_ver: 0,
-            flag: 0,
-            load_status: tidb_stats::StatsLoadedStatus::default(),
-            histogram: tidb_stats::Histogram {
-                id: column_id,
-                ..tidb_stats::Histogram::default()
-            },
-            topn: None,
-            cms: None,
-            fm_sketch: None,
-        };
-        self.update_item(table_id, empty, table_info)
+    /// Go `Loader.updateCachedItem`: installs one loaded item in the newest
+    /// cached copy of the table. A fully loaded item is never downgraded, and
+    /// a request for the metadata alone does not replace an item already
+    /// there.
+    pub fn update_cached_item(&self, table_id: i64, item: LoadedItem, full_loaded: bool) -> bool {
+        match item {
+            LoadedItem::Column(column) => self.update_table(table_id, CopyIntent::ColumnMapWritable, |table| {
+                let id = column.histogram.id;
+                if table.hist_coll.get_column(id).is_some_and(|c| c.is_full_load() || !full_loaded) {
+                    return Err(false);
+                }
+                // All the objects share the same stats version.
+                if tidb_stats::is_analyzed(column.stats_version) {
+                    table.hist_coll.stats_version = i32::try_from(column.stats_version).unwrap_or(i32::MAX);
+                }
+                if let Some(existence) = &table.existence_map {
+                    existence
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert_column(id, column.stats_available());
+                }
+                table.hist_coll.set_column(id, column);
+                Ok(())
+            }),
+            LoadedItem::Index(index) => self.update_table(table_id, CopyIntent::IndexMapWritable, |table| {
+                let id = index.histogram.id;
+                if table.hist_coll.get_index(id).is_some_and(|i| i.is_full_load() || !full_loaded) {
+                    return Err(true);
+                }
+                if index.is_analyzed() {
+                    if let Some(existence) = &table.existence_map {
+                        existence
+                            .write()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .insert_index(id, true);
+                    }
+                    table.hist_coll.stats_version = i32::try_from(index.stats_version).unwrap_or(i32::MAX);
+                }
+                table.hist_coll.set_index(id, index);
+                Ok(())
+            }),
+        }
     }
 
-    /// Installs one loaded item's statistics into table `table_id`'s entry.
-    pub fn update_item(
+    /// Go's `statsCache.Get(tableID)`, `tbl.CopyAs(intent)`, the change, then
+    /// `statsCache.UpdateStatsCache`, under the lock Go calls
+    /// `mutexForStatsCache`. A change that answers `Err` publishes nothing,
+    /// and its value is the answer; `false` for a table the cache lacks.
+    pub fn update_table(
         &self,
         table_id: i64,
-        item: ClusterStatsItem,
-        table_info: &tidb_model::table_info::TableInfo,
+        intent: CopyIntent,
+        change: impl FnOnce(&mut Table) -> Result<(), bool>,
     ) -> bool {
         let mut guard = match self.published.write() {
             Ok(guard) => guard,
@@ -486,79 +502,9 @@ impl SharedStats {
         let Some(current) = self.cache.get(table_id) else {
             return false;
         };
-        let full_loaded = item.load_status.is_full_load();
-        let mut table = current.copy_as(if item.is_index {
-            CopyIntent::IndexMapWritable
-        } else {
-            CopyIntent::ColumnMapWritable
-        });
-        if item.is_index {
-            let replacement = if let Some(existing) = current.hist_coll.get_index(item.id) {
-                // Go returns true for an already-satisfied index request even
-                // though it does not publish another table.
-                if existing.is_full_load() || !full_loaded {
-                    return true;
-                }
-                Index {
-                    cmsketch: item.cms.clone(),
-                    top_n: item.topn.clone(),
-                    fm_sketch: None,
-                    info: existing.info.clone(),
-                    histogram: item.histogram.clone(),
-                    stats_loaded_status: item.load_status,
-                    stats_version: item.stats_ver,
-                    physical_id: existing.physical_id,
-                }
-            } else {
-                let Some(replacement) = item.to_index(table_id, table_info) else {
-                    return false;
-                };
-                replacement
-            };
-            table.hist_coll.set_index(item.id, replacement);
-            if item.stats_ver > 0 {
-                if let Some(existence) = &table.existence_map {
-                    existence
-                        .write()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .insert_index(item.id, true);
-                }
-                table.hist_coll.stats_version = i32::try_from(item.stats_ver).unwrap_or(i32::MAX);
-            }
-        } else {
-            let available =
-                item.stats_ver != 0 || item.histogram.ndv > 0 || item.histogram.null_count > 0;
-            let replacement = if let Some(existing) = current.hist_coll.get_column(item.id) {
-                if existing.is_full_load() || !full_loaded {
-                    return false;
-                }
-                Column {
-                    cmsketch: item.cms.clone(),
-                    top_n: item.topn.clone(),
-                    fm_sketch: None,
-                    info: existing.info.clone(),
-                    histogram: item.histogram.clone(),
-                    stats_loaded_status: item.load_status,
-                    physical_id: existing.physical_id,
-                    stats_version: item.stats_ver,
-                    is_handle: existing.is_handle,
-                }
-            } else {
-                let Some(replacement) = item.to_column(table_id, table_info) else {
-                    return false;
-                };
-                replacement
-            };
-            table.hist_coll.set_column(item.id, replacement);
-            if let Some(existence) = &table.existence_map {
-                existence
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert_column(item.id, available);
-            }
-            if item.stats_ver > 0 {
-                table.hist_coll.stats_version = i32::try_from(item.stats_ver).unwrap_or(i32::MAX);
-            }
+        let mut table = current.copy_as(intent);
+        if let Err(answer) = change(&mut table) {
+            return answer;
         }
         let table = Arc::new(table);
         self.cache.update_stats_cache(CacheUpdate {
@@ -638,6 +584,28 @@ impl SharedStats {
         }
         if snapshots_differ_by_object(guard.as_ref(), &next) {
             *guard = Arc::new(next);
+        }
+    }
+}
+
+/// The column or index [`SharedStats::update_cached_item`] installs: Go's
+/// `colHist` and `idxHist` arguments, one of which is nil.
+pub enum LoadedItem {
+    /// Go `colHist`.
+    Column(Column),
+    /// Go `idxHist`.
+    Index(Index),
+}
+
+impl LoadedItem {
+    /// The statistics read from storage as an object of `table_info`; `None`
+    /// when the table no longer has the column or index.
+    #[must_use]
+    pub fn new(item: &ClusterStatsItem, table_id: i64, table_info: &tidb_model::table_info::TableInfo) -> Option<Self> {
+        if item.is_index {
+            item.to_index(table_id, table_info).map(Self::Index)
+        } else {
+            item.to_column(table_id, table_info).map(Self::Column)
         }
     }
 }
@@ -1233,6 +1201,11 @@ mod tests {
         assert!(shared.cache.get(1).is_none());
     }
 
+    fn update(shared: &SharedStats, item: &ClusterStatsItem, table_info: &tidb_model::table_info::TableInfo) -> bool {
+        let full_loaded = item.load_status.is_full_load();
+        shared.update_cached_item(1, LoadedItem::new(item, 1, table_info).unwrap(), full_loaded)
+    }
+
     #[test]
     fn sync_load_replaces_only_the_evicted_item_without_mutating_held_snapshots() {
         let table = match loaded_at(1, 42).1 {
@@ -1262,11 +1235,7 @@ mod tests {
         let held = shared.load();
 
         let table_info = table_info();
-        assert!(shared.update_item(
-            1,
-            item(1, tidb_stats::StatsLoadedStatus::full_load()),
-            &table_info,
-        ));
+        assert!(update(&shared, &item(1, tidb_stats::StatsLoadedStatus::full_load()), &table_info));
         assert!(held[&1]
             .loaded()
             .unwrap()
@@ -1281,11 +1250,7 @@ mod tests {
             .get_column(1)
             .unwrap()
             .is_full_load());
-        assert!(!shared.update_item(
-            1,
-            item(1, tidb_stats::StatsLoadedStatus::all_evicted()),
-            &table_info,
-        ));
+        assert!(!update(&shared, &item(1, tidb_stats::StatsLoadedStatus::all_evicted()), &table_info));
         assert!(shared.load()[&1]
             .loaded()
             .unwrap()
@@ -1313,22 +1278,9 @@ mod tests {
             TableStatsState::Loaded(Arc::new(table)),
         )]));
         let table_info = table_info();
-        let empty = ClusterStatsItem {
-            id: 1,
-            is_index: false,
-            stats_ver: 0,
-            flag: 0,
-            load_status: tidb_stats::StatsLoadedStatus::default(),
-            histogram: Histogram {
-                id: 1,
-                ..Histogram::default()
-            },
-            topn: None,
-            cms: None,
-            fm_sketch: None,
-        };
-
-        assert!(shared.update_item(1, empty, &table_info));
+        let info = table_info.find_column_by_id(1).unwrap();
+        let empty = tidb_stats::empty_column(1, table_info.pk_is_handle, info);
+        assert!(shared.update_cached_item(1, LoadedItem::Column(empty), true));
         let current = shared.load();
         let current = current[&1].loaded().unwrap();
         assert!(current.hist_coll.get_column(1).is_some());
@@ -1357,11 +1309,7 @@ mod tests {
         )]));
         let table_info = table_info();
 
-        assert!(shared.update_item(
-            1,
-            item(1, tidb_stats::StatsLoadedStatus::full_load()),
-            &table_info,
-        ));
+        assert!(update(&shared, &item(1, tidb_stats::StatsLoadedStatus::full_load()), &table_info));
         let current = shared.load();
         let current = current[&1].loaded().unwrap();
         let (column, load_needed, analyzed) = current.column_load_needed(1, true);
@@ -1391,7 +1339,7 @@ mod tests {
         let mut index = item(2, tidb_stats::StatsLoadedStatus::full_load());
         index.is_index = true;
 
-        assert!(shared.update_item(1, index, &table_info));
+        assert!(update(&shared, &index, &table_info));
         let current = shared.load();
         let current = current[&1].loaded().unwrap();
         let (index, load_needed) = current.index_load_needed(2);

@@ -838,19 +838,6 @@ impl PhysicalProperty {
         matches!(self.task_tp, TaskType::Mpp)
     }
 
-    /// Go `GetAllPossibleChildTaskTypes`.
-    pub fn get_all_possible_child_task_types(&self) -> Vec<TaskType> {
-        if self.task_tp == TaskType::Root {
-            vec![
-                TaskType::CopSingleRead,
-                TaskType::CopMultiRead,
-                TaskType::Root,
-            ]
-        } else {
-            vec![self.task_tp]
-        }
-    }
-
     /// `IsSortItemEmpty`: whether the order property is empty.
     pub fn is_sort_item_empty(&self) -> bool {
         self.sort_items.is_empty()

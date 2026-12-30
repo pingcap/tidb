@@ -942,7 +942,7 @@ impl<'a> IndexScanExec<'a> {
         let physical_key = key;
         let decoded_key = decode_index_keyspace_prefix(key).map_err(other)?;
         let key = decoded_key.as_ref();
-        let values = tidb_tablecodec::decode_index_kv_refs(
+        let values = tidb_tablecodec::decode_index_kv(
             true,
             key,
             value,

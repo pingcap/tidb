@@ -20,30 +20,18 @@
 
 use crate::column::{Column, CorrelatedColumn};
 use crate::expression::Expression;
+use crate::simple_expr::extract_columns_into;
 use crate::scalar_function::ScalarFunction;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Go `FilterOutInPlace` (`util.go:94`): partitions `input` into the elements
-/// the filter REJECTS (returned first, matching Go's `remained`) and the ones
-/// it accepts (`filteredOut`).
-///
-/// Go's name reads backwards on purpose: `filter` selects what is filtered
-/// OUT, so `remained` is the complement.
+/// Go `FilterOutInPlace`: removes from `input` the elements the filter
+/// accepts and answers them, last one first; `input` keeps the others in
+/// their order.
 #[must_use]
-pub fn filter_out_in_place(
-    input: Vec<Expression>,
-    filter: &dyn Fn(&Expression) -> bool,
-) -> (Vec<Expression>, Vec<Expression>) {
-    let mut remained = Vec::with_capacity(input.len());
-    let mut filtered_out = Vec::new();
-    for expr in input {
-        if filter(&expr) {
-            filtered_out.push(expr);
-        } else {
-            remained.push(expr);
-        }
-    }
-    (remained, filtered_out)
+pub fn filter_out_in_place(input: &mut Vec<Expression>, filter: impl Fn(&Expression) -> bool) -> Vec<Expression> {
+    let mut filtered_out: Vec<_> = input.extract_if(.., |expr| filter(expr)).collect();
+    filtered_out.reverse();
+    filtered_out
 }
 
 /// Go `extractDependentColumns` (`util.go:111`).
@@ -78,69 +66,6 @@ pub fn extract_dependent_columns(expr: &Expression) -> Vec<Column> {
     result
 }
 
-/// Go `extractColumns` (`util.go:263`), the map-collecting walk.
-fn extract_columns_into_map(
-    result: &mut BTreeMap<i64, Column>,
-    expr: &Expression,
-    filter: Option<&dyn Fn(&Column) -> bool>,
-) {
-    match expr {
-        Expression::Column(column) => {
-            if filter.is_none_or(|keep| keep(column)) {
-                result.insert(column.unique_id, column.clone());
-            }
-        }
-        Expression::ScalarFunction(function) => {
-            for arg in function.get_args() {
-                extract_columns_into_map(result, arg, filter);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Go `extractColumnsSlices` (`util.go:276`), the append-collecting walk.
-fn extract_columns_slices(
-    result: &mut Vec<Column>,
-    expr: &Expression,
-    filter: Option<&dyn Fn(&Column) -> bool>,
-) {
-    match expr {
-        Expression::Column(column) => {
-            if filter.is_none_or(|keep| keep(column)) {
-                result.push(column.clone());
-            }
-        }
-        Expression::ScalarFunction(function) => {
-            for arg in function.get_args() {
-                extract_columns_slices(result, arg, filter);
-            }
-        }
-        _ => {}
-    }
-}
-
-/// Go `extractColumnsSet` (`util.go:290`), the id-set-collecting walk.
-fn extract_columns_set(
-    result: &mut BTreeSet<i64>,
-    expr: &Expression,
-    filter: Option<&dyn Fn(&Column) -> bool>,
-) {
-    match expr {
-        Expression::Column(column) => {
-            if filter.is_none_or(|keep| keep(column)) {
-                result.insert(column.unique_id);
-            }
-        }
-        Expression::ScalarFunction(function) => {
-            for arg in function.get_args() {
-                extract_columns_set(result, arg, filter);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// Go `ExtractColumnsMapFromExpressions` (`util.go:181`): the same walk as
 /// `ExtractColumnsFromExpressions`, keeping the `UniqueID -> Column` map
 /// instead of a sorted slice.
@@ -153,120 +78,23 @@ pub fn extract_columns_map_from_expressions(
     exprs: &[Expression],
 ) -> BTreeMap<i64, Column> {
     let mut result = BTreeMap::new();
-    if exprs.is_empty() {
-        return result;
-    }
     for expr in exprs {
-        extract_columns_into_map(&mut result, expr, filter);
+        extract_columns_into(expr, filter, &mut |column| {
+            result.insert(column.unique_id, column.clone());
+        });
     }
     result
-}
-
-/// Go `ExtractColumnsMapFromExpressionsWithReusedMap` (`util.go:210`):
-/// accumulates into a caller-owned map.
-///
-/// Go pairs this with a `sync.Pool` of maps (`util.go:199`, `:204`); the pool
-/// is an allocator, not a semantic, and is named as a boundary in this
-/// module's parent rather than reproduced. The `&mut` parameter is the part
-/// that carries meaning: results ACCUMULATE across calls and are not cleared.
-pub fn extract_columns_map_from_expressions_with_reused_map(
-    result: &mut BTreeMap<i64, Column>,
-    filter: Option<&dyn Fn(&Column) -> bool>,
-    exprs: &[Expression],
-) {
-    if exprs.is_empty() {
-        return;
-    }
-    for expr in exprs {
-        extract_columns_into_map(result, expr, filter);
-    }
-}
-
-/// Go `ExtractAllColumnsFromExpressionsInUsedSlices` (`util.go:223`):
-/// appends into `reuse`, then sorts by `UniqueID` and compacts.
-///
-/// Go's `slices.CompactFunc` removes only ADJACENT duplicates, which the
-/// preceding sort makes equivalent to full deduplication -- but the sort is
-/// `SortFunc`, i.e. UNSTABLE, so which of several equal-id columns survives is
-/// not defined by Go either. `sort_unstable_by_key` + `dedup_by_key` is the
-/// same pair of operations.
-#[must_use]
-pub fn extract_all_columns_from_expressions_in_used_slices(
-    mut reuse: Vec<Column>,
-    filter: Option<&dyn Fn(&Column) -> bool>,
-    exprs: &[Expression],
-) -> Vec<Column> {
-    if exprs.is_empty() {
-        return Vec::new();
-    }
-    for expr in exprs {
-        extract_columns_slices(&mut reuse, expr, filter);
-    }
-    reuse.sort_unstable_by_key(|column| column.unique_id);
-    reuse.dedup_by_key(|column| column.unique_id);
-    reuse
-}
-
-/// Go `ExtractAllColumnsFromExpressions` (`util.go:240`): like
-/// `ExtractColumnsFromExpressions` but WITHOUT deduplication and without a
-/// sort -- the columns arrive in walk order, repeats included.
-#[must_use]
-pub fn extract_all_columns_from_expressions(
-    exprs: &[Expression],
-    filter: Option<&dyn Fn(&Column) -> bool>,
-) -> Vec<Column> {
-    if exprs.is_empty() {
-        return Vec::new();
-    }
-    let mut result = Vec::new();
-    for expr in exprs {
-        extract_columns_slices(&mut result, expr, filter);
-    }
-    result
-}
-
-/// Go `ExtractColumnsSetFromExpressions` (`util.go:253`): accumulates column
-/// `UniqueID`s into a caller-owned set.
-///
-/// `// boundary:` Go `intset.FastIntSet` -- see this module's parent.
-pub fn extract_columns_set_from_expressions(
-    result: &mut BTreeSet<i64>,
-    filter: Option<&dyn Fn(&Column) -> bool>,
-    exprs: &[Expression],
-) {
-    if exprs.is_empty() {
-        return;
-    }
-    for expr in exprs {
-        extract_columns_set(result, expr, filter);
-    }
-}
-
-/// Go `extractColumnSet` (`util.go:515`).
-fn extract_column_set_into(expr: &Expression, set: &mut BTreeSet<i64>) {
-    match expr {
-        Expression::Column(column) => {
-            set.insert(column.unique_id);
-        }
-        Expression::ScalarFunction(function) => {
-            for arg in function.get_args() {
-                extract_column_set_into(arg, set);
-            }
-        }
-        _ => {}
-    }
 }
 
 /// Go `ExtractColumnSet` (`util.go:507`): the distinct `UniqueID`s of the
 /// columns in `exprs`.
-///
-/// Unlike [`extract_columns_set_from_expressions`] this one takes no filter,
-/// which is the only difference between the two in Go as well.
 #[must_use]
 pub fn extract_column_set(exprs: &[Expression]) -> BTreeSet<i64> {
     let mut set = BTreeSet::new();
     for expr in exprs {
-        extract_column_set_into(expr, &mut set);
+        extract_columns_into(expr, None, &mut |column| {
+            set.insert(column.unique_id);
+        });
     }
     set
 }

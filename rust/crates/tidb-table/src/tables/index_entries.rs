@@ -228,7 +228,7 @@ pub fn gen_index_value_from_index(
 }
 
 /// One entry key a row files under one index (see
-/// [`TableCommon::index_entry_keys`]).
+/// [`TableCommon::index_entries_for_write`]).
 pub struct IndexEntryKey<V = Datum> {
     /// The encoded entry key.
     pub key: Vec<u8>,
@@ -592,32 +592,12 @@ impl TableCommon {
 
     /// Go `index.create`/`Delete`'s per-tuple `GenIndexKey`: every entry key
     /// one row produces for one index, each with Go's `distinct` flag and the
-    /// value tuple it encodes.
+    /// value tuple it encodes, whose unchanged parts are the row's own.
     ///
     /// `distinct` is true only for a unique index whose indexed values are all
     /// non-NULL -- MySQL lets a unique index hold any number of NULLs, so a
     /// NULL-bearing entry is stored the non-distinct way (handle appended to
     /// the key) and never collides.
-    pub fn index_entry_keys(
-        &self,
-        index: &Index,
-        row: &[Datum],
-        handle: &TableHandle,
-        physical_id: i64,
-        zone: &SessionTimeZone,
-    ) -> Result<Vec<IndexEntryKey>, KvTableError> {
-        let values = self.index_values(index, row);
-        if self.mv_index(index) {
-            self.expand_index_values(index, values, |value| value)?
-                .into_iter()
-                .map(|values| self.encode_index_entry(index, values, handle, physical_id, zone, false))
-                .collect()
-        } else {
-            Ok(vec![self.encode_index_entry(index, values, handle, physical_id, zone, true)?])
-        }
-    }
-
-    /// Borrows unchanged key parts through key and value encoding.
     pub fn index_entries_for_write<'a>(
         &'a self,
         index: &'a Index,
@@ -2160,24 +2140,16 @@ mod tests {
         let entries = table
             .index_entries_for_write(&index, &row, &handle, 1, &zone)
             .unwrap();
-        let owned = table
-            .index_entry_keys(&index, &row, &handle, 1, &zone)
-            .unwrap();
         assert_eq!(entries.len(), 2);
-        for (entry, owned) in entries.iter().zip(owned) {
-            assert_eq!(entry.key, owned.key);
-            assert_eq!(entry.distinct, owned.distinct);
+        for entry in &entries {
             assert!(matches!(
                 &entry.values[1],
                 Cow::Borrowed(value) if std::ptr::eq(*value, &row[1])
             ));
-            let owned_value = table
-                .gen_index_value(&index, &owned.values, &row, &handle, owned.distinct, 1, &zone)
-                .unwrap();
+            let owned: Vec<Datum> = entry.values.iter().map(|value| value.clone().into_owned()).collect();
             assert_eq!(
-                table.gen_index_value(&index, &entry.values, &row, &handle, entry.distinct, 1, &zone)
-                    .unwrap(),
-                owned_value
+                table.gen_index_value(&index, &entry.values, &row, &handle, entry.distinct, 1, &zone).unwrap(),
+                table.gen_index_value(&index, &owned, &row, &handle, entry.distinct, 1, &zone).unwrap()
             );
         }
     }
@@ -2216,7 +2188,7 @@ mod tests {
         )];
         let handle = TableHandle::Int(7);
         let zone = SessionTimeZone::utc();
-        let mut entries = table.index_entry_keys(&index, &row, &handle, 1, &zone).unwrap();
+        let mut entries = table.index_entries_for_write(&index, &row, &handle, 1, &zone).unwrap();
         let entry = entries.pop().unwrap();
         assert_eq!(entry.values[0].go_bytes(), "é".as_bytes());
 

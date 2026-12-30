@@ -81,11 +81,6 @@
 //!   sets use `BTreeSet<i64>`, which has the same membership semantics and a
 //!   deterministic iteration order; only the small-set bitmap optimization is
 //!   lost.
-//! - `// boundary:` Go `sync.Pool`. `GetUniqueIDToColumnMap` /
-//!   `PutUniqueIDToColumnMap` (`util.go:199`, `:204`) are an allocator pool
-//!   around `map[int64]*Column` and are NOT ported: they carry no semantics,
-//!   and a `BTreeMap` reused through `&mut` covers the one caller shape they
-//!   serve (see [`extract::extract_columns_map_from_expressions_with_reused_map`]).
 //! - `// boundary:` Go `Expression.Equal(ctx, e)`. `expression.rs` documents
 //!   its `Expression::equal` as context-FREE: columns compare by `UniqueID`,
 //!   while constants and scalar functions conservatively report `false`
@@ -149,9 +144,8 @@ pub use explain_normalized::{
 pub use fold::fold_constant;
 pub use sql_digest_text_retriever::SqlDigestTextRetriever;
 pub use param::{
-    construct_position_expr, datum_to_constant, get_int_from_constant, get_string_from_constant,
-    param_marker_expression, pos_from_position_expr, ConstantReadError, ParamMarkerValue,
-    PositionExpr,
+    datum_to_constant, get_int_from_constant, get_string_from_constant,
+    param_marker_expression, ConstantReadError, ParamMarkerValue,
 };
 pub use predicates::{
     check_args_not_multi_column_row, check_func_in_expr, check_non_deterministic,
@@ -182,10 +176,8 @@ pub use builder::{
     FunctionBuildError, FunctionBuilder, RealFunctionBuilder,
 };
 pub use extract::{
-    extract_all_columns_from_expressions, extract_all_columns_from_expressions_in_used_slices,
     extract_column_set, extract_columns_and_cor_columns_from_expressions,
     extract_columns_from_col_op_col, extract_columns_map_from_expressions,
-    extract_columns_map_from_expressions_with_reused_map, extract_columns_set_from_expressions,
     extract_constant_eq_columns_or_scalar, extract_cor_columns_from_expressions,
     extract_dependent_columns, extract_equivalence_columns, filter_out_in_place, find_upper_bound,
     is_col_op_col, set_expr_column_in_operand,

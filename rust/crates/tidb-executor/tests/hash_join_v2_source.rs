@@ -26,7 +26,7 @@ use tidb_codec::{JoinKeyColumns, SerializeMode};
 
 use tidb_datatype::{FieldType, FieldTypeCode};
 
-use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, BaseJoinProbe, ProbeContext, ProbeV2};
+use tidb_executor_join::base_join_probe::{is_key_matched, new_join_probe, ProbeContext, ProbeV2};
 use tidb_executor_join::base_semi_join::{
     AntiLeftOuterSemiJoinProbe, AntiSemiJoinProbe, LeftOuterSemiJoinProbe, SemiJoinProbe,
 };
@@ -1093,7 +1093,7 @@ fn built_exec(
 
 /// Every build key that the finished hash table matches for `key`, found the
 /// way a per-join-type probe finds them: bucket head from
-/// `SetChunkForProbe`, then [`BaseJoinProbe::get_next_row_address`] down the
+/// `SetChunkForProbe`, then [`get_next_row_address`] down the
 /// chain with [`is_key_matched`] at each link.
 fn matches_for(exec: &HashJoinV2Build, layout: &RowLayoutMeta, keys: &[i64]) -> Vec<Vec<i64>> {
     let hash_table = &exec.hash_table_context.hash_table;
@@ -1137,7 +1137,7 @@ fn matches_for(exec: &HashJoinV2Build, layout: &RowLayoutMeta, keys: &[i64]) -> 
                     bytes.copy_from_slice(&layout.get_key_bytes(row)[..8]);
                     matched.push(i64::from_le_bytes(bytes));
                 }
-                current = BaseJoinProbe::get_next_row_address(row, &ctx.tag_helper, hash_value);
+                current = next_row_of(row, &ctx.tag_helper, hash_value);
             }
             matched.sort_unstable();
             matched
@@ -3597,4 +3597,10 @@ use tidb_charset::Collation;
             }
         }
     }
+}
+
+/// Go `getNextRowAddress`, reading the link at the row's start.
+fn next_row_of(row: &[u8], tag_helper: &tidb_executor_join::tagged_ptr::TagPtrHelper, hash_value: u64) -> usize {
+    let raw = usize::from_le_bytes(row[..size_of::<usize>()].try_into().unwrap());
+    tidb_executor_join::join_row_table::get_next_row_address(raw, tag_helper, hash_value)
 }

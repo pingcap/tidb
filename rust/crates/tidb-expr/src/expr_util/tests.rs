@@ -97,13 +97,13 @@ fn opts<'a>(builder: &'a RealFunctionBuilder<'static, crate::NoColumns>) -> Subs
 /// GO PORT of `TestFilterOutInPlace` (`util_test.go:344`).
 #[test]
 fn go_filter_out_in_place() {
-    let conditions = vec![
+    let mut remained = vec![
         func("eq", vec![col(0), col(1)]),
         func("eq", vec![col(1), col(2)]),
         func("or", vec![int_const(1), col(0)]),
     ];
     let is_logic_or = |e: &Expression| matches!(e, Expression::ScalarFunction(f) if f.func_name.lowercase() == "or");
-    let (remained, filtered) = filter_out_in_place(conditions, &is_logic_or);
+    let filtered = filter_out_in_place(&mut remained, is_logic_or);
     assert_eq!(remained.len(), 2);
     for expr in &remained {
         let Expression::ScalarFunction(f) = expr else {
@@ -116,6 +116,13 @@ fn go_filter_out_in_place() {
         panic!("expected a scalar function")
     };
     assert_eq!(f.func_name.lowercase(), "or");
+
+    // Go walks from the end, so the filtered ones come last one first.
+    let mut remained = vec![col(0), int_const(1), col(1), int_const(2)];
+    let filtered = filter_out_in_place(&mut remained, |e| matches!(e, Expression::Constant(_)));
+    let texts = |list: &[Expression]| list.iter().map(|expr| format!("{expr:?}")).collect::<Vec<_>>();
+    assert_eq!(texts(&filtered), texts(&[int_const(2), int_const(1)]));
+    assert_eq!(texts(&remained), texts(&[col(0), col(1)]));
 }
 
 /// GO PORT of `TestSetExprColumnInOperand` (`util_test.go:190`).

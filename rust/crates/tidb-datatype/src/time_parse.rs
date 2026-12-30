@@ -580,11 +580,9 @@ fn parse_composite_interval(
         index -= 1;
     }
     if final_index == 6 {
-        let mut value = matches.last().copied().unwrap_or("0").to_owned();
-        while value.len() < 6 {
-            value.push('0');
-        }
-        let (value, bad) = parse_signed(negative, &value);
+        let value = crate::fsp::align_frac(matches.last().copied().unwrap_or("0").as_bytes(), 6);
+        let digits = std::str::from_utf8(&value).expect("a numeric field is ASCII");
+        let (value, bad) = parse_signed(negative, digits);
         invalid |= bad;
         fields[6] = value;
     }

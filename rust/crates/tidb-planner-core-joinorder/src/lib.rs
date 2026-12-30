@@ -2257,52 +2257,11 @@ pub fn try_annotate_ordered_leading(
     root: &mut LogicalPlan,
     choice: &OrderedLeadingChoice,
 ) -> bool {
-    let snapshot = root.clone();
-    let Some(anchor) = find_leading_hint_anchor(root) else {
-        return false;
-    };
-    try_annotate_ordered_leading_anchor(context, &snapshot, anchor, choice)
-}
-
-/// Go `TryAnnotateOrderedLeading` for a selection anchor already mutably borrowed by a rule.
-pub fn try_annotate_ordered_leading_on_selection(
-    context: &RuleContext<'_>,
-    selection: &mut LogicalSelection,
-    choice: &OrderedLeadingChoice,
-) -> bool {
-    let snapshot = LogicalPlan::Selection(Box::new(selection.clone()));
-    let Some(anchor) = selection
-        .base
-        .children_mut()
-        .first_mut()
-        .and_then(find_leading_hint_anchor)
-    else {
-        return false;
-    };
-    try_annotate_ordered_leading_anchor(context, &snapshot, anchor, choice)
-}
-
-/// Go `TryAnnotateOrderedLeading` for a join anchor already mutably borrowed by a rule.
-pub fn try_annotate_ordered_leading_on_join(
-    context: &RuleContext<'_>,
-    join: &mut LogicalJoin,
-    choice: &OrderedLeadingChoice,
-) -> bool {
-    let snapshot = LogicalPlan::Join(Box::new(join.clone()));
-    try_annotate_ordered_leading_anchor(context, &snapshot, join, choice)
-}
-
-fn try_annotate_ordered_leading_anchor(
-    context: &RuleContext<'_>,
-    root: &LogicalPlan,
-    anchor: &mut LogicalJoin,
-    choice: &OrderedLeadingChoice,
-) -> bool {
     let group = extract_join_group(context, Rc::new(root.clone()));
     if !group.leading_hints.is_empty() {
         return false;
     }
-    let Some(table) = choice.leading_table.clone() else {
+    let (Some(anchor), Some(table)) = (find_leading_hint_anchor(root), choice.leading_table.clone()) else {
         return false;
     };
     if anchor.prefer_join_order
@@ -2481,7 +2440,7 @@ fn extract_equality_columns(expression: &Expression, result: &mut BTreeSet<i64>)
 }
 
 fn is_deterministic_const_expression(expression: &Expression) -> bool {
-    !tidb_expr::simple_expr::has_any_column(expression) && !is_mutable_effects_expr(expression)
+    !tidb_expr::expr_util::has_column_with_condition(expression, &|_| true) && !is_mutable_effects_expr(expression)
 }
 
 #[cfg(test)]

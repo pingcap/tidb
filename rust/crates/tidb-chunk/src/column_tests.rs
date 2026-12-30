@@ -1163,22 +1163,13 @@ fn direct_string_json_and_raw_join_cell_surfaces_match_go() {
     assert_eq!(json_column.get_json(0), json);
 
     let mut fixed = Column::new_fixed_len_column(8, 1);
-    fixed.append_null_bitmap(true);
-    let mut fixed_stream = vec![9, 8, 7];
-    fixed_stream.extend_from_slice(&123_i64.to_ne_bytes());
-    assert_eq!(append_cell_from_raw_data(&mut fixed, &fixed_stream, 3), 11);
+    fixed.append_raw_cells([(true, &123_i64.to_ne_bytes()[..])].into_iter());
     assert_eq!(fixed.get_int64(0), 123);
 
     let mut variable = Column::new_var_len_column(1);
-    variable.append_null_bitmap(true);
-    let mut variable_stream = vec![9, 8, 7];
-    variable_stream.extend_from_slice(&5_u32.to_ne_bytes());
-    variable_stream.extend_from_slice(b"hello");
-    assert_eq!(
-        append_cell_from_raw_data(&mut variable, &variable_stream, 3),
-        12
-    );
+    variable.append_raw_cells([(true, &b"hello"[..]), (false, &[][..])].into_iter());
     assert_eq!(variable.get_bytes(0), b"hello");
+    assert!(variable.is_null(1));
 }
 
 #[test]

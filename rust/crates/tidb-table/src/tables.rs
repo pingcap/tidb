@@ -3737,7 +3737,7 @@ impl TableCommon {
         self.indexes.as_ref().clone()
     }
 
-    /// [`TableCommon::index_entry_keys`] for the executor's `admin_check`: the entry
+    /// [`TableCommon::index_entries_for_write`] for the executor's `admin_check`: the entry
     /// keys one row's values encode to under `index`, each with its
     /// `distinct` flag.
     pub fn index_keys_for_check(

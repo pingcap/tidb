@@ -18,7 +18,7 @@
 use serde::{Deserialize, Serialize};
 use tidb_ast::CiString;
 
-use crate::ColumnarIndexType;
+use crate::{ColumnarIndexType, GoSharedSlice};
 
 /// Go `IndexOp` (a byte), used by version-1 index arguments.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -86,24 +86,22 @@ const fn is_zero_i64(value: &i64) -> bool {
 /// exactly like Go's unchecked slice indexing. Extra entries are ignored
 /// because the source iterates only `oldSchemaIDs`.
 #[must_use]
-pub fn get_rename_tables_args_from_v_1(
-    old_schema_ids: &[i64],
-    old_schema_names: &[CiString],
-    old_table_names: &[CiString],
-    new_schema_ids: &[i64],
-    new_table_names: &[CiString],
-    table_ids: &[i64],
+pub fn get_rename_tables_args_from_v1(
+    old_schema_ids: &GoSharedSlice<i64>,
+    old_schema_names: &GoSharedSlice<CiString>,
+    old_table_names: &GoSharedSlice<CiString>,
+    new_schema_ids: &GoSharedSlice<i64>,
+    new_table_names: &GoSharedSlice<CiString>,
+    table_ids: &GoSharedSlice<i64>,
 ) -> Vec<RenameTableArgs> {
-    old_schema_ids
-        .iter()
-        .enumerate()
-        .map(|(index, old_schema_id)| RenameTableArgs {
-            old_schema_id: *old_schema_id,
-            old_schema_name: old_schema_names[index].clone(),
-            old_table_name: old_table_names[index].clone(),
-            new_schema_id: new_schema_ids[index],
-            new_table_name: new_table_names[index].clone(),
-            table_id: table_ids[index],
+    (0..old_schema_ids.len())
+        .map(|index| RenameTableArgs {
+            old_schema_id: old_schema_ids.get(index),
+            old_schema_name: old_schema_names.get(index),
+            old_table_name: old_table_names.get(index),
+            new_schema_id: new_schema_ids.get(index),
+            new_table_name: new_table_names.get(index),
+            table_id: table_ids.get(index),
             old_schema_id_for_schema_diff: 0,
         })
         .collect()

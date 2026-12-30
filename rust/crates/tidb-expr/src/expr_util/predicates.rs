@@ -307,11 +307,7 @@ pub fn get_uint64_from_constant(expr: &Expression, ctx: &dyn Columns) -> Option<
 /// virtual generated column.
 #[must_use]
 pub fn contain_virtual_column(exprs: &[Expression]) -> bool {
-    exprs.iter().any(|expr| match expr {
-        Expression::Column(column) => column.virtual_expr.is_some(),
-        Expression::ScalarFunction(function) => contain_virtual_column(function.get_args()),
-        _ => false,
-    })
+    exprs.iter().any(|expr| has_column_with_condition(expr, &|column| column.virtual_expr.is_some()))
 }
 
 /// Go `ContainCorrelatedColumn` (`util.go:1652`): whether any expression reads
@@ -448,23 +444,17 @@ pub fn remove_mutable_const(exprs: &mut [Expression], ctx: &dyn Columns) -> Resu
     Ok(())
 }
 
-/// Go `hasColumnWithCondition` (`util.go:2070`).
-fn has_column_with_condition_inner(e: &Expression, cond: &dyn Fn(&Column) -> bool) -> bool {
-    match e {
-        Expression::Column(column) => cond(column),
-        Expression::ScalarFunction(function) => function
-            .get_args()
-            .iter()
-            .any(|arg| has_column_with_condition_inner(arg, cond)),
-        _ => false,
-    }
-}
-
 /// Go `HasColumnWithCondition` (`util.go:2066`): whether `e` reads a column
 /// satisfying `cond`.
 #[must_use]
 pub fn has_column_with_condition(e: &Expression, cond: &dyn Fn(&Column) -> bool) -> bool {
-    has_column_with_condition_inner(e, cond)
+    match e {
+        Expression::Column(column) => cond(column),
+        Expression::ScalarFunction(function) => {
+            function.get_args().iter().any(|arg| has_column_with_condition(arg, cond))
+        }
+        _ => false,
+    }
 }
 
 /// Go `ConstExprConsiderPlanCache` (`util.go:2088`): whether `expr` may be

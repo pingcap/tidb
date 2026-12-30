@@ -791,7 +791,7 @@ fn a_nonpublic_index_is_written_by_its_backfill_state() {
             .clone();
         let zone = tidb_datatype::SessionTimeZone::utc();
         let key = table
-            .index_entry_keys(&index, &row, &handle, table.table_id(), &zone)
+            .index_entries_for_write(&index, &row, &handle, table.table_id(), &zone)
             .unwrap()
             .remove(0)
             .key;
@@ -864,7 +864,7 @@ fn a_key_a_ddl_may_be_merging_is_locked() {
         let rows = [[Datum::Int(1), Datum::Null], [Datum::Int(1), Datum::Int(20)]];
         let keys = rows.each_ref().map(|row| {
             let zone = tidb_datatype::SessionTimeZone::utc();
-            let entries = table.index_entry_keys(&index, row, &handle, table.table_id(), &zone).unwrap();
+            let entries = table.index_entries_for_write(&index, row, &handle, table.table_id(), &zone).unwrap();
             tidb_kv::Key::from_bytes(entries[0].key.clone())
         });
         let is_locked = |store: &dyn TableStorage, key| store.get_flags(key).is_some_and(|flags| flags.has_need_locked());

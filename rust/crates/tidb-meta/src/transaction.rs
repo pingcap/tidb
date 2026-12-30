@@ -124,7 +124,7 @@ impl<T: MetaTransaction + ?Sized> MetaTransaction for &mut T {
 }
 
 /// Go `meta.NewMutator`'s `structure.NewStructure(txn, txn, mMetaPrefix)`.
-fn meta_structure<T: RawTransaction>(transaction: &mut T) -> TxStructure<'_, T> {
+pub(crate) fn meta_structure<T: RawTransaction>(transaction: &mut T) -> TxStructure<'_, T> {
     TxStructure::new(transaction, META_PREFIX)
 }
 
@@ -626,13 +626,7 @@ impl<J: DdlJobCodec> LastJobIterator<J> for HistoryDdlJobIterator<J> {
 pub use tidb_model::AutoIdGroup;
 
 /// Go `model.TableNameInfo` returned by the fast table-list path.
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct TableNameInfo {
-    /// Table ID.
-    pub id: i64,
-    /// Case-insensitive table name.
-    pub name: CiString,
-}
+pub use tidb_model::TableNameInfo;
 
 /// One Go `MustLoadFilterAttr` rule.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

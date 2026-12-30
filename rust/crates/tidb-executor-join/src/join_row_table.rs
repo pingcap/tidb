@@ -359,7 +359,7 @@ impl RowTableSegment {
 /// source's `getNextRowAddress` does.
 #[must_use]
 #[inline(always)]
-pub fn next_row_address(raw: usize, tag_helper: &TagPtrHelper, hash_value: u64) -> usize {
+pub fn get_next_row_address(raw: usize, tag_helper: &TagPtrHelper, hash_value: u64) -> usize {
     next_row_address_with_tag(raw, tag_helper.get_tagged_value(hash_value))
 }
 
@@ -475,7 +475,7 @@ impl RowTable {
 
     /// Follows one link of a row chain starting at `address`.
     #[must_use]
-    pub fn next_row_address(
+    pub fn get_next_row_address(
         &self,
         address: usize,
         tag_helper: &TagPtrHelper,
@@ -484,7 +484,7 @@ impl RowTable {
         let Some((segment_index, offset)) = self.segment_of_address(address) else {
             return 0;
         };
-        next_row_address(
+        get_next_row_address(
             self.segments[segment_index].raw_next_row_address(offset),
             tag_helper,
             hash_value,

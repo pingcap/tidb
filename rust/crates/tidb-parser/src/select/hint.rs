@@ -76,28 +76,17 @@ pub struct HintParseResult {
     pub hints: Vec<Hint>,
     /// Recoverable hint diagnostics, in source order.
     pub diagnostics: Vec<HintDiagnostic>,
+    /// A nesting too deep to parse, which refuses the statement.
+    pub depth_error: Option<ParseError>,
 }
 
 /// Go `ParseHint`: parses one complete `/*+ ... */` comment that starts at
-/// `initial_line` and `initial_column`. A syntax error drops every hint of the
+/// the line and column `init_pos`. A syntax error drops every hint of the
 /// comment.
-pub fn parse_hint(
-    input: &str,
-    ansi_quotes: bool,
-    initial_line: usize,
-    initial_column: usize,
-) -> HintParseResult {
-    let sql_mode = SqlMode {
-        ansi_quotes,
-        ..SqlMode::default()
-    };
-    let start = (initial_line, initial_column);
-    let mut parser = HintParser::new(input, sql_mode, start);
-    let (hints, mut diagnostics) = parser.parse();
-    if let Some(error) = parser.depth_error {
-        diagnostics.insert(0, HintDiagnostic::plain(error.message));
-    }
-    HintParseResult { hints, diagnostics }
+pub fn parse_hint(input: &str, sql_mode: SqlMode, init_pos: (usize, usize)) -> HintParseResult {
+    let mut parser = HintParser::new(input, sql_mode, init_pos);
+    let (hints, diagnostics) = parser.parse();
+    HintParseResult { hints, diagnostics, depth_error: parser.depth_error }
 }
 
 impl Parser<'_> {
@@ -115,13 +104,12 @@ impl Parser<'_> {
             ..SqlMode::default()
         };
         let start = go_line_column(self.source, token.offset);
-        let mut parser = HintParser::new(&token.text, sql_mode, start);
-        let (hints, diagnostics) = parser.parse();
-        if let Some(error) = parser.depth_error {
+        let parsed = parse_hint(&token.text, sql_mode, start);
+        if let Some(error) = parsed.depth_error {
             return Err(error);
         }
-        self.warnings.extend(diagnostics);
-        Ok(hints)
+        self.warnings.extend(parsed.diagnostics);
+        Ok(parsed.hints)
     }
 }
 

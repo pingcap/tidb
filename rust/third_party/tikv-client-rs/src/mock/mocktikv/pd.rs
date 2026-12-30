@@ -531,6 +531,15 @@ impl PdClient for MockPdClient {
         Ok(self.cluster.all_stores())
     }
 
+    async fn pd_get_store(self: Arc<Self>, store_id: u64) -> Result<Option<metapb::Store>> {
+        // It's same as PD's implementation.
+        let store = self
+            .cluster
+            .store(store_id)
+            .ok_or_else(|| Error::StringError(format!("invalid store ID {store_id}, not found")))?;
+        Ok((store.state != metapb::StoreState::Tombstone as i32).then_some(store))
+    }
+
     async fn all_stores(&self) -> Result<Vec<Store>> {
         Ok(self
             .cluster

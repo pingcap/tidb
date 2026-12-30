@@ -40,7 +40,7 @@ use tidb_kv::storage::{StagingHandle, TableStorage};
 use tidb_kv::Key;
 use tidb_tablecodec::table_key::{decode_index_id, decode_row_key, decode_table_id};
 use tidb_tablecodec::{
-    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv_refs,
+    cut_datum_by_prefix_len, decode_column_value, decode_index_handle, decode_index_kv,
     decode_current_temp_index_value, is_record_key, temp_index_key_to_index_key,
     temp_index_value_is_untouched, HandleStatus, INDEX_ID_MASK,
 };
@@ -201,7 +201,7 @@ impl TableCommon {
                 continue;
             }
             let row_col_infos = super::index_entries::build_rowcodec_col_info_for_index_columns(&index.read(), &self.read_meta());
-            let decoded_index_values = decode_index_kv_refs(
+            let decoded_index_values = decode_index_kv(
                 use_new_collate,
                 &m.key,
                 value,

@@ -1997,24 +1997,6 @@ fn contains_drop_partition_names(
     })
 }
 
-/// Go `clonePartitionDefinitions`.
-fn clone_partition_definitions(definitions: &[StoredDefinition]) -> Vec<StoredDefinition> {
-    definitions
-        .iter()
-        .map(|definition| {
-            let mut cloned = definition.clone_like_go();
-            cloned.in_values = definition
-                .in_values
-                .snapshot()
-                .iter()
-                .map(|tuple| tuple.snapshot().into())
-                .collect::<Vec<GoSharedSlice<String>>>()
-                .into();
-            cloned
-        })
-        .collect()
-}
-
 /// Go `checkAndNormalizePartitionDefinitions`: the table's definitions
 /// checked as one list and folded, with their storage classes; the answer is
 /// the `count` ones from `offset`. The table is left as it was.
@@ -2030,7 +2012,7 @@ pub(crate) fn check_and_normalize_partition_definitions(
 ) -> Result<Vec<StoredDefinition>, MysqlError> {
     let mut checked = tb_info.clone();
     let mut partition = partition_of(tb_info);
-    partition.definitions = clone_partition_definitions(&partition.definitions.snapshot()).into();
+    partition.definitions = crate::table_info_build::clone_partition_definitions(&partition.definitions);
     checked.partition = Some(GoShared::new(partition));
     check_partition_definition_constraints(ctx, &checked)?;
     let mut definitions = partition_of(&checked).definitions.snapshot();

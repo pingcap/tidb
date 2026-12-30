@@ -192,7 +192,7 @@ fn map_index_values<T>(
             return Ok(vec![project(encoded, &column.field_type)?]);
         }
     }
-    let encoded_values = decode_index_kv_refs(
+    let encoded_values = decode_index_kv(
         use_new_collation,
         key,
         value,
@@ -1291,24 +1291,8 @@ fn encode_cut_bytes_with_spaces(prefix: &[u8], tail: &[u8], padding: usize) -> V
     encoded
 }
 
-/// Decodes index columns and an optional handle into old datum-value bytes.
-pub fn decode_index_kv(
-    use_new_collation: bool,
-    key: &[u8],
-    value: &[u8],
-    columns_len: usize,
-    handle_status: HandleStatus,
-    columns: &[ColumnInfo],
-) -> Result<Vec<Vec<u8>>, TableIndexError> {
-    if value.len() <= MAX_OLD_ENCODE_VALUE_LEN && handle_status == HandleStatus::NotNeeded {
-        return cut_index_key(key, columns_len, columns_len, <[u8]>::to_vec).map(|(values, _)| values);
-    }
-    let results = decode_index_kv_refs(use_new_collation, key, value, columns_len, handle_status, columns)?;
-    Ok(results.into_iter().map(Cow::into_owned).collect())
-}
-
 /// Decodes index columns and an optional handle, borrowing unchanged encoded fields.
-pub fn decode_index_kv_refs<'a>(
+pub fn decode_index_kv<'a>(
     use_new_collation: bool,
     key: &'a [u8],
     value: &'a [u8],
@@ -1396,28 +1380,6 @@ pub fn decode_index_kv_refs<'a>(
         results.push(Cow::Owned(encode_index_integer(partition_id, false)));
     }
     Ok(results)
-}
-
-/// Allocation-reuse entry point corresponding to Go `DecodeIndexKVEx`.
-pub fn decode_index_kv_ex(
-    use_new_collation: bool,
-    key: &[u8],
-    value: &[u8],
-    columns_len: usize,
-    handle_status: HandleStatus,
-    columns: &[ColumnInfo],
-    output: &mut Vec<Vec<u8>>,
-) -> Result<(), TableIndexError> {
-    output.clear();
-    output.extend(decode_index_kv(
-        use_new_collation,
-        key,
-        value,
-        columns_len,
-        handle_status,
-        columns,
-    )?);
-    Ok(())
 }
 
 /// Temporary-index value operation flag.

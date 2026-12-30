@@ -546,7 +546,7 @@ pub fn selectivity(
         if function
             .get_args()
             .iter()
-            .any(|arg| tidb_expr::simple_expr::any_column(arg, &|column| !coll.has_column(column.unique_id)))
+            .any(|arg| tidb_expr::expr_util::has_column_with_condition(arg, &|column| !coll.has_column(column.unique_id)))
         {
             return true;
         }

@@ -195,7 +195,7 @@ fn convert_to_partial_table_scan(
     let conditions: SharedConditions = std::mem::take(&mut ts.filter_condition)
         .into_iter()
         .filter(|condition| {
-            !tidb_expr::simple_expr::any_column(condition, &|column| schema.column_index(column) < 0)
+            !tidb_expr::expr_util::has_column_with_condition(condition, &|column| schema.column_index(column) < 0)
         })
         .collect();
     ts.base.base.set_schema(Some(schema));

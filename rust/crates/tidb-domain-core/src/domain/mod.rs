@@ -48,7 +48,7 @@ use tidb_infoschema_isvalidator::SchemaValidator;
 use tidb_table::table_from_meta::TableAutoIds;
 use tidb_ddl::worker::ClusterDdl;
 use tidb_domain::global_sysvars::GlobalSysvars;
-use tidb_stats_handle_syncload::stats_watch::SharedStats;
+use tidb_stats_handle_syncload::stats_watch::{LoadedItem, SharedStats};
 use tidb_sessmgr::ProcessRegistry;
 use tidb_stats_handle_storage::table_size_stats::TableStorageStatsProvider;
 use tidb_privilege::PrivilegeRegistry;
@@ -635,7 +635,13 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                     continue;
                 }
                 if !analyzed {
-                    self.stats.publish_empty_column(item.table_id, item.id, &table);
+                    // Go: a fake column for the pseudo estimation; otherwise
+                    // the load is asked for again though the column has not
+                    // been analyzed.
+                    if let Some(info) = table.find_column_by_id(item.id) {
+                        let empty = tidb_stats::empty_column(item.table_id, table.pk_is_handle, info);
+                        self.stats.update_cached_item(item.table_id, LoadedItem::Column(empty), requested.full_load);
+                    }
                     continue;
                 }
             }
@@ -665,7 +671,9 @@ impl tidb_stats_handle_syncload::sync_load::StatisticsItemLoader for ClusterStat
                 // contribute to read latency.
                 tidb_stats_handle_metrics::READ_STATS_HISTOGRAM
                     .observe(started.elapsed().as_millis() as f64);
-                self.stats.update_item(item.table_id, loaded, &table);
+                if let Some(loaded) = LoadedItem::new(&loaded, item.table_id, &table) {
+                    self.stats.update_cached_item(item.table_id, loaded, requested.full_load);
+                }
             }
         }
         // The domain publication above is authoritative for every session.

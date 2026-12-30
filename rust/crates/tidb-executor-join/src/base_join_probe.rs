@@ -28,7 +28,7 @@
 //! ## What is reused rather than restated
 //!
 //! * [`crate::join_row_table`]: row layout, null map, key bytes, chain links
-//!   ([`RowLayoutMeta`], [`next_row_address`]).
+//!   ([`RowLayoutMeta`], [`crate::join_row_table::get_next_row_address`]).
 //! * [`crate::hash_table_v2`]: sub-tables, bucket lookup, row iteration
 //!   ([`HashTableV2`], [`RowIter`], [`crate::hash_table_v2::row_address_of`]).
 //! * [`crate::join_table_meta`]: [`KeyMode`] -- Go declares `keyMode` twice,
@@ -73,7 +73,7 @@ use tidb_sqlkiller::SqlKiller;
 
 use crate::hash_table_v2::{BuildRowLocation, HashTableV2, RowIter};
 use crate::join_row_table::{
-    next_row_address, RowLayoutMeta, SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR,
+    RowLayoutMeta, SIZE_OF_ELEMENT_SIZE, SIZE_OF_NEXT_PTR,
 };
 use crate::join_table_meta::KeyMode;
 use crate::row_table_builder::generate_partition_index;
@@ -1166,30 +1166,10 @@ impl BaseJoinProbe {
     }
 
     /// Go `appendBuildRowToCachedBuildRowsV2`: stage an already-formed
-    /// [`MatchedRowInfo`], flushing at [`BATCH_BUILD_ROW_SIZE`].
-    pub fn append_build_row_to_cached_build_rows_v_2<R: BuildRowSource + ?Sized>(
-        &mut self,
-        ctx: &ProbeContext<'_>,
-        rows: &R,
-        row_info: MatchedRowInfo,
-        chk: &mut Chunk,
-        current_column_index_in_row: usize,
-        for_other_condition: bool,
-    ) {
-        self.append_build_row_to_cached_build_rows_v2_with_location(
-            ctx,
-            rows,
-            row_info,
-            None,
-            chk,
-            current_column_index_in_row,
-            for_other_condition,
-        );
-    }
-
-    /// Location-aware form of Go `appendBuildRowToCachedBuildRowsV2`.
+    /// [`MatchedRowInfo`] and where its build row is, flushing at
+    /// [`BATCH_BUILD_ROW_SIZE`].
     #[allow(clippy::too_many_arguments)]
-    pub fn append_build_row_to_cached_build_rows_v2_with_location<R: BuildRowSource + ?Sized>(
+    pub fn append_build_row_to_cached_build_rows_v2<R: BuildRowSource + ?Sized>(
         &mut self,
         ctx: &ProbeContext<'_>,
         rows: &R,
@@ -1270,7 +1250,7 @@ impl BaseJoinProbe {
         current_column_index_in_row: usize,
         for_other_condition: bool,
     ) {
-        self.append_build_row_to_cached_build_rows_v2_with_location(
+        self.append_build_row_to_cached_build_rows_v2(
             ctx,
             rows,
             MatchedRowInfo {
@@ -1693,7 +1673,7 @@ impl BaseJoinProbe {
             for index in 0..self.selected.len() {
                 if self.selected[index] {
                     let info = self.row_index_infos[index];
-                    self.append_build_row_to_cached_build_rows_v2_with_location(
+                    self.append_build_row_to_cached_build_rows_v2(
                         ctx,
                         rows,
                         info,
@@ -1717,18 +1697,6 @@ impl BaseJoinProbe {
     // Bucket-chain walking helpers
     // -----------------------------------------------------------------
 
-    /// Go `getNextRowAddress` as reached from the probe: follow one link of
-    /// the current probe row's chain, honoring the tag short-circuit.
-    #[must_use]
-    #[inline(always)]
-    pub fn get_next_row_address(row: &[u8], tag_helper: &TagPtrHelper, hash_value: u64) -> usize {
-        let raw = usize::from_le_bytes(
-            row[..SIZE_OF_NEXT_PTR]
-                .try_into()
-                .expect("build row next pointer"),
-        );
-        next_row_address(raw, tag_helper, hash_value)
-    }
 }
 
 /// Go `isKeyMatched`: compare a probe row's serialized key against the key

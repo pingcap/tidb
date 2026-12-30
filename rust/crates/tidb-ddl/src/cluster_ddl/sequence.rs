@@ -182,16 +182,13 @@ pub(super) fn on_alter_sequence(
     }
     let increment = altered.increment;
     info.sequence = Some(GoShared::new(altered));
-    let mut restart_write = Vec::new();
     if let Some(value) = restart {
         // Go `restartSequenceValue`.
-        restart_write.push(BufferMutation::set(
-            sequence_value_kv_key(database_id, info.id),
-            value::encode_int_value(sequence_base_for(increment, value)),
-        )?);
+        let meta = txn.meta();
+        meta.restart_sequence_value(database_id, &info, sequence_base_for(increment, value))
+            .map_err(|error| job_meta_error(&meta, error))?;
     }
-    let mut write = update_version_and_table_info(txn, active, &mut info, true)?;
-    write.mutations.extend(restart_write);
+    let write = update_version_and_table_info(txn, active, &mut info, true)?;
     Ok(finish_table_job(active, JobState::DONE, SchemaState::PUBLIC, write, info))
 }
 
@@ -211,11 +208,6 @@ pub(crate) fn build_sequence_table_info(
         })),
         ..TableInfo::default()
     }
-}
-
-/// Go `Mutator.sequenceKey` in the database hash: the sequence's counter.
-fn sequence_value_kv_key(db_id: i64, sequence_id: i64) -> Vec<u8> {
-    tidb_tablecodec::table_key::encode_meta_key(&key::db_key(db_id), &key::sequence_key(sequence_id))
 }
 
 /// Go `createSequenceWithCheck` / `restartSequenceValue`: the counter sits one

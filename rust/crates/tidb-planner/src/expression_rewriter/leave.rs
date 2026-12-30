@@ -1234,7 +1234,7 @@ fn rewrite_leaf_literal(
                 Datum::Int(value) => (value.unsigned_abs(), false),
                 _ => unreachable!("an integer literal's datum"),
             };
-            let printed_len = value.checked_ilog10().map_or(1, |digits| digits as usize + 1);
+            let printed_len = tidb_mathutil::str_len_of_uint64_fast(value);
             Ok(Expression::Constant(Constant::new(
                 datum,
                 int_literal_type(printed_len, unsigned),

@@ -294,7 +294,7 @@ fn go_duration_from_i64_ms(milliseconds: i64) -> String {
 
 impl std::fmt::Display for ResourceGroupSettings {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let separator = Some(", ");
+        let separator = ", ";
         let mut builder = String::new();
         if self.ru_rate != 0 {
             write_setting_integer_to_builder(&mut builder, "RU_PER_SEC", self.ru_rate, separator);
@@ -360,31 +360,27 @@ impl std::fmt::Display for ResourceGroupSettings {
                         "ACTION={}({})",
                         runaway.action.sql(),
                         runaway.switch_group_name
-                    ),
-                    None,
+                    ), " ",
                 );
             } else {
                 write_setting_item_to_builder(
                     &mut builder,
-                    &format!("ACTION={}", runaway.action.sql()),
-                    None,
+                    &format!("ACTION={}", runaway.action.sql()), " ",
                 );
             }
             if runaway.watch_type != ResourceGroupRunawayWatch::NONE {
                 write_setting_item_to_builder(
                     &mut builder,
-                    &format!("WATCH={}", runaway.watch_type.sql()),
-                    None,
+                    &format!("WATCH={}", runaway.watch_type.sql()), " ",
                 );
                 if runaway.watch_duration_ms > 0 {
                     write_setting_string_to_builder(
                         &mut builder,
                         "DURATION",
-                        &go_duration_from_i64_ms(runaway.watch_duration_ms),
-                        None,
+                        &go_duration_from_i64_ms(runaway.watch_duration_ms), " ",
                     );
                 } else {
-                    write_setting_item_to_builder(&mut builder, "DURATION=UNLIMITED", None);
+                    write_setting_item_to_builder(&mut builder, "DURATION=UNLIMITED", " ");
                 }
             }
             builder.push(')');

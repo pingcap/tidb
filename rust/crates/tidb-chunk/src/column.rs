@@ -466,7 +466,8 @@ impl Column {
         }
     }
 
-    /// Appends already-sliced raw cells in one column-wide pass.
+    /// Go `AppendCellFromRawData` for one column of many rows: appends
+    /// already-sliced raw cells in one column-wide pass.
     ///
     /// Go's join reconstruction keeps the destination column append-only while
     /// it visits a batch of build rows. Keep the backing vector and null
@@ -2751,59 +2752,6 @@ pub(crate) fn name_value_parts(cell: &[u8]) -> (&[u8], u64) {
         .split_first_chunk::<8>()
         .expect("a name/value cell carries its 8-byte value prefix");
     (name, u64::from_ne_bytes(*value))
-}
-
-/// Go `AppendCellFromRawData`: append one cell from a join row's packed raw
-/// stream and return the offset immediately after it.
-///
-/// Fixed-width cells occupy exactly the destination column's element width.
-/// Variable-width cells carry a native-endian uint32 length prefix followed by
-/// that many payload bytes. Nullity is intentionally not changed; the join
-/// probe appends its null bitmap bit separately before calling this function.
-pub fn append_cell_from_raw_data(
-    destination: &mut Column,
-    row_data: &[u8],
-    current_offset: usize,
-) -> usize {
-    if destination.is_fixed() {
-        let width = destination.elem_buffer_len();
-        let end = current_offset
-            .checked_add(width)
-            .expect("fixed raw-cell offset overflow");
-        let cell = &row_data[current_offset..end];
-        match width {
-            4 => destination
-                .data
-                .extend_from_array::<4>(cell.try_into().expect("four-byte cell")),
-            8 => destination
-                .data
-                .extend_from_array::<8>(cell.try_into().expect("eight-byte cell")),
-            40 => destination
-                .data
-                .extend_from_array::<40>(cell.try_into().expect("decimal cell")),
-            _ => destination.data.go_extend_from_slice(cell),
-        }
-        destination.length += 1;
-        return end;
-    }
-
-    let length_end = current_offset
-        .checked_add(4)
-        .expect("variable raw-cell length offset overflow");
-    let length = u32::from_ne_bytes(
-        row_data[current_offset..length_end]
-            .try_into()
-            .expect("four-byte variable cell length"),
-    ) as usize;
-    let end = length_end
-        .checked_add(length)
-        .expect("variable raw-cell offset overflow");
-    destination
-        .data
-        .extend_from_slice(&row_data[length_end..end]);
-    destination.offsets.go_push(destination.data.len() as i64);
-    destination.length += 1;
-    end
 }
 
 #[cfg(test)]

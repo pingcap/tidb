@@ -134,14 +134,14 @@ fn next_row_pointer_round_trips_through_the_row_prefix() {
     table.segments[0].set_next_row_address(0, tagged.raw());
 
     let first = table.segments[0].get_row_pointer(0);
-    assert_eq!(table.next_row_address(first, &helper, hash_value), tagged.raw());
+    assert_eq!(table.get_next_row_address(first, &helper, hash_value), tagged.raw());
     // A hash value whose tag bits are absent short-circuits to "no row".
-    assert_eq!(table.next_row_address(first, &helper, 0), tagged.raw());
+    assert_eq!(table.get_next_row_address(first, &helper, 0), tagged.raw());
     let mut other = TagPtrHelper::default();
     other.init(24);
     let missing_tag = helper.to_tagged_ptr(0, second);
     table.segments[0].set_next_row_address(0, missing_tag.raw());
-    assert_eq!(table.next_row_address(first, &other, hash_value), 0);
+    assert_eq!(table.get_next_row_address(first, &other, hash_value), 0);
 }
 
 #[test]
