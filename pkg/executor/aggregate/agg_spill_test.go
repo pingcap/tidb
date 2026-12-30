@@ -965,8 +965,8 @@ func TestParallelHashAggSpillPanicAndKillNoDeadlock(t *testing.T) {
 			ctx := mock.NewContext()
 			initCtx(ctx, new(testutil.MockActionOnExceed), 256*1024, 32)
 			ctx.GetSessionVars().MemTracker.IsRootTrackerOfSess = true
-			ctx.GetSessionVars().MemTracker.Killer = &sqlkiller.SQLKiller{}
-			ctx.GetSessionVars().MemTracker.Killer.ConnID.Store(1)
+			ctx.GetSessionVars().MemTracker.Killer = &ctx.GetSessionVars().SQLKiller
+			ctx.GetSessionVars().SQLKiller.ConnID.Store(1)
 
 			const quotaErrMsg = "Out Of Quota For Local Temporary Space!"
 			diskPanicAction := &panicOnExceedAction{msg: quotaErrMsg}
@@ -992,7 +992,7 @@ func TestParallelHashAggSpillPanicAndKillNoDeadlock(t *testing.T) {
 
 			// Simulate a delay before Close() (e.g., upper executors unwinding) while KILL arrives.
 			time.Sleep(50 * time.Millisecond)
-			ctx.GetSessionVars().MemTracker.Killer.SendKillSignal(sqlkiller.QueryInterrupted)
+			ctx.GetSessionVars().SQLKiller.SendKillSignal(sqlkiller.QueryInterrupted)
 			time.Sleep(20 * time.Millisecond)
 
 			closeDone := make(chan error, 1)

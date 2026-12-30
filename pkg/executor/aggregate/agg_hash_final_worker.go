@@ -127,13 +127,13 @@ func (w *HashAggFinalWorker) consumeIntermData(sctx sessionctx.Context) error {
 	}
 }
 
-func (w *HashAggFinalWorker) generateResultAndSend(sctx sessionctx.Context, result *chunk.Chunk) error {
+func (w *HashAggFinalWorker) generateResultAndSend(sctx sessionctx.Context, result *chunk.Chunk) (bool, error) {
 	var finished bool
 	exprCtx := sctx.GetExprCtx()
 	for _, results := range w.partialResultMap.M {
 		for j, af := range w.aggFuncs {
 			if err := af.AppendFinalResult2Chunk(exprCtx.GetEvalCtx(), results[j], result); err != nil {
-				return err
+				return false, err
 			}
 		}
 
@@ -143,15 +143,15 @@ func (w *HashAggFinalWorker) generateResultAndSend(sctx sessionctx.Context, resu
 
 		if result.IsFull() {
 			if !sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{chk: result, giveBackCh: w.finalResultHolderCh}) {
-				return nil
+				return true, nil
 			}
 			result, finished = w.receiveFinalResultHolder()
 			if finished {
-				return nil
+				return true, nil
 			}
 		}
 	}
-	return nil
+	return false, nil
 }
 
 func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
@@ -167,8 +167,12 @@ func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
 	execStart := time.Now()
 	updateExecTime(w.stats, execStart)
 	if w.spillHelper.isSpilledChunksIOEmpty() {
-		if err := w.generateResultAndSend(sctx, result); err != nil {
+		finished, err := w.generateResultAndSend(sctx, result)
+		if err != nil {
 			sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{err: err})
+			return
+		}
+		if finished {
 			return
 		}
 	} else {
@@ -184,13 +188,20 @@ func (w *HashAggFinalWorker) sendFinalResult(sctx sessionctx.Context) {
 			if eof {
 				break
 			}
-			if err := w.generateResultAndSend(sctx, result); err != nil {
+			finished, err := w.generateResultAndSend(sctx, result)
+			if err != nil {
 				sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{err: err})
+				return
+			}
+			if finished {
 				return
 			}
 		}
 	}
 
+	if w.checkFinishChClosed() {
+		return
+	}
 	sendResultToFinalOutputCh(w.outputCh, w.finishCh, &AfFinalResult{chk: result, giveBackCh: w.finalResultHolderCh})
 }
 
