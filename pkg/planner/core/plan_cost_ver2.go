@@ -451,6 +451,12 @@ func GetPlanCostVer24PhysicalIndexMergeReader(pp base.PhysicalPlan, taskType pro
 
 	netFactor := getTaskNetFactorVer2(p, taskType)
 	distConcurrency := float64(p.SCtx().GetSessionVars().DistSQLScanConcurrency())
+	// The partial and table plans are costed with the task type of the reader, which is the
+	// root task type for a reader in a root task. A Limit left on them would then take itself
+	// for a root Limit and apply tidb_opt_limit_cost_factor, on top of the factor applied to
+	// PushedLimit below or at the root Limit above the reader.
+	childOption := *option
+	childOption.CostFlag |= costusage.CostFlagLimitUnderIndexMerge
 
 	var tableSideCost costusage.CostVer2
 	if tablePath := p.TablePlan; tablePath != nil {
@@ -458,7 +464,7 @@ func GetPlanCostVer24PhysicalIndexMergeReader(pp base.PhysicalPlan, taskType pro
 		rowSize := getAvgRowSize(tablePath.StatsInfo(), tablePath.Schema().Columns)
 
 		tableNetCost := netCostVer2(option, rows, rowSize, netFactor)
-		tableChildCost, err := tablePath.GetPlanCostVer2(taskType, option, true)
+		tableChildCost, err := tablePath.GetPlanCostVer2(taskType, &childOption, true)
 		if err != nil {
 			return costusage.ZeroCostVer2, err
 		}
@@ -471,7 +477,7 @@ func GetPlanCostVer24PhysicalIndexMergeReader(pp base.PhysicalPlan, taskType pro
 		rowSize := getAvgRowSize(indexPath.StatsInfo(), indexPath.Schema().Columns)
 
 		indexNetCost := netCostVer2(option, rows, rowSize, netFactor)
-		indexChildCost, err := indexPath.GetPlanCostVer2(taskType, option)
+		indexChildCost, err := indexPath.GetPlanCostVer2(taskType, &childOption)
 		if err != nil {
 			return costusage.ZeroCostVer2, err
 		}
@@ -621,7 +627,9 @@ func getPlanCostVer24PhysicalTopN(pp base.PhysicalPlan, taskType property.TaskTy
 //     its child to a root task first), so the factor applies at RootTaskType;
 //   - the copies pushed down into cop or MPP tasks sit below that root Limit and are skipped;
 //   - a Limit sunk into an IndexLookUp or IndexMerge reader leaves no root Limit behind, so
-//     the reader applies the factor to its PushedLimit instead.
+//     the reader applies the factor to its PushedLimit instead;
+//   - the Limits below an IndexMerge reader are costed with the task type of the reader, so
+//     the reader marks them with CostFlagLimitUnderIndexMerge and they are skipped.
 func getPlanCostVer24PhysicalLimit(pp base.PhysicalPlan, taskType property.TaskType, option *costusage.PlanCostOption, isChildOfINL ...bool) (costusage.CostVer2, error) {
 	p := pp.(*physicalop.PhysicalLimit)
 	if p.PlanCostInit && !hasCostFlag(option.CostFlag, costusage.CostFlagRecalculate) {
@@ -635,7 +643,7 @@ func getPlanCostVer24PhysicalLimit(pp base.PhysicalPlan, taskType property.TaskT
 
 	p.PlanCostVer2 = costusage.SumCostVer2(childCost)
 	p.PlanCostInit = true
-	if taskType == property.RootTaskType {
+	if taskType == property.RootTaskType && !hasCostFlag(option.CostFlag, costusage.CostFlagLimitUnderIndexMerge) {
 		// Multiply by cost factor - defaults to 1, but can be increased/decreased to influence the cost model
 		p.PlanCostVer2 = costusage.MulCostVer2(p.PlanCostVer2, p.SCtx().GetSessionVars().LimitCostFactor)
 		p.SCtx().GetSessionVars().RecordRelevantOptVar(vardef.TiDBOptLimitCostFactor)

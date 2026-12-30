@@ -43,6 +43,11 @@ const (
 
 	// CostFlagTrace indicates whether to trace the cost calculation.
 	CostFlagTrace
+
+	// CostFlagLimitUnderIndexMerge marks the plans below an IndexMerge reader. A Limit there is a
+	// copy of a Limit that is adjusted by tidb_opt_limit_cost_factor above it, so it must not
+	// apply the factor again.
+	CostFlagLimitUnderIndexMerge
 )
 
 // CostVer2 is a structure  of cost basic of version2
