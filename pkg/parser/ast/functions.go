@@ -377,6 +377,7 @@ const (
 
 	// FTS functions (tidb extension)
 	FTSMatchWord         = "fts_match_word"
+	FTSScore             = "fts_score"
 	FTSMysqlMatchAgainst = "match_against"
 
 	// geospatial functions, as MySQL names them: constructors

@@ -58,6 +58,37 @@ func NewFTSScoreFieldType() *types.FieldType {
 	return ftsScoreFieldType.Clone()
 }
 
+// FTSScoreColumn returns the virtual score column, always last in the scan schema.
+func (ds *DataSource) FTSScoreColumn() *expression.Column {
+	cols := ds.Schema().Columns
+	if len(cols) > 0 && cols[len(cols)-1].ID == model.VirtualColFTSScoreID {
+		return cols[len(cols)-1]
+	}
+	return nil
+}
+
+// EnsureFTSScoreColumn reuses the column already bound to FTS_SCORE() when
+// predicate pushdown selects the index that will produce it.
+func (ds *DataSource) EnsureFTSScoreColumn() *expression.Column {
+	if col := ds.FTSScoreColumn(); col != nil {
+		return col
+	}
+	col := &expression.Column{
+		UniqueID: ds.SCtx().GetSessionVars().AllocPlanColumnID(),
+		ID:       model.VirtualColFTSScoreID,
+		RetType:  NewFTSScoreFieldType(),
+		OrigName: "_FTS_SCORE",
+	}
+	ds.Columns = append(ds.Columns, &model.ColumnInfo{
+		Name:      ast.NewCIStr(col.OrigName),
+		ID:        col.ID,
+		FieldType: *col.RetType,
+	})
+	ds.Schema().Append(col)
+	ds.SetOutputNames(append(ds.OutputNames(), types.EmptyName))
+	return col
+}
+
 // resolveFTSWherePredicate binds all FTS predicates owned by this
 // DataSource, preserving the logical conditions independently of which ones
 // the selected index executes. Unsupported bindings are rejected by the final rule.
@@ -154,8 +185,6 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	}
 	maxTopK := ^uint32(0)
 	queryInfo := &tipb.FTSQueryInfo{
-		// Only projection and TopN bind the score column. Otherwise pruning
-		// removes it and the storage reader requires an unscored request.
 		QueryType: tipb.FTSQueryType_FTSQueryTypeNoScore,
 		IndexId:   selected.index.ID,
 		TopK:      &maxTopK,
@@ -163,16 +192,10 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 		MatchExpr: []tipb.Expr{matchExpr},
 	}
 
-	scoreColumnInfo := &model.ColumnInfo{
-		Name:      ast.NewCIStr("_FTS_SCORE"),
-		ID:        model.VirtualColFTSScoreID,
-		FieldType: *NewFTSScoreFieldType(),
-	}
-	scoreColumn := &expression.Column{
-		UniqueID: ds.SCtx().GetSessionVars().AllocPlanColumnID(),
-		ID:       model.VirtualColFTSScoreID,
-		RetType:  NewFTSScoreFieldType(),
-		OrigName: "_FTS_SCORE",
+	// A pre-bound FTS_SCORE() that survived pruning scores the whole tree.
+	// Single-match scoring is resolved separately after index selection.
+	if ds.FTSScoreColumn() != nil {
+		queryInfo.QueryType = tipb.FTSQueryType_FTSQueryTypeWithScore
 	}
 
 	hadForceKeepOrder := selected.path.ForceKeepOrder
@@ -201,8 +224,7 @@ func (ds *DataSource) resolveFTSWherePredicate() error {
 	}
 	ds.PossibleAccessPaths = []*util.AccessPath{selected.path}
 	ds.AllPossibleAccessPaths = ds.PossibleAccessPaths
-	ds.Columns = append(ds.Columns, scoreColumnInfo)
-	ds.Schema().Append(scoreColumn)
+	ds.EnsureFTSScoreColumn()
 	if hadForceKeepOrder {
 		ds.SCtx().GetSessionVars().StmtCtx.SetHintWarning("Optimizer Hint ORDER_INDEX is inapplicable for a full-text index because it does not provide natural order")
 	}

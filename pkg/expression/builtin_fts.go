@@ -42,6 +42,18 @@ type builtinFtsMatchWordSig struct {
 	baseBuiltinFunc
 }
 
+// Valid FTS_SCORE() calls bind directly to the scan's score column in the planner.
+type ftsScoreFunctionClass struct {
+	baseFunctionClass
+}
+
+func (c *ftsScoreFunctionClass) getFunction(_ BuildContext, args []Expression) (builtinFunc, error) {
+	if err := c.verifyArgs(args); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("FTS_SCORE() must be used directly in SELECT or ORDER BY")
+}
+
 type ftsMysqlMatchAgainstFunctionClass struct {
 	baseFunctionClass
 }

@@ -1509,6 +1509,10 @@ func (b *PlanBuilder) coalesceCommonColumns(p *logicalop.LogicalJoin, leftPlan, 
 }
 
 func (b *PlanBuilder) buildSelection(ctx context.Context, p base.LogicalPlan, where ast.ExprNode, aggMapper map[*ast.AggregateFuncExpr]int) (base.LogicalPlan, error) {
+	return b.buildSelectionForStmt(ctx, p, where, aggMapper, nil)
+}
+
+func (b *PlanBuilder) buildSelectionForStmt(ctx context.Context, p base.LogicalPlan, where ast.ExprNode, aggMapper map[*ast.AggregateFuncExpr]int, sel *ast.SelectStmt) (base.LogicalPlan, error) {
 	b.optFlag |= rule.FlagPredicatePushDown
 	b.optFlag |= rule.FlagDeriveTopNFromWindow
 	b.optFlag |= rule.FlagPredicateSimplification
@@ -1555,6 +1559,12 @@ func (b *PlanBuilder) buildSelection(ctx context.Context, p base.LogicalPlan, wh
 					return nil, errors.Trace(err)
 				}
 				if ret {
+					continue
+				}
+				// Bind the score against the original WHERE before predicate
+				// pushdown turns a false (or unbound NULL) conjunct into Dual.
+				if sel != nil && b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed && usesFTSScore(sel) && containsFullTextSearchFn(expressions) {
+					cnfExpres = append(cnfExpres, item)
 					continue
 				}
 				// If there is condition which is always false, return dual plan directly.
@@ -1990,7 +2000,7 @@ func (b *PlanBuilder) buildProjection(ctx context.Context, p base.LogicalPlan, f
 			newNames = append(newNames, name)
 			continue
 		}
-		newExpr, np, err := b.rewriteWithPreprocess(ctx, field.Expr, p, mapper, windowMapper, true, nil)
+		newExpr, np, err := b.rewriteSelectOrOrderBy(ctx, field.Expr, p, mapper, windowMapper)
 		if err != nil {
 			return nil, nil, 0, err
 		}
@@ -2616,7 +2626,7 @@ func (b *PlanBuilder) buildSortWithCheck(ctx context.Context, p base.LogicalPlan
 	for i, item := range byItems {
 		newExpr, _ := item.Expr.Accept(transformer)
 		item.Expr = newExpr.(ast.ExprNode)
-		it, np, err := b.rewriteWithPreprocess(ctx, item.Expr, p, aggMapper, windowMapper, true, nil)
+		it, np, err := b.rewriteSelectOrOrderBy(ctx, item.Expr, p, aggMapper, windowMapper)
 		if err != nil {
 			return nil, err
 		}
@@ -2834,6 +2844,8 @@ func resolveFromSelectFields(v *ast.ColumnNameExpr, fields []*ast.SelectField, i
 // havingWindowAndOrderbyExprResolver visits Expr tree.
 // It converts ColumnNameExpr to AggregateFuncExpr and collects AggregateFuncExpr.
 type havingWindowAndOrderbyExprResolver struct {
+	// Remember a score reference before folding can erase it (e.g. score IS NULL).
+	ftsScoreRef  ast.ExprNode
 	inAggFunc    bool
 	inWindowFunc bool
 	inWindowSpec bool
@@ -2986,6 +2998,10 @@ func (a *havingWindowAndOrderbyExprResolver) resolveFromPlan(v *ast.ColumnNameEx
 // Leave implements Visitor interface.
 func (a *havingWindowAndOrderbyExprResolver) Leave(n ast.Node) (node ast.Node, ok bool) {
 	switch v := n.(type) {
+	case *ast.FuncCallExpr:
+		if v.FnName.L == ast.FTSScore {
+			a.ftsScoreRef = v
+		}
 	case *ast.AggregateFuncExpr:
 		a.inAggFunc = false
 		a.aggMapper[v] = len(a.selectFields)
@@ -3097,6 +3113,9 @@ func (a *havingWindowAndOrderbyExprResolver) Leave(n ast.Node) (node ast.Node, o
 		if a.inAggFunc {
 			return a.selectFields[index].Expr, true
 		}
+		if a.inExpr && ftsScoreCall(a.selectFields[index].Expr) != nil {
+			a.ftsScoreRef = v
+		}
 		a.colMapper[v] = index
 	}
 	return n, true
@@ -3134,12 +3153,16 @@ func (b *PlanBuilder) resolveHavingAndOrderBy(ctx context.Context, sel *ast.Sele
 		extractor.curClause = orderByClause
 		for _, item := range sel.OrderBy.Items {
 			extractor.inExpr = false
+			extractor.ftsScoreRef = nil
 			if ast.HasWindowFlag(item.Expr) {
 				continue
 			}
 			n, ok := item.Expr.Accept(extractor)
 			if !ok {
 				return nil, nil, errors.Trace(extractor.err)
+			}
+			if ref := extractor.ftsScoreRef; ref != nil && getInnerFromParenthesesAndUnaryPlus(item.Expr) != ref {
+				return nil, nil, plannererrors.ErrWrongUsage.FastGen("FTS_SCORE() in ORDER BY must not be wrapped in expressions")
 			}
 			item.Expr = n.(ast.ExprNode)
 		}
@@ -4705,7 +4728,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 	defer func() { b.allNames = b.allNames[:len(b.allNames)-1] }()
 
 	if sel.Where != nil {
-		p, err = b.buildSelection(ctx, p, sel.Where, nil)
+		p, err = b.buildSelectionForStmt(ctx, p, sel.Where, nil, sel)
 		if err != nil {
 			return nil, err
 		}
@@ -4798,6 +4821,7 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 	}
 
+	projectionInput := p
 	var oldLen int
 	// According to https://dev.mysql.com/doc/refman/8.0/en/window-functions-usage.html,
 	// we can only process window functions after having clause, so `considerWindow` is false now.
@@ -4853,16 +4877,19 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 	}
 
+	var discardSortInput base.LogicalPlan
 	if sel.OrderBy != nil {
 		// flag it if cte contain order by
 		if b.buildingCTE {
 			b.outerCTEs[len(b.outerCTEs)-1].containRecursiveForbiddenOperator = true
 		}
-		// We need to keep the ORDER BY clause for the following cases:
-		// 1. The select is top level query, order should be honored
-		// 2. The query has LIMIT clause
-		// 3. The control flag requires keeping ORDER BY explicitly
-		if len(b.qbOffset) == 1 || sel.Limit != nil || !b.ctx.GetSessionVars().RemoveOrderbyInSubquery {
+		// Resolve score aliases and positions even when a subquery's ORDER BY
+		// will be dropped. They still require LIMIT.
+		keepSort := len(b.qbOffset) == 1 || sel.Limit != nil || !b.ctx.GetSessionVars().RemoveOrderbyInSubquery
+		if keepSort || usesFTSScore(sel) {
+			if !keepSort {
+				discardSortInput = p
+			}
 			if b.ctx.GetSessionVars().SQLMode.HasOnlyFullGroupBy() {
 				p, err = b.buildSortWithCheck(ctx, p, sel.OrderBy.Items, orderMap, windowMapper, projExprs, oldLen, sel.Distinct)
 			} else {
@@ -4874,6 +4901,14 @@ func (b *PlanBuilder) buildSelect(ctx context.Context, sel *ast.SelectStmt) (p b
 		}
 	}
 
+	if b.ctx.GetSessionVars().StmtCtx.FTSFunctionIsUsed {
+		if err := checkFTSScoreUsage(projectionInput, p, sel.Limit != nil); err != nil {
+			return nil, err
+		}
+	}
+	if discardSortInput != nil {
+		p = discardSortInput
+	}
 	if sel.Limit != nil {
 		p, err = b.buildLimit(p, sel.Limit)
 		if err != nil {

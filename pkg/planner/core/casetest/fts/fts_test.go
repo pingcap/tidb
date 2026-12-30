@@ -101,6 +101,9 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			{"select id from t1 where " + match + " and fts_match_word('second', title)", tipb.FTSQueryType_FTSQueryTypeNoScore},
 			{"select " + match + " from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
 			{"select id from t1 where " + match + " order by " + match + " desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select fts_score() from t1 where " + match, tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id from t1 where " + match + " order by fts_score() desc limit 1", tipb.FTSQueryType_FTSQueryTypeWithScore},
+			{"select id from (select id, fts_score() as s from t1 where " + match + ") t", tipb.FTSQueryType_FTSQueryTypeNoScore},
 		} {
 			tk.MustQuery("explain " + tc.sql)
 			explain, ok := tk.Session().GetSessionVars().StmtCtx.GetPlan().(*core.Explain)
@@ -120,6 +123,10 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			require.NotEmpty(t, scan.Columns)
 			hasScore := scan.Columns[len(scan.Columns)-1].ID == model.VirtualColFTSScoreID
 			require.Equal(t, tc.want == tipb.FTSQueryType_FTSQueryTypeWithScore, hasScore, tc.sql)
+			if hasScore {
+				require.Equal(t, 1, explain.TargetPlan.Schema().Len(), tc.sql)
+				require.Equal(t, *logicalop.NewFTSScoreFieldType(), scan.Columns[len(scan.Columns)-1].FieldType)
+			}
 		}
 	})
 	t.Run("score one conjunct of a full-text AND", func(t *testing.T) {
@@ -143,6 +150,8 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 		const mismatch = "in SELECT must match the one in WHERE"
 		tk.MustContainErrMsg("explain select "+a+", "+b+from, mismatch)
 		tk.MustContainErrMsg("explain select "+a+from+" order by "+b+" desc limit 1", mismatch)
+		tk.MustContainErrMsg("explain select s, "+a+" from (select title, fts_score() as s"+from+") q", "FTS_SCORE()")
+		tk.MustContainErrMsg("explain select s from (select title, fts_score() as s"+from+") q order by "+a+" desc limit 1", "FTS_SCORE()")
 	})
 	tk.MustExec(`create table t_multi(
 		id int primary key, a text, b text collate utf8mb4_bin, c text, d text collate utf8mb4_0900_bin,
@@ -169,6 +178,7 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			for _, query := range []struct{ name, sql string }{
 				{"filter", "select id" + tc.from},
 				{"projection", "select " + tc.score + tc.from},
+				{"total score", "select fts_score()" + tc.from},
 				{"ordering", "select id" + tc.from + " order by " + tc.score + " desc limit 1"},
 				{"alias", "select " + tc.score + " as score" + tc.from + " order by score desc limit 1"},
 			} {
@@ -251,6 +261,64 @@ func TestTiFlashFTSIndexWhere(t *testing.T) {
 			matchAndDisjunction + " order by score desc limit 10").String()
 		require.Contains(t, abbreviate.Replace(scorePlan), "ftsIndex:top10 (A AND filter((B OR C)))->_FTS_SCORE")
 		require.Contains(t, scorePlan, "_FTS_SCORE:desc, offset:0, count:10")
+
+		// The total score retains every scoring branch of the optimized query.
+		const from = " from t_multi where "
+		const total = "select id, fts_score() as score" + from
+		const order = " order by fts_score() desc limit 7 offset 3"
+		for _, tc := range []struct{ sql, tree string }{
+			{total + a, "A"},
+			{total + both, "(A AND B)"},
+			{"select fts_score(), fts_score()" + from + a + " or " + b, "(A OR B)"},
+			{total + a + " or not " + b, "(A OR NOT(B))"},
+			{total + a + " and (" + b + " or " + tenant + ")", "(A AND (B OR T))"},
+			{total + matchAndDisjunction + " order by score desc limit 10", "top10 (A AND (B OR C))"},
+			{total + both + order, "top10 (A AND B)"},
+			{"select id" + from + twoDisjunctions + order, "top10 ((A OR B) AND (C OR D))"},
+			{total + both + " order by score desc, id limit 10", "(A AND B)"},
+			{total + both + " order by score asc limit 10", "(A AND B)"},
+			{total + both + " order by 2 desc limit 10", "top10 (A AND B)"},
+		} {
+			plan := tk.MustQuery("explain format='brief' " + tc.sql).String()
+			require.Contains(t, abbreviate.Replace(plan), "ftsIndex:"+tc.tree+"->_FTS_SCORE", tc.sql)
+		}
+		plan := tk.MustQuery(query + both + " and b like 'abcd%wxyz'" + order).String()
+		require.Contains(t, abbreviate.Replace(plan), "ftsIndex:(A AND (B AND LIKE))->_FTS_SCORE")
+		require.Contains(t, plan, `like(test.t_multi.b, "abcd%wxyz"`)
+		require.Contains(t, plan, "_FTS_SCORE:desc, offset:3, count:7")
+
+		for _, sql := range []string{
+			"select fts_score() from t_multi",
+			"select id from t_multi" + order,
+			"select " + a + ", fts_score()" + from + both,
+			"select " + a + from + both + order,
+			total + both + " order by " + a + " desc limit 10",
+			"select id" + from + both + " order by fts_score() desc",
+			total + both + " order by score desc",
+			total + both + " order by id, score desc limit 10",
+			total + both + " order by 2 desc",
+			total + both + " order by score + 1 limit 10",
+			total + both + " order by score is null limit 10",
+			"select * from (" + total + both + " order by score) t",
+			"select * from (select id" + from + a + " order by fts_score()) t",
+			"select * from (select id" + from + a + " order by fts_score() + 1) t",
+			"select fts_score() from (select id" + from + a + ") t",
+			"select fts_score() from t_multi join t1 on t_multi.id = t1.id where " + a,
+			"select sum(fts_score())" + from + a,
+			"select sum(fts_score()) over ()" + from + a,
+			"select id" + from + both + " order by id, fts_score() desc limit 10",
+			"select id" + from + both + " and fts_score() > 0",
+			"select fts_score() + 1" + from + both,
+			"select id" + from + both + " order by fts_score() + 1 limit 10",
+		} {
+			tk.MustContainErrMsg("explain "+sql, "FTS_SCORE()")
+		}
+		tk.MustContainErrMsg("explain select fts_score(a)"+from+both, "Incorrect parameter count")
+		tk.MustQuery("explain " + total + both + " and false").CheckContain("TableDual")
+		tk.MustExec("prepare total_score from \"explain " + total + both + " and ?\"")
+		tk.MustExec("set @enabled = 1")
+		tk.MustQuery("execute total_score using @enabled").CheckContain("->_FTS_SCORE")
+		tk.MustExec("deallocate prepare total_score")
 
 		// A match inside OR cannot supply an individual score in either clause.
 		for _, tc := range []struct {
